@@ -110,3 +110,5 @@ When the worker is starting or restarting, `/healthz` still responds immediately
 - **Python**: unit + integration tests for `BridgeTransport`, gateway + `_worker` end-to-end WebSocket handshake/RPC, worker kill → automatic respawn → client reconnect, memory-pressure trimming, and upgrade-lock deferral.
 - **Apple**: `swift test` covering explicit `localHostID` loopback routing, updated timeout budgets, and `MacLocalHostRecovery` state machine.
 - **Packaging**: `scripts/build-dist.sh` verifying macOS `universal2` + all 4 Linux cross-compiled wheels (`--zig`), followed by full `release.py` publication.
+
+<!-- 该文档整理/压缩于 2026-12-05 -->

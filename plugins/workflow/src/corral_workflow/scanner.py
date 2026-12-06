@@ -228,14 +228,43 @@ def _detect_runtime_models(
     return models, auth_hint, source_path
 
 
-def _supports_model_override(runtime: str) -> bool:
-    try:
-        from agent_session_control.runtime import runtime_profile
+_ASC_MODEL_OVERRIDE_CACHE: dict[str, bool] | None = None
 
-        prof = runtime_profile(runtime)
-        return bool(prof.get("model_selection", prof.get("model_supported", False)))
-    except Exception:
-        pass
+
+def _load_asc_runtime_model_overrides() -> dict[str, bool]:
+    global _ASC_MODEL_OVERRIDE_CACHE
+    if _ASC_MODEL_OVERRIDE_CACHE is not None:
+        return _ASC_MODEL_OVERRIDE_CACHE
+    overrides: dict[str, bool] = {}
+    asc_bin = shutil.which("seshctl")
+    if asc_bin:
+        try:
+            proc = subprocess.run(
+                [asc_bin, "doctor", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                payload = json.loads(proc.stdout)
+                runtimes = ((payload.get("data") or {}).get("runtimes") or []) if isinstance(payload, dict) else []
+                for entry in runtimes:
+                    if not isinstance(entry, dict):
+                        continue
+                    rid = entry.get("id")
+                    if isinstance(rid, str) and rid:
+                        overrides[rid] = bool(entry.get("model_selection", False))
+        except Exception:
+            pass
+    _ASC_MODEL_OVERRIDE_CACHE = overrides
+    return overrides
+
+
+def _supports_model_override(runtime: str) -> bool:
+    overrides = _load_asc_runtime_model_overrides()
+    if runtime in overrides:
+        return overrides[runtime]
     return _RUNTIME_MODEL_OVERRIDE_DEFAULT.get(runtime, False)
 
 

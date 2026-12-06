@@ -117,4 +117,4 @@ print(os.path.relpath(src, dst_dir))
   echo "已安装 $HOOKS_ABS/pre-push → $rel"
 fi
 
-echo "==> 日常推送只拦 ruff；release: 提交或 v* 标签推送跑全量。"
+echo "==> 日常推送只拦 cargo fmt/clippy/test；release: 提交或 v* 标签推送跑全量。"

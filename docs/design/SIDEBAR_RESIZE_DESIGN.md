@@ -146,4 +146,4 @@ Vertical#list-pane (width N) + _SidebarResizer (width 1) + SplitPaneArea (1fr)
 - Keyboard width adjustment.
 - Per-project widths (width is global today, like visibility).
 
-<!-- 该文档整理/压缩于 2026-10-20 -->
+<!-- 该文档整理/压缩于 2026-12-05 -->

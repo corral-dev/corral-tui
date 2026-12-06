@@ -1,0 +1,243 @@
+//! Canonical Corral filesystem paths, tmux socket routing, and cross-process
+//! advisory pane lock paths byte-identical to Python Corral.
+
+use std::path::PathBuf;
+
+pub const KEEPALIVE_SOCKET: &str = "corral-keepalive";
+pub const LEGACY_KEEPALIVE_SOCKET: &str = "pickup-keepalive";
+
+/// Environment prefixes in lookup order: current name, then the `pickup` and
+/// SessionContinue (`SC_`) rename-compat names (legacy `corral.legacy_names.getenv`).
+pub const ENV_PREFIXES: [&str; 3] = ["CORRAL_", "PICKUP_", "SC_"];
+
+/// Reads `CORRAL_<suffix>`, falling back to `PICKUP_<suffix>` then `SC_<suffix>`.
+/// Blank values are treated as unset.
+pub fn corral_env(suffix: &str) -> Option<String> {
+    ENV_PREFIXES.iter().find_map(|prefix| {
+        std::env::var(format!("{prefix}{suffix}"))
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    })
+}
+
+/// True when any rename-compat spelling of `suffix` is set to a non-blank value.
+pub fn corral_env_is_set(suffix: &str) -> bool {
+    corral_env(suffix).is_some()
+}
+
+/// True when `CORRAL_<suffix>` (or a legacy spelling) is explicitly disabled (`0/false/no/off`).
+pub fn corral_env_disabled(suffix: &str) -> bool {
+    corral_env(suffix).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// Effective Unix UID (0 on non-Unix).
+pub fn effective_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` is always safe to call.
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("corral");
+        }
+    }
+    home_dir().join(".config").join("corral")
+}
+
+pub fn cache_dir() -> PathBuf {
+    if let Some(dir) = corral_env("CACHE_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("corral");
+        }
+    }
+    home_dir().join(".cache").join("corral")
+}
+
+/// Corral's historical control store root (`$XDG_CONFIG_HOME/corral/control`),
+/// overridable via `CORRAL_CONTROL_ROOT`.
+pub fn control_root() -> PathBuf {
+    if let Some(dir) = corral_env("CONTROL_ROOT") {
+        return PathBuf::from(dir);
+    }
+    config_dir().join("control")
+}
+
+/// XDG state root (`CORRAL_STATE_DIR` > `$XDG_STATE_HOME/corral` > `~/.local/state/corral`).
+pub fn state_dir() -> PathBuf {
+    if let Some(dir) = corral_env("STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("corral");
+        }
+    }
+    home_dir().join(".local").join("state").join("corral")
+}
+
+/// Shared plugin/host state under the config root (`~/.config/corral/state`), where
+/// the workflow plugin writes `host-leases.sqlite3` and `hidden-sessions.sqlite3`.
+pub fn config_state_dir() -> PathBuf {
+    config_dir().join("state")
+}
+
+pub fn host_leases_db_path() -> PathBuf {
+    config_state_dir().join("host-leases.sqlite3")
+}
+
+pub fn hidden_sessions_db_path() -> PathBuf {
+    config_state_dir().join("hidden-sessions.sqlite3")
+}
+
+/// Durable append-only audit log of reclaimed (retired) hosted panes.
+pub fn retired_sessions_log_path() -> PathBuf {
+    cache_dir().join("retired-sessions.jsonl")
+}
+
+/// Generated keepalive tmux config (`~/.cache/corral/keepalive.tmux.conf`).
+pub fn keepalive_tmux_conf_path() -> PathBuf {
+    cache_dir().join("keepalive.tmux.conf")
+}
+
+/// Recent quick-start projects file (`CORRAL_QUICK_START_PATH` override).
+pub fn quick_start_path() -> PathBuf {
+    corral_env("QUICK_START_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cache_dir().join("recent-starts.json"))
+}
+
+/// Cache size budget in MiB (`CORRAL_CACHE_MAX_MB`, default 512).
+pub fn cache_max_mb() -> u64 {
+    corral_env("CACHE_MAX_MB")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(512)
+}
+
+pub fn sidebar_snapshot_path() -> PathBuf {
+    cache_dir().join("sidebar-snapshot.json")
+}
+
+pub fn attention_db_path() -> PathBuf {
+    cache_dir().join("session-attention.sqlite3")
+}
+
+pub fn search_index_db_path() -> PathBuf {
+    cache_dir().join("search-index.sqlite3")
+}
+
+pub fn titles_path() -> PathBuf {
+    cache_dir().join("titles.json")
+}
+
+pub fn plugins_dir() -> PathBuf {
+    config_dir().join("plugins")
+}
+
+/// Matches Python `corral.legacy_names.socket_for_session` while honoring `CORRAL_TMUX_SOCKET`.
+pub fn socket_for_session_name(tmux_name: &str) -> String {
+    if let Some(explicit) = corral_env("TMUX_SOCKET") {
+        return explicit;
+    }
+    if tmux_name.starts_with("corral-") || tmux_name.starts_with("corralsh-") {
+        KEEPALIVE_SOCKET.to_string()
+    } else if tmux_name.starts_with("pickup-") || tmux_name.starts_with("sc-") {
+        LEGACY_KEEPALIVE_SOCKET.to_string()
+    } else {
+        KEEPALIVE_SOCKET.to_string()
+    }
+}
+
+/// Returns the first 24 lowercase hex characters of SHA-256 over UTF-8 `text`
+/// (byte-identical to Python `skill_bundle._hash`).
+pub fn sha256_hex_prefix24(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(24);
+    for b in &digest[..12] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Cross-process advisory input lock path byte-identical to Python
+/// `corral.terminal_navigation_state.lock_path(name)`.
+pub fn pane_lock_path(tmux_name: &str) -> PathBuf {
+    let socket = socket_for_session_name(tmux_name);
+    let key = seshctl_core::store::digest(&serde_json::json!(["tmux", "-L", socket, tmux_name]));
+    config_dir()
+        .join("terminal-navigation")
+        .join(format!("{key}.lock"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_lock_path_matches_python_corral_sha256_contract() {
+        let pane = "corral-codex-12345678";
+        let path = pane_lock_path(pane);
+        assert_eq!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("b94cd696c0d38e16127a462d847169622da3474641dcf97ca1f38bc3fb288a8f.lock")
+        );
+    }
+
+    #[test]
+    fn corral_env_falls_back_to_legacy_prefixes() {
+        let suffix = "PATHS_TEST_FALLBACK_ONLY";
+        std::env::remove_var(format!("CORRAL_{suffix}"));
+        std::env::remove_var(format!("PICKUP_{suffix}"));
+        std::env::set_var(format!("SC_{suffix}"), "/sc");
+        assert_eq!(corral_env(suffix).as_deref(), Some("/sc"));
+        std::env::set_var(format!("CORRAL_{suffix}"), "  ");
+        assert_eq!(corral_env(suffix).as_deref(), Some("/sc"));
+        std::env::set_var(format!("CORRAL_{suffix}"), "/corral");
+        assert_eq!(corral_env(suffix).as_deref(), Some("/corral"));
+        std::env::set_var(format!("SC_{suffix}"), "0");
+        std::env::remove_var(format!("CORRAL_{suffix}"));
+        assert!(corral_env_disabled(suffix));
+        std::env::remove_var(format!("SC_{suffix}"));
+        assert!(!corral_env_is_set(suffix));
+    }
+
+    #[test]
+    fn legacy_session_names_route_to_legacy_socket() {
+        assert_eq!(
+            socket_for_session_name("corral-claude-aabbccdd"),
+            KEEPALIVE_SOCKET
+        );
+        assert_eq!(
+            socket_for_session_name("pickup-codex-aabbccdd"),
+            LEGACY_KEEPALIVE_SOCKET
+        );
+        assert_eq!(
+            socket_for_session_name("sc-pi-aabbccdd"),
+            LEGACY_KEEPALIVE_SOCKET
+        );
+    }
+}

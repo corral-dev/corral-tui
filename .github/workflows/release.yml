@@ -6,21 +6,21 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的版本标签（如 v0.24.2）"
+        description: "要发布的版本标签（如 v1.1.0）"
         required: true
 
 permissions:
   contents: write
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   # 发布不得在测试仍失败时更新正式下载与 Homebrew。核对「同一提交」上的 test
   # 工作流已成功；本机 publish-release.sh 另有同源 ci-test 门禁。
   require-tests:
     runs-on: ubuntu-latest
-    # test 工作流实测 10-12 分钟（v0.24.237 成功 10m41s、v0.24.238 失败 12m3s）；
-    # 内部等待 deadline 是 1500s（25 分钟）。job 超时必须大于两者之和，
-    # 否则每次都在 10 分钟被取消，Linux 轮子永远补不上（2026-09-30 连踩 6 版）。
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,80 +32,97 @@ jobs:
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
           echo "Looking for successful test run on ${sha}"
-          # Prefer an already-green run on this exact SHA (push to main before tagging).
-          # Fall back: if none yet, wait briefly — tag push can race the branch test.
-          deadline=$((SECONDS + 1500))
+          deadline=$((SECONDS + 2400))
+          failed_seen_at=""
           while true; do
+            runs_json="$(
+              gh api "repos/${{ github.repository }}/actions/workflows/test.yml/runs?head_sha=${sha}&per_page=20"
+            )"
             conclusion="$(
-              gh api "repos/${{ github.repository }}/actions/workflows/test.yml/runs?head_sha=${sha}&status=completed&per_page=20" \
-                --jq '[.workflow_runs[] | select(.conclusion=="success")] | first | .conclusion // empty'
+              printf '%s' "$runs_json" \
+                | jq -r '[.workflow_runs[] | select(.status=="completed" and .conclusion=="success")] | first | .conclusion // empty'
             )"
             if [ "$conclusion" = "success" ]; then
               echo "Found successful test workflow for ${sha}"
               exit 0
             fi
             in_progress="$(
-              gh api "repos/${{ github.repository }}/actions/workflows/test.yml/runs?head_sha=${sha}&per_page=10" \
-                --jq '[.workflow_runs[] | select(.status!="completed")] | length'
+              printf '%s' "$runs_json" \
+                | jq -r '[.workflow_runs[] | select(.status!="completed")] | length'
             )"
-            if [ "$SECONDS" -ge "$deadline" ]; then
-              echo "::error::No successful test.yml run for commit ${sha}. Refuse to release."
-              gh api "repos/${{ github.repository }}/actions/workflows/test.yml/runs?head_sha=${sha}&per_page=10" \
-                --jq '.workflow_runs[] | "\(.id) \(.status) \(.conclusion) \(.html_url)"' || true
-              exit 1
-            fi
+            failed_url="$(
+              printf '%s' "$runs_json" \
+                | jq -r '[.workflow_runs[] | select(.status=="completed" and (.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled"))] | first | .html_url // empty'
+            )"
             if [ "${in_progress:-0}" -gt 0 ]; then
+              failed_seen_at=""
               echo "Test still running for ${sha}; waiting…"
+            elif [ -n "$failed_url" ]; then
+              if [ -z "$failed_seen_at" ]; then
+                failed_seen_at="$SECONDS"
+                echo "Test workflow failed (${failed_url}); waiting 60s in case a re-run is queued…"
+              elif [ $((SECONDS - failed_seen_at)) -ge 60 ]; then
+                echo "::error::test.yml failed for commit ${sha} (${failed_url}). Refuse to release."
+                exit 1
+              fi
             else
-              echo "No successful test yet for ${sha}; waiting in case a run is queued…"
+              echo "No test run seen yet for ${sha}; waiting in case a run is queued…"
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::Timed out waiting for successful test.yml run on commit ${sha}. Refuse to release."
+              printf '%s' "$runs_json" \
+                | jq -r '.workflow_runs[] | "\(.id) \(.status) \(.conclusion) \(.html_url)"' || true
+              exit 1
             fi
             sleep 30
           done
 
-  wheels:
+  build:
     needs: require-tests
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64, manylinux: "2_17" }
-          - { os: ubuntu-latest, target: aarch64, manylinux: "2_17" }
-          - { os: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2 }
-          - { os: ubuntu-latest, target: aarch64, manylinux: musllinux_1_2 }
-          - { os: macos-latest, target: universal2, manylinux: auto }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.10"
-      - uses: PyO3/maturin-action@v1
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
         with:
-          target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux }}
-          args: --release --out dist
+          key: release-${{ matrix.target }}
+          workspaces: |
+            corral-rs -> target
+      - name: Build & package pure-Rust binaries (${{ matrix.target }})
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          target="${{ matrix.target }}"
+          cargo build --release --manifest-path corral-rs/Cargo.toml --bin corral-rs --bin corral-tui-rs --target "$target"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          cp "corral-rs/target/${target}/release/corral-rs" "$stage/corral-rs"
+          cp "corral-rs/target/${target}/release/corral-tui-rs" "$stage/corral-tui-rs"
+          chmod 755 "$stage/corral-rs" "$stage/corral-tui-rs"
+          ln -s corral-rs "$stage/corral"
+          mkdir -p dist
+          tar -C "$stage" -czf "dist/corral-${version}-${target}.tar.gz" corral-rs corral-tui-rs corral
+          ls -lh dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: wheel-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.manylinux }}
-          path: dist/*.whl
-
-  source:
-    needs: require-tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.10"
-      - run: python -m pip install 'maturin>=1.9,<2'
-      - run: maturin sdist --out dist
-      - uses: actions/upload-artifact@v4
-        with:
-          name: source
-          path: dist/*.tar.gz
+          name: archive-${{ matrix.target }}
+          path: dist/corral-*.tar.gz
 
   github-release:
-    needs: [wheels, source]
+    needs: [build]
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.value }}
@@ -114,7 +131,7 @@ jobs:
         run: echo "value=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
-          pattern: "*"
+          pattern: "archive-*"
           path: dist
           merge-multiple: true
       - uses: actions/checkout@v4
@@ -123,7 +140,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.value }}
-      - name: Publish missing packages and checksum published bytes
+      - name: Publish missing archives and checksum published bytes
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 source-checkout/scripts/publish_assets.py --repo "${{ github.repository }}" --tag "${{ steps.tag.outputs.value }}" --dist dist
@@ -133,7 +150,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Regenerate Homebrew formula (wheel-first)
+      - name: Regenerate Homebrew formula (pure Rust binaries)
         env:
           COMMITTER_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           GITHUB_API_TOKEN: ${{ github.token }}
@@ -142,9 +159,6 @@ jobs:
           set -euo pipefail
           version="${VERSION#v}"
           git clone "https://x-access-token:${COMMITTER_TOKEN}@github.com/x0c/homebrew-tap.git" tap
-          # 生成器优先用预编译 wheel（免 Rust 工具链），缺 wheel 的平台回退源码编译；
-          # 自带防回退（tap 里配方已是更新版本就跳过，退出码 3）--排队积压时旧
-          # tag 的 bump 任务晚执行也不能把版本写回去。
           rc=0
           python3 scripts/homebrew_formula.py --tag "${VERSION}" --tap-dir tap || rc=$?
           if [ "$rc" -eq 3 ]; then

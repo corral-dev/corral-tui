@@ -1,0 +1,1153 @@
+//! Pure TEA `AppState` and deterministic `update(&mut self, Action) -> Vec<Effect>` reducer.
+
+mod input;
+mod modals;
+mod panes;
+pub mod sidebar;
+
+pub use input::{extract_token_at_col, hit};
+pub use modals::filtered_projects;
+
+use crate::app::action::{Action, Effect, SessionConvStamp};
+use crate::app::modal::{ActionChoice, Modal, NewSessionModalState, SearchHit, SearchMatchLine};
+use crate::core::fuzzy::FuzzyQuery;
+use crate::core::i18n::UiLang;
+use crate::core::theme::{Palette, ThemeMode};
+use crate::core::vt::VtScreen;
+use crate::infra::data::{
+    load_recent_combos, now_epoch, recent_day_bounds, AttentionDot, ConversationMessage,
+    QuickFilterMode, SessionItem, SplitGroup, WorkspaceData, ACTIVE_RUNTIMES,
+};
+use crate::infra::tmux::PaneState;
+use crate::infra::updater::UpdateOffer;
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use unicode_width::UnicodeWidthChar;
+
+pub const MAX_PANES: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseFocus {
+    Sidebar,
+    FilterInput,
+    Pane(usize),
+}
+
+#[derive(Clone, Debug)]
+pub enum SidebarRow {
+    GroupCard {
+        group_id: String,
+        project_label: String,
+        member_count: usize,
+        collapsed: bool,
+        pinned: bool,
+        member_keys: Vec<String>,
+        stripe: bool,
+    },
+    SessionCard {
+        session_key: String,
+        in_group: Option<String>,
+        is_last_member: bool,
+        stripe: bool,
+        title_match_indices: Vec<usize>,
+    },
+    Separator {
+        label: String,
+    },
+    OlderStack {
+        count: usize,
+        expanded: bool,
+    },
+}
+
+impl SidebarRow {
+    pub fn height(&self) -> u16 {
+        match self {
+            Self::Separator { .. } => 1,
+            Self::GroupCard { .. } | Self::SessionCard { .. } | Self::OlderStack { .. } => 3,
+        }
+    }
+
+    pub fn is_selectable(&self) -> bool {
+        !matches!(self, Self::Separator { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextSelection {
+    pub pane_idx: usize,
+    pub start: (u16, u16),
+    pub end: (u16, u16),
+}
+
+pub fn normalize_selection(a: (u16, u16), b: (u16, u16)) -> (u16, u16, u16, u16) {
+    if (a.1, a.0) <= (b.1, b.0) {
+        (a.1, a.0, b.1, b.0)
+    } else {
+        (b.1, b.0, a.1, a.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenPane {
+    pub session_key: String,
+    pub tmux_name: Option<String>,
+    pub vt: VtScreen,
+    pub synced_size: Option<(u16, u16)>,
+    pub rendered_plain_lines: Vec<String>,
+    pub pane_state: PaneState,
+    pub history_offset: usize,
+    pub last_snapshot_gen: u64,
+    pub detail_offset: usize,
+    pub detail_stick_bottom: bool,
+    pub preview_prompt_anchors: Vec<usize>,
+    pub preview_total_lines: usize,
+    pub preview_cache_width: usize,
+    pub preview_cache_msg_count: usize,
+    pub preview_cache_gen: u64,
+    pub preview_cache_dark: bool,
+    pub preview_cached_lines: Vec<ratatui::text::Line<'static>>,
+    pub hud_expanded: bool,
+    pub hud_scroll: usize,
+    pub hud_locating: Option<(usize, std::time::Instant)>,
+    pub hud_locate_error: Option<(usize, String, std::time::Instant)>,
+    pub prompt_cancel: Option<Arc<AtomicBool>>,
+    pub live_content_ready: bool,
+    pub pending_launch: bool,
+    pub pending_runtime: Option<String>,
+    pub startup_failure: Option<(Option<i32>, Vec<String>)>,
+    pub restarting: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarSectionAnchor {
+    pub label: String,
+    pub count: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub first_row_idx: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HitRegions {
+    pub sidebar_rect: Rect,
+    pub new_session_rect: Rect,
+    pub resizer_rect: Rect,
+    pub filter_input_rect: Rect,
+    pub agent_chip_rect: Rect,
+    pub agent_clear_rect: Rect,
+    pub project_chip_rect: Rect,
+    pub project_clear_rect: Rect,
+    pub focus_chip_rect: Rect,
+    pub sidebar_toggle_rect: Rect,
+    pub topbar_runtime_rects: Vec<(Rect, String)>,
+    pub list_rect: Rect,
+    pub list_row_rects: Vec<(Rect, usize)>,
+    pub sticky_anchor_rects: Vec<(Rect, usize, usize)>,
+    pub pane_rects: Vec<Rect>,
+    pub pane_close_rects: Vec<(Rect, usize)>,
+    pub hud_rects: Vec<(Rect, usize)>,
+    pub hud_prompt_rects: Vec<(Rect, usize, usize)>,
+    pub hud_latest_rects: Vec<(Rect, usize)>,
+    pub modal_rect: Rect,
+    pub modal_cursor: Option<(u16, u16)>,
+    pub modal_item_rects: Vec<(Rect, usize)>,
+    pub ns_qs_rects: Vec<(Rect, usize)>,
+    pub ns_proj_rects: Vec<(Rect, usize)>,
+    pub ns_rt_rects: Vec<(Rect, usize)>,
+    pub ns_open_folder_rect: Rect,
+    pub ns_dir_tree_rects: Vec<(Rect, usize)>,
+    pub update_toast_rect: Rect,
+    pub update_toast_close_rect: Rect,
+    pub footer_brand_rect: Rect,
+}
+
+pub struct AppState {
+    pub data: WorkspaceData,
+    pub palette: Palette,
+    pub base_focus: BaseFocus,
+    pub modals: Vec<Modal>,
+    pub sidebar_visible: bool,
+    pub sidebar_width: u16,
+    pub hovering_resizer: bool,
+    pub dragging_resizer: bool,
+    pub drag_start_x: u16,
+    pub drag_start_width: u16,
+    pub drag_moved: bool,
+    pub last_resizer_click: Option<std::time::Instant>,
+    pub read_only: bool,
+    pub is_demo: bool,
+    pub window_focused: bool,
+    pub dirty: bool,
+    pub installed_runtimes: HashMap<String, bool>,
+    pub tombstones: HashSet<String>,
+
+    // Filters
+    pub filter_query: String,
+    pub runtime_filters: HashSet<String>,
+    pub project_filters: HashSet<String>,
+    pub quick_filter: QuickFilterMode,
+    pub older_expanded: bool,
+    pub visible_session_count: usize,
+    pub extra_search_sessions: HashMap<String, SessionItem>,
+    pub extra_search_order: Vec<String>,
+
+    // Sidebar
+    pub rows: Vec<SidebarRow>,
+    /// Prefix sum of row heights (length `rows.len() + 1`) for O(log N) scroll & selection lookup.
+    pub row_line_offsets: Vec<usize>,
+    /// Section boundaries (`Pinned`, `Today`, `Yesterday`, Mon-Sun weekdays, `Older`) for bidirectional sticky docks.
+    pub section_anchors: Vec<SidebarSectionAnchor>,
+    /// Cached distinct projects `(disambiguated_label, canonical_cwd)` in recency order.
+    pub cached_projects: Vec<(String, String)>,
+    pub selected_row: usize,
+    pub list_scroll_lines: usize,
+    pub scroll_to_selected: bool,
+    pub multi_selected: Vec<String>,
+
+    // Right split panes & cell-accurate selection
+    pub panes: Vec<OpenPane>,
+    pub active_pane_idx: usize,
+    pub selection: Option<TextSelection>,
+    pub mouse_down_in_pane: Option<(usize, u16, u16)>,
+    #[allow(dead_code)]
+    pub last_pane_activate: Option<std::time::Instant>,
+    pub hud_overrides: HashMap<String, bool>,
+    pub pending_release_views: Vec<String>,
+    pub pending_kill_shells: Vec<String>,
+    pub pending_mark_read: Vec<(String, String)>,
+    pub pending_sync_split_group: bool,
+    pub pending_remove_from_group: Vec<String>,
+    pub pending_focus_meta: Option<(String, String)>,
+    pub cold_scan_triggered: bool,
+    pub startup_layout_restored: bool,
+    pub direct_launch_pending: bool,
+    pub lang: UiLang,
+    pub update_offer: Option<UpdateOffer>,
+    pub update_dismissed: bool,
+
+    // Cached conversations & derived render caches
+    pub conversations: HashMap<String, Vec<ConversationMessage>>,
+    /// Per-session metadata stamp captured when `conversations[key]` was last loaded.
+    pub conv_stamps: HashMap<String, SessionConvStamp>,
+    /// Per-session backing-file fingerprint captured when `conversations[key]` was last loaded.
+    pub conv_file_fps: HashMap<String, u64>,
+    /// Monotonic reload counter per session so static previews invalidate even if `msgs.len()` is unchanged.
+    pub conv_generations: HashMap<String, u64>,
+    pub pending_convs: HashSet<String>,
+    /// Cached non-injected user prompt message indices per `(session_key -> (msg_count, indices))`.
+    pub hud_prompt_cache: HashMap<String, (usize, Vec<usize>)>,
+    /// Tracks last `(session_key, offset, height, total_lines)` materialized into `rendered_plain_lines`.
+    pub preview_plain_stamp: HashMap<usize, (String, usize, usize, usize)>,
+
+    // Telemetry & layout hits
+    pub last_frame_us: u128,
+    pub startup_ms: f64,
+    pub status_toast: Option<String>,
+    pub hits: HitRegions,
+    pub demo_ansi: Option<String>,
+}
+
+impl AppState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        data: WorkspaceData,
+        palette: Palette,
+        conversations: HashMap<String, Vec<ConversationMessage>>,
+        demo_ansi: Option<String>,
+        startup_ms: f64,
+        installed_runtimes: HashMap<String, bool>,
+        read_only: bool,
+        is_demo: bool,
+    ) -> Self {
+        let sidebar_width = data.sidebar_width.clamp(28, 72);
+        let sidebar_visible = data.sidebar_visible;
+        let mut conv_stamps = HashMap::with_capacity(conversations.len());
+        for k in conversations.keys() {
+            if let Some(s) = data.sessions.get(k) {
+                conv_stamps.insert(k.clone(), SessionConvStamp::from_session(s));
+            }
+        }
+        let mut app = Self {
+            data,
+            palette,
+            base_focus: BaseFocus::Sidebar,
+            modals: Vec::new(),
+            sidebar_visible,
+            sidebar_width,
+            hovering_resizer: false,
+            dragging_resizer: false,
+            drag_start_x: 0,
+            drag_start_width: sidebar_width,
+            drag_moved: false,
+            last_resizer_click: None,
+            read_only,
+            is_demo,
+            window_focused: true,
+            dirty: true,
+            installed_runtimes,
+            tombstones: HashSet::new(),
+            filter_query: String::new(),
+            runtime_filters: HashSet::new(),
+            project_filters: HashSet::new(),
+            quick_filter: QuickFilterMode::Off,
+            older_expanded: false,
+            visible_session_count: 0,
+            extra_search_sessions: HashMap::new(),
+            extra_search_order: Vec::new(),
+            rows: Vec::new(),
+            row_line_offsets: vec![0],
+            section_anchors: Vec::new(),
+            cached_projects: Vec::new(),
+            selected_row: 0,
+            list_scroll_lines: 0,
+            scroll_to_selected: true,
+            multi_selected: Vec::new(),
+            panes: Vec::new(),
+            active_pane_idx: 0,
+            selection: None,
+            mouse_down_in_pane: None,
+            last_pane_activate: None,
+            hud_overrides: HashMap::new(),
+            pending_release_views: Vec::new(),
+            pending_kill_shells: Vec::new(),
+            pending_mark_read: Vec::new(),
+            pending_sync_split_group: false,
+            pending_remove_from_group: Vec::new(),
+            pending_focus_meta: None,
+            cold_scan_triggered: false,
+            startup_layout_restored: false,
+            direct_launch_pending: false,
+            lang: UiLang::detect(),
+            update_offer: None,
+            update_dismissed: false,
+            conversations,
+            conv_stamps,
+            conv_file_fps: HashMap::new(),
+            conv_generations: HashMap::new(),
+            pending_convs: HashSet::new(),
+            hud_prompt_cache: HashMap::new(),
+            preview_plain_stamp: HashMap::new(),
+            last_frame_us: 0,
+            startup_ms,
+            status_toast: None,
+            hits: HitRegions::default(),
+            demo_ansi,
+        };
+        app.refresh_cached_projects();
+        app.rebuild_rows(None);
+        if !app.try_restore_startup_layout() {
+            if let Some(first_key) = app.selected_session_key() {
+                app.open_single_pane(&first_key, false);
+            }
+        } else {
+            app.startup_layout_restored = true;
+        }
+        app
+    }
+
+    pub fn top_modal(&self) -> Option<&Modal> {
+        self.modals.last()
+    }
+
+    pub fn push_modal(&mut self, modal: Modal) {
+        self.modals.push(modal);
+        self.dirty = true;
+    }
+
+    pub fn pop_modal(&mut self) {
+        self.modals.pop();
+        self.dirty = true;
+    }
+
+    /// Collects initial effects needed right after startup (missing conversations + cold scan + live snapshots).
+    pub fn initial_effects(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if !self.is_demo && !self.cold_scan_triggered {
+            self.cold_scan_triggered = true;
+            effects.push(Effect::ColdScanWorkspace);
+        }
+        self.collect_missing_pane_effects(&mut effects);
+        effects
+    }
+
+    /// Pure TEA state transition: consumes an `Action` and returns side-effect `Effect`s.
+    pub fn update(&mut self, action: Action) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match action {
+            Action::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                self.dirty = true;
+                self.handle_key(key, &mut effects);
+                self.collect_missing_pane_effects(&mut effects);
+            }
+            Action::Mouse(mouse) => {
+                let changed = self.handle_mouse(mouse, &mut effects);
+                if changed {
+                    self.dirty = true;
+                    self.collect_missing_pane_effects(&mut effects);
+                }
+            }
+            Action::Paste(text) => {
+                self.dirty = true;
+                match parse_pasted_image_sentinel(&text) {
+                    PastedImageSentinel::Valid(image_bytes) => {
+                        if let BaseFocus::Pane(idx) = self.base_focus {
+                            if let Some(name) =
+                                self.panes.get(idx).and_then(|p| p.tmux_name.clone())
+                            {
+                                if name != "__demo_live__" {
+                                    effects.push(Effect::ForwardPastedImage {
+                                        tmux_name: name,
+                                        image_bytes,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    PastedImageSentinel::Invalid => {
+                        self.status_toast = Some("Unsupported or oversized pasted image".into());
+                    }
+                    PastedImageSentinel::NotImage => {
+                        if let Some(Modal::Search { query, .. }) = self.modals.last_mut() {
+                            query.push_str(&text);
+                            self.refresh_search_modal(&mut effects);
+                        } else if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
+                            if ns.custom_dir_mode {
+                                ns.custom_dir_input.push_str(text.trim());
+                                ns.custom_dir_error = None;
+                            } else {
+                                ns.project_filter.push_str(text.trim());
+                                ns.project_cursor = 0;
+                            }
+                        } else if let BaseFocus::Pane(idx) = self.base_focus {
+                            if let Some(name) =
+                                self.panes.get(idx).and_then(|p| p.tmux_name.clone())
+                            {
+                                if name != "__demo_live__" {
+                                    effects.push(Effect::ForwardPaste {
+                                        tmux_name: name,
+                                        text,
+                                    });
+                                }
+                            }
+                        } else if self.base_focus == BaseFocus::FilterInput {
+                            self.filter_query.push_str(&text);
+                            self.refresh_cached_projects();
+                            self.rebuild_rows(None);
+                            self.queue_sidebar_catalog_search(&mut effects);
+                        }
+                    }
+                }
+            }
+            Action::Resize => {
+                // Defer tmux resize + capture until 90ms debounce completes in main loop
+                self.dirty = true;
+            }
+            Action::FocusChanged(focused) => {
+                self.window_focused = focused;
+                if focused && !self.is_demo {
+                    self.invalidate_pane_sizes();
+                    self.dirty = true;
+                    effects.push(Effect::CheckWorkspaceChanged);
+                    self.flush_visible_read_acks();
+                    self.collect_missing_pane_effects(&mut effects);
+                }
+            }
+            Action::ConversationLoaded {
+                key,
+                messages,
+                stamp,
+                file_fp,
+            } => {
+                self.pending_convs.remove(&key);
+                self.conv_stamps.insert(key.clone(), stamp);
+                if file_fp != 0 {
+                    self.conv_file_fps.insert(key.clone(), file_fp);
+                }
+                let should_replace = !messages.is_empty() || !self.conversations.contains_key(&key);
+                if should_replace {
+                    self.hud_prompt_cache.remove(&key);
+                    self.conversations.insert(key.clone(), messages);
+                    *self.conv_generations.entry(key.clone()).or_insert(0) += 1;
+                    self.preview_plain_stamp.retain(|_, st| st.0 != key);
+                }
+                // Bound cached preview conversations (<= 32 entries and <= 8 MiB) while
+                // protecting currently open panes and the freshly loaded session.
+                const MAX_CONV_ENTRIES: usize = 32;
+                const MAX_CONV_BYTES: usize = 8 * 1024 * 1024;
+                let total_bytes = |map: &HashMap<String, Vec<ConversationMessage>>| -> usize {
+                    map.values()
+                        .map(|v| v.iter().map(|m| m.text.len() + 64).sum::<usize>())
+                        .sum()
+                };
+                if self.conversations.len() > MAX_CONV_ENTRIES
+                    || total_bytes(&self.conversations) > MAX_CONV_BYTES
+                {
+                    let protected: HashSet<&str> = self
+                        .panes
+                        .iter()
+                        .map(|p| p.session_key.as_str())
+                        .chain(std::iter::once(key.as_str()))
+                        .collect();
+                    let mut evictable: Vec<(String, usize)> = self
+                        .conversations
+                        .iter()
+                        .filter(|(k, _)| !protected.contains(k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.iter().map(|m| m.text.len() + 64).sum()))
+                        .collect();
+                    // Evict largest unprotected entries first to reclaim memory fast.
+                    evictable.sort_by_key(|a| std::cmp::Reverse(a.1));
+                    let mut cur_bytes = total_bytes(&self.conversations);
+                    for (ek, sz) in evictable {
+                        if self.conversations.len() <= MAX_CONV_ENTRIES
+                            && cur_bytes <= MAX_CONV_BYTES
+                        {
+                            break;
+                        }
+                        if self.conversations.remove(&ek).is_some() {
+                            self.conv_stamps.remove(&ek);
+                            self.conv_file_fps.remove(&ek);
+                            self.conv_generations.remove(&ek);
+                            self.hud_prompt_cache.remove(&ek);
+                            cur_bytes = cur_bytes.saturating_sub(sz);
+                        }
+                    }
+                }
+                self.dirty = true;
+                self.collect_missing_pane_effects(&mut effects);
+            }
+            Action::LiveSnapshot {
+                tmux_name,
+                raw_ansi,
+                state,
+                history_offset,
+                gen,
+            } => {
+                let mut matched = false;
+                for (i, p) in self.panes.iter_mut().enumerate() {
+                    if p.tmux_name.as_deref() == Some(tmux_name.as_str()) {
+                        if p.history_offset != history_offset {
+                            continue;
+                        }
+                        if gen > 0 && gen < p.last_snapshot_gen {
+                            continue;
+                        }
+                        if gen > p.last_snapshot_gen {
+                            p.last_snapshot_gen = gen;
+                        }
+                        if let Some(r) = self.hits.pane_rects.get(i) {
+                            p.vt.resize(r.width as usize, r.height as usize);
+                            p.synced_size = Some((r.width, r.height));
+                        }
+                        p.vt.load_full_capture(&raw_ansi);
+                        p.vt.set_cursor(state.cursor_x as usize, state.cursor_y as usize);
+                        p.vt.set_cursor_visible(state.cursor_visible);
+                        p.pane_state = state.clone();
+                        p.live_content_ready = true;
+                        p.pending_launch = false;
+                        self.dirty = true;
+                        matched = true;
+                    }
+                }
+                if matched {
+                    self.flush_visible_read_acks();
+                    self.collect_missing_pane_effects(&mut effects);
+                }
+            }
+            Action::LiveCaptureFailed { .. } => {}
+            Action::LivePromptJumped {
+                tmux_name,
+                prompt_idx,
+                history_offset,
+                raw_ansi,
+                state,
+            } => {
+                for (i, p) in self.panes.iter_mut().enumerate() {
+                    if p.tmux_name.as_deref() == Some(tmux_name.as_str()) {
+                        p.history_offset = history_offset;
+                        p.hud_locating = None;
+                        p.hud_locate_error = None;
+                        p.prompt_cancel = None;
+                        let _ = prompt_idx;
+                        if let Some(r) = self.hits.pane_rects.get(i) {
+                            p.vt.resize(r.width as usize, r.height as usize);
+                        }
+                        p.vt.load_full_capture(&raw_ansi);
+                        p.vt.set_cursor(state.cursor_x as usize, state.cursor_y as usize);
+                        p.vt.set_cursor_visible(state.cursor_visible);
+                        p.pane_state = state.clone();
+                        p.live_content_ready = true;
+                        self.dirty = true;
+                    }
+                }
+            }
+            Action::PromptLocateFailed {
+                tmux_name,
+                prompt_idx,
+                reason,
+            } => {
+                for p in &mut self.panes {
+                    if p.tmux_name.as_deref() == Some(tmux_name.as_str()) {
+                        p.hud_locating = None;
+                        p.prompt_cancel = None;
+                        if !reason.is_empty() {
+                            p.hud_locate_error =
+                                Some((prompt_idx, reason.clone(), std::time::Instant::now()));
+                        }
+                        self.dirty = true;
+                    }
+                }
+            }
+            Action::WorkspaceReloaded(mut new_data) => {
+                let keep = self.selected_session_key();
+                // 1. Provisional -> canonical migration: if a pane holds a tmux_name that now
+                //    belongs to a newly scanned canonical session key, migrate pane + split group.
+                let mut tmux_to_canonical: HashMap<String, String> = HashMap::new();
+                for (k, s) in &new_data.sessions {
+                    if let Some(ref tn) = s.hosted_tmux_name {
+                        tmux_to_canonical.insert(tn.clone(), k.clone());
+                    }
+                }
+                let pane_count = self.panes.len();
+                let mut dead_shells: Vec<usize> = Vec::new();
+                for (pi, pane) in self.panes.iter_mut().enumerate() {
+                    if pane.pending_launch {
+                        continue;
+                    }
+                    if let Some(ref tn) = pane.tmux_name.clone() {
+                        if tn == "__demo_live__" {
+                            continue;
+                        }
+                        if let Some(canonical) = tmux_to_canonical.get(tn) {
+                            if canonical != &pane.session_key {
+                                let old_key = pane.session_key.clone();
+                                pane.session_key = canonical.clone();
+                                new_data.sessions.remove(&old_key);
+                                new_data.order.retain(|k| k != &old_key);
+                                if pane_count >= 2 && !canonical.starts_with("shell:") {
+                                    self.pending_sync_split_group = true;
+                                }
+                            }
+                        } else if !pane.restarting {
+                            if pane.session_key.starts_with("shell:") {
+                                // Free shell exited: remove its pane instead of showing a dead preview
+                                dead_shells.push(pi);
+                            } else {
+                                // 2. Hosted process exited: fall back seamlessly to static conversation preview
+                                pane.tmux_name = None;
+                                pane.synced_size = None;
+                                pane.live_content_ready = false;
+                                pane.history_offset = 0;
+                            }
+                        }
+                    }
+                }
+                for pi in dead_shells.into_iter().rev() {
+                    self.close_pane(pi);
+                }
+                self.data = new_data;
+                self.refresh_cached_projects();
+                self.rebuild_rows(keep.as_deref());
+                if !self.is_demo
+                    && !self.startup_layout_restored
+                    && !self.direct_launch_pending
+                    && self.try_restore_startup_layout()
+                {
+                    self.startup_layout_restored = true;
+                }
+                if self.panes.is_empty() {
+                    if let Some(first_key) = self.selected_session_key() {
+                        self.open_single_pane(&first_key, false);
+                    }
+                }
+                self.dirty = true;
+                self.flush_visible_read_acks();
+                self.collect_missing_pane_effects(&mut effects);
+            }
+            Action::LayoutReloaded(updated) => {
+                let keep = self.selected_session_key();
+                self.data.pinned_sessions = updated.pinned_sessions;
+                self.data.groups = updated.groups;
+                self.data.layout_revision = updated.layout_revision;
+                self.rebuild_rows(keep.as_deref());
+                self.dirty = true;
+            }
+            Action::HostedCreated {
+                key,
+                pending_key,
+                tmux_name,
+                runtime,
+                cwd,
+                as_split,
+            } => {
+                self.direct_launch_pending = false;
+                let is_existing = self.data.sessions.contains_key(&key);
+                if let Some(existing) = self.data.sessions.get_mut(&key) {
+                    existing.live = true;
+                    existing.hosted_tmux_name = Some(tmux_name.clone());
+                    existing.mtime = now_epoch();
+                    existing.status_tag = "running".to_string();
+                    existing.dot = AttentionDot::Working;
+                    existing.needs_attention = true;
+                } else {
+                    let project_label = cwd
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("project")
+                        .to_string();
+                    let is_shell = runtime == "shell";
+                    let item = crate::infra::data::SessionItem {
+                        key: key.clone(),
+                        runtime: runtime.clone(),
+                        id: key
+                            .split_once(':')
+                            .map(|(_, id)| id)
+                            .unwrap_or("")
+                            .to_string(),
+                        path: String::new(),
+                        cwd: cwd.clone(),
+                        project_label,
+                        title: if is_shell {
+                            "Terminal".to_string()
+                        } else {
+                            format!("New {runtime} session")
+                        },
+                        mtime: now_epoch(),
+                        live: true,
+                        hosted_tmux_name: Some(tmux_name.clone()),
+                        loop_count: None,
+                        first_user_msg: String::new(),
+                        last_user_msg: String::new(),
+                        last_agent_msg: String::new(),
+                        status_tag: "running".to_string(),
+                        dot: if is_shell {
+                            AttentionDot::None
+                        } else {
+                            AttentionDot::Working
+                        },
+                        needs_attention: !is_shell,
+                        delegated_run: None,
+                    };
+                    self.data.sessions.insert(key.clone(), item);
+                    if !is_shell {
+                        self.data.order.insert(0, key.clone());
+                    }
+                }
+                if runtime != "shell" {
+                    self.refresh_cached_projects();
+                    self.rebuild_rows(Some(&key));
+                }
+                let pending_pos = pending_key
+                    .as_deref()
+                    .and_then(|pk| self.panes.iter().position(|p| p.session_key == pk))
+                    .or_else(|| {
+                        self.panes.iter().position(|p| {
+                            p.pending_launch
+                                && p.pending_runtime.as_deref() == Some(runtime.as_str())
+                        })
+                    });
+                if let Some(pos) = pending_pos {
+                    self.panes[pos].session_key = key.clone();
+                    self.panes[pos].tmux_name = Some(tmux_name.clone());
+                    self.panes[pos].synced_size = None;
+                    self.panes[pos].last_snapshot_gen = 0;
+                    self.panes[pos].live_content_ready = false;
+                    self.panes[pos].pending_launch = false;
+                    self.panes[pos].pending_runtime = None;
+                    self.panes[pos].startup_failure = None;
+                    self.panes[pos].restarting = false;
+                    self.active_pane_idx = pos;
+                    self.base_focus = BaseFocus::Pane(pos);
+                    if self
+                        .panes
+                        .iter()
+                        .filter(|p| !p.session_key.starts_with("shell:"))
+                        .count()
+                        >= 2
+                    {
+                        self.pending_sync_split_group = true;
+                    }
+                } else if is_existing {
+                    if let Some(pos) = self.panes.iter().position(|p| p.session_key == key) {
+                        self.panes[pos].tmux_name = Some(tmux_name.clone());
+                        self.panes[pos].synced_size = None;
+                        self.panes[pos].last_snapshot_gen = 0;
+                        self.panes[pos].live_content_ready = false;
+                        self.panes[pos].pending_launch = false;
+                        self.panes[pos].startup_failure = None;
+                        self.panes[pos].restarting = false;
+                        self.active_pane_idx = pos;
+                        self.base_focus = BaseFocus::Pane(pos);
+                    } else {
+                        self.open_single_pane(&key, true);
+                    }
+                } else if as_split && self.panes.len() < MAX_PANES {
+                    self.add_split_pane(&key);
+                    self.base_focus = BaseFocus::Pane(self.active_pane_idx);
+                } else {
+                    self.open_single_pane(&key, true);
+                }
+                effects.push(Effect::InjectAllPaneThemes {
+                    is_dark: self.palette.is_dark,
+                    tmux_names: vec![tmux_name],
+                });
+                self.status_toast = Some(if is_existing {
+                    format!("Resumed {runtime}")
+                } else {
+                    format!("Hosted {runtime}")
+                });
+                self.dirty = true;
+                self.collect_missing_pane_effects(&mut effects);
+            }
+            Action::HostedFailed {
+                pending_key,
+                runtime,
+                error,
+            } => {
+                self.direct_launch_pending = false;
+                if let Some(pane) = self.panes.iter_mut().find(|p| p.session_key == pending_key) {
+                    pane.pending_launch = false;
+                    pane.tmux_name = None;
+                    pane.startup_failure = Some((Some(1), vec![error.clone()]));
+                }
+                self.status_toast = Some(format!("Failed to launch {runtime}: {error}"));
+                self.dirty = true;
+            }
+            Action::StartupProcessExited {
+                key,
+                runtime,
+                exit_code,
+                output_tail,
+            } => {
+                for p in &mut self.panes {
+                    if p.session_key == key {
+                        p.tmux_name = None;
+                        p.synced_size = None;
+                        p.live_content_ready = false;
+                        p.pending_launch = false;
+                        p.pending_runtime = Some(runtime.clone());
+                        p.startup_failure = Some((exit_code, output_tail.clone()));
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::FulltextResults {
+                query,
+                hits,
+                total_matched,
+                index_progress,
+            } => {
+                let valid_keys = &self.data.sessions;
+                let tombstones = &self.tombstones;
+                if let Some(Modal::Search {
+                    query: cur_q,
+                    hits: slot,
+                    cursor,
+                    searching_disk,
+                    total_matched: tm_slot,
+                    index_progress: prog_slot,
+                }) = self.modals.last_mut()
+                {
+                    if cur_q.trim() == query.trim() {
+                        let mut merged: HashMap<String, SearchHit> = HashMap::new();
+                        for existing in slot.drain(..) {
+                            if valid_keys.contains_key(&existing.key)
+                                && !tombstones.contains(&existing.key)
+                            {
+                                merged.insert(existing.key.clone(), existing);
+                            }
+                        }
+                        for disk_hit in hits {
+                            if tombstones.contains(&disk_hit.key)
+                                || (!valid_keys.contains_key(&disk_hit.key)
+                                    && !self.extra_search_sessions.contains_key(&disk_hit.key))
+                            {
+                                continue;
+                            }
+                            if let Some(prev) = merged.get_mut(&disk_hit.key) {
+                                prev.score = prev.score.max(disk_hit.score);
+                                if !disk_hit.snippet.is_empty() {
+                                    prev.snippet = disk_hit.snippet;
+                                }
+                                if !disk_hit.lines.is_empty() {
+                                    prev.lines = disk_hit.lines;
+                                }
+                                prev.total_hits = disk_hit.total_hits;
+                            } else {
+                                merged.insert(disk_hit.key.clone(), disk_hit);
+                            }
+                        }
+                        let order_pos: HashMap<&str, usize> = self
+                            .data
+                            .order
+                            .iter()
+                            .enumerate()
+                            .map(|(i, k)| (k.as_str(), i))
+                            .collect();
+                        let mut out: Vec<SearchHit> = merged.into_values().collect();
+                        out.sort_by_key(|h| {
+                            (
+                                std::cmp::Reverse(h.score),
+                                order_pos.get(h.key.as_str()).copied().unwrap_or(usize::MAX),
+                            )
+                        });
+                        let total = total_matched.max(out.len());
+                        out.truncate(60);
+                        *slot = out;
+                        *tm_slot = total;
+                        *prog_slot = index_progress;
+                        if *cursor >= slot.len() {
+                            *cursor = 0;
+                        }
+                        *searching_disk = false;
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::SidebarCatalogResults {
+                query,
+                extra_sessions,
+            } => {
+                if self.filter_query.trim() == query.trim() {
+                    self.extra_search_sessions.clear();
+                    self.extra_search_order.clear();
+                    for s in extra_sessions {
+                        if !self.data.sessions.contains_key(&s.key)
+                            && !self.tombstones.contains(&s.key)
+                        {
+                            self.extra_search_order.push(s.key.clone());
+                            self.extra_search_sessions.insert(s.key.clone(), s);
+                        }
+                    }
+                    self.rebuild_rows(None);
+                    self.dirty = true;
+                }
+            }
+            Action::DeleteFailed { sessions, error } => {
+                for s in sessions {
+                    self.tombstones.remove(&s.key);
+                    let k = s.key.clone();
+                    self.data.sessions.insert(k.clone(), s);
+                    if !self.data.order.contains(&k) {
+                        self.data.order.insert(0, k);
+                    }
+                }
+                self.refresh_cached_projects();
+                self.rebuild_rows(None);
+                self.status_toast = Some(format!("Delete failed: {error}"));
+                self.dirty = true;
+            }
+            Action::RestartFailed { key, error } => {
+                for p in &mut self.panes {
+                    if p.session_key == key {
+                        p.restarting = false;
+                    }
+                }
+                self.status_toast = Some(format!("Restart failed: {error}"));
+                self.dirty = true;
+            }
+            Action::PluginsLoaded { rows, status } => {
+                if let Some(Modal::Plugins {
+                    rows: slot,
+                    cursor,
+                    pending_remove,
+                    status: st,
+                }) = self.modals.last_mut()
+                {
+                    *slot = rows;
+                    if *cursor >= slot.len() {
+                        *cursor = slot.len().saturating_sub(1);
+                    }
+                    *pending_remove = None;
+                    *st = status;
+                }
+                self.dirty = true;
+            }
+            Action::UpdateChecked(offer) => {
+                self.update_offer = offer;
+                self.dirty = true;
+            }
+            Action::ThemeChanged(mode) => {
+                let next_is_dark = matches!(mode, ThemeMode::Dark);
+                if self.palette.is_dark != next_is_dark {
+                    self.palette = Palette::for_mode(mode);
+                    let tmux_names: Vec<String> = self
+                        .panes
+                        .iter()
+                        .filter_map(|p| p.tmux_name.clone())
+                        .filter(|t| t != "__demo_live__")
+                        .collect();
+                    if !tmux_names.is_empty() {
+                        effects.push(Effect::InjectAllPaneThemes {
+                            is_dark: next_is_dark,
+                            tmux_names,
+                        });
+                    }
+                    self.dirty = true;
+                }
+            }
+            Action::Tick => {
+                let now = std::time::Instant::now();
+                let mut changed = false;
+                for p in &mut self.panes {
+                    if let Some((loc_idx, started_at)) = p.hud_locating {
+                        if now.duration_since(started_at).as_secs_f64() >= 25.0 {
+                            if let Some(flag) = p.prompt_cancel.take() {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                            p.hud_locating = None;
+                            p.hud_locate_error =
+                                Some((loc_idx, self.lang.prompt_locate_failed().to_string(), now));
+                        }
+                        changed = true;
+                    }
+                    if let Some((_, _, shown_at)) = p.hud_locate_error {
+                        if now.duration_since(shown_at).as_secs_f64() >= 2.0 {
+                            p.hud_locate_error = None;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.dirty = true;
+                }
+            }
+            Action::Toast(msg) => {
+                self.status_toast = Some(msg);
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        effects
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PastedImageSentinel {
+    NotImage,
+    Valid(Vec<u8>),
+    Invalid,
+}
+
+const IMG_SENTINEL_BEGIN: &str = "\u{241e}CORRAL_IMG_BEGIN\u{241e}";
+const IMG_SENTINEL_END: &str = "\u{241e}CORRAL_IMG_END\u{241e}";
+const LEGACY_IMG_SENTINEL_BEGIN: &str = "\u{241e}PICKUP_IMG_BEGIN\u{241e}";
+const LEGACY_IMG_SENTINEL_END: &str = "\u{241e}PICKUP_IMG_END\u{241e}";
+const MAX_IMAGE_PASTE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMAGE_B64_CHARS: usize = (MAX_IMAGE_PASTE_BYTES * 4) / 3 + 8;
+
+pub fn parse_pasted_image_sentinel(text: &str) -> PastedImageSentinel {
+    let payload = if let Some(rest) = text
+        .strip_prefix(IMG_SENTINEL_BEGIN)
+        .and_then(|s| s.strip_suffix(IMG_SENTINEL_END))
+    {
+        rest
+    } else if let Some(rest) = text
+        .strip_prefix(LEGACY_IMG_SENTINEL_BEGIN)
+        .and_then(|s| s.strip_suffix(LEGACY_IMG_SENTINEL_END))
+    {
+        rest
+    } else {
+        return PastedImageSentinel::NotImage;
+    };
+    if payload.len() > MAX_IMAGE_B64_CHARS {
+        return PastedImageSentinel::Invalid;
+    }
+    let Some(bytes) = decode_base64_strict(payload) else {
+        return PastedImageSentinel::Invalid;
+    };
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_PASTE_BYTES {
+        return PastedImageSentinel::Invalid;
+    }
+    if supported_image_ext(&bytes).is_some() {
+        PastedImageSentinel::Valid(bytes)
+    } else {
+        PastedImageSentinel::Invalid
+    }
+}
+
+pub fn supported_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        Some("heic")
+    } else if bytes.starts_with(b"BM") {
+        Some("bmp")
+    } else if bytes.starts_with(b"II*\x00") || bytes.starts_with(b"MM\x00*") {
+        Some("tiff")
+    } else {
+        None
+    }
+}
+
+fn decode_base64_strict(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for &chunk in clean.as_chunks::<4>().0 {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            vals[i] = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' if i >= 2 => {
+                    pad += 1;
+                    0
+                }
+                _ => return None,
+            };
+        }
+        if pad == 1 && chunk[3] != b'=' {
+            return None;
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if chunk[2] != b'=' {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if chunk[3] != b'=' {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Some(out)
+}
+
+/// Deterministic 8-char Crockford Base32 Corral ID (`<runtime>:<8-char>`),
+/// matching Python `corral_id.derive_corral_id` and Swift clients offline.
+pub fn derive_corral_id(runtime: &str, session_id: &str) -> String {
+    const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let rt = runtime.trim().to_ascii_lowercase();
+    let sid = session_id.trim();
+    if rt.is_empty() || sid.is_empty() || rt == "shell" {
+        return String::new();
+    }
+    let digest = Sha256::digest(format!("{rt}:{sid}").as_bytes());
+    let value: u64 = ((digest[0] as u64) << 32)
+        | ((digest[1] as u64) << 24)
+        | ((digest[2] as u64) << 16)
+        | ((digest[3] as u64) << 8)
+        | (digest[4] as u64);
+    let mut suffix = String::with_capacity(8);
+    for shift in [35, 30, 25, 20, 15, 10, 5, 0] {
+        suffix.push(CROCKFORD[((value >> shift) & 0x1F) as usize] as char);
+    }
+    format!("{rt}:{suffix}")
+}

@@ -8,13 +8,31 @@ The outcome below is adopted. The shipped command authority is `corral describe 
 `corral describe run create`;
 the baseline findings below describe the pre-control 0.24.335 release.
 
+
+## Contents
+
+- [Reusable control extraction and ACP (owner-approved 2026-10-30)](#reusable-control-extraction-and-acp-owner-approved-2026-10-30)
+- [1. Requested outcome and ownership](#1-requested-outcome-and-ownership)
+- [2. Verified baseline](#2-verified-baseline)
+- [3. Runtime research and reusable references](#3-runtime-research-and-reusable-references)
+- [4. Proposed agent-facing contract](#4-proposed-agent-facing-contract)
+- [5. Proposed architecture and durability](#5-proposed-architecture-and-durability)
+- [6. Agent-friendly CLI review](#6-agent-friendly-cli-review)
+- [7. Evidence and acceptance still required](#7-evidence-and-acceptance-still-required)
+- [8. Additional architecture research (2026-10-20)](#8-additional-architecture-research-2026-10-20)
+- [9. Review corrections and implementation decisions (2026-10-20)](#9-review-corrections-and-implementation-decisions-2026-10-20)
+- [Review corrections (2026-10-20) — deltas beyond the §9 table](#review-corrections-2026-10-20-deltas-beyond-the-9-table)
+- [Acceptance evidence (2026-10-20)](#acceptance-evidence-2026-10-20)
+- [Native Claude API error correction](#native-claude-api-error-correction)
+- [Agent-to-agent messaging (owner request 2026-11-08)](#agent-to-agent-messaging-owner-request-2026-11-08)
+
 ## Reusable control extraction and ACP (owner-approved 2026-10-30)
 
 The owner authorized parallel OpenCode implementation of a standalone reusable
 session-control library, Corral consumption of that library, and an ACP-facing
 adapter based on existing control capabilities, with sufficient automated and
 real-path tests. This is implementation authorization, not an ACP-only research
-exercise. The initial independent repository is `~/Codes/AgentSessionControl`;
+exercise. The initial independent repository is `~/Codes/SeshCtl`;
 its `AGENTS.md`, `docs/DESIGN.md`, and `docs/CONTRACT.md` own the host-neutral
 implementation and public contract.
 
@@ -23,7 +41,7 @@ operation storage, idempotency, supervision and evidence correlation move to the
 independent control layer. Corral retains target-selection and handoff policy,
 managed identity/claim integration, user defaults, UI/layout, notifications,
 transport/pairing and product-specific adapters. Native history interpretation
-remains exclusively SessKit-owned. Neither shared library may import Corral.
+remains exclusively SeshKit-owned. Neither shared library may import Corral.
 Corral must consume the extracted implementation rather than retaining a second
 parser, controller or executor. Staged migration must preserve published CLI
 contracts and installed hosting behavior; unfinished migration is not acceptance.
@@ -73,7 +91,7 @@ viewer, menu, naming or protocol change.
 
 | Concern | Owner after this slice |
 |---|---|
-| Paste, key send, injection-result classification (certain / uncertain / possibly delivered), tri-state liveness, per-pane cross-process input lock, per-call paste buffers | `agent_session_control.terminal` (single implementation) |
+| Paste, key send, injection-result classification (certain / uncertain / possibly delivered), tri-state liveness, per-pane cross-process input lock, per-call paste buffers | `seshctl.terminal` (single implementation) |
 | Corral's socket/naming, 1.5 s interactive call budget, existing pane lock file path | `src/corral/embed_terminal.py` (`ServerBinding` client attachment) |
 | Control-channel fast path, navigation cancellation, exit-capture buffers, composer/dialog guards, runtime-specific delivery (opencode API steer, antigravity checks), dead-binding resume policy, receipts, relay/viewer | Corral (unchanged) |
 
@@ -128,7 +146,7 @@ subagents, messaging, background-session managers or orchestration APIs.
 
 Historical owner clarification (2026-10-20): control must be decoupled from the
 coding agents and originally lived in the Corral middle layer, using hosted input
-and SessKit observation rather than Claude peer messaging or vendor-specific
+and SeshKit observation rather than Claude peer messaging or vendor-specific
 orchestration. The October 30 authorization above supersedes that implementation
 ownership: generic control/queue/state/correlation moves to the independent
 library, with an optional outward ACP adapter. Corral's ordinary path keeps its
@@ -142,10 +160,10 @@ does not authorize its automatic execution. Do not silently add execution to
 Corral owns target selection, launch/resume/handoff and permission policy,
 managed-host integration and result presentation. The independent control
 library owns the extracted generic mechanisms and audit/supervision; Corral
-consumes them through explicit adapters. SessKit owns native history
+consumes them through explicit adapters. SeshKit owns native history
 interpretation, incremental readers, typed events, turns and outcome evidence.
 The current dependency already supplies the reusable reading primitives; this
-feature does not by itself justify a SessKit change.
+feature does not by itself justify a SeshKit change.
 Any demonstrated missing native evidence must be fixed upstream, released and pinned.
 
 Native resume preserves the runtime's stored conversation, subject to its own
@@ -180,7 +198,7 @@ The checkout doctor reported ready, no blockers and no warnings. Its explicit
 | Cursor Agent | 2026.10.18-ea085cb | Version, print/resume, persist and ACP help |
 | Pi | 1.3.0, `@earendil-works/pi-coding-agent` | Version, help and installed RPC documentation |
 | tmux | 3.8 | Version only |
-| SessKit | 0.2.14 | Actual checkout-environment package, not the library checkout |
+| SeshKit | 0.2.14 | Actual checkout-environment package, not the library checkout |
 
 ### Existing CLI and underlying mechanisms
 
@@ -193,7 +211,7 @@ The checkout doctor reported ready, no blockers and no warnings. Its explicit
 | Resume and inject | `remote.sessions.SessionHub.send_text`, `resume_session`, dead-pane recovery, startup/composer checks | Internal to the remote service; not an agent command or durable task execution contract |
 | Create a fresh target | `SessionHub.new_session` → runtime `build_new_session_plan` → `_host`; registers a provisional hosted identity before native history exists | No agent CLI create-and-submit transaction, per-run model option, or durable creation receipt |
 | Reconcile input | `CommandReceiptStore`, `RemoteService._run_receipted_input`; persistent command IDs, digest mismatch rejection, ambiguous dispatch on restart | A delivery receipt ends at input delivery, not at model consumption, execution or completion |
-| Observe changes | Remote subscriptions plus SessKit typed activity and incremental readers | Agent CLI has only snapshots; no operation-bound cursor, bounded wait, durable event stream or result retrieval |
+| Observe changes | Remote subscriptions plus SeshKit typed activity and incremental readers | Agent CLI has only snapshots; no operation-bound cursor, bounded wait, durable event stream or result retrieval |
 | Establish repair success | Transcript and tool records can supply evidence | A completed turn or a worker saying “fixed” does not prove a P0 repair passed its acceptance criteria |
 
 Relevant source anchors: `src/corral/agent_api.py` (`cmd_search`, `session_payload`,
@@ -233,7 +251,7 @@ or change the existing mobile receipt's meaning.
 The September butler experiments' “history-confirmed delivery” is historical
 research, not today's input receipt definition. A new operation should expose
 `accepted`, `input_submitted`, `native_recorded` and correlated execution evidence
-separately. Here `native_recorded` means SessKit observed the persisted input,
+separately. Here `native_recorded` means SeshKit observed the persisted input,
 not that Corral called a vendor API. Missing evidence stays unknown. Composer disappearance improves the
 terminal path but does not prove that the intended model turn completed.
 
@@ -241,7 +259,7 @@ terminal path but does not prove that the intended model turn completed.
 
 The chosen transport is Corral's existing hosted terminal input path, shared by
 all five runtimes. Queueing and supervision live in Corral. History observation
-and finality interpretation live in SessKit. No per-vendor live-control backend,
+and finality interpretation live in SeshKit. No per-vendor live-control backend,
 message bus, SDK, API broker or new agent plugin is proposed for this capability.
 
 | Runtime | Corral integration direction | Adapter/evidence boundary |
@@ -258,7 +276,7 @@ Claude's peer messaging/inbound controls are vendor-owned; Codex has native turn
 IDs; OpenCode's installed V2 API differs from its older server docs; Cursor ACP
 loading is not an arbitrary TUI attach; Pi distinguishes low-level `agent_end`
 from settled execution. These facts do not make those interfaces product
-dependencies. Equivalent native-history interpretation belongs in SessKit when
+dependencies. Equivalent native-history interpretation belongs in SeshKit when
 the recorded evidence exists; otherwise Corral must report limited/unknown evidence.
 
 Primary sources checked:
@@ -279,10 +297,10 @@ Primary sources checked:
 
 | Reference / source snapshot | Reuse conceptually | Do not copy |
 |---|---|---|
-| [coder/agentapi](https://github.com/coder/agentapi/tree/7c468d5b25ec9d3d76c41313cf4e08904ff5968d), `lib/screentracker/pty_conversation.go`: `Send`, `sendMessage`, `isScreenStableLocked` | Historical reference for one controlled input queue, explicit readiness, status/events surface | Archived/deprecated upstream, not a new dependency; screen stability as business completion; a second terminal parser beside SessKit |
+| [coder/agentapi](https://github.com/coder/agentapi/tree/7c468d5b25ec9d3d76c41313cf4e08904ff5968d), `lib/screentracker/pty_conversation.go`: `Send`, `sendMessage`, `isScreenStableLocked` | Historical reference for one controlled input queue, explicit readiness, status/events surface | Archived/deprecated upstream, not a new dependency; screen stability as business completion; a second terminal parser beside SeshKit |
 | [claude-session-driver](https://github.com/obra/claude-session-driver/tree/319bb0fe2960ba8f3a7eff2f786f9c57e284eecc), `src/commands/{converse,wait-for-turn}.ts` | Capture a pre-send event boundary, then await and collect a new reply | Waiting for any later stop/session_end without exact operation correlation; returning partial text with success after its finality check expires |
 | Existing Corral remote receipts and recovery | Digest identity, durable intent before injection, rejection vs uncertainty, target input serialization, startup/composer safeguards | Constructing a fake paired device, enabling relay for local CLI control, using per-process receipt locks as cross-process ownership |
-| SessKit 0.2.14, actual installed library | Typed events, turns/outcomes, provenance, incremental readers and generation reset | Re-parsing native JSONL/SQLite in the CLI; equating inferred completion with a native guarantee |
+| SeshKit 0.2.14, actual installed library | Typed events, turns/outcomes, provenance, incremental readers and generation reset | Re-parsing native JSONL/SQLite in the CLI; equating inferred completion with a native guarantee |
 
 ## 4. Proposed agent-facing contract
 
@@ -484,7 +502,7 @@ flowchart LR
     B --> E[Operation and audit store]
     D --> F[Existing hosting and terminal input]
     F --> G[Five coding runtimes]
-    G --> H[SessKit readers and outcomes]
+    G --> H[SeshKit readers and outcomes]
     H --> B
     B --> I[Status, events and correlated results]
 ```
@@ -566,7 +584,7 @@ Research observations performed on 2026-10-20:
 - For each active runtime, the newest candidate was listed and a continuation plan
   requested without executing it: four succeeded, Pi returned `not_resumable`;
   the live hosted Codex plan remained `external_only`.
-- SessKit 0.2.14 read one real history per active runtime through typed snapshots
+- SeshKit 0.2.14 read one real history per active runtime through typed snapshots
   and its corresponding incremental reader. All five were readable; every
   unchanged second poll returned zero events. Sampled outcomes included native,
   inferred and unknown evidence, reinforcing the need to expose confidence.
@@ -625,12 +643,12 @@ claims that third-party implementations passed Corral's acceptance matrix.
 
 | Reference and inspected source | Useful design direction | Corral boundary / caveat |
 |---|---|---|
-| [Agent Deck](https://github.com/asheshgoplani/agent-deck), snapshot `721f1bf0f530f3e85bf1524a68b927d03b184111`; `internal/sendqueue/{sendqueue,enqueue}.go`, `internal/session/turn_identity.go`, companion CLI reference | Persist a send ID and transcript baseline; distinguish submitted input, recorded input and a new response; queued work can outlive the submitting process | Its native hooks/parsers, runtime-specific control integrations and isolated Pi histories are not Corral's architecture. Use SessKit and existing Corral ownership instead. `EnqueueOnce` reuses a key without checking all payload fields there; retain Corral's stronger immutable-payload conflict rule. |
+| [Agent Deck](https://github.com/asheshgoplani/agent-deck), snapshot `721f1bf0f530f3e85bf1524a68b927d03b184111`; `internal/sendqueue/{sendqueue,enqueue}.go`, `internal/session/turn_identity.go`, companion CLI reference | Persist a send ID and transcript baseline; distinguish submitted input, recorded input and a new response; queued work can outlive the submitting process | Its native hooks/parsers, runtime-specific control integrations and isolated Pi histories are not Corral's architecture. Use SeshKit and existing Corral ownership instead. `EnqueueOnce` reuses a key without checking all payload fields there; retain Corral's stronger immutable-payload conflict rule. |
 | [NTM](https://github.com/Dicklesworthstone/ntm), snapshot `cb3ed0a45a85e0550ab291fa598302ff8acd7109`; `internal/robot/{send_idempotency,operation_idempotency,attention_feed,wait}.go`, `internal/state/runtime_store.go` | Durable operation binding, reclaim only before dispatch, cursor-based attention/replay, bounded wait with actionable changes | Do not import its broad swarm/task/mail/policy product. Its feed can degrade to in-memory events after a store failure; Corral must expose lost durability and cursor retention explicitly. |
 | [A2A task lifecycle](https://a2a-protocol.org/latest/topics/life-of-a-task/) and [CLI specification](https://github.com/a2aproject/a2a-cli/blob/main/specification/SPEC.md) | Separate conversation context, unit of work, messages and result artifacts; terminal tasks stay immutable; asynchronous submission and structured machine output | Borrow the model without requiring runtime A2A support. Corral's initial CLI/Unix socket need no HTTP Agent Card, network discovery or full protocol stack. CLI defaults/envelope remain Corral-owned. |
 | [A2A streaming](https://a2a-protocol.org/latest/topics/streaming-and-async/) | Status and result events, snapshot retrieval, detached monitoring and resubscription | A subscription is not a replay guarantee. Corral adds its own durable cursor/retention contract; webhooks are not needed for local monitoring. |
 | [Temporal failure detection](https://docs.temporal.io/encyclopedia/detecting-activity-failures), [Nexus execution semantics](https://docs.temporal.io/nexus/operations), [Restate durable steps](https://docs.restate.dev/develop/python/durable-steps) | Journal completed steps, separate waiting/cancellation, keep progress checkpoints and explicit retry policies | Neither workflow IDs nor a replay journal make arbitrary terminal input atomic. No automatic retry after uncertain input. A distributed workflow server is not justified for this local single-host capability. |
-| [CASS answer packs](https://github.com/Dicklesworthstone/coding_agent_session_search/blob/main/docs/planning/ANSWER_PACKS_CONTRACT.md), snapshot `8ca04876e0ad7115431c72396e8ee8fa01f049d6`; contract plus `src/search/zero_result_diagnosis.rs`, `source_provenance.rs`, `src/context_pack.rs` | Return compact cited evidence, coverage, freshness and budget omissions instead of a transcript dump; diagnose wrong project filters | Some inspected provenance/context modules explicitly precede serializer/live-candidate wiring. Treat these as concepts, not proven shipped coverage. Do not copy its connectors, embedder downloads or storage authority beside SessKit. |
+| [CASS answer packs](https://github.com/Dicklesworthstone/coding_agent_session_search/blob/main/docs/planning/ANSWER_PACKS_CONTRACT.md), snapshot `8ca04876e0ad7115431c72396e8ee8fa01f049d6`; contract plus `src/search/zero_result_diagnosis.rs`, `source_provenance.rs`, `src/context_pack.rs` | Return compact cited evidence, coverage, freshness and budget omissions instead of a transcript dump; diagnose wrong project filters | Some inspected provenance/context modules explicitly precede serializer/live-candidate wiring. Treat these as concepts, not proven shipped coverage. Do not copy its connectors, embedder downloads or storage authority beside SeshKit. |
 
 Current [AgentAPI README](https://github.com/coder/agentapi) explicitly deprecates
 the project; GitHub reports it archived on 2026-09-13. The earlier source inspection
@@ -666,7 +684,7 @@ before selecting the implementation. No real history or database was mutated.
 ### Recommended scope
 
 Implement a small local durable controller over Corral's existing terminal
-hosting, backed by operation/audit storage and SessKit observation. Offer two
+hosting, backed by operation/audit storage and SeshKit observation. Offer two
 entry paths (resume an exact session or create a fresh one), then share delivery,
 wait/events, questions, interrupt and results. Keep runtime/model discovery
 capability-based and scoped to the five active runtimes. Ship the corresponding
@@ -707,7 +725,7 @@ queue`), while phone sends keep steering. The visible correlation marker
 - Identical submit retries return their existing handle before checking mutable target state; different immutable input under the key still conflicts.
 - Search coverage includes per-history conversation/activity read failures; zero matches under incomplete reads cannot establish absence.
 
-These are Corral product control/storage rules; SessKit remains the owner of
+These are Corral product control/storage rules; SeshKit remains the owner of
 native history interpretation. Reference transaction semantics: [Python sqlite3](https://docs.python.org/3/library/sqlite3.html#transaction-control).
 
 
@@ -775,7 +793,7 @@ The final fresh Claude failure probe exposed a native interpretation gap: an
 assistant record explicitly flagged `isApiErrorMessage: true` with
 `apiErrorStatus: 401` was previously returned as a completed turn with the model
 `<synthetic>`. This supersedes the earlier assumption that the only remaining
-Claude limitation was its unavailable credentials. SessKit owns the correction:
+Claude limitation was its unavailable credentials. SeshKit owns the correction:
 list/session outcomes are aborted, turn outcomes failed, native HTTP/error
 evidence retained, and a synthetic failure is not model inference evidence.
 Corral consumes the versioned provider fix; no error-string parser is added here.
@@ -784,7 +802,7 @@ quota/auth blocked, but the failure must be reported as failed rather than done.
 The candidate tag v0.24.338 was pushed before this probe completed and had no
 installable release; the integrated delivery supersedes it as v0.24.339.
 
-The integrated release pins published SessKit 0.2.16 by wheel/source digest; provider-version cache invalidation reparses derived history.
+The integrated release pins published SeshKit 0.2.16 by wheel/source digest; provider-version cache invalidation reparses derived history.
 
 ### First-turn failure discovery
 
@@ -808,10 +826,6 @@ fresh Cursor execution (`ACCEPT-cursor`), and native Claude HTTP 401 settling
 as `failed` with native finality all passed. Remaining limits: unexecuted
 musl/ARM runtime combinations; successful Claude inference still blocked by
 account quota/authentication. Release: <https://github.com/corral-dev/corral/releases/tag/v0.24.339>.
-
-<!-- 该文档整理/压缩于 2026-10-20 -->
-
-
 ### Long-brief correlation after trailing markers (2026-10-20)
 
 Implicit fresh-worker acceptance produced a 458-character native user message
@@ -905,15 +919,15 @@ Contract:
   per 10 minutes (`rate_limited`); an identical unsettled message is already
   refused as `duplicate_active_run`.
 - **Marking.** Corral owns this attribution because the header is Corral's
-  own convention (SessKit keeps native relations such as subagent threads).
+  own convention (SeshKit keeps native relations such as subagent threads).
   `list`/`show` expose session-level `initiated_by` and `show`'s
   `session_origin`; `show`/`export` messages carry `origin` and, for headed
   messages, `agent_id`. A Corral run marker without a header is still marked
   `agent` with medium confidence. Run records keep `from_agent`,
   `last_from_agent` and `report_back`.
 - **Known limits.** Resolving an OpenCode target scans recent OpenCode
-  sessions in SessKit (10–40 s measured with about 800 sessions) because the
-  parser has no exact-id lookup; that SessKit improvement is the follow-up. A
+  sessions in SeshKit (10–40 s measured with about 800 sessions) because the
+  parser has no exact-id lookup; that SeshKit improvement is the follow-up. A
   session owned by a terminal outside Corral can neither receive messages nor
   report backs.
 
@@ -932,7 +946,7 @@ end (usage limit until 2026-11-10); its `CODEX_THREAD_ID` source is the
 installed binary. Open defect, not caused by messaging: one B run settled as
 `history_reset` mid-turn after OpenCode dropped an empty assistant message,
 although B completed its reply; the incremental OpenCode reader that reports
-the reset is SessKit-owned and needs its own investigation.
+the reset is SeshKit-owned and needs its own investigation.
 
 ### Message storms, envelope cost and the outcome channel (2026-11-10)
 
@@ -974,7 +988,7 @@ Decisions (this change):
 The owner asked to continue the storm fix after also correcting the Mac
 client's catalog search. Capacity and pause are Corral product policy, so this
 change stays in `control_cli` / `control_worker` over the shared store and
-locks; AgentSessionControl needs no second policy engine or release.
+locks; SeshCtl needs no second policy engine or release.
 
 - At most four live, unsettled A2A runs per sender and four per target. The
   machine-wide eight-owner ceiling remains, but queued runs on one target
@@ -1014,9 +1028,10 @@ above are not claimed as fixed by this change.
 ### Queue defaults and expiry (S4, 2026-11-11)
 
 The original one-hour default let stale state arrive long after it was useful
-and could wake another full turn. `corral send` now defaults to
-`--on-busy reject`. An explicit `--on-busy queue` has a 120-second default
-budget; callers can still choose another timeout deliberately. Queue expiry
+and could wake another full turn. S4 set `corral send` to `--on-busy reject`
+and used a 120-second default budget for explicit `--on-busy queue`. See
+[the current queue policy](#peer-delivery-admission-and-confirmation) for the
+updated deadline. Queue expiry
 never dispatches input and is recorded as `report_back: {state: suppressed,
 reason: queue_expired}` instead of waking the sender. Completed answers and
 other genuine failures retain their existing report-back behavior.
@@ -1119,7 +1134,7 @@ Shared cross-project admission-expiry, fail-fast rejection, and anti-storm peer-
 
 Field analysis of parallel three-Pi delegation runs (2026-11-20) confirmed four queue-liveness and caller-visibility defects while preserving the 2026-11-15 anti-storm guardrails (`steer_not_allowed`, `1..120s` peer queue cap, and non-waking pre-dispatch rejections/expiries) pending explicit owner direction:
 
-1. **Superseded-turn settlement liveness (upstream `agent-session-control 0.1.4`)**: Once native history shows a later user turn (`current_turn == False`) and the correlated run has no unrecorded own follow-up messages, `SupervisorRunner.observation_changes()` now ignores later-turn `working` phases, screen activity, and non-reply tail shapes so the superseded turn settles immediately instead of starving downstream queued runs (`mixed` attribution settles as `unknown`/`mixed_attribution`; unresolved outcomes settle as `unknown`/`turn_superseded`). `_wait_for_target()` and `_supervise()` Phase 1 also evaluate queued control messages while awaiting contended locks.
+1. **Superseded-turn settlement liveness (upstream `seshctl 0.1.4`)**: Once native history shows a later user turn (`current_turn == False`) and the correlated run has no unrecorded own follow-up messages, `SupervisorRunner.observation_changes()` now ignores later-turn `working` phases, screen activity, and non-reply tail shapes so the superseded turn settles immediately instead of starving downstream queued runs (`mixed` attribution settles as `unknown`/`mixed_attribution`; unresolved outcomes settle as `unknown`/`turn_superseded`). `_wait_for_target()` and `_supervise()` Phase 1 also evaluate queued control messages while awaiting contended locks.
 2. **Behind-queue sweeping and fresh Pi live phase (`control_worker.py`)**: While a target head supervisor owns execution, `_sweep_queued_on_target()` runs throttled to keep `queue_reason`/`queued_behind` up to date on downstream queued runs, expire runs past `queue_timeout` (`queue_expired`), and fail fast behind `waiting_input` or `on_busy="reject"`. `_fresh_session_for_phase()` refreshes `pi_identity.live_agent_phases()` before `_phase()` evaluation so busy Pi targets do not stay pinned to stale admission-time `working` phases after turning idle, and `prepare()` heartbeats/exits cleanly if cancelled while `a2a_paused`.
 3. **Atomic queued cancellation and message withdrawal (`RunStore.cancel_queued` / `withdraw_message`, `run interrupt` / `run withdraw`)**: Cancelling a `delivery="accepted"`, `execution="queued"` run flips it synchronously to `delivery="rejected"`, `execution="interrupted"`, `error.code="cancelled"` without waiting in the target queue and guards `dispatch()` against starting a concurrently cancelled run. Queued follow-up or interrupt messages (`state="queued"`) can be withdrawn explicitly via `corral run withdraw <run_id> --message-id <msg_id> --if-version <v>` (`state="withdrawn"`).
 4. **Honest delivery semantics, live queue visibility, and `--until delivered` (`control_cli.py`, `agent_api.py`, `corral-delegate`)**: `public_run()` projects `delivery_meaning`, effective `on_busy` / `queue_timeout`, `queue_expires_at` / `queue_remaining_s`, live `blocked_by` details (`run_id`, `delivery`, `execution`, `attribution`, `supervisor_alive`, `age_s`, `idle_s`), and read-only `warnings` (`mixed_attribution_active`, `blocked_by_mixed_attribution`, `blocked_by_dead_supervisor`, `blocked_by_stalled_run`, `supervisor_not_running`, `queue_timeout_elapsed`). `run submit` surfaces `queue_timeout_clamped` warnings in both `--dry-run` and live creation when peer A2A caps `--queue-timeout` at `120s`, shows active runs on `--dry-run` targets, and documents `corral run wait <run_id> --until delivered`.
@@ -1140,9 +1155,11 @@ Live incident `agfhtcx7 -> ag9ytr50` (`run_dec738...`, `run_b46abe...`, `run_262
 
 ### Peer delivery admission and confirmation
 
+The owner extended the peer A2A queue cap from 120 seconds to **3 hours (10,800 seconds)** on 2026-12-04. This is also the default queue lifetime for `send --on-busy queue` and automatic report-backs. Explicit shorter timeouts and the independent `run submit` default stay unchanged. Peer `send` rejects out-of-range values; peer `run submit` clamps values above the cap. Stored deadlines are unchanged for existing runs. The busy-policy, no-steering, cancellation, and quota rules still apply. Delivery observation (`run wait --until delivered`) is bounded separately; its timeout does not expire the queued message.
+
 A peer `send` using `--on-busy reject` must synchronously reject a target already known to be executing its own foreground turn, even when Corral did not start that turn. Use the same fresh control-specific busy evidence as dispatch, including its background-only exception; `peers` attention state alone is not admission evidence. Preserve idempotent retries, target locks, waiting-input and bounded-queue behavior. A target can become busy after admission, so callers must still observe final delivery.
 
-`accepted` and an automatic report-back marked `sent` are local admission, not proof of delivery. `send` must preserve the explicit delivery-confirmation guidance alongside any report-back explanation. The parent run's read view projects the reply run's current `delivery`, `execution` and error as `report_back_delivery`, so an expired callback cannot look delivered; a missing reply record remains unknown. Callers wait for `native_recorded` or a rejection, inspect the returned delivery state, and treat a wait timeout as unresolved. Peer queues, including automatic report-backs, remain bounded to 120 seconds and may expire. Use `--ask` only for a requested answer: it automatically forwards the receiver's final response and should not be combined with a manual reply or user-facing content in that same response. Without `--ask`, an explicitly requested manual reply needs its own busy policy and delivery confirmation.
+`accepted` and an automatic report-back marked `sent` are local admission, not proof of delivery. `send` must preserve the explicit delivery-confirmation guidance alongside any report-back explanation. The parent run's read view projects the reply run's current `delivery`, `execution` and error as `report_back_delivery`, so an expired callback cannot look delivered; a missing reply record remains unknown. Callers wait for `native_recorded` or a rejection, inspect the returned delivery state, and treat a wait timeout as unresolved. Peer queues, including automatic report-backs, expire at their effective deadline, up to the 3-hour cap. Use `--ask` only for a requested answer: it automatically forwards the receiver's final response and should not be combined with a manual reply or user-facing content in that same response. Without `--ask`, an explicitly requested manual reply needs its own busy policy and delivery confirmation.
 
 `send --reply-to` must pass the specified parent to admission rather than silently infer a different conversation; `--new-chain` must bypass inference. The same contract applies to automatic report-backs so they do not consume the wrong reply grant or chain budget. A failed turn that was delivered remains a valid parent for its failure report; pre-dispatch rejection never does. Stable-key retries retain the original result and must reject a changed explicit chain choice. A retry created before a footer wording update must compare the caller's unchanged raw prompt against its saved digest while preserving the original stored wire text; changing the sender, footer policy or prompt still conflicts. The native ID and its derived Corral ID identify the same sender or target for a retry; retain the original attribution and stored wire text when reconciling those aliases across an upgrade.
 
@@ -1159,3 +1176,5 @@ Empirical audit of agent sessions from 2026-11-16 through 2026-11-26 identified 
    - `corral run events` adds `--tail N` / `-n N` to inspect the latest `N` events directly.
    - `corral run result --compact` passes `compact=True` to `public_run()` so verbose message histories and host paths are omitted as documented.
 3. **Consistent `ref` field and actionable recovery**: `session_payload()` adds `"ref": "<runtime>:<id>"` alongside `runtime`/`id`. `JSONArgumentParser.error()` routes `next_commands` to the failing subcommand's `describe` entry, gives explicit `search -- <keyword>` guidance on `-`-prefixed keywords, and redirects guessed `session`/`sessions`/`describe skill` subcommands. Zero-hit `search` responses include concrete `next_commands` suggestions (`--any`, `--deep --scope activity`, higher `--limit`). `corral --help` accurately notes `--ask` opt-in for `send` report-back.
+
+<!-- 该文档整理/压缩于 2026-12-05 -->

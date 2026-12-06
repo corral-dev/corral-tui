@@ -22,7 +22,7 @@
 - **Idempotency & busy policies**:
   - Keep `run.run_id` and `$KEY`. Retrying `run submit` / `run create` with the same `$KEY` and spec returns `status: existing` without sending twice; changing the brief requires a new key.
   - Owner `run submit` defaults to `--on-busy queue` with `--queue-timeout 3600` (`0` = unlimited).
-  - Peer A2A calls (`send`, or `run submit` from an active agent / `--from-agent`) forbid `--on-busy steer` (`steer_not_allowed`) and cap `--queue-timeout` at `1..120` seconds (`queue_timeout_clamped` warning if higher).
+  - Peer A2A calls (`send`, or `run submit` from an active agent / `--from-agent`) forbid `--on-busy steer` (`steer_not_allowed`) and bound `--queue-timeout` to `1..10800` seconds (`send` rejects larger values; `run submit` clamps with `queue_timeout_clamped`).
 
 ## Questions, steering, cancellation, and withdrawal
 
@@ -42,8 +42,8 @@ corral run answer <run_id> --request-id <questions[].request_id> \
 
 ## Peer A2A limits, chains, and circuit breakers
 
-- Quotas: max 4 live A2A runs per sender and 4 per target (`capacity_exceeded` reports current occupancy); 12 messages per 10 minutes burst guard (`rate_limited`). `send` defaults to `--on-busy reject`; explicit `--on-busy queue` is bounded to `1..120` seconds.
-- Admission is not delivery: `delivery: accepted` and a report-back that reads `report_back.state: sent` are local admission. Confirm each run with `corral run wait <run_id> --until delivered --timeout 125` and read `delivery` (`native_recorded` delivered, `rejected` not sent; timeout, uncertain delivery and supervisor loss remain unresolved). Queued peer messages and their report-backs can expire after at most 120 seconds (`queue_expired`); `report_back` stays `null` until the receiver's turn settles, then becomes `{state: sent|failed|suppressed, ...}`; a `sent` report-back exposes its own run in `report_back_delivery`, which needs the same `--until delivered` confirmation.
+- Quotas: max 4 live A2A runs per sender and 4 per target (`capacity_exceeded` reports current occupancy); 12 messages per 10 minutes burst guard (`rate_limited`). `send` defaults to `--on-busy reject`; explicit `--on-busy queue` defaults to 3 hours (`10800` seconds).
+- Admission is not delivery: `delivery: accepted` and a report-back that reads `report_back.state: sent` are local admission. Confirm each run with `corral run wait <run_id> --until delivered --timeout 125` and read `delivery` (`native_recorded` delivered, `rejected` not sent; timeout, uncertain delivery and supervisor loss remain unresolved). Queued peer messages and their report-backs can expire after at most 3 hours (`10800` seconds; `queue_expired`); `report_back` stays `null` until the receiver's turn settles, then becomes `{state: sent|failed|suppressed, ...}`; a `sent` report-back exposes its own run in `report_back_delivery`, which needs the same `--until delivered` confirmation.
 - `--from-agent none` hides `[from <ref> · peer, not user]` behind `[from unknown · peer, not user]` while preserving all A2A quotas and queue caps.
 - Rejected (`delivery: rejected`), interrupted, unknown, or answer-less `--ask` runs never wake the sender; inspect `run list --format tsv` or `run status <run_id>`. `--ask` forwards the receiver's final response automatically (truncated past the report-back limit), so use it only for a requested answer and never combine it with a manual reply, which suppresses the automatic report-back as `manual_reply_sent`.
 - Reply chains default to 4 hops (`chain_budget_exhausted`); pass `--reply-to <run_id>` for an explicit parent or `--new-chain` for a consolidated independent brief.

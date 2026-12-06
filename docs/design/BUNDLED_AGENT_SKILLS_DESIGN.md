@@ -246,10 +246,6 @@ and descriptions from the two packaged skills; no description is pasted into the
 business prompt. The helper requires successful native assistant completion and
 successful SKILL.md read results for expected selections. It rejects native
 quota/auth errors even when Pi exits zero.
-
-<!-- 该文档整理/压缩于 2026-10-20 -->
-
-
 ### Selection and execution evidence
 
 Pi 1.3.0 on `codex-1/gpt-6.1-sol` evaluated 20 fresh read-only contexts against
@@ -372,3 +368,5 @@ Session-history audits through 2026-11-26 showed agents loading up to ~40 KB acr
 - **Bundle structure (`src/corral/skills/corral/`)**: Concise `SKILL.md` workflow (~5 KB) covering history search/inspection, session delegation (`run`), and peer coordination (`peers`/`send`), with progressive-disclosure details in `references/reference.md`. `pyproject.toml` packages `corral/skills/*/SKILL.md` and `corral/skills/*/references/*.md`; `skill_bundle.py` tracks owned relative file hashes in `registrations.json`, preserves user-added files, and updates/removes `SKILL.md` plus owned `references/*.md`.
 - **Legacy migration**: `BUNDLE_NAMES` becomes `("corral",)`. During `corral skills install`, any unchanged owned `corral-search` or `corral-delegate` copy recorded in `registrations.json` is removed cleanly; user-modified copies are left untouched and reported as conflicts.
 - **Public discovery convergence (`cli/skills/corral/`)**: `cli/skills/corral/` mirrors the unified `src/corral/skills/corral/` skill so `npx skills add corral-dev/corral -g` and `corral skills install` expose the same single skill without pulling all of `cli/docs/` into user skill roots. `cli/docs/SKILL.md` remains the full developer/API reference inside `cli/docs/`.
+
+<!-- 该文档整理/压缩于 2026-12-05 -->

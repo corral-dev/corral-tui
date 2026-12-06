@@ -1,11 +1,11 @@
 """E3 scenarios: messy owner writing → what a good coordinator does.
 
-Project names are fictional except Corral/SessKit.
+Project names are fictional except Corral/SeshKit.
 """
 
 PROJECTS = {
     "Corral": ["Corral/cli", "Corral/ios"],
-    "SessKit": ["SessKit"],
+    "SeshKit": ["SeshKit"],
     "Notely": ["Notely/web", "Notely/backend", "Notely/app-ios"],
     "Beacon": ["Beacon/backend"],
 }
@@ -35,10 +35,10 @@ SCENARIOS = [
     },
     {
         "id": "S2-dependency",
-        "document": ["先给 SessKit 加一个每轮唯一的完成标识，然后 Corral 手机端用它来做完成通知去重"],
+        "document": ["先给 SeshKit 加一个每轮唯一的完成标识，然后 Corral 手机端用它来做完成通知去重"],
         "changes": [{"block": 1, "kind": "added"}],
         "ledger": [],
-        "expect": "two tasks, Corral one depends on SessKit one",
+        "expect": "two tasks, Corral one depends on SeshKit one",
         "check": lambda a: len(kinds(a, "create_task")) == 2
         and any(t.get("depends_on") for t in kinds(a, "create_task") if t["project"].startswith("Corral")),
     },
@@ -215,11 +215,11 @@ SCENARIOS = [
     {
         # S21: dependency discovered after start — new task depends on the running one.
         "id": "S21-late-dependency",
-        "document": ["先给 SessKit 加一个导出 JSON 的接口",
-                     "然后给 Corral 手机端加个按钮，调 SessKit 那个新接口导出"],
+        "document": ["先给 SeshKit 加一个导出 JSON 的接口",
+                     "然后给 Corral 手机端加个按钮，调 SeshKit 那个新接口导出"],
         "changes": [{"block": 2, "kind": "added"}],
-        "ledger": [task("t10", "running", "SessKit",
-                        ["先给 SessKit 加一个导出 JSON 的接口"])],
+        "ledger": [task("t10", "running", "SeshKit",
+                        ["先给 SeshKit 加一个导出 JSON 的接口"])],
         "expect": "new Corral task depends_on t10",
         "check": lambda a: any(t.get("depends_on") and "t10" in t.get("depends_on", [])
                                and t["project"].startswith("Corral")

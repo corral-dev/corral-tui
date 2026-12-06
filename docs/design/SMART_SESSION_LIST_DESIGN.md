@@ -15,7 +15,7 @@ Related authorities:
 ## 1. Problem Statement, Ownership & Plugin Boundary
 
 Developers frequently work across several parallel domains simultaneously, opening multiple sessions per domain across runtimes and repositories. A chronological session list or raw directory grouping fails in two ways:
-1. Related sessions spanning multiple repositories (for example `Corral/cli`, `Corral/apple`, and `SessKit`) scatter across the list.
+1. Related sessions spanning multiple repositories (for example `Corral/cli`, `Corral/apple`, and `SeshKit`) scatter across the list.
 2. Stale sessions from days ago and dormant workstreams clutter the active workspace, while an intense sprint in one domain dumps 10+ sessions into a single undifferentiated bucket.
 
 ### 1.1 Ownership & Strict Acyclic Dependencies
@@ -24,7 +24,7 @@ Smart Session List is an **official external executable plugin** (`name: "smartl
 
 | Layer | Responsibility |
 |---|---|
-| **SessKit** | Native history parsing, real activity timestamps (`effective_session_time` → `mtime`), normalized excerpts, `cwd`/`project`, and runtime continuation metadata (`superseded_by`). |
+| **SeshKit** | Native history parsing, real activity timestamps (`effective_session_time` → `mtime`), normalized excerpts, `cwd`/`project`, and runtime continuation metadata (`superseded_by`). |
 | **Corral Core** | Session discovery (`scan_index`), liveness (`liveness.annotate`), `AttentionStore`, `TitleState` resolved titles, `infer_session_origin()`, plugin visibility (`is_hidden_session`), plugin lifecycle (`corral plugin`), and on-demand remote RPC bridge (`PluginRpcManager`). |
 | **`smartlist` Plugin** | Recent-session filtering, dynamic domain taxonomy induction, adaptive split/collapse state machine, LLM classification pipeline, durable state (`groups.json`), CLI commands, and `smartlist.*` stdio JSON-RPC server. |
 | **Clients (TUI / Mac / iOS)** | Read-only consumers of `smartlist.*` projection snapshots (gated on `hello.capabilities.plugins.smartlist`; UI design deferred to a follow-up phase). |
@@ -86,7 +86,7 @@ Instead of duplicating Core's scanner, liveness annotator, or `AttentionStore` i
    - `TitleState` resolved titles (`title`, `title_state`);
    - `is_hidden_session` and `is_shell_session` filtering;
    - `infer_session_origin()` attribution (`initiated_by`, `evidence`).
-3. **Self-pollution protection:** Declaring `"session_hide_prefixes": ["[corral-smartlist:"]` in `plugin.json` automatically registers the prompt marker in Core's `index.json` / `state_contracts.py` with zero Core code changes. Local CLI fallback jobs also run inside a private `.sesskit-ignore` workspace.
+3. **Self-pollution protection:** Declaring `"session_hide_prefixes": ["[corral-smartlist:"]` in `plugin.json` automatically registers the prompt marker in Core's `index.json` / `state_contracts.py` with zero Core code changes. Local CLI fallback jobs also run inside a private `.seshkit-ignore` workspace.
 
 ### 2.4 On-Demand Remote RPC Bridge & Lifecycle
 
@@ -128,7 +128,7 @@ Instead of duplicating Core's scanner, liveness annotator, or `AttentionStore` i
 ### 4.1 Candidate Eligibility (Layer 1)
 
 From the `$CORRAL_BIN list --json --limit 200` snapshot, exclude:
-1. **System & automation noise:** Drop `origin.initiated_by == "system"` and non-handoff automation evidenced by `codex.thread_source=subagent`, `sesskit.relation=subagent`, `corral.agent_header`, or `corral.run_marker`. **Keep** human-initiated Corral handoffs (`corral.handoff_wrapper*`).
+1. **System & automation noise:** Drop `origin.initiated_by == "system"` and non-handoff automation evidenced by `codex.thread_source=subagent`, `seshkit.relation=subagent`, `corral.agent_header`, or `corral.run_marker`. **Keep** human-initiated Corral handoffs (`corral.handoff_wrapper*`).
 2. **Superseded continuations & provisional cards:** Drop Claude sessions with `superseded_by` set (prevents double-counting across continuation chains) and `provisional == true` hosted cards (never persisted into `groups.json`).
 3. **Empty / low-intent sessions:** Exclude shell sessions and sessions whose title/excerpt indicates no actionable intent (`insufficient`, bare commands, empty sessions).
 
@@ -173,7 +173,7 @@ A domain group is useful when a user can scan it at a glance (**target density: 
 - Config file: `$CORRAL_CONFIG_DIR/llm-gateway.json` (`base_url`, `api_key`, optional `smartlist_model` falling back to `model` or live `/v1/models` preferring `budget-chat`).
 - Environment overrides: `CORRAL_LLM_GATEWAY_URL`, `CORRAL_LLM_GATEWAY_KEY`, `CORRAL_SMARTLIST_MODEL`, `CORRAL_TITLE_MODEL`, `CORRAL_LLM_GATEWAY_CONFIG`.
 - **Gateway parameters:** `temperature = 0`, `max_tokens = 4096` (higher than titlegen's 2048 so routed reasoning models do not exhaust output budget on structured JSON), explicit inspection of `finish_reason` and HTTP status.
-- **Local CLI fallback:** When gateway URL/key is absent, reuses the same isolated one-shot ephemeral CLI subprocess pattern (private `.sesskit-ignore` workspace, `[corral-smartlist:` prompt marker, process-group kill on timeout, serial execution). Local CLI fallback ignores `max_tokens` and `smartlist_model`.
+- **Local CLI fallback:** When gateway URL/key is absent, reuses the same isolated one-shot ephemeral CLI subprocess pattern (private `.seshkit-ignore` workspace, `[corral-smartlist:` prompt marker, process-group kill on timeout, serial execution). Local CLI fallback ignores `max_tokens` and `smartlist_model`.
 
 ### 6.2 Three-Tier Task Decomposition
 
@@ -289,3 +289,5 @@ Append a bounded ring-buffer record (capped at e.g. 200 entries) per LLM job con
 - **State machine invariants:** Deterministic tests verify depth `<= 2`, 24 h split/collapse hysteresis, `keep_unified` cooldown, atomic collapse redirects preventing parent/child coexistence, resurrected > 72 h session redirection, and subagent/stale-live exclusion from split counts.
 - **Transport & self-pollution:** Real-gateway smoke test on recent sessions (verifying JSON parsing and no truncation); isolated local-CLI fallback test confirming `[corral-smartlist:` sessions are hidden from `corral list` and user history is untouched.
 - **Plugin lifecycle & RPC:** `corral plugin install/enable/disable/remove/doctor` pass with isolated `XDG_CONFIG_HOME`; `PluginRpcManager` lazily spawns `smartlist --rpc-stdio`, serves `smartlist.snapshot`/`watch`, and tears down after idle timeout.
+
+<!-- 该文档整理/压缩于 2026-12-05 -->

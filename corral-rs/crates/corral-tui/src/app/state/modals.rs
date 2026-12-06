@@ -1,0 +1,770 @@
+use super::*;
+use crate::app::state::sidebar::canonical_project_cwd;
+
+fn find_literal_spans(text: &str, terms: &[String]) -> Vec<[usize; 2]> {
+    let lower = text.to_lowercase();
+    let mut ranges: Vec<[usize; 2]> = Vec::new();
+    for term in terms {
+        if term.is_empty() {
+            continue;
+        }
+        let mut search_from = 0usize;
+        while let Some(byte_idx) = lower[search_from..].find(term.as_str()) {
+            let abs_b = search_from + byte_idx;
+            let char_start = lower[..abs_b].chars().count();
+            let char_len = term.chars().count();
+            ranges.push([char_start, char_start + char_len]);
+            search_from = abs_b + term.len().max(1);
+        }
+    }
+    ranges.sort_by_key(|r| r[0]);
+    ranges
+}
+
+impl AppState {
+    pub fn open_search_modal(&mut self, effects: &mut Vec<Effect>) {
+        let initial = self.filter_query.trim().to_string();
+        let has_q = !initial.is_empty();
+        self.push_modal(Modal::Search {
+            query: initial,
+            hits: Vec::new(),
+            cursor: 0,
+            searching_disk: has_q && !self.is_demo,
+            total_matched: 0,
+            index_progress: None,
+        });
+        self.refresh_search_modal(effects);
+    }
+
+    pub fn refresh_search_modal(&mut self, effects: &mut Vec<Effect>) {
+        let query = match self.modals.last() {
+            Some(Modal::Search { query, .. }) => query.clone(),
+            _ => return,
+        };
+        let q = query.trim();
+        let mut hits = Vec::new();
+        let total_matched;
+        if q.is_empty() {
+            for key in &self.data.order {
+                if hits.len() >= 60 {
+                    break;
+                }
+                if self.tombstones.contains(key) {
+                    continue;
+                }
+                let Some(s) = self.data.sessions.get(key) else {
+                    continue;
+                };
+                let default_excerpt = if !s.last_user_msg.is_empty() {
+                    s.last_user_msg.lines().next().unwrap_or("").to_string()
+                } else {
+                    s.first_user_msg.lines().next().unwrap_or("").to_string()
+                };
+                let mut lines = Vec::new();
+                if !default_excerpt.is_empty() {
+                    lines.push(SearchMatchLine {
+                        role: if !s.last_user_msg.is_empty() {
+                            "user".into()
+                        } else {
+                            "assistant".into()
+                        },
+                        text: default_excerpt.clone(),
+                        spans: Vec::new(),
+                    });
+                }
+                hits.push(SearchHit {
+                    key: key.clone(),
+                    score: 0,
+                    title_indices: Vec::new(),
+                    snippet: default_excerpt,
+                    lines,
+                    total_hits: 0,
+                });
+            }
+            total_matched = self.data.order.len();
+        } else {
+            let fq = FuzzyQuery::new(q);
+            let terms: Vec<String> = q
+                .split_whitespace()
+                .map(|t| t.to_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let mut scored: Vec<(SearchHit, usize)> = Vec::new();
+            for (ord_idx, key) in self.data.order.iter().enumerate() {
+                if self.tombstones.contains(key) {
+                    continue;
+                }
+                let Some(s) = self.data.sessions.get(key) else {
+                    continue;
+                };
+                let default_excerpt = || {
+                    if !s.last_user_msg.is_empty() {
+                        s.last_user_msg.lines().next().unwrap_or("").to_string()
+                    } else {
+                        s.first_user_msg.lines().next().unwrap_or("").to_string()
+                    }
+                };
+                // 1. Exact literal match in title (highest priority)
+                if fq.contains_all_literal(&s.title) {
+                    let indices = fq
+                        .match_text(&s.title)
+                        .map(|m| m.indices)
+                        .unwrap_or_default();
+                    let ex = default_excerpt();
+                    let lines = if ex.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![SearchMatchLine {
+                            role: "user".into(),
+                            text: ex.clone(),
+                            spans: find_literal_spans(&ex, &terms),
+                        }]
+                    };
+                    scored.push((
+                        SearchHit {
+                            key: key.clone(),
+                            score: 300,
+                            title_indices: indices,
+                            snippet: ex,
+                            lines,
+                            total_hits: 1,
+                        },
+                        ord_idx,
+                    ));
+                    continue;
+                }
+                // 2. Exact literal match in cached conversation messages
+                if let Some(msgs) = self.conversations.get(key) {
+                    let mut matched_lines: Vec<SearchMatchLine> = Vec::new();
+                    let mut msg_hits = 0usize;
+                    for m in msgs {
+                        if fq.contains_all_literal(&m.text) {
+                            msg_hits += 1;
+                            if matched_lines.len() < 3 {
+                                let line_txt: String = m
+                                    .text
+                                    .lines()
+                                    .find(|l| {
+                                        let ll = l.to_lowercase();
+                                        terms.iter().any(|t| ll.contains(t.as_str()))
+                                    })
+                                    .or_else(|| m.text.lines().find(|l| !l.trim().is_empty()))
+                                    .unwrap_or("")
+                                    .trim()
+                                    .chars()
+                                    .take(140)
+                                    .collect();
+                                let spans = find_literal_spans(&line_txt, &terms);
+                                matched_lines.push(SearchMatchLine {
+                                    role: m.role.clone(),
+                                    text: line_txt,
+                                    spans,
+                                });
+                            }
+                        }
+                    }
+                    if msg_hits > 0 {
+                        let snippet = matched_lines
+                            .first()
+                            .map(|l| l.text.clone())
+                            .unwrap_or_else(default_excerpt);
+                        scored.push((
+                            SearchHit {
+                                key: key.clone(),
+                                score: 200 + (msg_hits.min(10) as i32) * 5,
+                                title_indices: Vec::new(),
+                                snippet,
+                                lines: matched_lines,
+                                total_hits: msg_hits,
+                            },
+                            ord_idx,
+                        ));
+                        continue;
+                    }
+                }
+                // 3. Exact literal match in summary fields (project / first / last user / agent msg)
+                let summary_fields = [
+                    ("user", s.project_label.as_str()),
+                    ("user", s.first_user_msg.as_str()),
+                    ("user", s.last_user_msg.as_str()),
+                    ("assistant", s.last_agent_msg.as_str()),
+                ];
+                if let Some(&(role, matched_field)) = summary_fields
+                    .iter()
+                    .find(|(_, f)| fq.contains_all_literal(f))
+                {
+                    let snippet: String = if matched_field == s.project_label.as_str() {
+                        default_excerpt()
+                    } else {
+                        matched_field
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .chars()
+                            .take(140)
+                            .collect()
+                    };
+                    let spans = find_literal_spans(&snippet, &terms);
+                    let lines = if snippet.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![SearchMatchLine {
+                            role: role.to_string(),
+                            text: snippet.clone(),
+                            spans,
+                        }]
+                    };
+                    scored.push((
+                        SearchHit {
+                            key: key.clone(),
+                            score: 180,
+                            title_indices: Vec::new(),
+                            snippet,
+                            lines,
+                            total_hits: 1,
+                        },
+                        ord_idx,
+                    ));
+                    continue;
+                }
+                // 4. Tight fuzzy match on title/project only
+                if let Some(m) = fq.match_text(&s.title) {
+                    if m.score >= 20 {
+                        let ex = default_excerpt();
+                        let lines = if ex.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![SearchMatchLine {
+                                role: "user".into(),
+                                text: ex.clone(),
+                                spans: Vec::new(),
+                            }]
+                        };
+                        scored.push((
+                            SearchHit {
+                                key: key.clone(),
+                                score: m.score.min(120),
+                                title_indices: m.indices,
+                                snippet: ex,
+                                lines,
+                                total_hits: 1,
+                            },
+                            ord_idx,
+                        ));
+                        continue;
+                    }
+                }
+                if let Some(m) = fq.match_text(&s.project_label) {
+                    if m.score >= 20 {
+                        let ex = default_excerpt();
+                        scored.push((
+                            SearchHit {
+                                key: key.clone(),
+                                score: m.score.min(100),
+                                title_indices: Vec::new(),
+                                snippet: ex,
+                                lines: Vec::new(),
+                                total_hits: 1,
+                            },
+                            ord_idx,
+                        ));
+                    }
+                }
+            }
+            total_matched = scored.len();
+            scored.sort_by_key(|(h, ord)| (std::cmp::Reverse(h.score), *ord));
+            scored.truncate(60);
+            hits = scored.into_iter().map(|(h, _)| h).collect();
+        }
+        let dispatch_disk = !q.is_empty() && !self.is_demo;
+        if let Some(Modal::Search {
+            hits: ref mut slot,
+            cursor,
+            searching_disk,
+            total_matched: ref mut tm,
+            ..
+        }) = self.modals.last_mut()
+        {
+            *slot = hits;
+            *cursor = 0;
+            *searching_disk = dispatch_disk;
+            *tm = total_matched;
+        }
+        if dispatch_disk {
+            effects.push(Effect::RunFulltextSearch {
+                query: q.to_string(),
+            });
+        }
+    }
+
+    pub fn open_new_session_modal(&mut self) {
+        let quick_starts = load_recent_combos(&self.data.sessions, &self.data.order);
+        let projects = self.all_project_pairs();
+        let preferred_cwd = self
+            .current_project_cwd()
+            .map(|c| canonical_project_cwd(&c))
+            .filter(|c| std::path::Path::new(c).is_dir());
+        let mut ns = NewSessionModalState {
+            quick_starts,
+            quick_cursor: None,
+            visible_qs_count: 0,
+            project_filter: self.filter_query.clone(),
+            projects,
+            project_cursor: 0,
+            runtime_cursor: ACTIVE_RUNTIMES
+                .iter()
+                .position(|rt| *self.installed_runtimes.get(*rt).unwrap_or(&true))
+                .unwrap_or(0),
+            column: 0,
+            custom_dir_mode: false,
+            custom_dir_input: String::new(),
+            custom_dir_error: None,
+            dir_tree: None,
+            error_msg: None,
+        };
+        if let Some(pref) = preferred_cwd {
+            let filtered = filtered_projects(&ns);
+            if let Some(pos) = filtered.iter().position(|(_, cwd)| cwd == &pref) {
+                ns.project_cursor = pos;
+            }
+        }
+        self.push_modal(Modal::NewSession(Box::new(ns)));
+    }
+
+    pub fn filtered_project_picker_items(&self, query: &str) -> Vec<(String, String)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return self.cached_projects.clone();
+        }
+        let fq = FuzzyQuery::new(q);
+        self.cached_projects
+            .iter()
+            .filter(|(lbl, cwd)| {
+                fq.contains_all_literal(lbl)
+                    || fq.contains_all_literal(cwd)
+                    || fq.match_text(lbl).is_some()
+                    || fq.match_text(cwd).is_some()
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Pruned runtime list for `AgentPicker`: installed, present in sessions, or active in filter.
+    pub fn agent_picker_items(&self) -> Vec<&'static str> {
+        let present: HashSet<&str> = self
+            .data
+            .sessions
+            .values()
+            .map(|s| s.runtime.as_str())
+            .collect();
+        ACTIVE_RUNTIMES
+            .iter()
+            .copied()
+            .filter(|rt| {
+                *self.installed_runtimes.get(*rt).unwrap_or(&false)
+                    || present.contains(*rt)
+                    || self.runtime_filters.contains(*rt)
+            })
+            .collect()
+    }
+
+    pub fn new_pane_menu_items(&self) -> Vec<(&'static str, &'static str)> {
+        let mut items = vec![("shell", self.lang.terminal_label())];
+        for &rt in ACTIVE_RUNTIMES {
+            if *self.installed_runtimes.get(rt).unwrap_or(&true) {
+                items.push((rt, crate::core::theme::runtime_display_name(rt)));
+            }
+        }
+        items
+    }
+
+    pub fn current_or_fallback_cwd(&self) -> Option<String> {
+        self.current_project_cwd()
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .or_else(|| std::env::var("HOME").ok())
+    }
+
+    pub fn open_actions_modal(&mut self) {
+        let Some(key) = self.active_or_selected_key() else {
+            return;
+        };
+        let Some(s) = self.lookup_session(&key) else {
+            return;
+        };
+        let is_shell = s.runtime == "shell";
+        let fork_supported = matches!(
+            s.runtime.as_str(),
+            "claude" | "codex" | "pi" | "opencode" | "cursor"
+        );
+        let source_installed = *self.installed_runtimes.get(&s.runtime).unwrap_or(&true);
+        let copy_avail = !is_shell && fork_supported && source_installed;
+        let copy_unavailable = if copy_avail {
+            None
+        } else if !fork_supported {
+            Some("not supported".to_string())
+        } else {
+            Some("not installed".to_string())
+        };
+        let restart_avail = s.hosted_tmux_name.is_some() && !is_shell;
+        let corral_id = derive_corral_id(&s.runtime, &s.id);
+        let corral_id_avail = !corral_id.is_empty();
+
+        let mut choices = vec![
+            ActionChoice::Header("This session".to_string()),
+            ActionChoice::ExportJsonl,
+            ActionChoice::CopySession {
+                available: copy_avail,
+                unavailable_text: copy_unavailable,
+            },
+            ActionChoice::RestartSession {
+                available: restart_avail,
+                unavailable_text: if restart_avail {
+                    None
+                } else {
+                    Some("not hosted".to_string())
+                },
+            },
+            ActionChoice::CopyCorralId {
+                corral_id,
+                available: corral_id_avail,
+                unavailable_text: if corral_id_avail {
+                    None
+                } else if is_shell {
+                    Some("terminal pane".to_string())
+                } else {
+                    Some("unavailable".to_string())
+                },
+            },
+            ActionChoice::Header("New session from this history".to_string()),
+        ];
+        for rt in ACTIVE_RUNTIMES {
+            let avail = *self.installed_runtimes.get(*rt).unwrap_or(&true);
+            choices.push(ActionChoice::NewFromHistory {
+                runtime: (*rt).to_string(),
+                same_assistant: *rt == s.runtime,
+                available: avail,
+            });
+        }
+        let cursor = choices
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    ActionChoice::NewFromHistory {
+                        same_assistant: false,
+                        available: true,
+                        ..
+                    }
+                )
+            })
+            .or_else(|| {
+                choices.iter().position(|c| {
+                    matches!(
+                        c,
+                        ActionChoice::NewFromHistory {
+                            same_assistant: true,
+                            available: true,
+                            ..
+                        }
+                    )
+                })
+            })
+            .or_else(|| choices.iter().position(|c| c.is_selectable()))
+            .unwrap_or(1);
+
+        self.push_modal(Modal::Actions { choices, cursor });
+    }
+
+    pub fn open_delete_modal(&mut self) {
+        if matches!(self.base_focus, BaseFocus::Pane(_)) {
+            if let Some(key) = self
+                .panes
+                .get(self.active_pane_idx)
+                .map(|p| p.session_key.clone())
+            {
+                self.push_modal(Modal::ConfirmDelete {
+                    target_keys: vec![key],
+                    group_name: None,
+                });
+                return;
+            }
+        }
+        match self.rows.get(self.selected_row).cloned() {
+            Some(SidebarRow::GroupCard {
+                project_label,
+                member_keys,
+                ..
+            }) if !member_keys.is_empty() => {
+                self.push_modal(Modal::ConfirmDelete {
+                    target_keys: member_keys,
+                    group_name: Some(project_label),
+                });
+            }
+            _ => {
+                if let Some(key) = self.active_or_selected_key() {
+                    self.push_modal(Modal::ConfirmDelete {
+                        target_keys: vec![key],
+                        group_name: None,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn open_plugins_modal(&mut self, effects: &mut Vec<Effect>) {
+        self.push_modal(Modal::Plugins {
+            rows: Vec::new(),
+            cursor: 0,
+            pending_remove: None,
+            status: "Loading plugins…".to_string(),
+        });
+        effects.push(Effect::LoadPlugins);
+    }
+
+    pub(super) fn trigger_toggle_pin(&mut self, effects: &mut Vec<Effect>) {
+        if matches!(self.base_focus, BaseFocus::Pane(_)) {
+            if let Some(key) = self
+                .panes
+                .get(self.active_pane_idx)
+                .map(|p| p.session_key.clone())
+            {
+                if let Some(group_id) = self
+                    .data
+                    .groups
+                    .iter()
+                    .find(|g| g.members.iter().any(|m| m == &key))
+                    .map(|g| g.group_id.clone())
+                {
+                    self.toggle_pin_group_id(&group_id, effects);
+                } else {
+                    self.toggle_pin_session_key(&key, effects);
+                }
+                return;
+            }
+        }
+        match self.rows.get(self.selected_row).cloned() {
+            Some(SidebarRow::GroupCard { group_id, .. }) => {
+                self.toggle_pin_group_id(&group_id, effects);
+            }
+            Some(SidebarRow::SessionCard {
+                in_group: Some(group_id),
+                ..
+            }) => {
+                self.toggle_pin_group_id(&group_id, effects);
+            }
+            _ => {
+                let Some(key) = self.active_or_selected_key() else {
+                    return;
+                };
+                self.toggle_pin_session_key(&key, effects);
+            }
+        }
+    }
+
+    fn toggle_pin_group_id(&mut self, group_id: &str, effects: &mut Vec<Effect>) {
+        if self.read_only {
+            let member_keys: Vec<String> = self
+                .data
+                .groups
+                .iter()
+                .find(|g| g.group_id == group_id)
+                .map(|g| g.members.clone())
+                .unwrap_or_default();
+            let any_pin = self
+                .data
+                .groups
+                .iter()
+                .find(|g| g.group_id == group_id)
+                .is_some_and(|g| g.pinned_at.is_some())
+                || member_keys
+                    .iter()
+                    .any(|k| self.data.pinned_sessions.contains_key(k));
+            if any_pin {
+                for k in &member_keys {
+                    self.data.pinned_sessions.remove(k);
+                }
+                if let Some(g) = self.data.groups.iter_mut().find(|g| g.group_id == group_id) {
+                    g.pinned_at = None;
+                }
+                self.status_toast = Some("Unpinned group".into());
+            } else {
+                if let Some(g) = self.data.groups.iter_mut().find(|g| g.group_id == group_id) {
+                    g.pinned_at = Some(now_epoch());
+                }
+                self.status_toast = Some("Pinned group".into());
+            }
+            self.rebuild_rows(None);
+        } else {
+            effects.push(Effect::TogglePinGroup(group_id.to_string()));
+        }
+    }
+
+    fn toggle_pin_session_key(&mut self, key: &str, effects: &mut Vec<Effect>) {
+        if key.starts_with("shell:") {
+            return;
+        }
+        if self.read_only {
+            if self.data.pinned_sessions.remove(key).is_some() {
+                self.status_toast = Some("Unpinned".into());
+            } else {
+                self.data
+                    .pinned_sessions
+                    .insert(key.to_string(), now_epoch());
+                self.status_toast = Some("Pinned".into());
+            }
+            self.rebuild_rows(Some(key));
+        } else {
+            effects.push(Effect::TogglePinSession(key.to_string()));
+        }
+    }
+
+    pub(super) fn spawn_hosted_effect(
+        &mut self,
+        runtime: String,
+        cwd: String,
+        as_split: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.is_demo {
+            self.status_toast = Some(format!("Demo: would launch {runtime} in {cwd}"));
+            return;
+        }
+        let (width, height) = self.default_pane_size();
+        let pending_key = format!(
+            "__pending__:{runtime}:{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0)
+        );
+        self.open_pending_pane(&pending_key, &runtime, as_split);
+        self.status_toast = Some(self.lang.starting_pending(&runtime));
+        effects.push(Effect::SpawnHosted {
+            pending_key: Some(pending_key),
+            runtime,
+            cwd,
+            width,
+            height,
+            as_split,
+        });
+    }
+
+    pub(super) fn resume_session_effect(
+        &mut self,
+        session: crate::infra::data::SessionItem,
+        effects: &mut Vec<Effect>,
+    ) {
+        if session.live && session.hosted_tmux_name.is_none() {
+            self.status_toast = Some("Running in external terminal — preview only".into());
+            return;
+        }
+        if self.is_demo {
+            self.status_toast = Some(format!("Demo: would resume {}", session.key));
+            return;
+        }
+        let (width, height) = self.default_pane_size();
+        self.status_toast = Some(format!("Resuming {}…", session.runtime));
+        effects.push(Effect::ResumeSession {
+            session,
+            width,
+            height,
+        });
+    }
+
+    pub(super) fn restart_session_effect(
+        &mut self,
+        session: crate::infra::data::SessionItem,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.is_demo {
+            self.status_toast = Some(format!("Demo: would restart {}", session.key));
+            return;
+        }
+        for p in &mut self.panes {
+            if p.session_key == session.key {
+                p.restarting = true;
+                p.startup_failure = None;
+            }
+        }
+        let (width, height) = self.default_pane_size();
+        self.status_toast = Some(format!("Restarting {}…", session.title));
+        effects.push(Effect::RestartSession {
+            session,
+            width,
+            height,
+        });
+    }
+
+    fn prepare_handoff_split(&mut self, source_key: &str) {
+        if !self.panes.iter().any(|p| p.session_key == source_key) {
+            self.open_single_pane(source_key, false);
+        }
+    }
+
+    pub(super) fn copy_session_effect(
+        &mut self,
+        source: crate::infra::data::SessionItem,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.is_demo {
+            self.status_toast = Some(format!("Demo: would fork {}", source.key));
+            return;
+        }
+        self.prepare_handoff_split(&source.key);
+        let (width, height) = self.default_pane_size();
+        self.status_toast = Some(format!("Forking {} session…", source.runtime));
+        effects.push(Effect::CopySession {
+            source,
+            width,
+            height,
+        });
+    }
+
+    pub(super) fn handoff_session_effect(
+        &mut self,
+        target_runtime: String,
+        source: crate::infra::data::SessionItem,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.is_demo {
+            self.status_toast = Some(format!(
+                "Demo: would hand off {} to {target_runtime}",
+                source.key
+            ));
+            return;
+        }
+        self.prepare_handoff_split(&source.key);
+        let (width, height) = self.default_pane_size();
+        let messages = self
+            .conversations
+            .get(&source.key)
+            .cloned()
+            .unwrap_or_default();
+        self.status_toast = Some(format!("Handing off to {target_runtime}…"));
+        effects.push(Effect::HandoffSession {
+            target_runtime,
+            source,
+            messages,
+            width,
+            height,
+        });
+    }
+}
+
+pub fn filtered_projects(ns: &NewSessionModalState) -> Vec<(String, String)> {
+    let q = ns.project_filter.trim();
+    if q.is_empty() {
+        return ns.projects.clone();
+    }
+    let fq = FuzzyQuery::new(q);
+    ns.projects
+        .iter()
+        .filter(|(label, cwd)| fq.score_only(label).is_some() || fq.score_only(cwd).is_some())
+        .cloned()
+        .collect()
+}

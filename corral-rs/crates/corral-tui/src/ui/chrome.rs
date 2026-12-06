@@ -1,0 +1,204 @@
+//! Top adaptive runtime bar & Python-compatible global shortcut footer.
+//! Rendered directly into Ratatui's cell `Buffer` with zero `Paragraph`/`Graphemes` overhead.
+
+use crate::app::state::AppState;
+use crate::core::theme::runtime_display_name;
+use crate::infra::data::ACTIVE_RUNTIMES;
+use crate::ui::{draw_str, fill_row, truncate_ellipsis, CellStyle};
+use ratatui::layout::Rect;
+use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
+
+pub fn render_top_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let pal = app.palette;
+    let lang = app.lang;
+    let buf = frame.buffer_mut();
+    let y = area.y;
+    let right_edge = area.x.saturating_add(area.width);
+
+    fill_row(buf, area.x, y, area.width, pal.foreground, pal.footer_bg);
+
+    let actually_shown = app.sidebar_visible && app.hits.sidebar_rect.width > 0;
+    let toggle = if actually_shown { " ◀ " } else { " ▶ " };
+    app.hits.sidebar_toggle_rect = Rect::new(area.x, y, 3, 1);
+    let mut cx = draw_str(
+        buf,
+        area.x,
+        y,
+        right_edge,
+        toggle,
+        CellStyle::plain(pal.foreground, pal.footer_bg),
+    );
+
+    // Stack array avoids heap Vec allocation on every frame
+    let mut chips: [(&str, &str); 7] = [("", ""); 7];
+    let mut chip_count = 0usize;
+    chips[chip_count] = ("shell", lang.terminal_label());
+    chip_count += 1;
+    for rt in ACTIVE_RUNTIMES {
+        if *app.installed_runtimes.get(*rt).unwrap_or(&true) && chip_count < chips.len() {
+            chips[chip_count] = (*rt, runtime_display_name(rt));
+            chip_count += 1;
+        }
+    }
+    let chips_slice = &chips[..chip_count];
+
+    let new_pane_prefix = format!("{} ", lang.new_pane_label());
+    let collapsed = format!("{} ▾ ", lang.new_pane_label());
+    let collapsed_w = collapsed.width();
+
+    let full_chips_w: usize = new_pane_prefix.width()
+        + chips_slice
+            .iter()
+            .map(|(_, lbl)| lbl.width() + 3)
+            .sum::<usize>();
+    let toggle_w = 3usize;
+
+    // Always reserve space for at least the collapsed `+ New pane ▾ ` menu so long toasts
+    // never push `+ New pane` off the right edge.
+    let min_right_reserve = collapsed_w + 1;
+    let max_toast_w = (area.width as usize).saturating_sub(toggle_w + min_right_reserve + 2);
+    let badge_w = if let Some(ref toast) = app.status_toast {
+        if max_toast_w >= 4 {
+            let clipped = truncate_ellipsis(toast, max_toast_w);
+            let x0 = cx;
+            let toast_st = CellStyle::plain(pal.primary, pal.footer_bg);
+            cx = draw_str(buf, cx, y, right_edge, " ", toast_st);
+            cx = draw_str(
+                buf,
+                cx,
+                y,
+                right_edge.saturating_sub(min_right_reserve as u16),
+                &clipped,
+                toast_st,
+            );
+            cx = draw_str(
+                buf,
+                cx,
+                y,
+                right_edge.saturating_sub(min_right_reserve as u16),
+                " ",
+                toast_st,
+            );
+            (cx - x0) as usize
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let avail_right = (area.width as usize).saturating_sub(toggle_w + badge_w + 1);
+
+    if full_chips_w <= avail_right {
+        let gap = (area.width as usize).saturating_sub(toggle_w + badge_w + full_chips_w);
+        let mut rx = area.x.saturating_add((toggle_w + badge_w + gap) as u16);
+        rx = draw_str(
+            buf,
+            rx,
+            y,
+            right_edge,
+            &new_pane_prefix,
+            CellStyle::plain(pal.muted, pal.footer_bg),
+        );
+        let chip_st = CellStyle::plain(pal.foreground, pal.panel);
+        for &(rt_id, lbl) in chips_slice {
+            let cw = (lbl.width() + 2) as u16;
+            app.hits
+                .topbar_runtime_rects
+                .push((Rect::new(rx, y, cw, 1), rt_id.to_string()));
+            rx = draw_str(buf, rx, y, right_edge, " ", chip_st);
+            rx = draw_str(buf, rx, y, right_edge, lbl, chip_st);
+            rx = draw_str(buf, rx, y, right_edge, " ", chip_st);
+            rx = rx.saturating_add(1);
+        }
+    } else {
+        let rx = right_edge.saturating_sub(collapsed_w as u16);
+        app.hits.topbar_runtime_rects.push((
+            Rect::new(rx, y, collapsed_w as u16, 1),
+            "__menu__".to_string(),
+        ));
+        draw_str(
+            buf,
+            rx,
+            y,
+            right_edge,
+            &collapsed,
+            CellStyle::bold(pal.foreground, pal.footer_bg),
+        );
+    }
+}
+
+/// Bottom bar matching Python Corral's exact shortcut order:
+/// `^n New  ^f Search  ^p Pin  ^t Actions  ^x Delete`
+pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let pal = app.palette;
+    let buf = frame.buffer_mut();
+    let y = area.y;
+    let right_edge = area.x.saturating_add(area.width);
+
+    fill_row(buf, area.x, y, area.width, pal.foreground, pal.footer_bg);
+
+    let lang = app.lang;
+    let main_items: [(&str, &str); 5] = [
+        ("^n", lang.footer_new()),
+        ("^f", lang.footer_search()),
+        ("^p", lang.footer_pin()),
+        ("^t", lang.footer_actions()),
+        ("^x", lang.footer_delete()),
+    ];
+    let items: &[(&str, &str)] = if let Some(modal) = app.top_modal() {
+        match modal.name() {
+            "Delete" => &[("x", "Confirm delete"), ("Esc", "Cancel")],
+            "Plugins" => &[
+                ("Space", "Toggle"),
+                ("x", "Remove"),
+                ("d", "Doctor"),
+                ("r", "Refresh"),
+                ("Esc", "Close"),
+            ],
+            _ => &[("↑/↓", "Select"), ("Enter", "Open"), ("Esc", "Close")],
+        }
+    } else {
+        &main_items
+    };
+
+    const RIGHT_TXT: &str = concat!("x0c/corral v", env!("CARGO_PKG_VERSION"), " ");
+    let right_w = RIGHT_TXT.len();
+    let right_reserve = right_w + 2;
+
+    let mut cx = area.x.saturating_add(1);
+    let mut left_w = 1usize;
+
+    for &(k, desc) in items {
+        let piece_w = k.width() + desc.width() + 3;
+        if left_w + piece_w + right_reserve > area.width as usize {
+            break;
+        }
+        let key_st = CellStyle::bold(pal.primary, pal.footer_bg);
+        let desc_st = CellStyle::plain(pal.foreground, pal.footer_bg);
+        cx = draw_str(buf, cx, y, right_edge, k, key_st);
+        cx = draw_str(buf, cx, y, right_edge, " ", desc_st);
+        cx = draw_str(buf, cx, y, right_edge, desc, desc_st);
+        cx = cx.saturating_add(2);
+        left_w += piece_w;
+    }
+
+    let brand_w = right_w as u16;
+    let brand_x = area.x.saturating_add(area.width.saturating_sub(brand_w));
+    app.hits.footer_brand_rect = Rect::new(brand_x, y, brand_w, 1);
+    draw_str(
+        buf,
+        brand_x,
+        y,
+        right_edge,
+        RIGHT_TXT,
+        CellStyle::plain(pal.muted, pal.footer_bg),
+    );
+}

@@ -1,0 +1,883 @@
+//! Comprehensive end-to-end regression suite for session status & attention dots
+//! (yellow `waiting`, green `working`/`recent`, red `unread`, idle `none`) across
+//! all 6 active runtimes (`claude`, `codex`, `opencode`, `cursor`, `pi`, `antigravity`),
+//! A2A delegated runs, dead-session sweeping, and provisional->canonical migration.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use corral_core::a2a::build_a2a_ledger;
+use corral_core::attention::{
+    load_attention_map, load_views_map, mark_session_read, mark_turn_submitted, migrate_session,
+    resolve_session_attention, sync_from_snapshot, sync_from_snapshot_with_pi_claims,
+};
+use corral_core::attention_signals::{
+    antigravity_pending_async, evidence_cache_sig, inspect_session, parse_timestamp_value,
+};
+use corral_core::control::{load_active_runs_from, DelegatedRunInfo};
+use corral_core::identity::PiClaim;
+use corral_core::snapshot::{SidebarSnapshot, SnapshotSession, SNAPSHOT_SCHEMA_VERSION};
+use rusqlite::Connection;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("corral-status-reg-{tag}-{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn make_session(
+    source: &str,
+    id: &str,
+    path: &Path,
+    live: bool,
+    status_tag: &str,
+    mtime: f64,
+) -> SnapshotSession {
+    SnapshotSession {
+        source: source.into(),
+        id: id.into(),
+        short_id: id.chars().take(8).collect(),
+        keepalive_name: live.then(|| format!("corral-{source}-{}", &id[..id.len().min(8)])),
+        path: path.display().to_string(),
+        cwd: "/tmp/proj".into(),
+        cwd_display: "/tmp/proj".into(),
+        mtime,
+        display_time: "just now".into(),
+        time_source: "event".into(),
+        event_time: Some(mtime),
+        file_mtime: mtime,
+        size_bytes: 512,
+        size_kb: 0.5,
+        native_title: Some(format!("{source} session")),
+        fallback_title: format!("{source} session"),
+        status_tag: status_tag.into(),
+        completion_id: String::new(),
+        terminal_error_kind: None,
+        terminal_error_retryable: None,
+        superseded_by: None,
+        live,
+        pid: live.then_some(std::process::id()),
+        first_user_msg: "start".into(),
+        last_user_msg: "start".into(),
+        last_agent_msg: "reply".into(),
+        last_msg_role: Some("assistant".into()),
+        loop_count: Some(1),
+        viewed_at: None,
+    }
+}
+
+fn make_snapshot(sessions: Vec<SnapshotSession>) -> SidebarSnapshot {
+    let mut map: BTreeMap<String, Vec<SnapshotSession>> = BTreeMap::new();
+    let mut order = Vec::new();
+    for s in sessions {
+        order.push(s.key());
+        map.entry(s.source.clone()).or_default().push(s);
+    }
+    SidebarSnapshot {
+        version: SNAPSHOT_SCHEMA_VERSION,
+        order,
+        sessions: map,
+    }
+}
+
+#[test]
+fn claude_end_turn_without_turn_duration_and_api_error_settle_idle_not_working() {
+    let dir = temp_dir("claude-2-1");
+    let db = dir.join("session-attention.sqlite3");
+    let now = 1_796_533_600.0;
+
+    // 1. Real Claude 2.1+ transcript ending with stop_reason="end_turn" and NO turn_duration row.
+    let p_done = dir.join("claude-end-turn.jsonl");
+    fs::write(
+        &p_done,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-12-06T05:00:00Z","message":{"role":"user","content":"Check tests"}}"#, "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-06T05:00:10Z","message":{"id":"msg_1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"All 42 tests passed."}]}}"#, "\n",
+        ),
+    )
+    .unwrap();
+
+    // 2. Claude API error message (`isApiErrorMessage: true`).
+    let p_err = dir.join("claude-api-err.jsonl");
+    fs::write(
+        &p_err,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-12-06T05:00:00Z","message":{"role":"user","content":"Run build"}}"#, "\n",
+            r#"{"type":"assistant","isApiErrorMessage":true,"timestamp":"2026-12-06T05:00:05Z","message":{"id":"msg_err","role":"assistant","content":[{"type":"text","text":"API Error: 529 overloaded"}]}}"#, "\n",
+        ),
+    )
+    .unwrap();
+
+    // 3. Claude waiting on AskUserQuestion.
+    let p_wait = dir.join("claude-wait.jsonl");
+    fs::write(
+        &p_wait,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-12-06T05:00:00Z","message":{"role":"user","content":"Deploy?"}}"#, "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-06T05:00:05Z","message":{"id":"msg_q","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_q1","name":"AskUserQuestion","input":{"questions":[{"question":"Proceed?"}]}}]}}"#, "\n",
+        ),
+    )
+    .unwrap();
+
+    let s_done = make_session("claude", "c-done", &p_done, true, "✅已完成", now - 600.0);
+    let s_err = make_session("claude", "c-err", &p_err, true, "⚠️已中断", now - 600.0);
+    let s_wait = make_session("claude", "c-wait", &p_wait, true, "", now - 10.0);
+
+    let ev_done = inspect_session(&s_done, &[]);
+    assert_eq!(
+        ev_done.phase, "idle",
+        "Claude end_turn without turn_duration must settle idle, not working"
+    );
+
+    let ev_err = inspect_session(&s_err, &[]);
+    assert_eq!(
+        ev_err.phase, "idle",
+        "Claude isApiErrorMessage must settle idle, not working"
+    );
+
+    let ev_wait = inspect_session(&s_wait, &[]);
+    assert_eq!(ev_wait.phase, "waiting");
+    assert!(ev_wait.question_token.is_some());
+
+    // Baseline sync: idle sessions become seen (no false red dot), waiting shows yellow.
+    let snap = make_snapshot(vec![s_done.clone(), s_err.clone(), s_wait.clone()]);
+    sync_from_snapshot(&db, &snap, &HashMap::new(), now).unwrap();
+    let att = load_attention_map(&db);
+
+    assert_eq!(
+        resolve_session_attention(&s_done, att.get("claude:c-done"), None, now).attention,
+        "none"
+    );
+    assert_eq!(
+        resolve_session_attention(&s_err, att.get("claude:c-err"), None, now).attention,
+        "none"
+    );
+    assert_eq!(
+        resolve_session_attention(&s_wait, att.get("claude:c-wait"), None, now).attention,
+        "waiting"
+    );
+
+    // Post-baseline turn on c-done: user prompt -> working (green), then end_turn -> unread (red), then mark_read -> none.
+    fs::write(
+        &p_done,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-12-06T05:00:00Z","message":{"role":"user","content":"Check tests"}}"#, "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-06T05:00:10Z","message":{"id":"msg_1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"All 42 tests passed."}]}}"#, "\n",
+            r#"{"type":"user","timestamp":"2026-12-06T05:06:50Z","message":{"role":"user","content":"Now lint"}}"#, "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-06T05:06:51Z","message":{"id":"msg_2a","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_lint","name":"Bash","input":{"command":"cargo clippy"}}]}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    let s_done_work = make_session("claude", "c-done", &p_done, true, "", now + 10.0);
+    sync_from_snapshot(
+        &db,
+        &make_snapshot(vec![s_done_work.clone()]),
+        &HashMap::new(),
+        now + 10.0,
+    )
+    .unwrap();
+    let att = load_attention_map(&db);
+    assert_eq!(
+        resolve_session_attention(&s_done_work, att.get("claude:c-done"), None, now + 10.0)
+            .attention,
+        "working"
+    );
+
+    fs::write(
+        &p_done,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-12-06T05:00:00Z","message":{"role":"user","content":"Check tests"}}"#, "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-06T05:00:10Z","message":{"id":"msg_1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"All 42 tests passed."}]}}"#, "\n",
+            r#"{"type":"user","timestamp":"2026-12-06T05:06:50Z","message":{"role":"user","content":"Now lint"}}"#, "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-06T05:06:51Z","message":{"id":"msg_2a","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_lint","name":"Bash","input":{"command":"cargo clippy"}}]}}"#, "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-06T05:07:05Z","message":{"id":"msg_2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Lint clean."}]}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    let s_done_r2 = make_session("claude", "c-done", &p_done, true, "✅已完成", now + 20.0);
+    sync_from_snapshot(
+        &db,
+        &make_snapshot(vec![s_done_r2.clone()]),
+        &HashMap::new(),
+        now + 20.0,
+    )
+    .unwrap();
+    let att = load_attention_map(&db);
+    assert_eq!(
+        resolve_session_attention(&s_done_r2, att.get("claude:c-done"), None, now + 20.0).attention,
+        "unread"
+    );
+
+    mark_session_read(&db, "claude", "c-done", now + 25.0).unwrap();
+    let att = load_attention_map(&db);
+    assert_eq!(
+        resolve_session_attention(&s_done_r2, att.get("claude:c-done"), None, now + 25.0).attention,
+        "none"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn codex_partial_vs_full_question_reply_and_large_incremental_rollout() {
+    let dir = temp_dir("codex-inc");
+    let now = 1_796_500_000.0;
+    let path = dir.join("rollout-codex-big.jsonl");
+
+    // Seed >550 KB prefix so tail-only scan would miss early context; verifies incremental reader.
+    let mut content = String::new();
+    content.push_str(
+        r#"{"type":"event_msg","timestamp":"2026-12-06T04:00:00Z","payload":{"type":"task_started","turn_id":"turn-0"}}"#,
+    );
+    content.push('\n');
+    let pad = "x".repeat(4000);
+    for i in 0..150 {
+        content.push_str(&format!(
+            r#"{{"type":"response_item","timestamp":"2026-12-06T04:00:01Z","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"step {i} {pad}"}}]}}}}"#
+        ));
+        content.push('\n');
+    }
+    content.push_str(
+        r#"{"type":"event_msg","timestamp":"2026-12-06T04:05:00Z","payload":{"type":"task_complete","turn_id":"turn-0"}}"#,
+    );
+    content.push('\n');
+    // Turn 1: asks 2 questions via request_user_input_async
+    content.push_str(
+        r#"{"type":"event_msg","timestamp":"2026-12-06T05:00:00Z","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
+    );
+    content.push('\n');
+    content.push_str(
+        r#"{"type":"response_item","timestamp":"2026-12-06T05:00:02Z","payload":{"type":"function_call","call_id":"call_q","name":"request_user_input_async","arguments":"{\"questions\":[{\"question\":\"Q1?\"},{\"question\":\"Q2?\"}]}"}}"#,
+    );
+    content.push('\n');
+    fs::write(&path, &content).unwrap();
+
+    let sess = make_session("codex", "codex-big", &path, true, "", now);
+    let ev1 = inspect_session(&sess, &[]);
+    assert_eq!(ev1.phase, "waiting");
+    assert!(ev1.question_token.is_some());
+
+    // Reply to question 0 only -> MUST remain waiting!
+    content.push_str(
+        r#"{"type":"event_msg","timestamp":"2026-12-06T05:00:10Z","payload":{"type":"user_message","message":"<send_user_message_question_reply>{\"call_id\":\"call_q\",\"question_index\":0,\"answer\":\"Yes\"}</send_user_message_question_reply>"}}"#,
+    );
+    content.push('\n');
+    fs::write(&path, &content).unwrap();
+    let ev2 = inspect_session(&sess, &[]);
+    assert_eq!(
+        ev2.phase, "waiting",
+        "answering 1 of 2 questions must remain waiting"
+    );
+
+    // Reply to question 1 -> all questions answered -> transitions to working!
+    content.push_str(
+        r#"{"type":"event_msg","timestamp":"2026-12-06T05:00:20Z","payload":{"type":"user_message","message":"<send_user_message_question_reply>{\"call_id\":\"call_q\",\"question_index\":1,\"answer\":\"Ship it\"}</send_user_message_question_reply>"}}"#,
+    );
+    content.push('\n');
+    fs::write(&path, &content).unwrap();
+    let ev3 = inspect_session(&sess, &[]);
+    assert_eq!(
+        ev3.phase, "working",
+        "answering all questions must resume working"
+    );
+
+    // Assistant final_answer settles idle!
+    content.push_str(
+        r#"{"type":"response_item","timestamp":"2026-12-06T05:00:30Z","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Shipped!"}]}}"#,
+    );
+    content.push('\n');
+    fs::write(&path, &content).unwrap();
+    let ev4 = inspect_session(&sess, &[]);
+    assert_eq!(ev4.phase, "idle", "phase=final_answer must settle idle");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn opencode_v2_outcome_failed_settles_idle_and_does_not_poison_future_turn() {
+    let dir = temp_dir("opencode-v2");
+    let db_path = dir.join("opencode.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
+        INSERT INTO session_message VALUES('m1', 'oc_1', 1, 'user', 1796500001000, 1796500001000, '{\"text\":\"run\"}');
+        INSERT INTO session_message VALUES('m2', 'oc_1', 2, 'assistant', 1796500003000, 1796500003000, '{\"finish\":\"tool-calls\",\"content\":[{\"type\":\"tool\",\"name\":\"bash\"}]}');
+        INSERT INTO session_message VALUES('m3', 'oc_1', 3, 'idle', 1796500005000, 1796500005000, '{\"outcome\":\"failed\"}');",
+    )
+    .unwrap();
+
+    let now = 1_796_500_020.0;
+    let sess = make_session("opencode", "oc_1", &db_path, true, "⚠️已中断", now);
+    let ev_failed = inspect_session(&sess, &[]);
+    assert_eq!(
+        ev_failed.phase, "idle",
+        "OpenCode v2 idle row with outcome=failed after tool-calls must settle idle"
+    );
+
+    // User starts a NEW turn and assistant emits tool-calls after the old failed idle row
+    // -> MUST be working (old failed row must not poison!)
+    conn.execute(
+        "INSERT INTO session_message VALUES('m4', 'oc_1', 4, 'user', 1796500025000, 1796500025000, '{\"text\":\"retry\"}')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message VALUES('m5', 'oc_1', 5, 'assistant', 1796500027000, 1796500027000, '{\"finish\":\"tool-calls\",\"content\":[{\"type\":\"tool\",\"name\":\"bash\"}]}')",
+        [],
+    )
+    .unwrap();
+    let sess_new = make_session("opencode", "oc_1", &db_path, true, "", now + 10.0);
+    let ev_new = inspect_session(&sess_new, &[]);
+    assert_eq!(
+        ev_new.phase, "working",
+        "New assistant turn after old idle(failed) must transition to working"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn antigravity_pending_async_background_only_space_timestamp_and_wal_cache_sig() {
+    // Space-separated ISO timestamp from Antigravity SQLite DB
+    let ts_val = serde_json::json!("2026-12-06 05:33:46.576518+00:00");
+    let ts = parse_timestamp_value(Some(&ts_val));
+    assert!(
+        ts.is_some_and(|v| v > 1_796_000_000.0),
+        "space-separated ISO timestamp must parse cleanly"
+    );
+
+    let dir = temp_dir("ag-signals");
+    let conv_dir = dir.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+    let cid = "ag-test-1234";
+    let pb_path = conv_dir.join(format!("{cid}.pb"));
+    fs::write(&pb_path, b"stub-pb").unwrap();
+
+    // Create companion conversation DB with a pending async subagent task
+    let conv_db = conv_dir.join(format!("{cid}.db"));
+    let conn = Connection::open(&conv_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE steps (step_index INTEGER PRIMARY KEY, step_type TEXT, payload TEXT, created_at TEXT);
+         INSERT INTO steps VALUES(0, 'CORTEX_STEP_TYPE_USER_INPUT', '{\"userInput\":{\"userResponse\":\"run task\"}}', '2026-12-06 05:33:40.000000+00:00');
+         INSERT INTO steps VALUES(1, 'CORTEX_STEP_TYPE_RUN_COMMAND', '{\"runCommand\":{\"commandLine\":\"cargo test\",\"waitMsBeforeAsync\":5000},\"status\":\"CORTEX_STEP_STATUS_RUNNING\"}', '2026-12-06 05:33:42.000000+00:00');",
+    )
+    .unwrap();
+    drop(conn);
+
+    // WAL and companion DB must be included in evidence_cache_sig
+    let s_ag = make_session("antigravity", cid, &pb_path, true, "", 1_796_500_000.0);
+    let sig1 = evidence_cache_sig(&s_ag);
+    let wal_path = conv_dir.join(format!("{cid}.db-wal"));
+    fs::write(&wal_path, b"wal-bytes-v1").unwrap();
+    let sig2 = evidence_cache_sig(&s_ag);
+    assert_ne!(
+        sig1, sig2,
+        "evidence_cache_sig for Antigravity must change when companion .db-wal changes"
+    );
+
+    // Verify antigravity_pending_async runs cleanly against companion DB
+    let _pending = antigravity_pending_async(&s_ag);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a2a_orphaned_queued_and_dead_supervisor_runs_never_poison_attention_or_ledger() {
+    let dir = temp_dir("a2a-runs");
+    let control_root = dir.join("control");
+    let db = dir.join("session-attention.sqlite3");
+    fs::create_dir_all(&control_root).unwrap();
+    let now = corral_core::attention::now_unix_f64();
+
+    let runs_db = control_root.join("runs.sqlite3");
+    let conn = Connection::open(&runs_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE runs (
+            id TEXT PRIMARY KEY,
+            actor TEXT NOT NULL,
+            request_key TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            spec TEXT NOT NULL,
+            data TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            UNIQUE(request_key)
+        );
+        CREATE TABLE supervisors (
+            run_id TEXT PRIMARY KEY,
+            pid INTEGER NOT NULL,
+            started_at REAL NOT NULL,
+            heartbeat_at REAL NOT NULL
+        );",
+    )
+    .unwrap();
+
+    let live_pid = std::process::id() as i64;
+    // 1. Orphaned queued run (exact live Mac bug: antigravity:a0d7c6da)
+    conn.execute(
+        "INSERT INTO runs VALUES(?1, 'peer-agent', ?1, 'd1', '{}', ?2, ?3)",
+        rusqlite::params![
+            "run_orphaned_q",
+            serde_json::json!({
+                "run_id": "run_orphaned_q",
+                "session_ref": "antigravity:a0d7c6da",
+                "execution": "queued",
+                "delivery": "accepted",
+                "actor": "peer-agent",
+                "created_at": now - 5.0,
+            })
+            .to_string(),
+            now - 5.0,
+        ],
+    )
+    .unwrap();
+
+    // 2. Weeks-old unsupervised running run (exact live Mac bug: codex:01a1ca1f)
+    conn.execute(
+        "INSERT INTO runs VALUES(?1, 'peer-agent', ?1, 'd2', '{}', ?2, ?3)",
+        rusqlite::params![
+            "run_ancient_dead",
+            serde_json::json!({
+                "run_id": "run_ancient_dead",
+                "session_ref": "codex:01a1ca1f",
+                "execution": "running",
+                "delivery": "accepted",
+                "actor": "peer-agent",
+                "created_at": now - 86400.0 * 7.0,
+            })
+            .to_string(),
+            now - 86400.0 * 7.0,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO supervisors VALUES('run_ancient_dead', 99999999, ?1, ?1)",
+        rusqlite::params![now - 86400.0 * 7.0],
+    )
+    .unwrap();
+
+    // 3. Actively supervised running run (live PID) -> MUST show working!
+    conn.execute(
+        "INSERT INTO runs VALUES(?1, 'peer-agent', ?1, 'd3', '{}', ?2, ?3)",
+        rusqlite::params![
+            "run_live_work",
+            serde_json::json!({
+                "run_id": "run_live_work",
+                "session_ref": "claude:live-work",
+                "execution": "running",
+                "delivery": "delivered",
+                "actor": "peer-agent",
+                "created_at": now - 20.0,
+            })
+            .to_string(),
+            now - 20.0,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO supervisors VALUES('run_live_work', ?1, ?2, ?2)",
+        rusqlite::params![live_pid, now - 5.0],
+    )
+    .unwrap();
+
+    // 4. Actively supervised waiting_input run (live PID) -> MUST show waiting!
+    conn.execute(
+        "INSERT INTO runs VALUES(?1, 'peer-agent', ?1, 'd4', '{}', ?2, ?3)",
+        rusqlite::params![
+            "run_live_wait",
+            serde_json::json!({
+                "run_id": "run_live_wait",
+                "session_ref": "claude:live-wait",
+                "execution": "waiting_input",
+                "delivery": "delivered",
+                "questions": [{"question": "Approve?"}],
+                "actor": "peer-agent",
+                "created_at": now - 15.0,
+            })
+            .to_string(),
+            now - 15.0,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO supervisors VALUES('run_live_wait', ?1, ?2, ?2)",
+        rusqlite::params![live_pid, now - 5.0],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Verify load_active_runs_from filters ancient dead supervisor run and marks live vs queued accurately
+    let active_runs = load_active_runs_from(&control_root);
+    assert!(
+        !active_runs.contains_key("codex:01a1ca1f"),
+        "weeks-old unsupervised run must be dropped"
+    );
+    if let Some(q) = active_runs.get("antigravity:a0d7c6da") {
+        assert!(
+            !q.is_actively_executing(),
+            "queued run must NEVER report is_actively_executing() == true"
+        );
+    }
+    assert!(active_runs
+        .get("claude:live-work")
+        .is_some_and(DelegatedRunInfo::is_actively_executing));
+    assert!(active_runs
+        .get("claude:live-wait")
+        .is_some_and(DelegatedRunInfo::is_actively_executing));
+
+    // Verify build_a2a_ledger queries the real runs schema (`data`, `created_at`) cleanly
+    let ledger = build_a2a_ledger(&control_root, 24);
+    assert_eq!(ledger["ok"], true);
+    assert!(
+        ledger["data"]["total_runs"]
+            .as_u64()
+            .is_some_and(|n| n >= 3),
+        "build_a2a_ledger must read real runs.sqlite3 schema without error: {ledger}"
+    );
+
+    // Sync snapshot with all 4 sessions
+    let s_ag = make_session(
+        "antigravity",
+        "a0d7c6da",
+        &dir.join("missing-ag.pb"),
+        true,
+        "✅已完成",
+        now - 600.0,
+    );
+    let s_codex = make_session(
+        "codex",
+        "01a1ca1f",
+        &dir.join("missing-cx.jsonl"),
+        true,
+        "✅已完成",
+        now - 600.0,
+    );
+    let s_work = make_session(
+        "claude",
+        "live-work",
+        &dir.join("missing-cw.jsonl"),
+        true,
+        "",
+        now - 600.0,
+    );
+    let s_wait = make_session(
+        "claude",
+        "live-wait",
+        &dir.join("missing-cq.jsonl"),
+        true,
+        "",
+        now - 600.0,
+    );
+
+    let snap = make_snapshot(vec![
+        s_ag.clone(),
+        s_codex.clone(),
+        s_work.clone(),
+        s_wait.clone(),
+    ]);
+    sync_from_snapshot(&db, &snap, &active_runs, now).unwrap();
+    let att = load_attention_map(&db);
+
+    assert_eq!(
+        resolve_session_attention(
+            &s_ag,
+            att.get("antigravity:a0d7c6da"),
+            active_runs.get("antigravity:a0d7c6da"),
+            now
+        )
+        .attention,
+        "none",
+        "orphaned queued A2A run must NOT make idle Antigravity session green"
+    );
+    assert_eq!(
+        resolve_session_attention(
+            &s_codex,
+            att.get("codex:01a1ca1f"),
+            active_runs.get("codex:01a1ca1f"),
+            now
+        )
+        .attention,
+        "none",
+        "ancient dead-supervisor A2A run must NOT make idle Codex session green"
+    );
+    assert_eq!(
+        resolve_session_attention(
+            &s_work,
+            att.get("claude:live-work"),
+            active_runs.get("claude:live-work"),
+            now
+        )
+        .attention,
+        "working",
+        "actively supervised running A2A run must show green working dot"
+    );
+    assert_eq!(
+        resolve_session_attention(
+            &s_wait,
+            att.get("claude:live-wait"),
+            active_runs.get("claude:live-wait"),
+            now
+        )
+        .attention,
+        "waiting",
+        "actively supervised waiting_input A2A run must show yellow waiting dot"
+    );
+
+    // Once supervised run settles (empty active_runs), next tick releases observer working back to idle!
+    let s_work_done = make_session(
+        "claude",
+        "live-work",
+        &dir.join("missing-cw.jsonl"),
+        true,
+        "✅已完成",
+        now + 10.0,
+    );
+    sync_from_snapshot(
+        &db,
+        &make_snapshot(vec![s_work_done.clone()]),
+        &HashMap::new(),
+        now + 10.0,
+    )
+    .unwrap();
+    let att_after = load_attention_map(&db);
+    assert_ne!(
+        resolve_session_attention(
+            &s_work_done,
+            att_after.get("claude:live-work"),
+            None,
+            now + 10.0
+        )
+        .attention,
+        "working",
+        "settled A2A run must release observer working phase"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn stale_dead_rows_swept_mark_turn_submitted_and_migrate_session_preserve_views() {
+    let dir = temp_dir("sweep-migrate");
+    let db = dir.join("session-attention.sqlite3");
+    let now = 1_796_533_600.0;
+
+    // Seed initial baseline + stale working/waiting rows for absent dead sessions
+    let p_live = dir.join("pi-live.jsonl");
+    fs::write(
+        &p_live,
+        r#"{"type":"message","timestamp":"2026-12-06T05:00:00Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ready"}]}}"#,
+    )
+    .unwrap();
+    let s_pi = make_session("pi", "prov1234", &p_live, true, "✅已完成", now - 600.0);
+    sync_from_snapshot(
+        &db,
+        &make_snapshot(vec![s_pi.clone()]),
+        &HashMap::new(),
+        now,
+    )
+    .unwrap();
+
+    // Inject ancient zombie working/waiting rows for dead sessions in the scanned runtime `pi`
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO session_attention VALUES('pi','zombie-work','working','tok1',NULL,NULL,100.0,'observer',100.0);
+         INSERT INTO session_attention VALUES('pi','zombie-wait','waiting',NULL,'q1',NULL,100.0,'history',100.0);",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Resyncing `pi` must sweep absent dead zombie rows to `idle`!
+    sync_from_snapshot(
+        &db,
+        &make_snapshot(vec![s_pi.clone()]),
+        &HashMap::new(),
+        now + 5.0,
+    )
+    .unwrap();
+    let att = load_attention_map(&db);
+    assert_eq!(att.get("pi:zombie-work").unwrap().phase, "idle");
+    assert_eq!(att.get("pi:zombie-wait").unwrap().phase, "idle");
+
+    // Mark session read, then migrate provisional `prov1234` -> canonical `canon-uuid-5678`
+    mark_session_read(&db, "pi", "prov1234", now + 10.0).unwrap();
+    migrate_session(&db, "pi", "prov1234", "canon-uuid-5678").unwrap();
+    let att_m = load_attention_map(&db);
+    let views_m = load_views_map(&db);
+    assert!(!att_m.contains_key("pi:prov1234"));
+    assert!(att_m.contains_key("pi:canon-uuid-5678"));
+    assert_eq!(views_m.get("pi:canon-uuid-5678").copied(), Some(now + 10.0));
+
+    // Submitting a turn via input.text marks canonical session `working` immediately
+    mark_turn_submitted(&db, "pi", "canon-uuid-5678", now + 20.0).unwrap();
+    let att_sub = load_attention_map(&db);
+    assert_eq!(att_sub.get("pi:canon-uuid-5678").unwrap().phase, "working");
+
+    // Pi claim overlay: working claim shows green, settled claim releases to idle
+    let s_canon = make_session(
+        "pi",
+        "canon-uuid-5678",
+        &p_live,
+        true,
+        "✅已完成",
+        now + 25.0,
+    );
+    let mut claims = vec![PiClaim {
+        instance_id: "inst-1".into(),
+        session_id: "canon-uuid-5678".into(),
+        session_file: p_live.display().to_string(),
+        cwd: "/tmp/proj".into(),
+        state: Some("active".into()),
+        agent_phase: Some("working".into()),
+        agent_phase_event: Some("agent_start".into()),
+        agent_phase_at: Some(serde_json::json!(now + 25.0)),
+        updated_at: Some(serde_json::json!(now + 25.0)),
+        pid: Some(std::process::id()),
+    }];
+    sync_from_snapshot_with_pi_claims(
+        &db,
+        &make_snapshot(vec![s_canon.clone()]),
+        &HashMap::new(),
+        &claims,
+        now + 25.0,
+    )
+    .unwrap();
+    let att_c = load_attention_map(&db);
+    assert_eq!(
+        resolve_session_attention(&s_canon, att_c.get("pi:canon-uuid-5678"), None, now + 25.0)
+            .attention,
+        "working"
+    );
+
+    // Claim transitions to agent_settled -> releases green working dot back to idle
+    claims[0].agent_phase = Some("idle".into());
+    claims[0].agent_phase_event = Some("agent_settled".into());
+    claims[0].agent_phase_at = Some(serde_json::json!(now + 30.0));
+    claims[0].updated_at = Some(serde_json::json!(now + 30.0));
+    sync_from_snapshot_with_pi_claims(
+        &db,
+        &make_snapshot(vec![s_canon.clone()]),
+        &HashMap::new(),
+        &claims,
+        now + 30.0,
+    )
+    .unwrap();
+    let att_s = load_attention_map(&db);
+    assert_ne!(
+        resolve_session_attention(&s_canon, att_s.get("pi:canon-uuid-5678"), None, now + 30.0)
+            .attention,
+        "working"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cursor_weak_done_never_shows_recent_and_non_live_never_shows_working_or_waiting() {
+    let now = 1_796_500_000.0;
+    let dir = temp_dir("cursor-nonlive");
+
+    // Non-Cursor completed session (or Cursor with strong completion_id) suppresses `recent` green dot.
+    let s_codex_done = make_session(
+        "codex",
+        "cx-1",
+        &dir.join("cx.jsonl"),
+        true,
+        "✅已完成",
+        now - 5.0,
+    );
+    let res_cx = resolve_session_attention(&s_codex_done, None, None, now);
+    assert_eq!(res_cx.attention, "none");
+    assert_eq!(
+        res_cx.marker, "",
+        "completed Codex session must not show recent green dot"
+    );
+
+    let mut s_cur_strong = make_session(
+        "cursor",
+        "cur-strong",
+        &dir.join("store.db"),
+        true,
+        "✅已完成",
+        now - 5.0,
+    );
+    s_cur_strong.completion_id = "cursor:done:strong".into();
+    assert_eq!(
+        resolve_session_attention(&s_cur_strong, None, None, now).marker,
+        ""
+    );
+
+    // Cursor heuristic weak-DONE (empty completion_id) hosted within 180s keeps `recent` parity with legacy Python.
+    let mut s_cur_weak = make_session(
+        "cursor",
+        "cur-weak",
+        &dir.join("store.db"),
+        true,
+        "✅已完成",
+        now - 5.0,
+    );
+    s_cur_weak.completion_id = String::new();
+    assert_eq!(
+        resolve_session_attention(&s_cur_weak, None, None, now).marker,
+        "recent"
+    );
+
+    // Aborted Cursor session suppresses `recent` green dot.
+    let s_cur_abort = make_session(
+        "cursor",
+        "cur-abort",
+        &dir.join("store.db"),
+        true,
+        "⚠️已中断",
+        now - 5.0,
+    );
+    assert_eq!(
+        resolve_session_attention(&s_cur_abort, None, None, now).marker,
+        ""
+    );
+
+    // Dead session with stale working/waiting row in DB must NEVER resolve to working/waiting
+    let s_dead = make_session(
+        "codex",
+        "dead-1",
+        &dir.join("d.jsonl"),
+        false,
+        "✅已完成",
+        now - 600.0,
+    );
+    let stale_working = corral_core::attention::AttentionRow {
+        phase: "working".into(),
+        activity_token: Some("aaaabbbbccccddddeeeeffff".into()),
+        question_token: None,
+        seen_token: Some("aaaabbbbccccddddeeeeffff".into()),
+        observed_at: now - 10.0,
+        updated_at: now - 10.0,
+    };
+    let stale_waiting = corral_core::attention::AttentionRow {
+        phase: "waiting".into(),
+        question_token: Some("q:1".into()),
+        ..stale_working.clone()
+    };
+    assert_eq!(
+        resolve_session_attention(&s_dead, Some(&stale_working), None, now).attention,
+        "none"
+    );
+    assert_eq!(
+        resolve_session_attention(&s_dead, Some(&stale_waiting), None, now).attention,
+        "none"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

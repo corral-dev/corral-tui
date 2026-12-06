@@ -6,7 +6,7 @@ import "./main.js";
 const B = window.butler;
 const STORE = "corral-ideas-demo-v2";
 const SETTLE_MS = 2500;
-const PROJECTS = ["Corral", "Notely", "Beacon", "SessKit"];
+const PROJECTS = ["Corral", "Notely", "Beacon", "SeshKit"];
 const ASSISTANTS = { claude: "Claude", codex: "Codex", pi: "Pi" };
 const STATE_LABEL = {
   queued: "Queued", running: "Working", asking: "Needs your answer", failed: "Failed",

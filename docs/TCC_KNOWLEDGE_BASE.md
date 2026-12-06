@@ -71,4 +71,4 @@ sudo launchctl procinfo <agent-pid> | grep -i responsible
 - 测试：`tests/test_tcc.py`（编排单测 + 真机 cc 编译透传测试；wrap 测试的
   软链一律指隔离目录，禁止碰 `~/.local/bin`）。
 
-<!-- 该文档整理/压缩于 2026-10-20 -->
+<!-- 该文档整理/压缩于 2026-12-05 -->

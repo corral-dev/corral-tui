@@ -162,7 +162,7 @@ class AgentBackend:
 
 
 class LocalControllerBackend(AgentBackend):
-    """Production backend over ``AgentSessionControl.LocalController`` with Corral adapter profiles.
+    """Production backend over ``SeshCtl.LocalController`` with Corral adapter profiles.
 
     Uses ``spawn=False`` so all 20-30 concurrent workflow steps are supervised
     within the single workflow engine process rather than spawning 30 detached
@@ -175,7 +175,7 @@ class LocalControllerBackend(AgentBackend):
 
     def _get_controller(self) -> Any:
         if self._controller is None:
-            from agent_session_control.controller import LocalController
+            from seshctl.controller import LocalController
 
             self._controller = LocalController(
                 root=self._store.root / "control",
@@ -268,8 +268,8 @@ class LocalControllerBackend(AgentBackend):
         timeout: float | None,
         actor: str,
     ) -> BackendTurnOutcome:
-        from agent_session_control.errors import ControlError
-        from agent_session_control.models import text_block
+        from seshctl.errors import ControlError
+        from seshctl.models import text_block
 
         controller = self._get_controller()
         try:
@@ -298,7 +298,7 @@ class LocalControllerBackend(AgentBackend):
             error_message=err.get("message") if err else None,
             observed_runtime=session.runtime,
             observed_model=session.model,
-            evidence_source=result.evidence or "sesskit",
+            evidence_source=result.evidence or "seshkit",
             session_ref=session.session_ref,
             keepalive_name=session.keepalive_name,
             had_tool_activity=result.state in {"completed", "failed", "interrupted"},

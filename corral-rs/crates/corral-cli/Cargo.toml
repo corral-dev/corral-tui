@@ -1,0 +1,27 @@
+[package]
+name = "corral-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust CLI entrypoint for Corral (corral-core + seshkit-core + seshctl-core)"
+
+[[bin]]
+name = "corral-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+seshctl-core.workspace = true
+chrono.workspace = true
+clap.workspace = true
+corral-core = { path = "../corral-core" }
+corral-daemon = { path = "../corral-daemon" }
+corral-remote = { path = "../corral-remote" }
+corral-tmux = { path = "../corral-tmux" }
+libc.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+seshkit-core.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "signal", "macros"] }

@@ -169,3 +169,5 @@ corral plugin install https://github.com/<owner>/<repo>/archive/refs/tags/v0.1.0
 
 Once installed on the host, the plugin appears automatically in TUI (`F8`), Mac Settings → **Plugins**, and iPhone/iPad Host Settings → **Plugins** for toggling, health inspection, and removal.
 (Remote one-click installation from clients is restricted to verified official plugins unless `CORRAL_REMOTE_ALLOW_UNVERIFIED_PLUGINS=1` is explicitly set on the host.)
+
+<!-- 该文档整理/压缩于 2026-12-05 -->

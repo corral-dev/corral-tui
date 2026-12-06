@@ -24,3 +24,11 @@ fp:549be037545370ce
 # tests/test_remote_status.py: mocked loopback/LAN address fixtures in daemon hints caching unit test, not a real internal endpoint.
 fp:4825b3071982e16b
 fp:d1be8ab24755b980
+
+# Synthetic RFC 1918 unit-test fixture in corral-remote/src/config.rs (not a real host)
+fp:1e028a089e76e078
+
+# Historical Python commits: standard Linuxbrew system path and generic test fixture
+fp:6f8ff75e9550dcb2
+fp:c922c6c10db890ea
+fp:4131af55d5ebbcda

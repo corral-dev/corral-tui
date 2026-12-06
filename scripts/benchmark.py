@@ -5,8 +5,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import statistics
+import subprocess
 import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _resolve_binary(name: str, fallback: str | None = None) -> str:
+    candidates: list[Path] = [
+        ROOT / "corral-rs" / "target" / "release" / name,
+        ROOT / "corral-rs" / "target" / "debug" / name,
+        Path.home() / ".local" / "bin" / name,
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    found = shutil.which(name) or (shutil.which(fallback) if fallback else None)
+    if found:
+        return found
+    raise SystemExit(f"benchmark.py: binary not found: {name} (build corral-rs first)")
 
 
 def _measure(fn, rounds: int) -> dict:
@@ -24,37 +45,52 @@ def _measure(fn, rounds: int) -> dict:
     }
 
 
+def _scan_once(corral_bin: str, limit: int) -> int:
+    proc = subprocess.run(
+        [corral_bin, "list", "--json", "--limit", str(limit), "--top", str(limit)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(proc.stdout)
+    data = payload.get("data") if isinstance(payload, dict) else {}
+    sessions = data.get("sessions") if isinstance(data, dict) else []
+    return len(sessions) if isinstance(sessions, list) else 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="运行 corral 本地性能基准（不输出会话内容）。")
-    parser.add_argument("--rounds", type=int, default=20)
+    parser.add_argument("--rounds", type=int, default=12)
     parser.add_argument("--limit", type=int, default=50)
     args = parser.parse_args()
 
-    from corral import embed
-    from corral.native import available
-    from corral.runtime import default_registry
+    corral_bin = _resolve_binary("corral-rs", "corral")
+    tui_bin = _resolve_binary("corral-tui-rs")
 
-    frame_line = "\x1b[38;2;90;180;255m" + ("中文🙂 corral performance " * 10) + "\x1b[0m"
-    frame = "\n".join(frame_line for _ in range(61))
-    registry = default_registry()
     last_count = 0
 
-    def scan():
+    def scan() -> None:
         nonlocal last_count
-        result = registry.scan_all(args.limit)
-        last_count = sum(len(bucket) for bucket in result.values())
+        last_count = _scan_once(corral_bin, args.limit)
 
     started = time.perf_counter()
     scan()
     first_process_scan_ms = round((time.perf_counter() - started) * 1000, 3)
+
+    bench_proc = subprocess.run(
+        [tui_bin, "--demo", "--bench"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     output = {
-        "native": available(),
+        "engine": "rust",
+        "corral_bin": corral_bin,
+        "tui_bin": tui_bin,
         "scan_first_process_ms": first_process_scan_ms,
         "scan_warm": _measure(scan, max(3, args.rounds // 4)),
         "session_count": last_count,
-        "ansi_frame_174x61": _measure(
-            lambda: embed.parse_screen_rows(frame, 174, 61), args.rounds,
-        ),
+        "tui_demo_bench": bench_proc.stdout.strip().splitlines(),
     }
     print(json.dumps(output, ensure_ascii=False, indent=2))
 

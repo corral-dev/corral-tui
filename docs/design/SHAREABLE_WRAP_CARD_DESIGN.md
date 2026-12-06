@@ -4,24 +4,24 @@ Status: superseded by agentflex (§10). The first Python `corral wrap` was remov
 
 ## 1. Decision and why
 
-A shareable usage card ships as a Corral entry point — not a new TUI product, not a SessKit feature:
+A shareable usage card ships as a Corral entry point — not a new TUI product, not a SeshKit feature:
 
 - Corral is the product people keep using; a shared card should lead new users into it rather than into a single-purpose tool.
-- SessKit keeps its boundary: it interprets native history and exposes normalized data; presentation belongs to downstream products.
+- SeshKit keeps its boundary: it interprets native history and exposes normalized data; presentation belongs to downstream products.
 - The growth rationale and channel plan stay in the private growth guide (`~/.config/agentsync/docs/GITHUB_STAR_GROWTH_GUIDE.md` §3.9, item 4).
 
 ## 2. Ownership
 
 | Layer | Owns |
 |---|---|
-| SessKit | Session scan, typed activity events (`load_activity`), usage snapshots (`load_usage`), real event timestamps, native error evidence |
+| SeshKit | Session scan, typed activity events (`load_activity`), usage snapshots (`load_usage`), real event timestamps, native error evidence |
 | Corral | Period selection, active-interval policy, aggregation, card layout, colors, branding footer, optional export |
 
-The aggregation reads SessKit's normalized output only and adds no parser; a missing fact is added upstream first (SessKit contract and live checks), then consumed from the published version.
+The aggregation reads SeshKit's normalized output only and adds no parser; a missing fact is added upstream first (SeshKit contract and live checks), then consumed from the published version.
 
 ## 3. Data feasibility (owner's machine, 2026-11-04, retired prototype)
 
-Read-only 7-day probe through SessKit's public API: scan 4,325 sessions in 16 s with 379 active (OpenCode 222, Pi 62, Claude 47, Codex 46); `load_activity` 377 available / 2 unsupported in 3.6 s (38,764 tool calls, 8,271 assistant messages, 1,741 user messages); `load_usage` 364 available / 13 empty / 2 unsupported in 10.5 s. A cold run is ~30 s, so the card reused Corral's scan and derived caches, showed progress while reading, and never presented a partial read as a complete total.
+Read-only 7-day probe through SeshKit's public API: scan 4,325 sessions in 16 s with 379 active (OpenCode 222, Pi 62, Claude 47, Codex 46); `load_activity` 377 available / 2 unsupported in 3.6 s (38,764 tool calls, 8,271 assistant messages, 1,741 user messages); `load_usage` 364 available / 13 empty / 2 unsupported in 10.5 s. A cold run is ~30 s, so the card reused Corral's scan and derived caches, showed progress while reading, and never presented a partial read as a complete total.
 
 ## 4. Metric definitions (still the agreed semantics)
 
@@ -30,7 +30,7 @@ All values come from real parsed output; unsupported or unreadable sessions are 
 - **Sessions:** sessions with at least one activity event inside the period, from Corral's listing — which drops sessions whose working directory no longer exists (99 such sessions on 2026-11-04, test-harness temporary directories, excluded on purpose).
 - **Agent share:** percentage of those sessions per runtime.
 - **Tool calls:** `tool_call` events inside the period.
-- **Tokens:** SessKit usage records carry no timestamp, so in-period tokens use `summarize_usage` with a `UsageSelection` of the message ids whose activity events fall inside the period; a session whose whole history lies inside the period contributes its full summary. Unattributable records are disclosed as uncovered, never guessed. No monetary amount (owner decision, §7).
+- **Tokens:** SeshKit usage records carry no timestamp, so in-period tokens use `summarize_usage` with a `UsageSelection` of the message ids whose activity events fall inside the period; a session whose whole history lies inside the period contributes its full summary. Unattributable records are disclosed as uncovered, never guessed. No monetary amount (owner decision, §7).
 - **Peak parallel sessions:** the maximum number of sessions active at the same moment, built from event timestamps while merging consecutive events whose gap is at most 5 minutes (Corral policy constant). Using the first-to-last span is wrong: idle sessions left open across days inflated the probe to 20.
 
 ## 5. Layout and motion (retired prototype; owner requirement 2026-11-04: animated, eye-catching)
@@ -90,7 +90,7 @@ The owner questioned "wrap" (it reads as "to wrap", not a Spotify Wrapped-style 
 
 ### 10.4 Engine placement (decision)
 
-A 1 s implementation runnable through `npx` needs a native engine (npx cannot run Python), and SessKit's hard rule forbids a second parser in consumers. **Decision: a multi-core Rust engine inside SessKit**, verified against the Python output on real histories, consumed by a standalone Rust card program (terminal animation, PNG export) distributed through npm platform packages like ccusage. The card program is downstream presentation and does not live in SessKit.
+A 1 s implementation runnable through `npx` needs a native engine (npx cannot run Python), and SeshKit's hard rule forbids a second parser in consumers. **Decision: a multi-core Rust engine inside SeshKit**, verified against the Python output on real histories, consumed by a standalone Rust card program (terminal animation, PNG export) distributed through npm platform packages like ccusage. The card program is downstream presentation and does not live in SeshKit.
 
 ### 10.5 Platforms (owner requirement 2026-11-04)
 
@@ -98,7 +98,7 @@ A 1 s implementation runnable through `npx` needs a native engine (npx cannot ru
 
 ### 10.6 Implementation status
 
-- Engine `~/Codes/SessKit/crates/sesskit-stats` (Rust, rayon, window pruning): owner's 7-day window in 0.36–0.52 s versus 15–25 s for the Python version; parity with the Python reference was in progress.
+- Engine `~/Codes/SeshKit/crates/seshkit-stats` (Rust, rayon, window pruning): owner's 7-day window in 0.36–0.52 s versus 15–25 s for the Python version; parity with the Python reference was in progress.
 - Card program `~/Codes/AgentFlex` (private Forgejo `Max/agentflex` until the public repository existed): Rust, crossterm frame diffing, the same 72×19 grid for terminal and PNG, embedded Spleen subset and `flate2` PNG encoding. Content follows §10.2 and the hero decision, with a square-pixel 6×7 bitmap font for the token total; verified in a real iTerm window by sequential replay captures.
 - Distribution scaffolding: npm main package with a Node launcher plus six platform packages, release/CI workflows for macOS, Linux (static musl) and Windows (x64, arm64). Publishing needs the owner's npm login and a public GitHub repository.
 - `corral flex` (2026-11-04, `src/corral/flex_cmd.py`) execs the installed `agentflex` binary when on PATH, else `npx --yes agentflex@latest`, passing arguments through; with neither it prints one install hint and exits 1. The Python `corral wrap` modules, tests, font asset and README section were removed in the same change. A Homebrew `agentflex` formula for Corral's tap remains a follow-up.
@@ -112,7 +112,7 @@ A 1 s implementation runnable through `npx` needs a native engine (npx cannot ru
 - **No reasoning effort:** Claude and Codex record effort per turn, but Pi records only changes and OpenCode records none unless a variant is picked, so effort is omitted rather than shown as mostly unknown.
 - **Display:** top three models plus one grey "other" segment, warm palette following the hero gradient (agent colors stay on the agent bar). Names are shortened for display only — provider prefix (`x/`), bracket suffix (`[1m]`), date suffix and a leading `claude-` dropped, a trailing `-N-M` version read as `-N.M`, identical display names merged, records without a model counted as `unknown`, longest names truncated with `…` until the legend fits.
 - **Grid:** the card grows from 19 to 21 rows (still fits 80×24 with the key hint): agents rows 10–11, models rows 12–13, heatmap rows 15–18, axis 19. The PNG keeps 1200×630 by drawing 16×28 cells, dropping the top four blank rows of the 32-row Spleen cell (the few glyphs inked there shift down to fit).
-- **Engine:** per-model window tokens come from `sesskit-stats` (`SessionStats.window_models`), never parsed here.
+- **Engine:** per-model window tokens come from `seshkit-stats` (`SessionStats.window_models`), never parsed here.
 
 ### 10.8 Simplified Chinese TUI (owner request 2026-11-08)
 

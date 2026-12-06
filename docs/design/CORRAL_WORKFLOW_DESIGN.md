@@ -3,13 +3,27 @@
 Status: **Phase 1 implemented and verified on `main` (`d084661`, `7765508`); Phase 2A/2B/3 pending; live dual-runtime playbook acceptance pending owner authorization.**
 Items under §1 record adopted owner decisions; §§2–7 describe the implemented Phase 1 host engine, capability catalog, circuit-breaker, pure-CLI and session-hiding contracts; §8 specifies the upcoming Mac-first visual flowchart and remote protocol; §9 tracks delivery and verification status.
 
-For single-session delegation primitives and host-neutral control boundaries, see [Agent session delegation](AGENT_SESSION_DELEGATION_DESIGN.md) and `~/Codes/AgentSessionControl/docs/CONTRACT.md`. For the adjacent human-driven idea canvas, see [Web Task Butler](WEB_TASK_BUTLER_DESIGN.md).
+For single-session delegation primitives and host-neutral control boundaries, see [Agent session delegation](AGENT_SESSION_DELEGATION_DESIGN.md) and `~/Codes/SeshCtl/docs/CONTRACT.md`. For the adjacent human-driven idea canvas, see [Web Task Butler](WEB_TASK_BUTLER_DESIGN.md).
 
 ---
 
+
+## Contents
+
+- [1. Adopted owner decisions (2026-11-27)](#1-adopted-owner-decisions-2026-11-27)
+- [2. Layer ownership and boundaries](#2-layer-ownership-and-boundaries)
+- [3. Capability abstraction, local discovery, cloud registry, and routing metadata (`agent-friendly-cli`)](#3-capability-abstraction-local-discovery-cloud-registry-and-routing-metadata-agent-friendly-cli)
+- [4. Unavailability detection, circuit breaking, and safe degradation](#4-unavailability-detection-circuit-breaking-and-safe-degradation)
+- [5. Pure-CLI structured output contract (no MCP)](#5-pure-cli-structured-output-contract-no-mcp)
+- [6. Python orchestration engine and 30-concurrency governance](#6-python-orchestration-engine-and-30-concurrency-governance)
+- [7. Main session list isolation and aggregated notifications](#7-main-session-list-isolation-and-aggregated-notifications)
+- [8. Visual flowchart architecture (Mac-first) and remote protocol](#8-visual-flowchart-architecture-mac-first-and-remote-protocol)
+- [9. Phased delivery and verification gates](#9-phased-delivery-and-verification-gates)
+- [10. References](#10-references)
+
 ## 1. Adopted owner decisions (2026-11-27)
 
-1. **Product entry and layering:** Ship as `corral workflow` (with short alias `corral wf`) inside Corral. Keep the orchestration engine decoupled from TUI/Apple presentation and consume `AgentSessionControl`'s `SessionController` contract rather than embedding orchestration policy into `AgentSessionControl` or duplicating session control.
+1. **Product entry and layering:** Ship as `corral workflow` (with short alias `corral wf`) inside Corral. Keep the orchestration engine decoupled from TUI/Apple presentation and consume `SeshCtl`'s `SessionController` contract rather than embedding orchestration policy into `SeshCtl` or duplicating session control.
 2. **Python first-class orchestration language:** Workflow scripts are written in Python (top-level `await` supported) so execution requires no extra Node/Deno/Bun runtime beyond Corral's existing Python environment.
 3. **Pure CLI over MCP:** Do not introduce MCP servers or per-step stdio MCP tools for workflow execution or structured output submission. All workflow authoring queries, worker structured-output submission, schema inspection, and status logging use lightweight Corral CLI commands following the `agent-friendly-cli` contract.
 4. **High local concurrency:** Local execution must sustain high concurrency cleanly (real host capacity reaches roughly 30 concurrent local agents before saturating). Architecture must avoid artificial low single-digit hard caps while preventing keepalive-pool contention, supervisor process bloat, and remote-cache spikes.
@@ -27,8 +41,8 @@ Keep dependency direction strictly acyclic:
 
 | Layer | Owns | Does not own |
 |---|---|---|
-| `SessKit` | Native history parsing, incremental event readers, typed turn outcomes and native error evidence across runtimes. | Workflow state, session-list hiding, routing profiles. |
-| `AgentSessionControl` | Host-neutral launch/resume plans, durable single-session `LocalController`, input ownership, best-effort single-create probing (`besteffort.py`). | Multi-step DAG scheduling, global capability catalog, shared circuit breaker, UI. |
+| `SeshKit` | Native history parsing, incremental event readers, typed turn outcomes and native error evidence across runtimes. | Workflow state, session-list hiding, routing profiles. |
+| `SeshCtl` | Host-neutral launch/resume plans, durable single-session `LocalController`, input ownership, best-effort single-create probing (`besteffort.py`). | Multi-step DAG scheduling, global capability catalog, shared circuit breaker, UI. |
 | `corral workflow` (new module in `cli/`) | Python workflow runner, SQLite DAG/checkpoint/audit store, worker CLI (`finish`/`schema`/`log`), local runtime/model inventory scanner, cloud capability registry sync/cache, user metadata override CLI, shared circuit breaker & fallback router, isolated workflow keepalive lifecycle, worktree manager. | Re-parsing native JSONL/SQLite history; overriding human interactive session defaults (`resume`, `handoff`, blank creation, direct launch, `shim`, `titlegen`). |
 | `corral remote` | Encrypted `workflow.*` snapshot/delta/control RPCs and Workflow-level aggregated notifications (Mac local + iPhone APNs). | Executing workflow scripts or pushing full child transcripts eagerly on list/graph open. |
 | `CorralMac` / iOS / TUI | Dedicated Workflows entry, visual DAG flowchart (Mac first), collapsible fan-out clusters, lazy node inspector reusing existing chat/question/`SwiftTerm`/embedded terminal views. | Local agent hosting (Apple clients remain remote clients of the host). |
@@ -136,7 +150,7 @@ Each target has a semantic ID (preferred over UUIDs per `agent-friendly-cli`), e
 |---|---|---|
 | `id` | `string` (slug, unique) | Semantic handle referenced by profiles and scripts. |
 | `origin` | `scanned \| user_override \| user_custom` | Separates auto-discovered entries from user overrides/custom targets. |
-| `kind` | `runtime \| gateway` | `runtime` executes full coding sessions via `AgentSessionControl`; `gateway` executes lightweight `llm()` calls. |
+| `kind` | `runtime \| gateway` | `runtime` executes full coding sessions via `SeshCtl`; `gateway` executes lightweight `llm()` calls. |
 | `runtime` | `claude \| codex \| opencode \| cursor \| pi \| antigravity \| null` | Active Corral allowlist only (never exposes dormant runtimes). |
 | `model` | `string \| null` | Explicit per-launch model override; `null` inherits the runtime's user default. Validated against `supports_model_override`. |
 | `cost_tier` | `free \| low \| medium \| high` | Stable English enum for cost-aware fan-out decisions. |
@@ -190,7 +204,7 @@ Mandatory `agent-friendly-cli` invariants:
 
 ## 4. Unavailability detection, circuit breaking, and safe degradation
 
-At 20–30 concurrent steps, naive per-step retry loops cause cascading rate-limit storms and wasted startup overhead. Corral Workflow builds on `AgentSessionControl`'s `besteffort.py` failure-classification philosophy and adds a **shared cross-step circuit breaker** plus **side-effect-aware degradation rules**.
+At 20–30 concurrent steps, naive per-step retry loops cause cascading rate-limit storms and wasted startup overhead. Corral Workflow builds on `SeshCtl`'s `besteffort.py` failure-classification philosophy and adds a **shared cross-step circuit breaker** plus **side-effect-aware degradation rules**.
 
 ### 4.1 Four-layer failure classification
 
@@ -200,7 +214,7 @@ Every failure observed during preflight, launch, input submission, or turn execu
 |---|---|---|
 | **1. Caller / Config Error** | `usage_error`, invalid JSON Schema, missing `cwd`, `not_authorized`, `idempotency_conflict`. | **Abort step immediately.** Retrying or switching targets cannot fix caller bugs. |
 | **2. Deterministic Target Unavailable** | Binary missing from `PATH`, `unsupported`, `model_selection_unsupported` (e.g., OpenCode `--model`), `enabled=false`, missing login / expired auth detected via native startup/turn error. | **0 retries on this target.** Trip target circuit to `open` (long cooldown / until `health reset`), immediately advance to next fallback candidate. |
-| **3. Hard Quota / Billing / Rolling Cap** | `429 AccountQuotaExceeded`, billing depleted, 5-hour/weekly rolling window cap surfaced by SessKit normalized error or `llm()` gateway status. | **0 retries on this target.** Close failed pane cleanly, immediately trip shared target circuit to `open` (e.g., 15 min default or parsed `Reset-At` / `Retry-After` timestamp) so sibling parallel workers stop slamming the exhausted provider, and advance to next fallback candidate. |
+| **3. Hard Quota / Billing / Rolling Cap** | `429 AccountQuotaExceeded`, billing depleted, 5-hour/weekly rolling window cap surfaced by SeshKit normalized error or `llm()` gateway status. | **0 retries on this target.** Close failed pane cleanly, immediately trip shared target circuit to `open` (e.g., 15 min default or parsed `Reset-At` / `Retry-After` timestamp) so sibling parallel workers stop slamming the exhausted provider, and advance to next fallback candidate. |
 | **4. Transient Overload / Glitch** | HTTP `5xx`, provider `overloaded_error`, short-window transient rate limit with small `Retry-After`, transient tmux/startup race. | **Bounded jittered exponential backoff** on the same target (default max 2 attempts, base 1 s, cap 15 s, respecting `Retry-After` when bounded). If still failing or consecutive failures across sibling workers hit threshold (default 3), trip shared circuit to short `open` (60 s) and fall back. |
 | **5. Uncertain / Mixed / Stalled Execution** | `delivery=unknown`, `execution=unknown`, unbound history timeout (150 s), `mixed_attribution`, `waiting_input`. | **Never blindly replay or auto-fallback.** `waiting_input` pauses the node and triggers a Workflow-level notification; uncertain outcomes preserve state honestly and require explicit recovery (`resume` or script-defined read-only retry opt-in). |
 
@@ -228,7 +242,7 @@ Falling back mid-step is fundamentally different for stateless queries versus re
 - Every step persists three separate fields (preserving Corral's existing honest-model rule):
   - `requested`: `{profile, target, runtime, model, exclude_runtimes}`
   - `resolved`: `{target, runtime, model, fallback_rank, fallback_reason, attempts[]}`
-  - `observed`: `{runtime, model_observed, evidence_source}` (from SessKit / gateway response)
+  - `observed`: `{runtime, model_observed, evidence_source}` (from SeshKit / gateway response)
 - **No silent downgrade outside user policy:** If every candidate in a profile's `candidates` list is open/unavailable and `degradation_policy` is `pause_on_exhaust` (default), the engine checkpoints the workflow and pauses that branch (`blocked_no_healthy_target`) instead of silently substituting an unsuitable low-quality model. The user can wait for recovery and run `corral workflow resume <wf_id>`, or explicitly override with `corral workflow resume <wf_id> --override-target <step_id>=<target_id>`.
 
 ---
@@ -319,8 +333,8 @@ Key primitive capabilities:
 
 Informed by the local measurements in [MEMORY_OPTIMIZATION_DESIGN.md](MEMORY_OPTIMIZATION_DESIGN.md):
 
-1. **Single-process `asyncio` scheduler:** One `WorkflowEngine` process drives `AgentSessionControl.LocalController` across all active steps instead of spawning 30 heavyweight per-run supervisor Python processes.
-2. **Isolated workflow keepalive lifecycle:** Workflow child sessions carry an explicit `workflow_managed` lease and do not count against or trigger human `CORRAL_KEEPALIVE_MAX_SESSIONS` pressure reclamation. One-shot `agent()` panes close immediately on step completion while leaving native history permanently readable via SessKit, so live tmux pane count equals *active* concurrency rather than cumulative step count.
+1. **Single-process `asyncio` scheduler:** One `WorkflowEngine` process drives `SeshCtl.LocalController` across all active steps instead of spawning 30 heavyweight per-run supervisor Python processes.
+2. **Isolated workflow keepalive lifecycle:** Workflow child sessions carry an explicit `workflow_managed` lease and do not count against or trigger human `CORRAL_KEEPALIVE_MAX_SESSIONS` pressure reclamation. One-shot `agent()` panes close immediately on step completion while leaving native history permanently readable via SeshKit, so live tmux pane count equals *active* concurrency rather than cumulative step count.
 3. **Configurable concurrency + per-target caps:** Global workflow default `max_concurrency=12` (CLI `--max-concurrency` and per-call `parallel(..., max_concurrency=...)` configurable up to 30+ according to host capacity), intersected with per-target `max_concurrency` caps from the metadata catalog.
 4. **Loop-of-Loops guardrails:** Default `max_retries_per_step=2`, `max_total_steps=200` (configurable), and explicit `step_timeout` stop runaway bugs without throttling legitimate wide fan-outs.
 5. **SQLite WAL checkpoints, input binding, and `resume` safety:** `workflow_runs` persists original `cwd`, `script_source` snapshot, `script_sha256`, `owner_pid`, and `cancel_requested_at`. Every completed `shell` / `llm` / `agent` `step_key` persists a deterministic 16-char `input_hash` (binding command/prompt, `cwd`, capability/target/runtime/model, override target, schema, workspace, and `exclude_runtimes`), validated output, provenance, and `session_ref` in `~/.config/corral/workflows/workflows.sqlite3`.
@@ -517,10 +531,12 @@ Target platform: macOS 26, Swift 6, `@Observable` (per `apple/AGENTS.md`).
 - [Remote protocol](../REMOTE_KNOWLEDGE_BASE.md)
 - [Agent CLI skill](../SKILL.md)
 - [Web Task Butler](WEB_TASK_BUTLER_DESIGN.md)
-- `~/Codes/AgentSessionControl/docs/DESIGN.md`, `~/Codes/AgentSessionControl/docs/CONTRACT.md`, `~/Codes/AgentSessionControl/src/agent_session_control/besteffort.py`
+- `~/Codes/SeshCtl/docs/DESIGN.md`, `~/Codes/SeshCtl/docs/CONTRACT.md`, `~/Codes/SeshCtl/src/seshctl/besteffort.py`
 
 ### External research consulted (2026-11-27)
 - Claude Code Dynamic Workflows (`agent`/`parallel`/`pipeline`/`schema`, `ultracode`) and programmatic tool calling: [Claude Code headless docs](https://code.claude.com/docs/en/headless), [Anthropic engineering](https://www.anthropic.com/engineering/writing-tools-for-agents)
 - Capability-based routing, circuit breakers, and 429/quota fallback chains: [LiteLLM](https://docs.litellm.ai/), [Bifrost / Maxim AI](https://www.getmaxim.ai/), [Cloudflare Agents / Code Mode](https://developers.cloudflare.com/agents/)
 - Durable local/SQLite execution and dynamic execution-graph visualization (LangGraph Studio, Mastra, DBOS, Temporal): [LangGraph](https://www.langchain.com/langgraph), [Mastra](https://mastra.ai/), [DBOS](https://www.dbos.dev/), [Temporal](https://temporal.io/)
 - Agent-friendly CLI standards: [clig.dev](https://clig.dev/), [Writing effective tools for AI agents (Anthropic)](https://www.anthropic.com/engineering/writing-tools-for-agents)
+
+<!-- 该文档整理/压缩于 2026-12-05 -->

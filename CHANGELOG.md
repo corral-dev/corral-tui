@@ -6,6 +6,26 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.20
+
+### English
+
+- Completed the pure-Rust workspace transition (`corral-rs`) with full CLI, TUI, daemon, remote gateway, full-text search index, plugin CLI, and skill sync parity.
+- Migrated dependencies to **SeshKit v0.4.0** and **SeshCtl v0.3.0** across all crates, scripts, and documentation.
+- Added bidirectional stacked sticky section headers, aligned Quick Start chips, and direct-buffer / zero-alloc VT100 rendering optimizations in the TUI.
+- Restored 24-bit TrueColor keepalive healing and launch-time theme delivery in Rust, hydrated out-of-window hosted sessions with fixed `retained_keys` reconciliation, hardened remote RPCs (`media.image`, `media.file`, `session.userPrompts`, pairing, `cwd_whitelist`, readonly guards), and reconciled session status & attention dots across runtimes.
+
+### 简体中文
+
+- 完成纯 Rust 单一 Workspace（`corral-rs`）迁移，实现 CLI、TUI、后台守护进程、远程网关、全文搜索索引、插件管理与技能同步的完整对等能力。
+- 全面迁移依赖至 **SeshKit v0.4.0** 与 **SeshCtl v0.3.0**，同步更新所有 crate、脚本与文档引用。
+- 在 TUI 中新增双向堆叠吸顶分组栏、列对齐的 Quick Start 卡片以及直接缓冲与零分配 VT100 渲染性能优化。
+- 在 Rust 实现中恢复 24 位真彩保活自愈与启动时主题下发，修复视口外托管会话回填与 `retained_keys` 对账逻辑，完善远程 RPC（`media.image`、`media.file`、`session.userPrompts`、配对、`cwd_whitelist`、只读守卫），并统一各运行时会话状态与未读提醒红点逻辑。
+
+## 1.0.19
+
+Not published. Its changes ship in 1.0.20.
+
 ## 1.0.18
 
 ### English
@@ -88,21 +108,21 @@ Not published. Its changes ship in 1.0.15.
 
 ### English
 
-- Terminal input now uses the shared verified implementation in `agent-session-control` `0.1.5`: paste, key send, injection-result classification, tri-state liveness and the per-pane cross-process input lock no longer have a second Corral implementation. Paste text travels on stdin (not in process argv), an authoritatively missing server reads as `dead`, timeouts stay `unknown`, and the existing pane lock file is kept so an in-place upgrade never splits the lock namespace with a still-running older build.
+- Terminal input now uses the shared verified implementation in `seshctl` `0.1.5`: paste, key send, injection-result classification, tri-state liveness and the per-pane cross-process input lock no longer have a second Corral implementation. Paste text travels on stdin (not in process argv), an authoritatively missing server reads as `dead`, timeouts stay `unknown`, and the existing pane lock file is kept so an in-place upgrade never splits the lock namespace with a still-running older build.
 
 ### 简体中文
 
-- 终端输入改为消费 `agent-session-control` `0.1.5` 的共享已验证实现：粘贴、按键发送、注入结果分类、存活三态与每 pane 跨进程输入锁不再有第二套 Corral 实现。粘贴正文经 stdin 传递（不再出现在进程 argv），服务器权威不存在时判 `dead`，超时仍为 `unknown`；沿用既有 pane 锁文件，原地升级期间新旧进程仍排在同一把锁上。
+- 终端输入改为消费 `seshctl` `0.1.5` 的共享已验证实现：粘贴、按键发送、注入结果分类、存活三态与每 pane 跨进程输入锁不再有第二套 Corral 实现。粘贴正文经 stdin 传递（不再出现在进程 argv），服务器权威不存在时判 `dead`，超时仍为 `unknown`；沿用既有 pane 锁文件，原地升级期间新旧进程仍排在同一把锁上。
 
 ## 1.0.9
 
 ### English
 
-- Add read-only composer completion RPCs (`session.skills` and `session.files`) and forward native session model and reasoning effort from SessKit `0.3.18` on session snapshots and details.
+- Add read-only composer completion RPCs (`session.skills` and `session.files`) and forward native session model and reasoning effort from SeshKit `0.3.18` on session snapshots and details.
 
 ### 简体中文
 
-- 新增只读输入框补全接口（`session.skills` 与 `session.files`），并在会话快照与详情中透传 SessKit `0.3.18` 提取的原生模型名称与思维链强度。
+- 新增只读输入框补全接口（`session.skills` 与 `session.files`），并在会话快照与详情中透传 SeshKit `0.3.18` 提取的原生模型名称与思维链强度。
 
 ## 1.0.8
 
@@ -176,14 +196,14 @@ Not published. Its changes ship in 1.0.5.
 
 - Stream live reply output from running Codex, Pi, and OpenCode sessions to connected Apple clients as they work.
 - Add stateless runtime-prefixed Corral IDs (`cl-`, `cx-`, `oc-`, `cu-`, `pi-`, `ag-`) across the CLI, TUI, and remote API for compact cross-surface session references and lookups.
-- Keep active Antigravity turns marked as working during longer async pauses instead of raising a premature unread completion dot (upgraded to SessKit 0.3.15).
+- Keep active Antigravity turns marked as working during longer async pauses instead of raising a premature unread completion dot (upgraded to SeshKit 0.3.15).
 - Write remote session JSON exports to the local cache and return the saved file path; include the latest message's speaker role in session list and agent API payloads.
 
 ### 简体中文
 
 - 支持将运行中的 Codex、Pi 和 OpenCode 会话实时回复输出流式推送至已连接的 Apple 客户端。
 - 在 CLI、终端界面和远程接口中新增带运行时前缀的无状态 Corral ID（`cl-`、`cx-`、`oc-`、`cu-`、`pi-`、`ag-`），便于跨端简短引用与定位会话。
-- 修复 Antigravity 会话在长耗时异步步骤停顿时过早出现未读完成红点的问题，保持运行中状态准确（升级至 SessKit 0.3.15）。
+- 修复 Antigravity 会话在长耗时异步步骤停顿时过早出现未读完成红点的问题，保持运行中状态准确（升级至 SeshKit 0.3.15）。
 - 远程导出会话 JSON 时自动写入本地缓存并返回保存路径，同时在会话列表和代理只读接口中提供最新一条消息的发言方角色。
 
 ## 1.0.2
@@ -205,7 +225,7 @@ Not published. Its changes ship in 1.0.5.
 ### English
 
 - Share one release version with Corral for Mac and give immediate feedback when stopping a session.
-- Reduce daemon startup and steady-state CPU and memory use. Native SessKit parsing, isolated scan workers, a persistent scan cache, and fewer unnecessary refreshes make history and attention queries cheaper.
+- Reduce daemon startup and steady-state CPU and memory use. Native SeshKit parsing, isolated scan workers, a persistent scan cache, and fewer unnecessary refreshes make history and attention queries cheaper.
 - Paste files into remote sessions in chunks, navigate attachments through nested media links, and answer native Antigravity CLI questions remotely.
 - Improve visibility, liveness and cancellation of queued agent requests; simplify agent CLI queries and bundled skill instructions.
 - Restore 24-bit terminal color and apply the theme consistently at session launch.
@@ -213,7 +233,7 @@ Not published. Its changes ship in 1.0.5.
 ### 简体中文
 
 - 与 Corral Mac 版使用同一发布版本；停止会话时即时反馈。
-- 降低后台服务启动和常驻时的 CPU 与内存占用。使用 SessKit 原生解析、隔离扫描进程、持久化扫描缓存，并减少不必要的刷新，让历史和关注状态查询更轻量。
+- 降低后台服务启动和常驻时的 CPU 与内存占用。使用 SeshKit 原生解析、隔离扫描进程、持久化扫描缓存，并减少不必要的刷新，让历史和关注状态查询更轻量。
 - 远程会话支持分块粘贴文件、打开多层媒体链接中的附件，以及回答 Antigravity CLI 的原生提问。
 - 改善代理请求排队时的可见性、推进和取消，简化代理 CLI 查询及内置技能指令。
 - 恢复终端 24 位真彩，并在启动会话时一致地应用主题。
@@ -232,12 +252,12 @@ Not published. Its changes ship in 1.0.5.
 
 ### English
 
-- TUI session list & session API (via SessKit 0.3.8): sessions now expose cross-runtime agent loop counts (`loop_count: int | None`), rendered on Row 2 of each TUI session card as `↻ <count>` (`1.2k` at 1,000+) using three neutral foreground contrast tiers (`1-3`, `4-30`, `>30`) and hidden when zero or unavailable.
+- TUI session list & session API (via SeshKit 0.3.8): sessions now expose cross-runtime agent loop counts (`loop_count: int | None`), rendered on Row 2 of each TUI session card as `↻ <count>` (`1.2k` at 1,000+) using three neutral foreground contrast tiers (`1-3`, `4-30`, `>30`) and hidden when zero or unavailable.
 - Remote host & lifecycle: added `media.file` RPC and Antigravity `M-m` steering, reused the session ID as the tmux ident on native resume, stopped automatic background relaunches after reboot or crash, skipped missing tmux sockets in `busycheck`, cached remote LAN hints and throttled unchanged status snapshot writes in `RemoteDaemon`, and isolated `_list_tmux_sessions` under `CORRAL_ISOLATE_MANAGED_HOSTS=1`.
 
 ### 简体中文
 
-- 终端界面会话列表与会话接口（依赖 SessKit 0.3.8）：会话现已提供跨运行时统一的 agent loop 轮次（`loop_count: int | None`），在 TUI 会话卡片第二行左侧以 `↻ <数字>`（1,000 起简写为 `1.2k`）配合三档中性前景透明度（`1-3`、`4-30`、`>30`）展示，为 0 或无数据时隐藏。
+- 终端界面会话列表与会话接口（依赖 SeshKit 0.3.8）：会话现已提供跨运行时统一的 agent loop 轮次（`loop_count: int | None`），在 TUI 会话卡片第二行左侧以 `↻ <数字>`（1,000 起简写为 `1.2k`）配合三档中性前景透明度（`1-3`、`4-30`、`>30`）展示，为 0 或无数据时隐藏。
 - 远程主机与生命周期：新增 `media.file` RPC 与 Antigravity `M-m` 引导发送；原生恢复时复用会话 ID 作为 tmux 标识；取消重启或崩溃后的后台自动拉起，并在 `busycheck` 中跳过不存在的 tmux socket；`RemoteDaemon` 缓存局域网提示地址并节流未变化的状态快照写入；`CORRAL_ISOLATE_MANAGED_HOSTS=1` 下同步隔离 `_list_tmux_sessions`。
 
 ## 0.24.368
@@ -269,7 +289,7 @@ Not published. Its changes ship in 1.0.5.
 - More than eight warm terminal streams no longer drag the keepalive server down: streaming channels get their own 32-slot budget instead of evicting each other every second, reconnects back off from 2 s to 30 s, the launchd server keeps 16384/65536 file limits and a bounded log, and a lost tmux server restarts and re-queues its sessions by itself — no dialog, banner, badge or notification.
 - Hosted-session lifecycles are now observable and self-healing: a seven-day journal records server start, exit and loss plus every hosted session that died, with a hosted inventory; a failing lifecycle probe counts as unknown instead of an error.
 - Idle hosted sessions are retired on evidence and restored silently: a seven-signal state machine, a 30-minute absolute floor, 12/6 resident budgets on 16 GB, a durable retirement record, and a resume that Corral retries instead of handing the failure back.
-- Session rows show the latest real reply instead of a superseded error: SessKit 0.3.6 stops an old Codex/Pi quota excerpt from owning the list preview. Antigravity sessions bounded to a hosted placeholder also recover their native history, because retained session IDs now augment discovery instead of replacing it — ending the persistent new-session title and the “no recorded history file path” handoff error.
+- Session rows show the latest real reply instead of a superseded error: SeshKit 0.3.6 stops an old Codex/Pi quota excerpt from owning the list preview. Antigravity sessions bounded to a hosted placeholder also recover their native history, because retained session IDs now augment discovery instead of replacing it — ending the persistent new-session title and the “no recorded history file path” handoff error.
 - TUI remembers each session's Your prompts state: rebinding a pane and coming back restores it, the same session in another pane agrees, and Ctrl+G still clears every remembered choice.
 - Peer messaging is bounded further: entries past their queue timeout no longer dispatch late, bypass paths are closed, and a double reply is suppressed.
 
@@ -280,7 +300,7 @@ Not published. Its changes ship in 1.0.5.
 - 超过 8 路暖流不再拖垮保活服务端：实时流通道改用自己的 32 个槽位预算，不再每秒互相驱逐；重连从 2 秒起指数退避、封顶 30 秒；launchd 服务端保持 16384/65536 文件句柄上限与有界日志；tmux 服务端丢失后自行重启并按清单重新排队会话，不弹对话框、横幅、角标或通知。
 - 托管会话生命周期可观测且能自愈：七天事件日志记录服务端启动、退出、丢失以及每个死掉的托管会话，并维护托管清单；生命周期探针失败记为“未知”，不再当错误。
 - 空闲托管会话按证据退休、静默恢复：七种状态的状态机、30 分钟硬底线、16 GB 下 12/6 常驻预算、必须落地退休记录，恢复失败由 Corral 重试，不甩给用户。
-- 会话列表显示最新真实回复，不再被过期报错占据：SessKit 0.3.6 让被取代的 Codex/Pi 额度错误不再占用预览。被停在托管占位符上的 Antigravity 会话也能恢复原生历史：保留的会话 ID 改为补充而不是替代原生发现，新的会话标题一直不变、“The original session has no recorded history file path”接力报错随之消失。
+- 会话列表显示最新真实回复，不再被过期报错占据：SeshKit 0.3.6 让被取代的 Codex/Pi 额度错误不再占用预览。被停在托管占位符上的 Antigravity 会话也能恢复原生历史：保留的会话 ID 改为补充而不是替代原生发现，新的会话标题一直不变、“The original session has no recorded history file path”接力报错随之消失。
 - 终端界面按会话记住本会话提示词的开合：分屏换绑再换回能恢复，同一会话在另一格看到同样状态，Ctrl+G 仍然是全部清空。
 - 助手互发消息进一步收紧：超过排队超时的消息不再延迟投递，绕过路径关闭，重复回执被抑制。
 
@@ -289,12 +309,12 @@ Not published. Its changes ship in 1.0.5.
 ### English
 
 - Added full Google Antigravity (`agy`) runtime support across the CLI, TUI, command shim, bundled skills, and mobile remote relay: session scanning, rich transcripts, live hosted panes, prompt navigation, `ask_question` status, and cross-assistant resume/handoff.
-- Updated pinned dependencies (`sesskit 0.3.4` and `agent-session-control 0.1.2`) and Antigravity attention signals so background tasks, mid-turn tool errors, and native `ERROR_MESSAGE` stops emit accurate terminal-only completion notifications without false mid-turn or paused-session alerts.
+- Updated pinned dependencies (`seshkit 0.3.4` and `seshctl 0.1.2`) and Antigravity attention signals so background tasks, mid-turn tool errors, and native `ERROR_MESSAGE` stops emit accurate terminal-only completion notifications without false mid-turn or paused-session alerts.
 
 ### 简体中文
 
 - 新增对 Google Antigravity（`agy`）运行时的完整支持，覆盖命令行、终端界面、命令拦截（shim）、内置技能与手机远程接力：包括会话扫描、结构化对话详情、内嵌托管终端、提示词跳转、`ask_question` 等待状态与跨助手接力恢复。
-- 升级内置依赖（`sesskit 0.3.4` 与 `agent-session-control 0.1.2`）并完善 Antigravity 关注状态检测：后台任务、工具调用中间报错及原生 `ERROR_MESSAGE` 终止都能准确判定，仅在轮次真正结束时推送完成通知，消除中间误报。
+- 升级内置依赖（`seshkit 0.3.4` 与 `seshctl 0.1.2`）并完善 Antigravity 关注状态检测：后台任务、工具调用中间报错及原生 `ERROR_MESSAGE` 终止都能准确判定，仅在轮次真正结束时推送完成通知，消除中间误报。
 
 ## 0.24.364
 
@@ -369,12 +389,12 @@ Not published. Its changes ship in 1.0.5.
 ### English
 
 - Deleting an OpenCode session now removes both copies created by its storage migration, so the session no longer resurfaces on the next scan.
-- Fixed Homebrew installs for this release line: the bottled formula now vendors the agent-session-control dependency, so `brew install` and `brew upgrade corral` verify cleanly again.
+- Fixed Homebrew installs for this release line: the bottled formula now vendors the seshctl dependency, so `brew install` and `brew upgrade corral` verify cleanly again.
 
 ### 简体中文
 
 - 删除 OpenCode 会话时会同时清除其存储迁移产生的两份拷贝，会话不会在下次扫描时重新冒出来。
-- 修复本版本线的 Homebrew 安装：预编译配方现在内置 agent-session-control 依赖，`brew install` 与 `brew upgrade corral` 可正常通过校验。
+- 修复本版本线的 Homebrew 安装：预编译配方现在内置 seshctl 依赖，`brew install` 与 `brew upgrade corral` 可正常通过校验。
 
 ## 0.24.358
 
@@ -426,7 +446,7 @@ Not published. Its changes ship in 1.0.5.
 - The Your prompts card's last row returns the conversation to its newest message, including live sessions.
 - Idle CPU and memory are lower: the host service skips redundant state work, list loads reuse the shared scan index, and inactive transcripts, readers and outbound frames are bounded.
 - Handoffs write a verbatim package under the Corral cache with every user message, recent conversation and tool activity, the in-flight call and the source Git state, without calling a model.
-- Updated the pinned SessKit reader, terminal classification and warm-scan caching.
+- Updated the pinned SeshKit reader, terminal classification and warm-scan caching.
 
 ### 简体中文
 
@@ -436,4 +456,4 @@ Not published. Its changes ship in 1.0.5.
 - 提问卡片最后一行可让会话回到最新消息，运行中的会话也可用。
 - 降低空闲 CPU 与内存：宿主服务跳过重复状态计算，列表加载复用共享扫描索引，并限制非活跃对话、读取器和外发帧的保留量。
 - 交接会在 Corral 缓存下写出逐字交接包：全部用户消息、最近的对话与工具活动、进行中的调用和源仓库 Git 状态，不调用模型。
-- 更新 SessKit 读取器、终端识别与热扫描缓存。
+- 更新 SeshKit 读取器、终端识别与热扫描缓存。

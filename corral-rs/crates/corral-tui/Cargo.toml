@@ -1,0 +1,34 @@
+[package]
+name = "corral-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Modern event-driven Rust TUI for Corral (Ratatui + Tokio + VT100 + kqueue + embedded seshkit-core)"
+
+[[bin]]
+name = "corral-tui-rs"
+path = "src/main.rs"
+
+[features]
+default = ["embedded-seshkit", "embedded-seshctl"]
+embedded-seshkit = ["dep:seshkit-core"]
+embedded-seshctl = ["dep:seshctl-core"]
+
+[dependencies]
+anyhow.workspace = true
+seshctl-core = { workspace = true, optional = true }
+chrono.workspace = true
+corral-core = { path = "../corral-core" }
+corral-tmux = { path = "../corral-tmux" }
+crossterm.workspace = true
+futures.workspace = true
+libc.workspace = true
+ratatui.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+seshkit-core = { workspace = true, optional = true }
+sha2 = "0.10"
+tokio.workspace = true
+unicode-width.workspace = true

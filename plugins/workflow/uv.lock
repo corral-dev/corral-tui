@@ -1,0 +1,19 @@
+version = 1
+revision = 3
+requires-python = ">=3.10"
+
+[[package]]
+name = "corral-plugin-workflow"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "seshctl" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "seshctl", git = "https://github.com/x0c/seshctl.git?rev=1ff4fb62006b7425ddf64cf3fa13d1cc207c9cf1" }]
+
+[[package]]
+name = "seshctl"
+version = "0.1.5"
+source = { git = "https://github.com/x0c/seshctl.git?rev=1ff4fb62006b7425ddf64cf3fa13d1cc207c9cf1#1ff4fb62006b7425ddf64cf3fa13d1cc207c9cf1" }

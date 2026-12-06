@@ -8,6 +8,25 @@
 > neither approval nor this document claims implemented or accepted behavior, authorizes a new
 > native client feature, or permits permanent deletion of user data.
 
+
+## Contents
+
+- [1. Outcome and scope](#1-outcome-and-scope)
+- [2. Verified baseline](#2-verified-baseline)
+- [3. Recommended approach and references](#3-recommended-approach-and-references)
+- [4. User interaction](#4-user-interaction)
+- [5. Clipboard and file semantics](#5-clipboard-and-file-semantics)
+- [6. Content and asset model](#6-content-and-asset-model)
+- [7. Editor integration and difficult races](#7-editor-integration-and-difficult-races)
+- [8. Persistence, offline operation and recovery](#8-persistence-offline-operation-and-recovery)
+- [9. Backend boundary and API proposal](#9-backend-boundary-and-api-proposal)
+- [10. Coordinator and worker delivery](#10-coordinator-and-worker-delivery)
+- [11. Security, limits and retention](#11-security-limits-and-retention)
+- [12. Export and portability](#12-export-and-portability)
+- [13. Implementation slices and acceptance](#13-implementation-slices-and-acceptance)
+- [14. References](#14-references)
+- [15. Development contract (owner approved, 2026-11-04)](#15-development-contract-owner-approved-2026-11-04)
+
 ## 1. Outcome and scope
 
 The owner can write a thought, paste a screenshot or file at the caret, keep writing, and
@@ -48,7 +67,7 @@ Inspected on 2026-11-04; paths are relative to the CLI repository.
 
 Ideas currently has no native Mac/iPhone or TUI content surface. Desktop browsers and
 physical iPhone Safari are the affected clients; native clients are not silently added.
-This is Corral product-owned content/storage/dispatch, not SessKit history parsing.
+This is Corral product-owned content/storage/dispatch, not SeshKit history parsing.
 
 ## 3. Recommended approach and references
 
@@ -367,7 +386,7 @@ ask for semantic resolution when necessary. Comments are append-only independent
 1. **Current static-preview extension:** local repository, mixed input, durable drafts,
    preview/download and export work in this browser. No remote sync or real-agent claims.
 2. **Production Ideas service:** add authenticated content/asset persistence to the planned
-   Corral Ideas backend, not to SessKit and not to the static file server. Local loopback
+   Corral Ideas backend, not to SeshKit and not to the static file server. Local loopback
    token/origin mode and hosted multi-account mode use explicit authentication adapters.
    A browser session is not interchangeable with a paired remote-client key.
 
@@ -422,8 +441,8 @@ Images/files are first-class source material, not decoration for humans only.
   an explicitly supported local-file reading mechanism. For arbitrary files, pass the
   materialized file references with names/types/hash and original ordering. Never silently
   replace image input with OCR or claim that a path string proves model perception.
-- Reuse AgentSessionControl for generic execution/input mechanisms and Corral host adapters
-  for product asset ownership. SessKit supplies normalized native history evidence only;
+- Reuse SeshCtl for generic execution/input mechanisms and Corral host adapters
+  for product asset ownership. SeshKit supplies normalized native history evidence only;
   do not introduce a second executor or runtime-history parser for Ideas.
 - Existing `save_image_and_paste_path()` is not a storage primitive: it injects a path as a
   side effect, has image-specific limits/conversion and no asset lifecycle. Do not call it
@@ -808,3 +827,5 @@ No ignore rule or gate weakening was added. Recheck its contents if that fixture
 The URL-only export correction passed the updated 190-test matrix and a fresh native local
 capture (`final-current-visual.png`). Its active mounted JS/CSS hashes match the current build,
 and `deploy-current.log` records the installed source stamp.
+
+<!-- 该文档整理/压缩于 2026-12-05 -->

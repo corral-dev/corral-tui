@@ -27,7 +27,7 @@ corral send <runtime:id> "Please avoid editing src/api.py while I finish the ref
 corral send <runtime:id> "Can you confirm whether migration 014 passed?" --ask
 ```
 
-- Default busy policy is `--on-busy reject`; when the peer is `working`, pass `--on-busy queue` explicitly so the message waits instead of being rejected. A queued message is capped at 120 seconds and may expire before delivery.
+- Default busy policy is `--on-busy reject`; when the peer is `working`, pass `--on-busy queue` explicitly so the message waits instead of being rejected. A queued message defaults to a 3-hour deadline (`10800` seconds) and may expire before delivery.
 - Use `--prompt-file -` to pipe multiline messages safely.
 - When replying to an incoming peer message, pass `--reply-to <parent_run_id>` if continuing the chain.
 - `--ask` (`--report-back`) returns the peer's final response automatically: use it only for an answer you need, and require that final response to contain only the reply for you, never content addressed to its own user. Do not add a manual reply request to an `--ask` message.
@@ -44,7 +44,7 @@ corral run status <run_id> --compact
 ```
 
 - `native_recorded` means the message reached the peer's native session; `rejected` means nothing was sent (read `error`); a wait timeout, uncertain delivery or stopped supervisor remains unresolved, so keep observing and never resend while uncertain.
-- A queued message can expire at the 120-second cap; read `queue_timeout` / `delivery` instead of assuming it arrived.
+- Read `queue_timeout` / `delivery` to check the deadline and outcome. A short `run wait` can time out while a message remains queued; check again without resending.
 - A report-back with `state: sent` carries its own `report_back_delivery.run_id`; confirm that run the same way before relying on the answer.
 
 ## Inspect & Control A2A Guardrails

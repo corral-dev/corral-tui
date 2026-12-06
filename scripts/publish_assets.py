@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Append missing release packages and checksum the published bytes, never rebuilds."""
+"""Append missing pure-Rust release archives and checksum the published bytes, never rebuilds."""
 
 import argparse
 import hashlib
@@ -31,9 +31,9 @@ def download(repo: str, tag: str, name: str, directory: pathlib.Path) -> None:
     raise RuntimeError(f"Download failed {DOWNLOAD_ATTEMPTS} times: {name}")
 
 
-def publish(repo: str, tag: str, dist: pathlib.Path, require_wheels: int = 0) -> None:
+def publish(repo: str, tag: str, dist: pathlib.Path, require_archives: int = 0) -> None:
     assets = release_assets(repo, tag)
-    packages = sorted(p for p in dist.iterdir() if p.suffix in {".whl", ".gz"})
+    packages = sorted(p for p in dist.iterdir() if p.name.endswith(".tar.gz"))
     for package in packages:
         if package.name in assets:
             print(f"Preserving published package: {package.name}")
@@ -52,7 +52,7 @@ def publish(repo: str, tag: str, dist: pathlib.Path, require_wheels: int = 0) ->
         root = pathlib.Path(tmp)
         lines = []
         for name, asset in sorted(assets.items()):
-            if not name.endswith((".whl", ".tar.gz")):
+            if not name.endswith(".tar.gz"):
                 continue
             if pathlib.Path(name).name != name:
                 raise RuntimeError(f"Invalid release asset name: {name}")
@@ -63,10 +63,9 @@ def publish(repo: str, tag: str, dist: pathlib.Path, require_wheels: int = 0) ->
                 raise RuntimeError(f"Published asset digest mismatch: {name}")
             lines.append(f"{actual}  {name}")
         if not lines:
-            raise RuntimeError("No published packages to checksum")
-        wheels = sum(1 for line in lines if line.endswith(".whl"))
-        if wheels < require_wheels:
-            raise RuntimeError(f"Release has {wheels} wheels; {require_wheels} required")
+            raise RuntimeError("No published archives to checksum")
+        if len(lines) < require_archives:
+            raise RuntimeError(f"Release has {len(lines)} archives; {require_archives} required")
         sums = root / "SHA256SUMS"
         sums.write_text("\n".join(lines) + "\n", encoding="utf-8")
         subprocess.run(
@@ -80,9 +79,16 @@ def main() -> None:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--dist", type=pathlib.Path, required=True)
-    parser.add_argument("--require-wheels", type=int, default=0, help="Fail unless the release holds this many wheels")
+    parser.add_argument(
+        "--require-archives",
+        "--require-wheels",
+        dest="require_archives",
+        type=int,
+        default=0,
+        help="Fail unless the release holds this many .tar.gz archives",
+    )
     args = parser.parse_args()
-    publish(args.repo, args.tag, args.dist, args.require_wheels)
+    publish(args.repo, args.tag, args.dist, args.require_archives)
 
 
 if __name__ == "__main__":

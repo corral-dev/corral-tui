@@ -1,9 +1,8 @@
 # Test environment and behavioral acceptance
 
-This guide defines how Corral's reusable UI acceptance run stays isolated from
-developer data and live hosted sessions. The owner-facing entry is
-`python3 scripts/acceptance.py`; it is a test helper, not a product command or
-replacement test framework.
+> **2026-12-06 (Pure-Rust CI gate)**: The active full regression gate is `python3 scripts/ci-test.py`, which runs `corral-rs` (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` including isolated `cli_regression`, `state_and_concurrency_regression`, `wire_and_rpc_regression`, and `tmux_regression`), CLI/TUI headless smoke & bench, and external plugin pytest suites (`plugins/smartlist`, `plugins/workflow`). Legacy Python scripts that still `import corral` (`scripts/acceptance.py`, `scripts/acceptance_prompt_navigation.py`, `scripts/remote_open_benchmark.py`, `scripts/verify_clean_install.py`) are retired from active CI; the isolation principles below remain authoritative for all Rust integration tests.
+
+This guide defines how Corral's reusable UI and integration acceptance runs stay isolated from developer data and live hosted sessions.
 
 ## Durable requirements
 
@@ -262,10 +261,6 @@ of superseded timers, and deliver the surviving callback explicitly. A synthetic
 host record is not a real backend; identity/menu-only fixtures must prevent the
 state probe from correctly removing that nonexistent host. Separate real-tmux
 acceptance proves host liveness and input routing.
-
-<!-- 该文档整理/压缩于 2026-10-20 -->
-
-
 ## Asynchronous sidebar toggles
 
 The quick-filter button advances through Focus, Active and All and then awaits
@@ -290,3 +285,5 @@ product entry-point change. The failed fixture must not count as a runtime
 failure, and its own queued run must be cancelled/recovered through the CLI.
 Fixture-helper follow-up: expose the effective caller/worker store and socket
 roots during preparation so this mismatch fails before a delegated run is queued.
+
+<!-- 该文档整理/压缩于 2026-12-05 -->

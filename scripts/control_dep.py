@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compatibility entrypoint for the canonical agent-session-control pin in ``dep_pins.py``."""
+"""Compatibility entrypoint for the canonical seshctl pin in ``dep_pins.py``."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def verify_published_digests() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="agent-session-control dependency pin")
+    parser = argparse.ArgumentParser(description="seshctl dependency pin")
     parser.add_argument(
         "field",
         nargs="?",

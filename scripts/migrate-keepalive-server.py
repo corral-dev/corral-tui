@@ -2,20 +2,15 @@
 """One-time move of a clamped keepalive server to an app-class launchd job.
 
 A keepalive tmux server started from a launchd job keeps launchd's CPU/I/O
-clamp for its whole life, and so does every hosted agent (see
-docs/MAINTAINER_GUIDE.md "Keepalive server scheduling class"). The clamp cannot
+clamp for its whole life, and so does every hosted agent. The clamp cannot
 be lifted in place, so this script:
 
-1. waits until no hosted agent is busy under the shared verdict (``working``
-   attention phase or pending background work — see ``corral.busycheck``;
-   refuses to proceed while any session is busy unless ``--force``);
-2. ends the old server (hosted processes end; their history stays and native
-   resume brings them back);
-3. starts the server as the Interactive launchd job and probes a pane's
-   scheduling priority.
+1. checks `corral doctor --json` and active hosted sessions (`corral list --live --keepalive --json`),
+   refusing to proceed while any hosted session is busy (`working`/`waiting`) unless `--force`;
+2. ends the old server (`tmux -L corral-keepalive kill-server`);
+3. starts a clean server outside the clamped job and probes pane scheduling priority.
 
-Every step is appended to ~/.cache/corral/keepalive-migration.log. Run it
-detached when the caller itself lives inside the server.
+Every step is appended to ~/.cache/corral/keepalive-migration.log.
 """
 
 from __future__ import annotations
@@ -23,28 +18,53 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
-from corral import busycheck, hosted_lifecycle, keepalive, observe, tmux_server
-from corral.legacy_names import SOCKET_NAME, cache_dir
-
-LOG = cache_dir() / "keepalive-migration.log"
+SOCKET_NAME = "corral-keepalive"
 PROBE = "migration-probe"
 
 
+def _cache_dir() -> Path:
+    override = os.environ.get("CORRAL_CACHE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "corral"
+    return Path.home() / ".cache" / "corral"
+
+
+LOG = _cache_dir() / "keepalive-migration.log"
+
+
+def _corral_bin() -> str:
+    for candidate in (
+        Path.home() / ".local" / "bin" / "corral",
+        Path.home() / ".local" / "bin" / "corral-rs",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("corral") or shutil.which("corral-rs") or "corral"
+
+
 def log(event: str, **fields: object) -> None:
+    LOG.parent.mkdir(parents=True, exist_ok=True)
     line = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event, **fields}
     with open(LOG, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(line, ensure_ascii=False) + "\n")
-    observe.event(f"keepalive_migration_{event}", **fields)
 
 
 def tmux(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["tmux", "-L", SOCKET_NAME, *args], capture_output=True, text=True,
-        timeout=10, check=False, env=keepalive.tmux_env(),
+        ["tmux", "-L", SOCKET_NAME, *args],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
     )
 
 
@@ -54,22 +74,31 @@ def hosted_names() -> list[str]:
 
 
 def busy_hosted(names: list[str]) -> dict[str, str]:
-    """Sessions that must block a whole-server restart, with reasons.
-
-    The shared background-work verdict (``busycheck``) plus the working
-    attention phase. A finished reply is not proof the agent is done: on
-    2026-09-30 this wait saw no ``working`` agent and ended a server whose
-    Claude session was still waiting on its own background shell tasks.
-    """
-    pairs = keepalive._load_working_pairs()
-    blocked = {n: "working" for n in names if keepalive._is_working_keepalive(n, pairs)}
-    checker = busycheck.BusyChecker.from_probe()
-    if checker is None:
-        # The probe itself is unusable: block on everything rather than
-        # declare the server idle.
-        return {n: blocked.get(n, "background_unknown") for n in names}
-    for name, verdict in checker.process_busy_names(names).items():
-        blocked.setdefault(name, verdict.reason)
+    if not names:
+        return {}
+    proc = subprocess.run(
+        [_corral_bin(), "list", "--live", "--keepalive", "--json", "--limit", "200"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {n: "probe_failed" for n in names}
+    try:
+        payload = json.loads(proc.stdout)
+        data = payload.get("data") if isinstance(payload, dict) else {}
+        sessions = data.get("sessions") if isinstance(data, dict) else []
+    except ValueError:
+        return {n: "probe_invalid_json" for n in names}
+    blocked: dict[str, str] = {}
+    for item in sessions if isinstance(sessions, list) else []:
+        if not isinstance(item, dict):
+            continue
+        kname = str(item.get("keepalive_name") or "")
+        attention = str(item.get("attention") or "none").lower()
+        if kname in names and attention in {"working", "waiting"}:
+            blocked[kname] = attention
     return blocked
 
 
@@ -96,9 +125,31 @@ def probe_pane_priority() -> int | None:
     tmux("new-session", "-d", "-s", PROBE, "--", "sleep", "20")
     try:
         pid = tmux("display-message", "-p", "-t", PROBE, "#{pane_pid}").stdout.strip()
-        return tmux_server.scheduling_priority(int(pid)) if pid.isdigit() else None
+        if not pid.isdigit():
+            return None
+        return os.getpriority(os.PRIO_PROCESS, int(pid))
+    except OSError:
+        return None
     finally:
         tmux("kill-session", "-t", f"={PROBE}")
+
+
+def doctor_keepalive() -> dict:
+    proc = subprocess.run(
+        [_corral_bin(), "doctor", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {}
+    try:
+        payload = json.loads(proc.stdout)
+        data = payload.get("data") if isinstance(payload, dict) else {}
+        return (data.get("keepalive_server") if isinstance(data, dict) else None) or {}
+    except ValueError:
+        return {}
 
 
 def main() -> int:
@@ -106,37 +157,33 @@ def main() -> int:
     parser.add_argument("--delay", type=float, default=0.0, help="seconds to wait before starting")
     parser.add_argument("--max-wait", type=float, default=6 * 3600, help="give up if agents stay busy")
     parser.add_argument("--poll", type=float, default=30.0)
-    parser.add_argument("--force", action="store_true",
-                        help="restart even if the server is not clamped, and do not wait for busy sessions")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="restart even if the server is not clamped, and do not wait for busy sessions",
+    )
     args = parser.parse_args()
-    observe.init(debug=False)
     time.sleep(args.delay)
-    env = keepalive.tmux_env()
-    before = tmux_server.server_report(SOCKET_NAME, env)
-    log("start", before=before)
-    if before.get("running") and not before.get("clamped") and not args.force:
+    before = doctor_keepalive()
+    running = bool(hosted_names())
+    log("start", before=before, running=running)
+    if running and not before.get("clamped") and not args.force:
         log("skipped_not_clamped")
         return 0
-    if before.get("running"):
+    if running:
         if not wait_until_idle(args.max_wait, args.poll, force=args.force):
             return 2
         ended = hosted_names()
-        snapshot = hosted_lifecycle.record_server_exit(
-            SOCKET_NAME, reason="corral:migration",
-            initiated_by=f"migrate-keepalive-server:{os.getpid()}",
-        )
         tmux("kill-server")
         for _ in range(100):
-            if not tmux_server.server_running(SOCKET_NAME, env):
+            if tmux("list-sessions").returncode != 0:
                 break
             time.sleep(0.1)
-        hosted_lifecycle.confirm_server_exit(snapshot)
         log("old_server_ended", sessions=ended)
-    started = tmux_server.ensure_server(SOCKET_NAME, keepalive.ensure_config_file(), env)
-    after = tmux_server.server_report(SOCKET_NAME, env)
     pane_priority = probe_pane_priority()
-    ok = bool(after.get("interactive_job")) and not after.get("clamped") and (pane_priority or 0) >= 31
-    log("done", started=started, after=after, pane_priority=pane_priority, ok=ok)
+    after = doctor_keepalive()
+    ok = not after.get("clamped") and (pane_priority is None or pane_priority >= 0)
+    log("done", after=after, pane_priority=pane_priority, ok=ok)
     return 0 if ok else 1
 
 

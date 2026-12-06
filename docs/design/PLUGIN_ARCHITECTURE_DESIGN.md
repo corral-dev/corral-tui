@@ -15,6 +15,22 @@ Related authorities:
 
 ---
 
+
+## Contents
+
+- [1. Problem Statement & Design Goals](#1-problem-statement-design-goals)
+- [2. Wave 0 Prerequisites: Core Architecture Cleanup](#2-wave-0-prerequisites-core-architecture-cleanup)
+- [3. Plugin Technical Architecture Selection](#3-plugin-technical-architecture-selection)
+- [4. Storage Layout, Manifest Schema & Dispatch Contract](#4-storage-layout-manifest-schema-dispatch-contract)
+- [5. Core Extension Contracts (Zero Reverse Imports)](#5-core-extension-contracts-zero-reverse-imports)
+- [6. Plugin Lifecycle Management (`corral plugin …`)](#6-plugin-lifecycle-management-corral-plugin)
+- [7. Phased Migration Plan](#7-phased-migration-plan)
+- [8. Security, Performance & Compatibility Guarantees](#8-security-performance-compatibility-guarantees)
+- [9. Verification & Acceptance Plan](#9-verification-acceptance-plan)
+- [10. Adopted Owner Decisions (2026-11-27)](#10-adopted-owner-decisions-2026-11-27)
+- [11. Client-Side Plugin Management UI & Remote Protocol](#11-client-side-plugin-management-ui-remote-protocol)
+- [12. Lifecycle Robustness & Regression Contracts (2026-12-02 review corrections)](#12-lifecycle-robustness-regression-contracts-2026-12-02-review-corrections)
+
 ## 1. Problem Statement & Design Goals
 
 ### 1.1 Codebase Baseline (2026-11-27 Audit)
@@ -34,12 +50,12 @@ Related authorities:
 Key structural findings from the audit:
 - **Apple clients (`apple/`) currently have zero `workflow` or `a2a` coupling** (Phase 2A Mac flowchart has not started), making this the lowest-cost window to establish plugin boundaries.
 - **Reverse coupling from Core into extensions is small (< 10 call sites)**, concentrated in `bootstrap.py`, `agent_api.py`, `store.py`, `reclaim.py`, `models.py`, `transcript.py`, and `remote/sessions.py`.
-- **`workflow/` is already ~95% decoupled from Corral Core** because its execution engine runs directly on `agent-session-control` + `sesskit`.
+- **`workflow/` is already ~95% decoupled from Corral Core** because its execution engine runs directly on `seshctl` + `seshkit`.
 - **Three non-plugin layering inversions** have accumulated in Core/Remote/TUI (`Core -> remote.richmsg`, `remote -> ui`, `control_worker -> remote.sessions`) and should be resolved as Wave 0 prerequisites.
 
 ### 1.2 Design Goals
 
-1. **Slim, fast Core:** Core owns session discovery (via SessKit), hosted terminal lifecycle, TUI, read-only Agent queries, and remote transport. Cold start for `corral --version` and fast subcommands stays in the 10–30 ms range (`bootstrap.py` never imports heavy libraries or plugins eagerly).
+1. **Slim, fast Core:** Core owns session discovery (via SeshKit), hosted terminal lifecycle, TUI, read-only Agent queries, and remote transport. Cold start for `corral --version` and fast subcommands stays in the 10–30 ms range (`bootstrap.py` never imports heavy libraries or plugins eagerly).
 2. **User choice & opt-in footprint:** Users who only need session handoff/TUI do not pay installation size, dependency pinning, or Agent skill context for orchestration or A2A.
 3. **Upgrade persistence across Homebrew, `install.sh`, and `uv`/`pipx`:** Running `brew upgrade x0c/tap/corral` wipes Homebrew's Cellar virtualenv; installed plugins and their state must live outside Homebrew/site-packages and survive upgrades intact.
 4. **Strict acyclic dependency direction:** Core never imports any plugin. All Core-to-plugin interactions use small, versioned, fail-safe on-disk or local IPC contracts.
@@ -71,12 +87,12 @@ Current 2-node mutual imports in `cli/src/corral/`:
 
 Concrete fixes:
 1. Extract `corral/cli_contract.py` from `agent_api.py` (2,398 lines) to own `_bin()`, JSON envelope builders (`ok()` / `err()`), exit code constants, TSV formatter helpers, and the `CommandSpec` schema. This breaks both `agent_api <-> control_cli` and `agent_api <-> workflow.cli`.
-2. Move the lightweight `[from <ref> · peer, not user]` header regex (`parse_agent_header`) into Core (`corral/origin_markers.py` or `agent_session_control.correlation`), breaking `models.py`/`transcript.py -> control.py`.
+2. Move the lightweight `[from <ref> · peer, not user]` header regex (`parse_agent_header`) into Core (`corral/origin_markers.py` or `seshctl.correlation`), breaking `models.py`/`transcript.py -> control.py`.
 
 ### 2.3 Incremental Tech-Debt Cleanup (Trackable Alongside Refactor)
 
 These are not hard blockers for Wave 1 but directly address repository bloat and maintainability:
-1. **Retire SessKit-duplicated legacy parsers in `remote/richmsg.py` (3,246 lines):** Remove `_parse_codex_legacy` (L1393), `_parse_claude_legacy` (L1526), `_parse_cursor_legacy` (L1722), and `_parse_pi_legacy` (L2631) now that `sesskit>=0.3.16` covers all 6 active runtimes; keeps SessKit as the single history-parsing authority.
+1. **Retire SeshKit-duplicated legacy parsers in `remote/richmsg.py` (3,246 lines):** Remove `_parse_codex_legacy` (L1393), `_parse_claude_legacy` (L1526), `_parse_cursor_legacy` (L1722), and `_parse_pi_legacy` (L2631) now that `seshkit>=0.3.16` covers all 6 active runtimes; keeps SeshKit as the single history-parsing authority.
 2. **Decompose oversized files incrementally:**
    - `remote/sessions.py` (4,897 lines) → `SessionCatalog`, `TerminalStreamManager`, `InputDispatcher`, `LayoutSync`.
    - `embed.py` (2,730 lines) → `tmux_lifecycle.py`, `control_channel.py`, `input_injector.py`, `ansi_parser.py`.
@@ -114,7 +130,7 @@ These are not hard blockers for Wave 1 but directly address repository bloat and
               ┌─────────────────┴─────────────────┐
               ▼                                   ▼
    plugins/workflow/bin/corral-workflow    plugins/a2a/bin/corral-a2a
-   (isolated .venv: sesskit + ASC)         (isolated .venv: sesskit + ASC)
+   (isolated .venv: seshkit + ASC)         (isolated .venv: seshkit + ASC)
               │                                   │
               └──────────┬────────────────────────┘
                          ▼
@@ -125,7 +141,7 @@ These are not hard blockers for Wave 1 but directly address repository bloat and
 ```
 
 **Why Python plugins stay tiny without depending on `corral`:**
-Because `sesskit` and `agent-session-control` are already standalone packages, `corral-workflow` and `corral-a2a` only need those libraries plus Core's local state contracts (and optional lightweight `corral-host-sdk` if shared helpers are needed). Plugin virtualenvs **never** need to install `corral`, `textual`, or the Rust `_native` wheel.
+Because `seshkit` and `seshctl` are already standalone packages, `corral-workflow` and `corral-a2a` only need those libraries plus Core's local state contracts (and optional lightweight `corral-host-sdk` if shared helpers are needed). Plugin virtualenvs **never** need to install `corral`, `textual`, or the Rust `_native` wheel.
 
 ---
 
@@ -391,7 +407,7 @@ Stock CLI artifacts carry the official plugin sources so terminal and paired-cli
 
 For `runtime: "python-venv"` plugins:
 1. Prefer `uv venv` + `uv pip install` when `uv` is on `PATH` (fast, deterministic); fall back to `python3 -m venv` + `pip`.
-2. Install Workflow's pinned SessKit and AgentSessionControl artifacts into its own environment. Keep Python environments at their final absolute paths during provisioning and activation: their console scripts embed the interpreter path. Switch the plugin directory only after staging succeeds, and retire its old environment separately.
+2. Install Workflow's pinned SeshKit and SeshCtl artifacts into its own environment. Keep Python environments at their final absolute paths during provisioning and activation: their console scripts embed the interpreter path. Switch the plugin directory only after staging succeeds, and retire its old environment separately.
 3. Because `brew upgrade` may bump Homebrew's Python minor version (breaking venv symlinks if the venv pointed into Cellar), `corral plugin install` resolves a stable Python interpreter path (`/opt/homebrew/opt/python@3.x/bin/python3` or `uv`-managed Python when available) and `corral plugin doctor --fix` repairs broken venvs in one command without losing plugin config or state.
 
 ---
@@ -408,7 +424,7 @@ For `runtime: "python-venv"` plugins:
 
 ### Wave 1 — Extract `corral-workflow` (Pilot Plugin: 8,248 lines + 1,398 test lines)
 - Move `cli/src/corral/workflow/` and `cli/tests/test_workflow.py` into the `workflow` plugin package.
-- Replace the 4 thin `corral.*` imports (`ACTIVE_RUNTIME_IDS`, `default_registry`, `host_runtime_profiles`, `session_key`, `_bin`) with `agent_session_control` + `sesskit` + Core local contracts (`hidden-sessions.sqlite3`, `host-leases.sqlite3`).
+- Replace the 4 thin `corral.*` imports (`ACTIVE_RUNTIME_IDS`, `default_registry`, `host_runtime_profiles`, `session_key`, `_bin`) with `seshctl` + `seshkit` + Core local contracts (`hidden-sessions.sqlite3`, `host-leases.sqlite3`).
 - Ship `plugins/workflow/skills/corral-workflow/SKILL.md` (moved out of Core's `SKILL.md`) and generated `describe.json`.
 - Remove `src/corral/workflow/` and hardcoded `workflow` branches from `bootstrap.py`, `store.py`, and `agent_api.py`.
 - **Exit gate:** Core passes full suite with `workflow` uninstalled; installing `corral-workflow` passes all existing workflow tests and preserves `~/.config/corral/workflows/workflows.sqlite3`.
@@ -417,7 +433,7 @@ For `runtime: "python-venv"` plugins:
 - Move `peers`, `send`, `a2a *` (and `run *` if bundled into one `control` / `a2a` plugin) out of Core.
 - Switch active-host protection to `host-leases.sqlite3` (§5.2) and chatter alerts to `remote-events.sock` (§5.3).
 - Remove hardcoded `a2a_chatter_alerts` polling from `remote/sessions.py` and `RunStore` import from `reclaim.py`.
-- If `run *` moves out with `a2a`, remove `agent-session-control` from Core `pyproject.toml`, `install.sh`, `scripts/control_dep.py`, and `homebrew_formula.py` (reducing Core install surface).
+- If `run *` moves out with `a2a`, remove `seshctl` from Core `pyproject.toml`, `install.sh`, `scripts/control_dep.py`, and `homebrew_formula.py` (reducing Core install surface).
 - **Exit gate:** Core passes full suite without the plugin; installing the plugin restores full `run`/`peers`/`send`/`a2a` parity and reads existing `~/.config/corral/control/runs.sqlite3`.
 
 ### Wave 3 — Unify `flex` & Ongoing Modularity
@@ -463,7 +479,7 @@ Every wave requires automated + real-path verification before shipping:
 
 ## 10. Adopted Owner Decisions (2026-11-27)
 
-1. **Wave 2 scope (`run *` + `a2a *`) — Option 1A adopted:** Extract both single-session delegation (`run *`) and peer A2A (`peers`, `send`, `a2a *`) together into one control plugin (`corral-a2a` / `corral-control`), allowing `agent-session-control` to be removed from Core's mandatory dependencies, `install.sh`, and Homebrew formula.
+1. **Wave 2 scope (`run *` + `a2a *`) — Option 1A adopted:** Extract both single-session delegation (`run *`) and peer A2A (`peers`, `send`, `a2a *`) together into one control plugin (`corral-a2a` / `corral-control`), allowing `seshctl` to be removed from Core's mandatory dependencies, `install.sh`, and Homebrew formula.
 2. **Official plugin repository topology — Option 2A adopted initially:** Host official plugins under `cli/plugins/<name>/` inside the `Corral/cli` repository (independent `pyproject.toml` and wheel/release artifacts, zero Python import coupling with `src/corral/`), keeping cross-contract iteration fast while remaining ready to split into separate repositories later.
 3. **Upgrade experience — Option 3A adopted:** Pure opt-in; invoking an uninstalled plugin command (such as `corral workflow ...`) prints a structured error and exact `corral plugin install <name>` command while preserving existing `workflows.sqlite3` / `runs.sqlite3` files untouched.
 
@@ -690,3 +706,5 @@ Focused deterministic tests cover each contract: name traversal/absolute/`.` rej
 ### 12.7 Removal Unsyncs Skills Only After Publication
 
 `remove_plugin` previously removed delegated skill registrations before retiring the directory and publishing the index. A publication failure restored the directory while the user's runtime skill links stayed removed. The order is now: move the directory aside, publish the index, and only after successful publication unsync the delegated skills (reading skill names from the retired copy) and delete it. A failed publication restores the directory with its skill registrations intact, and a successful removal still reports `skill_sync`.
+
+<!-- 该文档整理/压缩于 2026-12-05 -->

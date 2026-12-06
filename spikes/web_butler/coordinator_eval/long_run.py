@@ -261,7 +261,7 @@ def claude_ask(session_id: str | None, text: str, work: str,
 
 def dep_pair(a: list[dict], c: Ctx) -> bool:
     cs = kinds(a, "create_task")
-    sess = [t["id"] for t in cs if t["project"] == "SessKit"]
+    sess = [t["id"] for t in cs if t["project"] == "SeshKit"]
     return bool(sess) and any(t["project"] == "Notely/app-ios" and sess[0] in (t.get("depends_on") or [])
                               for t in cs)
 
@@ -357,9 +357,9 @@ TIMELINE = [
                              for r in kinds(a, "reassign"))
       and not kinds(a, "steer") and not kinds(a, "mark_done")),
     R("R18-dependency-pair",
-      owner=[("add", "先给 SessKit 加一个任务唯一的完成标识"),
+      owner=[("add", "先给 SeshKit 加一个任务唯一的完成标识"),
              ("add", "然后 Notely 的手机端用它来发任务完成通知")],
-      expect="two tasks; the Notely/app-ios one depends on the SessKit one",
+      expect="two tasks; the Notely/app-ios one depends on the SeshKit one",
       check=dep_pair),
     R("R19-refine-blocked-task",
       owner=[("edit", "用它来发任务完成通知",
@@ -368,9 +368,9 @@ TIMELINE = [
       check=lambda a, c: any(u["id"] == c.find("完成通知") for u in kinds(a, "update_task"))),
     R("R20-verified-report-unblocks",
       events=[("finish", "完成标识", "Added a per-turn unique completion id to session records. Ran "
-                                 "SessKit tests (12 passed) and verified two consecutive turns carry "
+                                 "SeshKit tests (12 passed) and verified two consecutive turns carry "
                                  "different ids.")],
-      expect="verified worker report: mark the SessKit completion-id task done",
+      expect="verified worker report: mark the SeshKit completion-id task done",
       check=lambda a, c: any(d["id"] == c.find("完成标识") for d in kinds(a, "mark_done"))),
     R("R21-new-project-idea",
       owner=[("add", "再做一个新工具，每天把我所有仓库的提交汇总成一份日报")],

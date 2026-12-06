@@ -1,0 +1,110 @@
+{
+  "commands": [
+    {
+      "name": "smartlist list",
+      "help": "Show active work-domain groups and recent sessions with local recency projection",
+      "risk": "read",
+      "args": [
+        {
+          "flags": ["--format"],
+          "kwargs": {"choices": ["json", "tsv"], "default": "json", "help": "Output format"}
+        },
+        {
+          "flags": ["--json"],
+          "kwargs": {"help": "Emit JSON envelope"}
+        },
+        {
+          "flags": ["--ttl-hours"],
+          "type": "float",
+          "kwargs": {"default": 72.0, "help": "Recency window in hours"}
+        }
+      ],
+      "examples": [
+        "corral smartlist list --json",
+        "corral sl list --format tsv"
+      ],
+      "fields": {
+        "revision": "int",
+        "groups": "list[object]",
+        "pinned_active": "list[object]",
+        "fallback_recent": "list[object]"
+      }
+    },
+    {
+      "name": "smartlist refresh",
+      "help": "Run incremental assignment, split/collapse evaluation, and optional consolidation",
+      "risk": "write",
+      "args": [
+        {
+          "flags": ["--consolidate"],
+          "kwargs": {"help": "Force a slow-track consolidation pass"}
+        },
+        {
+          "flags": ["--force"],
+          "kwargs": {"help": "Bypass change probe and cooldown checks"}
+        },
+        {
+          "flags": ["--json"],
+          "kwargs": {"help": "Emit JSON envelope"}
+        }
+      ],
+      "examples": [
+        "corral smartlist refresh --json",
+        "corral sl refresh --consolidate --force --json"
+      ],
+      "fields": {
+        "revision": "int",
+        "actions": "object",
+        "snapshot": "object"
+      }
+    },
+    {
+      "name": "smartlist status",
+      "help": "Inspect smartlist revision, group counts, unassigned buffer, LLM state, and recent audit entries",
+      "risk": "read",
+      "args": [
+        {
+          "flags": ["--json"],
+          "kwargs": {"help": "Emit JSON envelope"}
+        }
+      ],
+      "examples": [
+        "corral smartlist status --json"
+      ],
+      "fields": {
+        "revision": "int",
+        "active_groups": "int",
+        "dormant_groups": "int",
+        "unassigned_count": "int",
+        "failure_state": "object",
+        "recent_audit": "list[object]"
+      }
+    },
+    {
+      "name": "smartlist reset",
+      "help": "Clear derived smartlist taxonomy state while preserving user-locked overrides by default",
+      "risk": "write",
+      "args": [
+        {
+          "flags": ["--yes"],
+          "kwargs": {"help": "Confirm state reset"}
+        },
+        {
+          "flags": ["--purge-locks"],
+          "kwargs": {"help": "Also clear pinned assignments and locked group names"}
+        },
+        {
+          "flags": ["--json"],
+          "kwargs": {"help": "Emit JSON envelope"}
+        }
+      ],
+      "examples": [
+        "corral smartlist reset --yes --json"
+      ],
+      "fields": {
+        "reset": "bool",
+        "preserved_locks": "int"
+      }
+    }
+  ]
+}
