@@ -213,6 +213,7 @@ pub(crate) fn resolve_prompt_occurrence(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn compute_prompt_offset_from_lines(
     history_size: usize,
     cols: usize,
@@ -255,6 +256,7 @@ pub(crate) fn compute_prompt_offset_from_lines(
     target_row.map(|row| history_size.saturating_sub(row))
 }
 
+#[cfg(test)]
 fn wrapped_rows(text: &str, cols: usize) -> usize {
     if !text.as_bytes().contains(&b'\t') {
         return 1 + text.chars().count().saturating_sub(1) / cols;
@@ -294,6 +296,13 @@ fn compute_tmux_prompt_offset(
     }
     let history: usize = parts[0].parse().ok()?;
     let cols: usize = parts[1].parse().ok()?;
+    let raw_out = std::process::Command::new(tmux_bin())
+        .args(["-L", &socket, "capture-pane", "-p", "-S", "-", "-t", pane])
+        .output()
+        .ok()?;
+    if !raw_out.status.success() {
+        return None;
+    }
     let joined_out = std::process::Command::new(tmux_bin())
         .args([
             "-L",
@@ -308,12 +317,19 @@ fn compute_tmux_prompt_offset(
         ])
         .output()
         .ok()?;
-    if !joined_out.status.success() {
-        return None;
-    }
-    let joined_str = String::from_utf8_lossy(&joined_out.stdout);
+    let raw_str = String::from_utf8_lossy(&raw_out.stdout);
+    let joined_str = if joined_out.status.success() {
+        String::from_utf8_lossy(&joined_out.stdout)
+    } else {
+        raw_str.clone()
+    };
+    let raw_lines: Vec<&str> = raw_str.lines().collect();
     let joined_lines: Vec<&str> = joined_str.lines().collect();
-    compute_prompt_offset_from_lines(history, cols, &joined_lines, query, occurrence, total)
+    let wrapped = corral_tmux::prompt_nav::reconcile_wrapped_lines(&raw_lines, &joined_lines, cols);
+    let line_idx = corral_tmux::prompt_nav::select_prompt_line_with_occurrence(
+        &wrapped, query, occurrence, total,
+    )?;
+    Some(history.saturating_sub(line_idx))
 }
 
 pub fn handles_terminal_method(method: &str) -> bool {

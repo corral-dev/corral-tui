@@ -32,3 +32,7 @@ fp:1e028a089e76e078
 fp:6f8ff75e9550dcb2
 fp:c922c6c10db890ea
 fp:4131af55d5ebbcda
+
+# real_runtime_prompt_nav.rs (commit 22b4164a): synthetic unreachable-endpoint Claude test placeholder (all-zero suffix, replaced in follow-up commit)
+fp:c52e0307f106675c
+fp:de36bc667d407a58

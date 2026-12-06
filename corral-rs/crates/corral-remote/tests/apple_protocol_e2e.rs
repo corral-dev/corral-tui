@@ -5,9 +5,17 @@
 //! validating every field against the Swift Codable contracts.
 
 use std::collections::HashSet;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use corral_remote::worker::dispatch_rpc;
 use serde_json::{json, Value};
+
+// These cases may read the same live session; another read can refill the
+// process-wide message cache between the invalidation probe and its next RPC.
+fn live_session_cache() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn call(method: &str, params: Value) -> Value {
     let resp = dispatch_rpc(
@@ -30,6 +38,7 @@ fn call(method: &str, params: Value) -> Value {
 
 #[test]
 fn apple_protocol_full_lifecycle_e2e() {
+    let _cache_guard = live_session_cache();
     // 1. hello
     let hello = call("hello", json!({ "name": "MacBook Max" }));
     assert_eq!(hello["protocol"], 2);
@@ -182,6 +191,7 @@ fn apple_protocol_full_lifecycle_e2e() {
 
 #[test]
 fn apple_protocol_batch1_rpcs_and_local_hints() {
+    let _cache_guard = live_session_cache();
     // 1. hello.local_hints must include 127.0.0.1 and any discovered LAN IPv4
     let hello = call("hello", json!({ "name": "Test Client" }));
     let hints = hello["local_hints"].as_array().expect("local_hints array");
@@ -435,6 +445,8 @@ fn apple_protocol_fulltext_search_returns_real_lines_and_spans() {
 fn apple_protocol_messages_pagination_cache_hit_and_invalidation() {
     use corral_remote::message_cache::global_message_cache;
 
+    let _cache_guard = live_session_cache();
+
     let list_resp = call("sessions.list", json!({ "limit": 5 }));
     let Some(first_key) = list_resp["sessions"]
         .as_array()
@@ -496,6 +508,8 @@ fn apple_protocol_messages_pagination_cache_hit_and_invalidation() {
 fn apple_protocol_media_image_and_file_dispatch() {
     use base64::engine::general_purpose::STANDARD as BASE64_STD;
     use base64::Engine as _;
+
+    let _cache_guard = live_session_cache();
 
     // 1. Missing key returns usage_error
     let bad = dispatch_rpc(

@@ -6,6 +6,20 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.21
+
+### English
+
+- Refactored prompt navigation into a modular core scroll engine with dedicated per-runtime adapters, verified across all 6 runtimes (Claude Code, Codex, OpenCode, Cursor, Pi, Antigravity) with real top-edge landing and native Pi OSC133 / shaded-block navigation.
+- Accelerated TUI prompt jumping directly into prepared prompt history, added contrast-preserving inactive split-pane dimming, and fixed UTF-8 prompt-jump boundary handling.
+- Isolated shared live-session cache assertions in remote tests and hardened prompt-navigation regression coverage.
+
+### 简体中文
+
+- 将提示词跳转重构为核心滚动引擎与分运行时适配器，完成全 6 个运行时（Claude Code、Codex、OpenCode、Cursor、Pi、Antigravity）真实终端验证，实现顶部精准落点与 Pi 原生 OSC133 / 阴影块导航。
+- 优化 TUI 提示词跳转直达已准备历史记录的速度，新增保留可读对比度的非活跃分屏弱化效果，并修复 UTF-8 字符边界跳转问题。
+- 隔离远程测试中的共享活跃会话缓存断言，完善提示词导航回归测试覆盖。
+
 ## 1.0.20
 
 ### English
