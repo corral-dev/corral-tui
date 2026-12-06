@@ -2,28 +2,58 @@
 
 ## §0 目录索引
 
+<!-- toc:begin -->
 - [Scan-worker lifetime during a blocked parse (2026-11-12)](#scan-worker-lifetime-during-a-blocked-parse-2026-11-12)
+  - [Installed acceptance and full-gate limits (2026-11-12)](#installed-acceptance-and-full-gate-limits-2026-11-12)
+  - [Residual-gate repair requirements (2026-11-12)](#residual-gate-repair-requirements-2026-11-12)
+  - [Follow-up repair and integrated acceptance (2026-11-13)](#follow-up-repair-and-integrated-acceptance-2026-11-13)
 - [CPU optimization acceptance (owner approval, 2026-10-25)](#cpu-optimization-acceptance-owner-approval-2026-10-25)
+  - [SeshKit 0.2.20 hot-session refresh handoff (delivered 2026-10-25)](#seshkit-0220-hot-session-refresh-handoff-delivered-2026-10-25)
+  - [Installed CPU verification (2026-10-26)](#installed-cpu-verification-2026-10-26)
+  - [Idle remote tick follow-up (2026-10-26)](#idle-remote-tick-follow-up-2026-10-26)
 - [Agent terminal typing response (owner request, 2026-11-02)](#agent-terminal-typing-response-owner-request-2026-11-02)
 - [Embedded TUI responsiveness (owner report, 2026-11-09)](#embedded-tui-responsiveness-owner-report-2026-11-09)
 - [Remote terminal publish cadence (owner report, 2026-11-09)](#remote-terminal-publish-cadence-owner-report-2026-11-09)
+  - [The 8 KiB bypass merged redraws (measured 2026-11-14)](#the-8-kib-bypass-merged-redraws-measured-2026-11-14)
 - [Remote daemon CPU redesign (2026-11-18)](#remote-daemon-cpu-redesign-2026-11-18)
+  - [Startup storm and steady-state CPU elimination (2026-11-19)](#startup-storm-and-steady-state-cpu-elimination-2026-11-19)
+  - [Round 3 upstream & host scan-cache optimization (2026-11-19)](#round-3-upstream--host-scan-cache-optimization-2026-11-19)
 - [Lightweight help and cache binding](#lightweight-help-and-cache-binding)
 - [什么时候读](#什么时候读)
 - [系统高负载下的调度优先级（为什么「自己不重却卡」）](#系统高负载下的调度优先级为什么自己不重却卡)
+  - [托管子进程被限流（老保活 server 的子女只分到约 2% CPU，2026-09-29）](#托管子进程被限流老保活-server-的子女只分到约-2-cpu2026-09-29)
+  - [Slow new sessions / laggy UI = machine out of memory (2026-09-29 diagnosis)](#slow-new-sessions--laggy-ui--machine-out-of-memory-2026-09-29-diagnosis)
+  - [Stop redundant full rescans (perf-B, 2026-09-30; instrumented on the owner's machine)](#stop-redundant-full-rescans-perf-b-2026-09-30-instrumented-on-the-owners-machine)
 - [Shared scan index freshness scales with measured scan cost (owner report, 2026-11-16)](#shared-scan-index-freshness-scales-with-measured-scan-cost-owner-report-2026-11-16)
-- [同类应用踩坑地图（会话管理 / 内嵌终端 TUI）](#同类应用踩坑地图会话管理-内嵌终端-tui)
+  - [Take history scanning off the TUI process (perf-C, 2026-09-30)](#take-history-scanning-off-the-tui-process-perf-c-2026-09-30)
+  - [Upgrade-safe scanner ownership (2026-10-25)](#upgrade-safe-scanner-ownership-2026-10-25)
+  - [Scan-worker churn backoff (perf-H, 2026-09-30; instrumented on the owner's machine)](#scan-worker-churn-backoff-perf-h-2026-09-30-instrumented-on-the-owners-machine)
+- [同类应用踩坑地图（会话管理 / 内嵌终端 TUI）](#同类应用踩坑地图会话管理--内嵌终端-tui)
+  - [手机远程画面无变化路径（2026-08-27）](#手机远程画面无变化路径2026-08-27)
+  - [手机远程会话历史（2026-08-29）](#手机远程会话历史2026-08-29)
+  - [重启托管后的退避（2026-09-26）](#重启托管后的退避2026-09-26)
+  - [自身占用过高（2026-08-30 本机实测）](#自身占用过高2026-08-30-本机实测)
+  - [Warm list scans rebuild only changed sessions (SeshKit 0.2.19, 2026-10-25)](#warm-list-scans-rebuild-only-changed-sessions-seshkit-0219-2026-10-25)
+  - [2026-08-31 suzhou：扫描降下来之后，吃核的变成实时抓帧](#2026-08-31-suzhou扫描降下来之后吃核的变成实时抓帧)
+  - [高输出时的画面降载原则（2026-08-31）](#高输出时的画面降载原则2026-08-31)
+  - [失焦窗口抓帧降速（2026-09-30）](#失焦窗口抓帧降速2026-09-30)
 - [性能架构](#性能架构)
 - [切换选中会话时的右栏更新](#切换选中会话时的右栏更新)
-- [开屏首卡响应（2026-08-17 第二轮修复：快照秒开 + 首铺分片）](#开屏首卡响应2026-08-17-第二轮修复快照秒开-首铺分片)
+  - [分组切换丝滑化（接续）](#分组切换丝滑化接续)
+  - [新开分屏（加格）链路（2026-08-17 本轮实测与修复，200 卡规模）](#新开分屏加格链路2026-08-17-本轮实测与修复200-卡规模)
+- [开屏首卡响应（2026-08-17 第二轮修复：快照秒开 + 首铺分片）](#开屏首卡响应2026-08-17-第二轮修复快照秒开--首铺分片)
 - [全文搜索索引](#全文搜索索引)
+  - [Rust search index architecture (2026-12-06)](#rust-search-index-architecture-2026-12-06)
+  - [Complete search corpus (2026-10-26)](#complete-search-corpus-2026-10-26)
+  - [Native search latency requirement (2026-10-07)](#native-search-latency-requirement-2026-10-07)
 - [内存预算（2026-10-25）](#内存预算2026-10-25)
 - [派生缓存边界](#派生缓存边界)
+  - [暖缓存扫描的两处开销（v0.24.22 修，别改回去）](#暖缓存扫描的两处开销v02422-修别改回去)
+  - [缓存版本绑定 provider 合约（2026-10-01 consumer-upgrade，别改回去）](#缓存版本绑定-provider-合约2026-10-01-consumer-upgrade别改回去)
 - [原生扩展与分发](#原生扩展与分发)
+  - [Rust 的适用边界](#rust-的适用边界)
 - [测量与验收](#测量与验收)
-- [Remote session-open path (2026-10-25)](#remote-session-open-path-2026-10-25)
-- [2026-12-05 常驻 CPU 与物理内存治理](#2026-12-05-常驻-cpu-与物理内存治理)
-- [2026-12-06 Rust TUI (`corral-tui`) 全链路 Profiling 与性能优化](#2026-12-06-rust-tui-corral-tui-全链路-profiling-与性能优化)
+<!-- toc:end -->
 
 ## Scan-worker lifetime during a blocked parse (2026-11-12)
 
@@ -1033,5 +1063,45 @@ Reproducible via `cargo test --release -p corral-tui --test perf_profile -- --ig
 ### Remaining boundary
 
 The ~3.3 s floor on disk fulltext search (`search_fulltext_candidates`) is dominated by per-session `seshkit_core::commands::read_history()` SQLite queries over `cursor` (200 `.db` files) and `opencode` (200 sessions in a 1.88 GiB shared `.db`). Native SQLite history schemas belong to `SeshKit` (`~/Codes/SeshKit`), so Corral intentionally does not duplicate DB queries; further reduction belongs upstream in `seshkit-core` (e.g., pooled or batched fulltext search APIs).
+
+## Your prompts jump latency
+
+The budget is **50 ms maximum per selection** from the row action to the selected prompt's first visible frame at the existing landing anchor (including transport and rendering). Measure oldest, middle, recent and repeated prompts separately for each supported runtime, and report the maximum, timeouts and wrong landings. A reply, a locating indicator, a cached lookup benchmark or a fast miss cannot satisfy the budget.
+
+Track chat, retained tmux history and runtime-owned fullscreen history separately. Preserve sequence/generation validation, repeated-prompt identity, live terminal mode and the draft. **Hard product boundary (reaffirmed 2026-12-06):** a prompt jump in terminal mode must stay inside the live terminal—**never** substitute a chat/message-bubble history preview or "Return to live terminal" overlay (an attempted TUI/Apple transcript-preview detour was explicitly rejected and reverted on 2026-12-06). Profile the native fullscreen redraw path directly instead of assuming it cannot be fast.
+
+### Native fullscreen prompt-nav profiling & optimization (2026-12-06)
+
+`ControlChannel` `capture-pane -t <pane> -p` averages **0.08 ms**. Prior 500 ms–2.3 s fullscreen jump latencies were dominated by Corral-side waiting (`18–20 ms` poll loops, `55–120 ms` `wait_settled` quiet windows, a `120 ms` `C-g` pre-sleep in OpenCode, single-key stepping, and zero-cache galloping) rather than agent rendering.
+
+Key native optimizations in `corral-tmux/src/prompt_nav/`:
+- **`pane.rs`**: `wait_until` / `wait_settled` poll interval reduced from `18–20 ms` to **`2 ms`**.
+- **`runtimes/pi.rs`**: Pi's `Ctrl+Down`/`Ctrl+Up` stops on **both** user prompts and assistant replies (**2 stops per turn**); sending `2 × delta` in a single `send_bytes` burst (or `Ctrl+Home/End + 2 × N`) with per-pane `(ord, compact_text)` caching and 0 ms quiet-wait early exit lands directly on `start_row = 0` in one redraw.
+- **`runtimes/codex.rs`**: Idle Backtrack sends a 1-shot ` + N×Left + q` burst in one PTY write (requiring transcript view change for repeated prompts so stale identical prompts never false-match) and skips `C-Home` unless `"Earlier messages"` / `"Loading"` is visible.
+- **`scroll_engine.rs` / `runtimes/claude.rs` / `runtimes/opencode.rs`**: Per-pane `ScrollMap` caches all visible mapped prompt ordinals for 1-shot/interpolated initial `PageUp` bursts; batched SGR wheel ticks; `click_header` wait `180 ms` (was `600 ms`), `wheel_burst` timeout `90 ms` (was `320 ms`), settle `8 ms` (was `100–110 ms`); Claude near-top wheel pacing `25 ms` (was `70 ms`); OpenCode `120 ms` `C-g` sleep removed.
+
+Release `cargo test --release -p corral-tmux --test real_runtime_prompt_nav -- --ignored --nocapture --test-threads=1` (6/6 pass, 7.82 s total, live terminal only):
+
+| Runtime | Before | After (live terminal) | Notes |
+|---|---:|---:|---|
+| **Pi (OSC 133)** | 305–1,656 ms | **3.7–11.4 ms** | Cold 1st-call channel open 52.9 ms; hot path ≤ 50 ms |
+| **Codex (Idle Backtrack)** | 518–722 ms | **11.0–20.2 ms** | Cold 1st-call channel open 124.7 ms; hot path ≤ 50 ms |
+| **Codex (Drafted scroll)** | 649–1,285 ms | **53.5–97.7 ms** | 11–17× faster |
+| **Claude Code (scroll)** | 793–2,319 ms | **57.2 ms** (`ord=0`) / 160.8 ms (`ord=3`) / 410–718 ms (repeated/near-bottom) | Remaining floor is Claude's wheel acceleration near top |
+| **Cursor (normal buffer)** | < 15 ms | **< 15 ms** | Host RPC max 15.66 ms |
+
+The host lookup now skips whitespace projection for bodies that cannot contain a candidate token. It counts overlapping occurrences and normalizes only matching bodies when a query contains spaces. Retained-row lookup counts wraps without allocating a row map and stops counting wraps once the requested occurrence is located; it still verifies the final match count.
+
+A/B on the same Mac, release mode, 21 samples per case (12,000 synthetic messages or 10,000 synthetic logical rows):
+
+| Host component | Before median / max | After median / max |
+|---|---:|---:|
+| Repeated prompt lookup | 156.75 / 190.21 ms | 12.60 / 19.70 ms |
+| Unique prompt lookup | 136.64 / 140.62 ms | 3.34 / 4.45 ms |
+| Retained-row lookup | 5.76 / 6.24 ms | 0.83 / 1.18 ms |
+
+Reproduce from `corral-rs/` with `cargo test --release -p corral-remote --lib profile_prompt_lookup -- --ignored --nocapture`. The separate `cargo test --release -p corral-remote --test retained_prompt_rpc -- --nocapture` test opens a private real tmux pane, validates distinct rows for identical prompts and rejects a stale generation. Its host RPC maximum was 15.66 ms across 20 selections, excluding client transport, snapshot projection and presentation.
+
+Fullscreen baseline (`b8ffd9d`, synthetic histories in private tmux sockets; host navigator only): Pi landed seven selections including repeats with the draft intact (172–908 ms, Debug). Claude Code landed three selections at row zero (576–2,176 ms, Release); Codex landed three at row zero (1,654–2,197 ms, Release). OpenCode 2.4.5 showed the `Search commands` and `Search timeline` dialogs, but the then-current navigator waited for older labels and failed all three selections after 2,664–2,693 ms. That is a failure baseline, not a measured landing. These component and isolated-runtime results do not satisfy the 50 ms click-to-frame target on Mac, iPhone, or TUI.
 
 <!-- 该文档整理/压缩于 2026-12-06 -->

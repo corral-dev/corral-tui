@@ -1037,10 +1037,26 @@ impl VtScreen {
         let buf_w = buf_area.width as usize;
         let x_offset = (area.x - buf_area.x) as usize;
         let y_offset = (area.y - buf_area.y) as usize;
-        let pad_mods = if dimmed {
-            Modifier::DIM
+        let (dim_default_fg, dim_default_bg, default_fg_rgb, default_bg_rgb, is_dark) = if dimmed {
+            let bg_rgb = color_to_rgb(default_bg, (23, 26, 27), true);
+            let is_dark = rgb_luma(bg_rgb) < 128;
+            let fg_fallback = if is_dark {
+                (215, 220, 219)
+            } else {
+                (37, 42, 43)
+            };
+            let fg_rgb = color_to_rgb(default_fg, fg_fallback, is_dark);
+            let veiled_bg = veil_bg_rgb(bg_rgb, is_dark);
+            let veiled_fg = veil_fg_rgb(fg_rgb, veiled_bg, false);
+            (
+                Color::Rgb(veiled_fg.0, veiled_fg.1, veiled_fg.2),
+                Color::Rgb(veiled_bg.0, veiled_bg.1, veiled_bg.2),
+                fg_rgb,
+                bg_rgb,
+                is_dark,
+            )
         } else {
-            Modifier::empty()
+            (default_fg, default_bg, (215, 220, 219), (23, 26, 27), true)
         };
         let mut char_buf = [0u8; 4];
 
@@ -1072,17 +1088,36 @@ impl VtScreen {
             while x < cols {
                 let cell = src_row[x];
                 let in_sel = x >= sel_start && x <= sel_end;
-                let fg = cell.fg.unwrap_or(default_fg);
-                let bg = if in_sel {
-                    selection_bg
+                let (fg, bg) = if dimmed && !in_sel {
+                    if cell.fg.is_none() && cell.bg.is_none() && !cell.mods.contains(Modifier::DIM)
+                    {
+                        (dim_default_fg, dim_default_bg)
+                    } else {
+                        let raw_bg = cell
+                            .bg
+                            .map(|c| color_to_rgb(c, default_bg_rgb, is_dark))
+                            .unwrap_or(default_bg_rgb);
+                        let raw_fg = cell
+                            .fg
+                            .map(|c| color_to_rgb(c, default_fg_rgb, is_dark))
+                            .unwrap_or(default_fg_rgb);
+                        let v_bg = veil_bg_rgb(raw_bg, is_dark);
+                        let v_fg = veil_fg_rgb(raw_fg, v_bg, cell.mods.contains(Modifier::DIM));
+                        (
+                            Color::Rgb(v_fg.0, v_fg.1, v_fg.2),
+                            Color::Rgb(v_bg.0, v_bg.1, v_bg.2),
+                        )
+                    }
                 } else {
-                    cell.bg.unwrap_or(default_bg)
+                    let fg = cell.fg.unwrap_or(default_fg);
+                    let bg = if in_sel {
+                        selection_bg
+                    } else {
+                        cell.bg.unwrap_or(default_bg)
+                    };
+                    (fg, bg)
                 };
-                let mods = if dimmed && !in_sel {
-                    cell.mods | Modifier::DIM
-                } else {
-                    cell.mods
-                };
+                let mods = cell.mods;
 
                 let dst = &mut dst_row[x];
                 if cell.width == 0 || cell.ch == ' ' {
@@ -1122,9 +1157,9 @@ impl VtScreen {
                 if dst.symbol() != " " {
                     dst.reset();
                 }
-                dst.fg = default_fg;
-                dst.bg = default_bg;
-                dst.modifier = pad_mods;
+                dst.fg = dim_default_fg;
+                dst.bg = dim_default_bg;
+                dst.modifier = Modifier::empty();
                 dst.diff_option = WIDTH_1;
             }
         }
@@ -1134,9 +1169,9 @@ impl VtScreen {
                 if dst.symbol() != " " {
                     dst.reset();
                 }
-                dst.fg = default_fg;
-                dst.bg = default_bg;
-                dst.modifier = pad_mods;
+                dst.fg = dim_default_fg;
+                dst.bg = dim_default_bg;
+                dst.modifier = Modifier::empty();
                 dst.diff_option = WIDTH_1;
             }
         }
@@ -1179,17 +1214,40 @@ impl VtScreen {
                     }
                 });
 
-                let mut style = Style::default()
-                    .fg(cell.fg.unwrap_or(default_fg))
-                    .bg(if in_sel {
-                        selection_bg
+                let (fg, bg) = if dimmed && !in_sel {
+                    let bg_rgb = color_to_rgb(default_bg, (23, 26, 27), true);
+                    let is_dark = rgb_luma(bg_rgb) < 128;
+                    let fg_fallback = if is_dark {
+                        (215, 220, 219)
                     } else {
-                        cell.bg.unwrap_or(default_bg)
-                    })
-                    .add_modifier(cell.mods);
-                if dimmed && !in_sel {
-                    style = style.add_modifier(Modifier::DIM);
-                }
+                        (37, 42, 43)
+                    };
+                    let fg_rgb = color_to_rgb(default_fg, fg_fallback, is_dark);
+                    let raw_bg = cell
+                        .bg
+                        .map(|c| color_to_rgb(c, bg_rgb, is_dark))
+                        .unwrap_or(bg_rgb);
+                    let raw_fg = cell
+                        .fg
+                        .map(|c| color_to_rgb(c, fg_rgb, is_dark))
+                        .unwrap_or(fg_rgb);
+                    let v_bg = veil_bg_rgb(raw_bg, is_dark);
+                    let v_fg = veil_fg_rgb(raw_fg, v_bg, cell.mods.contains(Modifier::DIM));
+                    (
+                        Color::Rgb(v_fg.0, v_fg.1, v_fg.2),
+                        Color::Rgb(v_bg.0, v_bg.1, v_bg.2),
+                    )
+                } else {
+                    (
+                        cell.fg.unwrap_or(default_fg),
+                        if in_sel {
+                            selection_bg
+                        } else {
+                            cell.bg.unwrap_or(default_bg)
+                        },
+                    )
+                };
+                let style = Style::default().fg(fg).bg(bg).add_modifier(cell.mods);
 
                 if cur_style == Some(style) {
                     cur_text.push(cell.ch);
@@ -1264,6 +1322,138 @@ fn ansi_16(idx: usize, bright: bool) -> Color {
         (6, true) => Color::LightCyan,
         (7, true) => Color::White,
         _ => Color::Reset,
+    }
+}
+
+#[inline]
+fn rgb_luma((r, g, b): (u8, u8, u8)) -> u8 {
+    ((77u16 * r as u16 + 150u16 * g as u16 + 29u16 * b as u16) >> 8) as u8
+}
+
+#[inline]
+fn lerp_u8(a: u8, b: u8, alpha_256: u16) -> u8 {
+    let inv = 256u16.saturating_sub(alpha_256);
+    ((a as u16 * inv + b as u16 * alpha_256 + 128) >> 8) as u8
+}
+
+#[inline]
+fn desaturate_rgb((r, g, b): (u8, u8, u8), alpha_256: u16) -> (u8, u8, u8) {
+    let y = rgb_luma((r, g, b));
+    (
+        lerp_u8(r, y, alpha_256),
+        lerp_u8(g, y, alpha_256),
+        lerp_u8(b, y, alpha_256),
+    )
+}
+
+/// Subtle neutral grayscale veil for inactive pane backgrounds:
+/// gently calms colored highlights and adds a ~5% gray scrim without washing out contrast.
+#[inline]
+fn veil_bg_rgb(bg: (u8, u8, u8), is_dark: bool) -> (u8, u8, u8) {
+    let calmed = desaturate_rgb(bg, 64); // 25% desaturation
+    let scrim = if is_dark {
+        (96, 102, 104)
+    } else {
+        (128, 128, 128)
+    };
+    let alpha = if is_dark { 13 } else { 15 }; // ~5-6% neutral gray veil
+    (
+        lerp_u8(calmed.0, scrim.0, alpha),
+        lerp_u8(calmed.1, scrim.1, alpha),
+        lerp_u8(calmed.2, scrim.2, alpha),
+    )
+}
+
+/// Contrast-preserving grayscale veil for inactive pane foregrounds.
+/// Replaces terminal `Modifier::DIM` (~50% harsh drop) with a subtle 22% blend
+/// (tapering down to ~7-8% for already-muted or SGR-dim text so low-contrast
+/// comments, hints, and diff context always stay legible).
+#[inline]
+fn veil_fg_rgb(fg: (u8, u8, u8), bg: (u8, u8, u8), already_dim: bool) -> (u8, u8, u8) {
+    let desat = desaturate_rgb(fg, 72); // ~28% desaturation for grayscale veil feel
+    let contrast = rgb_luma(desat).abs_diff(rgb_luma(bg)) as u16;
+    let alpha: u16 = if already_dim {
+        18 // ~7% extra softening when cell already carries SGR 2
+    } else if contrast <= 70 {
+        20 // ~8% for already low-contrast / muted text
+    } else if contrast >= 140 {
+        56 // ~22% for high-contrast primary text
+    } else {
+        20 + (contrast - 70) * 36 / 70
+    };
+    (
+        lerp_u8(desat.0, bg.0, alpha),
+        lerp_u8(desat.1, bg.1, alpha),
+        lerp_u8(desat.2, bg.2, alpha),
+    )
+}
+
+#[inline]
+fn color_to_rgb(color: Color, fallback: (u8, u8, u8), is_dark: bool) -> (u8, u8, u8) {
+    match color {
+        Color::Rgb(r, g, b) => (r, g, b),
+        Color::Indexed(idx) => indexed_256_to_rgb(idx, is_dark),
+        Color::Black => {
+            if is_dark {
+                (30, 34, 36)
+            } else {
+                (37, 42, 43)
+            }
+        }
+        Color::Red => (205, 86, 80),
+        Color::Green => (76, 166, 114),
+        Color::Yellow => (212, 165, 58),
+        Color::Blue => (96, 152, 224),
+        Color::Magenta => (186, 120, 208),
+        Color::Cyan => (86, 182, 194),
+        Color::Gray => {
+            if is_dark {
+                (176, 182, 181)
+            } else {
+                (110, 118, 116)
+            }
+        }
+        Color::DarkGray => {
+            if is_dark {
+                (118, 126, 124)
+            } else {
+                (140, 148, 146)
+            }
+        }
+        Color::LightRed => (235, 115, 108),
+        Color::LightGreen => (116, 204, 150),
+        Color::LightYellow => (238, 198, 102),
+        Color::LightBlue => (134, 184, 245),
+        Color::LightMagenta => (214, 152, 232),
+        Color::LightCyan => (124, 210, 222),
+        Color::White => {
+            if is_dark {
+                (232, 236, 235)
+            } else {
+                (247, 248, 248)
+            }
+        }
+        Color::Reset => fallback,
+    }
+}
+
+#[inline]
+fn indexed_256_to_rgb(idx: u8, is_dark: bool) -> (u8, u8, u8) {
+    match idx {
+        0..=7 => color_to_rgb(ansi_16(idx as usize, false), (0, 0, 0), is_dark),
+        8..=15 => color_to_rgb(ansi_16((idx - 8) as usize, true), (255, 255, 255), is_dark),
+        16..=231 => {
+            const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+            let n = idx - 16;
+            let r = LEVELS[(n / 36) as usize];
+            let g = LEVELS[((n % 36) / 6) as usize];
+            let b = LEVELS[(n % 6) as usize];
+            (r, g, b)
+        }
+        232..=255 => {
+            let v = 8 + (idx - 232) * 10;
+            (v, v, v)
+        }
     }
 }
 
@@ -1420,5 +1610,45 @@ mod tests {
         );
         let row0: String = (0..6).map(|x| buf[(x, 0)].symbol()).collect();
         assert_eq!(row0, "X  YAB");
+    }
+
+    #[test]
+    fn dimmed_pane_uses_subtle_rgb_veil_instead_of_harsh_sgr_dim() {
+        let mut vt = VtScreen::new(16, 2);
+        // Normal primary text + low-contrast muted gray text
+        vt.feed(b"Hi \x1b[38;2;100;106;105mMuted");
+        let area = ratatui::layout::Rect::new(0, 0, 16, 2);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let default_fg = Color::Rgb(215, 220, 219);
+        let default_bg = Color::Rgb(23, 26, 27);
+        vt.render_to_buf(
+            area,
+            &mut buf,
+            default_fg,
+            default_bg,
+            true,
+            None,
+            Color::Rgb(62, 84, 74),
+        );
+        // Must NOT inject harsh ANSI Modifier::DIM
+        assert!(!buf[(0, 0)].modifier.contains(Modifier::DIM));
+        // Primary text should be gently softened (~170-185 luma), clearly readable
+        let Color::Rgb(r, g, b) = buf[(0, 0)].fg else {
+            panic!("expected RGB foreground for dimmed primary text");
+        };
+        let fg_luma = rgb_luma((r, g, b));
+        assert!(
+            (160..=195).contains(&fg_luma),
+            "expected gentle dim luma in 160..=195, got {fg_luma}"
+        );
+        // Muted gray text (luma ~104) should retain strong legibility (>= 85 luma)
+        let Color::Rgb(mr, mg, mb) = buf[(3, 0)].fg else {
+            panic!("expected RGB foreground for dimmed muted text");
+        };
+        let muted_luma = rgb_luma((mr, mg, mb));
+        assert!(
+            muted_luma >= 85,
+            "muted text dimmed too heavily: luma={muted_luma}"
+        );
     }
 }
