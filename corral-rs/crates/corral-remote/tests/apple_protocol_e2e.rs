@@ -217,8 +217,14 @@ fn apple_protocol_batch1_rpcs_and_local_hints() {
     }
 
     // 4. session.userPrompts, session.locate_message, session.toolDetail, session.models, session.files, session.skills
-    let list_resp = call("sessions.list", json!({ "limit": 5 }));
-    if let Some(first) = list_resp["sessions"].as_array().and_then(|a| a.first()) {
+    let list_resp = call("sessions.list", json!({ "limit": 20 }));
+    if let Some(first) = list_resp["sessions"].as_array().and_then(|a| {
+        a.iter().find(|s| {
+            s["file_path"]
+                .as_str()
+                .is_some_and(|fp| !fp.is_empty() && std::path::Path::new(fp).exists())
+        })
+    }) {
         let key = first["key"].as_str().unwrap();
         let rt = first["runtime"].as_str().unwrap();
         let up = call("session.userPrompts", json!({ "key": key }));
@@ -447,10 +453,16 @@ fn apple_protocol_messages_pagination_cache_hit_and_invalidation() {
 
     let _cache_guard = live_session_cache();
 
-    let list_resp = call("sessions.list", json!({ "limit": 5 }));
+    let list_resp = call("sessions.list", json!({ "limit": 20 }));
     let Some(first_key) = list_resp["sessions"]
         .as_array()
-        .and_then(|a| a.first())
+        .and_then(|a| {
+            a.iter().find(|s| {
+                s["file_path"]
+                    .as_str()
+                    .is_some_and(|fp| !fp.is_empty() && std::path::Path::new(fp).exists())
+            })
+        })
         .and_then(|s| s["key"].as_str())
     else {
         return;
