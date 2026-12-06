@@ -43,12 +43,12 @@ def main():
     display.save(display_path, optimize=True)
     # Preserve the existing sanitized product capture as evidence on the card.
     capture = root / "docs/screenshots/list.png"
-    card = Image.new("RGB", (1280, 640), "#F6F8F5")
+    card = Image.new("RGB", (1280, 640), "#F4F8FB")
     badge = rounded(master, 224)
     card.paste(badge, (44, 122), badge)
     draw = ImageDraw.Draw(card)
-    draw.text((45, 362), "Corral", font=font(50), fill="#256B4C")
-    draw.multiline_text((47, 438), "All your coding agents.\nOne terminal.", font=font(20), fill="#3B4B40", spacing=8)
+    draw.text((45, 362), "Corral", font=font(50), fill="#0E3B49")
+    draw.multiline_text((47, 438), "All your coding agents.\nOne terminal.", font=font(20), fill="#334B57", spacing=8)
     with Image.open(capture) as screenshot:
         screenshot = screenshot.convert("RGB")
         screenshot.thumbnail((920, 568), Image.Resampling.LANCZOS)
@@ -58,11 +58,11 @@ def main():
     outputs = [master_path, display_path, card_path]
     manifest = {
         "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-        "background": "Cream yellow with dense sage and golden scalloped flowers; bold cream outline around the hat",
-        "composition": "Floral 04 ground with a bold thick cream-white contour around the hat",
+        "background": "Pure crisp white (#FFFFFF) fine cotton-paper ground",
+        "composition": "Simplified tilted calligraphic cowboy hat floating over two offset flowing wave blocks in turquoise-mint and bright sky blue",
         "refined_hat_sha256": hashlib.sha256((root / "brand/refined-hat.png").read_bytes()).hexdigest(),
-        "artwork": "Approved yellow-green cowboy hat wrapped in a bold cream-white outline; Floral 04 repeating flower background",
-        "generation": "gpt-image edit of the approved master adding one thick cream-white hat contour (owner pick, 2026-11-22)",
+        "artwork": "Deep ink-teal calligraphic cowboy hat over offset turquoise-mint and sky-blue flowing wave blocks on pure white",
+        "generation": "gpt-image multi-stage simplification from Corral's original hat (C01 -> V09 -> BG1 -> P03 -> P03-Colors 08; owner pick 2026-12-06)",
         "outputs": {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in outputs},
     }
     (root / "brand/manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
