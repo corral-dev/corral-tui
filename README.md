@@ -226,21 +226,21 @@ brew install x0c/tap/corral
 corral
 ```
 
-Use the full tap name: bare `brew install corral` installs an unrelated tool. Homebrew handles Python and `tmux` automatically.
+Use the full tap name: bare `brew install corral` installs an unrelated tool. Homebrew handles `tmux` automatically.
 
 Upgrade with `brew update && brew upgrade x0c/tap/corral`, or run `corral update` for interactive self-updates (keeps `/Applications/Corral.app` aligned unless `--no-mac` is passed).
 
 <details>
 <summary>Without Homebrew (macOS / Linux direct installer)</summary>
 
-Requires **Python 3.10+** and **tmux 3.2+** (on macOS, the installer bundles an isolated Python and `tmux` automatically if missing):
+Ships as native **Rust** binaries (`corral`, `corral-tui-rs`) and requires **tmux 3.2+** (installed automatically via Homebrew on macOS if missing):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.sh | bash
 corral
 ```
 
-Follow the printed `PATH` guidance if needed. Source-wheel fallback requires Rust.
+Follow the printed `PATH` guidance if needed. Building from source requires Rust (`cargo`).
 
 </details>
 
@@ -301,6 +301,6 @@ See [docs/SKILL.md](docs/SKILL.md) for JSON/TSV/JSONL schemas and workflow/A2A c
 | **[subswap](https://github.com/x0c/subswap)** | Check remaining quota and switch Claude Code, Codex, Cursor, Kimi Code, OpenCode, Command Code, and Antigravity accounts without logging out. |
 | **[agentsync](https://github.com/x0c/agentsync)** | Sync `AGENTS.md`, `CLAUDE.md`, skills, and MCP configs across coding agents from one local source of truth. |
 | **[agent-doc-skills](https://github.com/x0c/agent-doc-skills)** | Navigable project knowledge base skills (`doc-init`, `doc-update`, `doc-compact`) so coding agents do not rediscover your repo every session. |
-| **[sesskit](https://github.com/x0c/sesskit)** | Parse and export local session transcripts from Claude Code, Codex, OpenCode, Cursor, Pi, and Antigravity. |
+| **[seshkit](https://github.com/x0c/seshkit)** | Parse and export local session transcripts from Claude Code, Codex, OpenCode, Cursor, Pi, and Antigravity. |
 
 [MIT License](LICENSE)

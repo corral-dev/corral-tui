@@ -1,5 +1,30 @@
 # corral 性能知识库
 
+## §0 目录索引
+
+- [Scan-worker lifetime during a blocked parse (2026-11-12)](#scan-worker-lifetime-during-a-blocked-parse-2026-11-12)
+- [CPU optimization acceptance (owner approval, 2026-10-25)](#cpu-optimization-acceptance-owner-approval-2026-10-25)
+- [Agent terminal typing response (owner request, 2026-11-02)](#agent-terminal-typing-response-owner-request-2026-11-02)
+- [Embedded TUI responsiveness (owner report, 2026-11-09)](#embedded-tui-responsiveness-owner-report-2026-11-09)
+- [Remote terminal publish cadence (owner report, 2026-11-09)](#remote-terminal-publish-cadence-owner-report-2026-11-09)
+- [Remote daemon CPU redesign (2026-11-18)](#remote-daemon-cpu-redesign-2026-11-18)
+- [Lightweight help and cache binding](#lightweight-help-and-cache-binding)
+- [什么时候读](#什么时候读)
+- [系统高负载下的调度优先级（为什么「自己不重却卡」）](#系统高负载下的调度优先级为什么自己不重却卡)
+- [Shared scan index freshness scales with measured scan cost (owner report, 2026-11-16)](#shared-scan-index-freshness-scales-with-measured-scan-cost-owner-report-2026-11-16)
+- [同类应用踩坑地图（会话管理 / 内嵌终端 TUI）](#同类应用踩坑地图会话管理-内嵌终端-tui)
+- [性能架构](#性能架构)
+- [切换选中会话时的右栏更新](#切换选中会话时的右栏更新)
+- [开屏首卡响应（2026-08-17 第二轮修复：快照秒开 + 首铺分片）](#开屏首卡响应2026-08-17-第二轮修复快照秒开-首铺分片)
+- [全文搜索索引](#全文搜索索引)
+- [内存预算（2026-10-25）](#内存预算2026-10-25)
+- [派生缓存边界](#派生缓存边界)
+- [原生扩展与分发](#原生扩展与分发)
+- [测量与验收](#测量与验收)
+- [Remote session-open path (2026-10-25)](#remote-session-open-path-2026-10-25)
+- [2026-12-05 常驻 CPU 与物理内存治理](#2026-12-05-常驻-cpu-与物理内存治理)
+- [2026-12-06 Rust TUI (`corral-tui`) 全链路 Profiling 与性能优化](#2026-12-06-rust-tui-corral-tui-全链路-profiling-与性能优化)
+
 ## Scan-worker lifetime during a blocked parse (2026-11-12)
 
 A worker is intentionally long-lived; elapsed lifetime alone does not establish
@@ -34,7 +59,7 @@ does not run cleanup handlers, since a blocked parser cannot be joined safely.
 ### Installed acceptance and full-gate limits (2026-11-12)
 
 Source `d249ffc` is pushed and the installed editable CLI remains 0.24.364 with
-SessKit 0.2.24. The actual pipx Python 3.14.8 passes all 76 scan-index/worker
+SeshKit 0.2.24. The actual pipx Python 3.14.8 passes all 76 scan-index/worker
 tests and dependency validation. The new worker owns the current heartbeat and
 serves a covering depth-200 index; an installed depth-50 scan returned 203 rows
 from that index in 12.3 ms. Thirty-second unsampled worker observations measured
@@ -112,7 +137,7 @@ not only a lock refusal before a transaction exists.
 
 The original CPU fixes above remain installed; this follow-up resolves the
 control-contract and derived-cache issues found during their verification.
-The pinned shared runner (AgentSessionControl 0.1.0) is now the sole timeout
+The pinned shared runner (SeshCtl 0.1.0) is now the sole timeout
 owner for never-bound `native_binding_missing` and bound-but-unrecorded/lost
 `native_history_missing`. Corral still owns unreadable-history
 `native_history_unavailable`, verified terminal death, ownership conflict and
@@ -206,27 +231,27 @@ release assets were not changed.
 
 Optimize repeated work without increasing normal state-refresh intervals, slowing input echo, dropping final terminal state, changing terminal stream ordering, or resizing a hosted pane on behalf of a hidden viewer. The previous 50 ms host-stream pacing experiment caused the owner's Mac terminal to nearly stop refreshing and was reverted; do not repeat it as a CPU remedy.
 
-The current investigation found shared scan hits in every observed TUI/remote pass, but both consumers still perform hot-session probes. Native single-session history interpretation and safe incremental/versioned reuse belong to SessKit; Corral consumes a versioned artifact and keeps product attention/notification policy. Pi claims remain host-owned. Cache unchanged claims by exact source identity while checking expiry on every observation; never hide a PID-ownership correction or reuse a torn/failed read.
+The current investigation found shared scan hits in every observed TUI/remote pass, but both consumers still perform hot-session probes. Native single-session history interpretation and safe incremental/versioned reuse belong to SeshKit; Corral consumes a versioned artifact and keeps product attention/notification policy. Pi claims remain host-owned. Cache unchanged claims by exact source identity while checking expiry on every observation; never hide a PID-ownership correction or reuse a torn/failed read.
 
 The TUI also blocked for 62.6 s and 8.5 s when Textual's bounded output queue filled. Preserve the native Textual driver and ordered terminal output, propagate backpressure to paint production, and make low-priority theme queries nonblocking. Do not treat a full queue as permission to drop arbitrary ANSI chunks. Inspected reference: the installed Textual 8.2.8 `drivers/_writer_thread.py` and `drivers/linux_driver.py`; reuse its writer/driver contract, not a second terminal renderer. Verification must include a deliberately blocked output consumer, subsequent recovery to the final screen, immediate input handling, a real terminal capture, and unsampled process CPU deltas. Saved investigation evidence: `/tmp/corral-cpu-deep-20261025/` (ephemeral, not a permanent artifact).
 
-### SessKit 0.2.20 hot-session refresh handoff (delivered 2026-10-25)
+### SeshKit 0.2.20 hot-session refresh handoff (delivered 2026-10-25)
 
-`refresh_session` now shares the warm list memo instead of always rebuilding: Pi reuses a bounded verified JSONL prefix (64 MiB of source bytes / 64 files, keyed by inode, size, mtime/ctime, a frozen head checksum and the last committed line), and OpenCode v2 reads the per-session row plus message aggregate before the memo lookup. The published 0.2.20 artifact introduced this; the 0.2.21 follow-up added the streaming JSONL rebuild without changing the refresh contract. Bump VERSION, both URLs and both digests in `scripts/sesskit_dep.py` together, then `uv lock` and `dev_env.py prepare`. Isolated measurements on the local corpus with a real append/insert per iteration: Pi 13.2 MB refresh 22.5 -> 0.35 ms CPU (263 MB -> 0.09 MB read), OpenCode mean 53.7 -> 9.7 ms with untouched sessions 53.2 -> 1.2 ms.
+`refresh_session` now shares the warm list memo instead of always rebuilding: Pi reuses a bounded verified JSONL prefix (64 MiB of source bytes / 64 files, keyed by inode, size, mtime/ctime, a frozen head checksum and the last committed line), and OpenCode v2 reads the per-session row plus message aggregate before the memo lookup. The published 0.2.20 artifact introduced this; the 0.2.21 follow-up added the streaming JSONL rebuild without changing the refresh contract. Bump VERSION, both URLs and both digests in `scripts/seshkit_dep.py` together, then `uv lock` and `dev_env.py prepare`. Isolated measurements on the local corpus with a real append/insert per iteration: Pi 13.2 MB refresh 22.5 -> 0.35 ms CPU (263 MB -> 0.09 MB read), OpenCode mean 53.7 -> 9.7 ms with untouched sessions 53.2 -> 1.2 ms.
 
-**A provider upgrade invalidates the shared scan index on purpose** (`provider_cohort()` includes the SessKit version). The TUI, remote service and scan worker must all restart onto the same provider build. A mixed pair silently loses `shared_index`, and each old process falls back to repeated full scans: right after the 0.2.20 install the still-running 0.2.19 TUI emitted a 0.7–1.1 s `scan_all` every ~13 s (`cache_hit: false, shared_index: false`). After restarting it on 0.2.20 the same machine measured 16–38 ms scans with `cache_hit: true, shared_index: true`; 60 s unsampled deltas were 47.1% -> 10.6% of one core for the TUI and 13.7% -> 10.9% for the remote service. Do not treat a slow post-upgrade scan as a regression until every consumer has restarted. Recurred 2026-11-16 in the reverse shape: the worker itself exited on a provider change (`scan_worker_provider_drift`, its loaded 0.3.6 against the installed 0.3.7), so no publisher existed at all and every consumer re-parsed the corpus (daemon 66 scans / 495 s of CPU in 15 min, TUI 137 / 207 s, 9–23 s each) until the daemon restarted onto the matching build. Restarting the consumers remains the fix; the runtime miss backoff above only limits the damage meanwhile.
+**A provider upgrade invalidates the shared scan index on purpose** (`provider_cohort()` includes the SeshKit version). The TUI, remote service and scan worker must all restart onto the same provider build. A mixed pair silently loses `shared_index`, and each old process falls back to repeated full scans: right after the 0.2.20 install the still-running 0.2.19 TUI emitted a 0.7–1.1 s `scan_all` every ~13 s (`cache_hit: false, shared_index: false`). After restarting it on 0.2.20 the same machine measured 16–38 ms scans with `cache_hit: true, shared_index: true`; 60 s unsampled deltas were 47.1% -> 10.6% of one core for the TUI and 13.7% -> 10.9% for the remote service. Do not treat a slow post-upgrade scan as a regression until every consumer has restarted. Recurred 2026-11-16 in the reverse shape: the worker itself exited on a provider change (`scan_worker_provider_drift`, its loaded 0.3.6 against the installed 0.3.7), so no publisher existed at all and every consumer re-parsed the corpus (daemon 66 scans / 495 s of CPU in 15 min, TUI 137 / 207 s, 9–23 s each) until the daemon restarted onto the matching build. Restarting the consumers remains the fix; the runtime miss backoff above only limits the damage meanwhile.
 
 **Diagnosing an idle-hot remote service (2026-10-25).** With no client attached, `corral remote _serve` held ~24% of one core. Per-thread sampling put it on `remote-state`; a cProfile of one 1 s tick (0.42 s under the profiler) showed `_refresh_turn_state` at 0.31 s re-deriving all 10 hosted OpenCode sessions (1757 `json.loads`, 0.10 s sqlite), then `_reconcile_attention` 0.09 s and `_probe_hosts` 0.08 s (a `tmux list-sessions` subprocess every second tick). Every OpenCode session looked changed because `_turn_evidence_stamp` uses the shared DB+WAL stat, so any write marks all of them hot. The fix belongs upstream (the 0.2.20 memo above); after it the same tick measured 0.047 s and the service 9.5%. When a future service is idle-hot, check the per-tick probe count and that stamp before adding caches to Corral's scanners; do not lengthen the 1 s state tick, which clients depend on.
 
 ### Installed CPU verification (2026-10-26)
 
-The active CLI is 0.24.354 with SessKit 0.2.21. A fresh 60.94 s unsampled process-time observation measured TUI 11.67%, remote service 6.19%, scan worker 2.86%, tmux 2.33%, and the Mac process without a capturable window 0.80% of one core. The original observation was 18.9%, 13.7%, 3.6%, 3.6%, and 1.5%, respectively. Session activity and machine load differ, so this is delivered-state field evidence, not a controlled causal reduction or foreground terminal-rendering acceptance. Raw evidence: `/tmp/corral-cpu-deep-20261025/cpu-final-60s.json`.
+The active CLI is 0.24.354 with SeshKit 0.2.21. A fresh 60.94 s unsampled process-time observation measured TUI 11.67%, remote service 6.19%, scan worker 2.86%, tmux 2.33%, and the Mac process without a capturable window 0.80% of one core. The original observation was 18.9%, 13.7%, 3.6%, 3.6%, and 1.5%, respectively. Session activity and machine load differ, so this is delivered-state field evidence, not a controlled causal reduction or foreground terminal-rendering acceptance. Raw evidence: `/tmp/corral-cpu-deep-20261025/cpu-final-60s.json`.
 
 The current macOS CLI runner covers 2915 tests with no lint/runtime warnings; one retired-card restart-menu assertion failed under parallel load and passed the maintained single-test retry. The 23 claim-cache/output tests pass separately, including real PTY blocked-output input and final-screen recovery. Do not generalize this to Linux full-suite acceptance: its separate limits remain below. The deployed relay's Linux amd64 binary is byte-identical to a clean build of the committed forwarding implementation; race tests, vet and golangci-lint pass. This establishes artifact identity, not a measured production throughput gain.
 
 ### Idle remote tick follow-up (2026-10-26)
 
-This follow-up targets Corral-owned repeated work, with no SessKit or client protocol change: materialize finished-session notification payloads only when a retry consumes them; read the mobile layout only when a payload needs it and reuse only a matching database revision; read Darwin memory-pressure and swap values in-process with the existing command fallback. Preserve notification identity, retry/abort-settle behavior, independent mobile pins, cross-process layout invalidation, and memory-pressure semantics. Refresh and stream intervals remain unchanged.
+This follow-up targets Corral-owned repeated work, with no SeshKit or client protocol change: materialize finished-session notification payloads only when a retry consumes them; read the mobile layout only when a payload needs it and reuse only a matching database revision; read Darwin memory-pressure and swap values in-process with the existing command fallback. Preserve notification identity, retry/abort-settle behavior, independent mobile pins, cross-process layout invalidation, and memory-pressure semantics. Refresh and stream intervals remain unchanged.
 
 Takeover review found that inserting the lazy payload helper had moved `@dataclass` away from `_ScreenWatch`, removing its generated constructor and breaking screen subscriptions. The declaration is restored; existing screen-capture coverage and new idle/retry, layout-invalidation and native-probe failure cases pass. This defect existed only in the unfinished changes, not the previously installed build.
 
@@ -279,7 +304,7 @@ Live sampling of `corral remote _serve` (`sample`, `events.log`, and component `
 1. **Duplicate background loop threads in `SessionHub.start()`.** Calling `_record_state_baseline()` both after `hydrate_from_snapshot()` and after `store.load()` spawned two complete sets of background threads (`remote-_refresh_loop`, `remote-state`, `remote-_screen_loop`, `remote-_conversation_loop`, `remote-_search_loop`), racing on non-thread-safe `RuntimeRegistry._scan_cache`, running every `scan_all` in pairs, and double-restoring lost hosted sessions on startup (156 `resume_restored` events for ~78 panes). Baseline snapshotting (`_record_state_baseline`) is separated from idempotent single-flight loop startup (`_start_background_loops`), and `SessionStore` serializes `scan_all` calls under `_scan_lock`.
 2. **Unbounded 2 s / 30 s search-catalog and full-text churn in `_search_loop`.** `_search_loop` woke every 2.0 s (`_search_refresh.wait(2.0)`), re-statting ~2,951 histories in `ConversationIndex.refresh()` and re-running `SearchCatalog.refresh()` (19.2 s cold on this host because `opencode.scan_sessions(200)` across a 1.8 GB `opencode.db` alone costs ~12.8–14.4 s, and `SearchCatalog` doubles depth from 128 across 2,948 sessions every 30 s whenever any active runtime moves). `_refresh_loop` also woke `_search_refresh` on every 15 s scan even when `changed` was False, and `_retained_snapshot` woke it even when all retained keys were present in the main store. Redesign: `_search_loop` warms once after startup loading completes, then sleeps on a long idle reconcile (300 s) unless woken by an explicit search query (`list_snapshot(query=...)`, `fulltext_search`), a missing retained key, or a throttled index-only refresh after `changed=True` (without forcing full `SearchCatalog` re-exhaustion when no search client asked for it).
 3. **2 s `mDNSResponder` DNS queries and `fsync` writes in `RemoteDaemon._reconcile_once()`.** Calling `local_hints(port)` every 2.0 s spawned `corral-lan-hints` threads running `socket.getaddrinfo(hostname, ...)` (triggering mDNS queries every 2 s) and atomically wrote + `os.fsync()`'d `remote-status.json` every 2 s even when idle. Redesign: cache `local_hints` in `RemoteDaemon` for 60 s unless `local_port`, `local_enabled`, or the fast zero-DNS UDP outbound IP probe changes, and skip rewriting `remote-status.json` while snapshot fields are unchanged within a 15 s freshness heartbeat.
-4. **Per-tick full-list and shared-DB amplification in `_state_loop` and `SessionStore`.** `_state_loop` ran four separate `all_sessions()` lock+sort+iterate passes every 1 s (`_detect_attention_changes`, `_detect_live_changes`, `_detect_status_changes`, `_detect_marker_changes`), and `_refresh_turn_state` / `_reconcile_attention` recomputed `_antigravity_db_signature` / `_opencode_db_signature` per session per tick. Redesign: snapshot `all_sessions()` once per tick (skipping `refresh_state`-dependent detectors when idle and skipping marker expiry scans until the earliest tracked expiry), and memoize shared-DB signatures per tick. Note: the 1.8 GB `opencode.db` `scan_sessions` cost (14.4 s) and Antigravity `refresh_session` (~22 ms/session) belong to `~/Codes/SessKit` and remain untouched here per ownership boundaries.
+4. **Per-tick full-list and shared-DB amplification in `_state_loop` and `SessionStore`.** `_state_loop` ran four separate `all_sessions()` lock+sort+iterate passes every 1 s (`_detect_attention_changes`, `_detect_live_changes`, `_detect_status_changes`, `_detect_marker_changes`), and `_refresh_turn_state` / `_reconcile_attention` recomputed `_antigravity_db_signature` / `_opencode_db_signature` per session per tick. Redesign: snapshot `all_sessions()` once per tick (skipping `refresh_state`-dependent detectors when idle and skipping marker expiry scans until the earliest tracked expiry), and memoize shared-DB signatures per tick. Note: the 1.8 GB `opencode.db` `scan_sessions` cost (14.4 s) and Antigravity `refresh_session` (~22 ms/session) belong to `~/Codes/SeshKit` and remain untouched here per ownership boundaries.
 5. **Per-frame `reconcile_devices()` in `RemoteService._dispatch_event()`.** Fast-path skip when a channel has no subscribers and throttle event-path `reconcile_devices()` to 0.5 s while keeping `_reconcile_loop` (2 s) and `_check_access` immediate.
 
 All normal state, scan, screen, and conversation intervals (`_STATE_TICK = 1.0`, `_REFRESH_RECONCILE = 15.0`, `_SCREEN_INTERVAL = 0.2`, `_CONVERSATION_INTERVAL = 1.0`, `_CONVERSATION_ACTIVE_INTERVAL = 0.25`) remain unchanged.
@@ -296,7 +321,7 @@ Follow-up profiling after a host restart (`corral remote _serve` + child `corral
 6. **Shared-scan steady-state reuse:** `SessionStore.refresh()` takes `_merge_live_state()` beyond `_FULL_MERGE_INTERVAL` when `shared` and `cache_hit` are True, `not self._provisional`, `not self._force_ended`, `_memory_keys_match_scan(scanned)`, and `_scanned_content_signature(scanned)` matches the last full merge's signature. `scan_index.try_consume()` caches decoded payloads by `_meta_signature(path, cohort)`, and `scan_index.publish()` checks `_LAST_PUBLISH` throttling before deep-copying session dicts.
 7. **Unchanged title fast path:** `SessionStore.poll_title_updates()` skips regex `resolve_initial_title()` for sessions already in `self.display_titles` when the title cache did not change.
 8. **Persistent viewer connection:** `embed.py` reuses a persistent `host-viewers.sqlite3` WAL connection under `_VIEWER_LOCK` (with inode/path/schema-ready validation, error self-heal, and mock transparency for `_connect_host_viewers()`) and uses `_HOST_VIEW_WRITE_INTERVAL = 3.0` s.
-9. **Upstream boundary note:** `~/Codes/SessKit` currently persists `session_meta` only for `codex`/`cursor`/`kimi` (none for `opencode`/`antigravity`/`pi`/`claude`), leaving cold `opencode.scan_sessions(200)` at ~13.5–15.8 s and warm `antigravity.scan_sessions(200)` at ~903 ms; fixing persistent metadata for those runtimes belongs upstream in `~/Codes/SessKit`.
+9. **Upstream boundary note:** `~/Codes/SeshKit` currently persists `session_meta` only for `codex`/`cursor`/`kimi` (none for `opencode`/`antigravity`/`pi`/`claude`), leaving cold `opencode.scan_sessions(200)` at ~13.5–15.8 s and warm `antigravity.scan_sessions(200)` at ~903 ms; fixing persistent metadata for those runtimes belongs upstream in `~/Codes/SeshKit`.
 10. **Exclude rolling chunks from `is_session_arrival_path()`:** `history_watch.is_session_arrival_path()` excludes Antigravity rolling log chunks (`"/chunks/"`) and root `history.jsonl` so active turns cannot continuously increment `arrival_seq`, reset `scan_worker` churn backoff, or arm `_refresh_loop` arrival-follow.
 11. **Per-session Antigravity DB stamp:** `_antigravity_db_signature()` keys per-session stamps from `scan_antigravity._read_all_summaries()` (cached by DB+WAL stat signature, falling back to file stat when unavailable) so one active Antigravity session does not invalidate `_turn_evidence_stamp()` and `_reconcile_attention()` for all other live Antigravity sessions every second.
 12. **Forced-local `refresh()` worker handoff:** `SessionStore.refresh()` also awaits a newly spawned `scan_worker` via `_wait_for_scan_worker_index()` before falling back to a local scan, preventing a `kickstart -k` / worker-respawn race from duplicating the cold scan in both processes.
@@ -304,14 +329,14 @@ Follow-up profiling after a host restart (`corral remote _serve` + child `corral
 
 ### Round 3 upstream & host scan-cache optimization (2026-11-19)
 
-Adopted design for persistent cold/warm scan cost elimination across shared dependencies and host adapters (preserving all normal refresh intervals, memory bounds from Round 2, and SessKit/Corral ownership separation):
+Adopted design for persistent cold/warm scan cost elimination across shared dependencies and host adapters (preserving all normal refresh intervals, memory bounds from Round 2, and SeshKit/Corral ownership separation):
 
 1. **Multi-session DB persistent metadata (`PerformanceCache.get_versioned_session` / `put_versioned_session`):** Adds `versioned_session_meta(runtime, cache_key, source_path, dev, ino, version, payload, accessed_at)` alongside `session_meta` in `~/.cache/corral/performance-cache.sqlite3`, sharing per-scan snapshot reads (`begin_scan()` / `end_scan()` plus scan-local `_source_id_cache` for `(dev, ino)`), batched flushes (`flush_pending()`), hourly `prune_stale_sessions()`, `status()`, and `clear()`.
 2. **Stat-stamped Codex claim memo & cheap live filtering:** `corral.codex_identity` replaces `Path.glob()` with `os.scandir()` stat reuse and caches parsed `(thread_id, rollout_raw, pid)` in a bounded `_CLAIM_MEMO` keyed by path plus `(dev, ino, size, mtime_ns, ctime_ns)`, checking `_UUID` and `os.kill(pid, 0)` before calling `realpath()` (liveness is never cached).
 3. **Single-scan handoff-wrapper fast path:** `corral.runtime.host_extension` scans `split_handoff_text()` / `peel_handoff_text()` inputs with one compiled regex `_HANDOFF_FAST_HINT_RE` covering all handoff intros, noise prefixes, original-request tags, and leading `Task:` / `任务：` markers, falling back cleanly when matched and preserving exact single-line / multi-line whitespace semantics when unmatched.
-4. **Upstream `SessKit 0.3.12` pin:** Consumes native Rust OpenCode `content_fingerprint`, OpenCode v2 chunked scanning + persisted `versioned_session_meta` + exact v1 `MAX(time_updated)` cutoff pruning, Antigravity L1/L2 metadata + stat-stamped summary/history caching + direct-path `refresh_session`, Pi L2 persistence + lazy `open_file_paths`, Codex `os.scandir` one-stat collection + Codex/Cursor filtered/empty persistence, fast `ListRecordMemo` container copying, and macOS missing-key environ / tracked-live start-time caching.
+4. **Upstream `SeshKit 0.3.12` pin:** Consumes native Rust OpenCode `content_fingerprint`, OpenCode v2 chunked scanning + persisted `versioned_session_meta` + exact v1 `MAX(time_updated)` cutoff pruning, Antigravity L1/L2 metadata + stat-stamped summary/history caching + direct-path `refresh_session`, Pi L2 persistence + lazy `open_file_paths`, Codex `os.scandir` one-stat collection + Codex/Cursor filtered/empty persistence, fast `ListRecordMemo` container copying, and macOS missing-key environ / tracked-live start-time caching.
 
-Measured live validation on this workstation (`limit=200`, `sesskit==0.3.12`, native enabled, persisted SQLite cache populated across 68 Antigravity, 256 Codex, 216 Cursor, 3 Kimi, 348 Pi rows in `session_meta` and 200 OpenCode rows in `versioned_session_meta`):
+Measured live validation on this workstation (`limit=200`, `seshkit==0.3.12`, native enabled, persisted SQLite cache populated across 68 Antigravity, 256 Codex, 216 Cursor, 3 Kimi, 348 Pi rows in `session_meta` and 200 OpenCode rows in `versioned_session_meta`):
 
 | Runtime | `0.3.11` sig (ms) | `0.3.12` sig1 / sig2 (ms) | `0.3.11` cold proc (ms) | `0.3.12` cold proc (ms) | `0.3.11` warm (ms) | `0.3.12` warm (ms) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -329,27 +354,12 @@ Measured live validation on this workstation (`limit=200`, `sesskit==0.3.12`, na
 
 ## Lightweight help and cache binding
 
-Help and version queries must not import SessKit parsers or initialize the history cache bridge. The package initializer previously called `_wire_sesskit_cache()` unconditionally, which pulled SessKit's parser package into every command despite the lightweight bootstrap. Keep the binding function available, but invoke it from `corral.scan` package initialization, immediately before the Corral scanner aliases are used. This preserves Corral's cache provider for real scans while keeping help independent of session parsing. Verify both a fresh help process without parser imports and scanner initialization with the existing cache provider attached.
+Help and version queries must not import SeshKit parsers or initialize the history cache bridge. The package initializer previously called `_wire_seshkit_cache()` unconditionally, which pulled SeshKit's parser package into every command despite the lightweight bootstrap. Keep the binding function available, but invoke it from `corral.scan` package initialization, immediately before the Corral scanner aliases are used. This preserves Corral's cache provider for real scans while keeping help independent of session parsing. Verify both a fresh help process without parser imports and scanner initialization with the existing cache provider attached.
 
 ## 什么时候读
 
 改、评审、优化或排查启动、会话扫描、对话预览、内嵌终端渲染、**侧边栏列表重建与分屏加格**、缓存、原生扩展、安装包或发布流水线时先读本文；**排查「电脑忙时 corral 卡、自身占用却不高」「corral 内新开任何助手都慢、外面直接启动秒开」「新开会话要等半分钟 / 内存被托管会话占满 / swap 爆 / 整机 load 两百多」「自身 CPU 占用过高 / 风扇狂转 / 两个窗口特别吃 CPU」「Cursor 进程过多 / 活动监视器一堆 agent / cursor-agent」「同类会话管理 / 内嵌终端 TUI 的性能坑」「打开大历史第一次解析整份 JSONL / 详情把通道堵住」时也读**（见「系统高负载下的调度优先级」、「托管子进程被限流」、「Slow new sessions / laggy UI = machine out of memory」、「自身占用过高」与「同类应用踩坑地图」）。**性能优化动手前先做一轮外部调研**（同类 TUI / 终端工具的公开优化经验），再结合本地计时拆解，不要只靠本地 profile 闭门造车（机主 2026-08-17 纠正；本地计时的做法见「新开分屏（加格）链路」节）。各助手历史语义仍以 `SESSION_SCANNING_KNOWLEDGE_BASE.md` 为准，终端交互语义仍以 `EMBEDDED_TERMINAL_KNOWLEDGE_BASE.md` 为准。
 
-## §0 目录索引
-
-- [什么时候读](#什么时候读)
-- [系统高负载下的调度优先级](#系统高负载下的调度优先级为什么自己不重却卡)
-- [托管子进程被限流](#托管子进程被限流老保活-server-的子女只分到约-2-cpu2026-09-29)
-- [Slow new sessions / laggy UI = machine out of memory](#slow-new-sessions--laggy-ui--machine-out-of-memory-2026-09-29-diagnosis)
-- [同类应用踩坑地图](#同类应用踩坑地图会话管理--内嵌终端-tui)
-- [性能架构](#性能架构)
-- [切换选中会话时的右栏更新](#切换选中会话时的右栏更新)
-- [开屏首卡响应](#开屏首卡响应2026-08-17-第二轮修复快照秒开--首铺分片)
-- [全文搜索索引](#全文搜索索引)
-- [派生缓存边界](#派生缓存边界)
-- [原生扩展与分发](#原生扩展与分发)
-- [测量与验收](#测量与验收)
-- [Remote session-open path](#remote-session-open-path-2026-10-25)
 
 ## 系统高负载下的调度优先级（为什么「自己不重却卡」）
 
@@ -410,7 +420,7 @@ Verified evidence (single snapshots; reproduce each with the command shown):
 
 ### Stop redundant full rescans (perf-B, 2026-09-30; instrumented on the owner's machine)
 
-Root causes (measured, not guessed): (1) `cache_hit=false` on nearly every pass because the OpenCode list signature contains the `-wal` file mtime at microsecond precision, which changes on every SQLite write while agents run — so `last_scan_cache_hit_all` is always false and every TUI/remote refresh pays a full `_merge_scanned` instead of `_merge_live_state`. SessKit owns that signature; Corral must not re-implement it. (2) `shared_index=false` on every pass because `try_consume` requires the consumer's whole `keep_ids` set to be present in the published buckets, while `remembered_ids_by_runtime()` on this machine returns 420 ids (mostly stale pins/groups pointing at long-gone sessions) that no limit-50 scan can cover — verified by `try_consume` MISS on a 1.5 s-old same-limit index; the remote daemon (limit 200) additionally can never consume the TUI's limit-50 index. (3) Disk churn: `scan-index.json` (~420 KB) is rewritten by every `scan_all` (~3 s TUI + ~15 s remote), `sidebar-snapshot.json` (~423 KB) on most refreshes, stale `scan-index.json.tmp.*` files linger after killed publishes, and `performance-cache.sqlite3` (56 MB, 32773 `session_meta` rows) is never pruned for stale rows while its WAL grows.
+Root causes (measured, not guessed): (1) `cache_hit=false` on nearly every pass because the OpenCode list signature contains the `-wal` file mtime at microsecond precision, which changes on every SQLite write while agents run — so `last_scan_cache_hit_all` is always false and every TUI/remote refresh pays a full `_merge_scanned` instead of `_merge_live_state`. SeshKit owns that signature; Corral must not re-implement it. (2) `shared_index=false` on every pass because `try_consume` requires the consumer's whole `keep_ids` set to be present in the published buckets, while `remembered_ids_by_runtime()` on this machine returns 420 ids (mostly stale pins/groups pointing at long-gone sessions) that no limit-50 scan can cover — verified by `try_consume` MISS on a 1.5 s-old same-limit index; the remote daemon (limit 200) additionally can never consume the TUI's limit-50 index. (3) Disk churn: `scan-index.json` (~420 KB) is rewritten by every `scan_all` (~3 s TUI + ~15 s remote), `sidebar-snapshot.json` (~423 KB) on most refreshes, stale `scan-index.json.tmp.*` files linger after killed publishes, and `performance-cache.sqlite3` (56 MB, 32773 `session_meta` rows) is never pruned for stale rows while its WAL grows.
 
 Contracts (acceleration only; any error = miss, `CORRAL_CACHE=0` bypasses everything): (a) the shared index records which keep ids its own scan could not cover (`uncoverable_keep`); a consumer hits iff its keep ids minus that set are all present — same-sidebar processes then hit (a process also consumes its own publish, so a lone TUI scans locally only about every 12 s instead of every 3 s), newly pinned sessions still force a local scan; (b) tried and reverted: letting `SessionStore.refresh` take the light `_merge_live_state` path on stable session-key sets despite a signature miss — three existing `TuiLayoutTests` fail because light merge skips provisional retirement, force-ended suppression and hosted rebinding; teaching light merge those transitions is future work, not this task; (c) per-process index publishes are throttled to at most one per 5 s with identical result keys (still inside the 12 s consume TTL), stale `tmp.*` files are cleaned best-effort on publish, and the sidebar snapshot is rewritten only when session keys change or 60 s elapsed; (d) `PerformanceCache.prune` also drops bounded batches of stale `session_meta` rows (superseded parser version or vanished path); (e) under `reclaim.memory_pressure()` both refresh loops back off without changing the normal cadence — TUI reconcile 60 s→180 s with min gap 3 s→12 s, remote reconcile/min-gap 15 s→60 s — evaluated once per pass (two `sysctl` forks, never on the UI thread); FS-event wakes are preserved, only the polling floor moves. (f) 2026-11-16: a full scan that missed every cache and still cost ≥ 2 s is spaced out at runtime — the remote hub doubles its reconcile and min-gap from 15 s up to a 120 s cap over consecutive slow misses and clears on the first hit (`SessionHub._note_scan_cost`, one `scan_miss_backoff` event on entry and on clear). This reacts to a measured miss; it is not a longer `REFRESH_MIN_GAP`: cached scans of any duration and cheap misses keep the normal cadence, and the 1 s state loop still publishes dots, Working, list changes and notifications. Measured storm and reproduction are in the remote KB section `Async conversation first snapshot` (2026-11-16). Prohibited: lengthening `REFRESH_MIN_GAP` globally, putting WAL mtimes back into any list signature, or holding a scan snapshot across scans.
 
@@ -434,7 +444,7 @@ Retained diagnostic (2026-10-09): running `FooterVersionTests` directly outside 
 
 ### Upgrade-safe scanner ownership (2026-10-25)
 
-The worker and all derived snapshots belong to Corral, not SessKit's native parsers. Keep one user-wide worker lock, but scope shared indexes by `sha256(provider_cohort)[:10]`: `scan-index-<digest>.json`. Never migrate a legacy snapshot into a new cohort or trust its payload without the existing cohort, depth, keep-id and TTL checks. Leave the single legacy `scan-index.json` ignored; older installed processes do not participate in new publication locks. Only recognized cohort-index filenames untouched for seven days are cleanup candidates. Publishers and cleanup must hold the same per-index advisory lock; check covering depth inside that lock so a racing narrow writer cannot replace a fresh wide snapshot. Publish throttling commits only after a successful replacement and must include keep coverage.
+The worker and all derived snapshots belong to Corral, not SeshKit's native parsers. Keep one user-wide worker lock, but scope shared indexes by `sha256(provider_cohort)[:10]`: `scan-index-<digest>.json`. Never migrate a legacy snapshot into a new cohort or trust its payload without the existing cohort, depth, keep-id and TTL checks. Leave the single legacy `scan-index.json` ignored; older installed processes do not participate in new publication locks. Only recognized cohort-index filenames untouched for seven days are cleanup candidates. Publishers and cleanup must hold the same per-index advisory lock; check covering depth inside that lock so a racing narrow writer cannot replace a fresh wide snapshot. Publish throttling commits only after a successful replacement and must include keep coverage.
 
 A current consumer may terminate a registered mismatched-cohort worker only after confirming an exact Python `-m corral.scan_worker` invocation and rechecking the registered heartbeat. A drifted consumer must never reap or respawn: otherwise an old window can repeatedly terminate the new worker. Workers exit on loaded-provider/on-disk drift or `updater.install_replaced()`; metadata describes a distribution, not necessarily an editable/shadowed import, so those imports require checking their own source version rather than comparing against unrelated/stale metadata. Missing metadata is unknown, not an upgrade. The flock, not `kill(pid, 0)`, determines whether a terminated zombie released the singleton; spawned children have a nonblocking wait owner. PID validation reduces but cannot atomically eliminate POSIX PID-reuse races.
 
@@ -527,25 +537,25 @@ Decision: the worker backs off full parses while consecutive parses show an unch
 
 **已落地（v0.24.153）**：嵌套历史改为逐文件 `stat` + pid 快照做 `scan_signature`（含 Cursor/Kimi），签名未变的运行时跳过完整扫描（含 macOS `lsof`）；`live_processes` 在 Darwin 上一次合并查询 cwd，并按 pid 集合缓存 cwd / 命令行 / 环境。不要退回祖先目录 mtime 或逐 pid `lsof`。未变化窗口的重扫应从秒级降到几十毫秒量级。**列表级 Cursor WAL 仍会每轮打穿签名 → 见下方 v0.24.185**；在那之前 cwd/`store.db`/命令行探测已不再对每个 agent 各 fork 一次。
 
-**已落地（v0.24.185 / SessKit 0.1.2，2026-09-12 本机复现）**：用户可见症状是 TUI 卡死或按键极慢，事件日志里 `scan_all` 约每 3–4 秒一条、界面 `session_count≈178`、远程≈617，单次重扫 P50 约 0.5s、尖峰可到十几秒甚至远程 60s+，进程瞬时 70%+ CPU。根因仍是「助手在写时签名永远变 → 全量重扫 + 整表合并」叠远程同盘争用，不是抓帧死循环。
+**已落地（v0.24.185 / SeshKit 0.1.2，2026-09-12 本机复现）**：用户可见症状是 TUI 卡死或按键极慢，事件日志里 `scan_all` 约每 3–4 秒一条、界面 `session_count≈178`、远程≈617，单次重扫 P50 约 0.5s、尖峰可到十几秒甚至远程 60s+，进程瞬时 70%+ CPU。根因仍是「助手在写时签名永远变 → 全量重扫 + 整表合并」叠远程同盘争用，不是抓帧死循环。
 
 1. **Cursor 列表级 `scan_signature` 不再包含 `store.db-wal`**（正文缓存的 `extra_version` 仍带 WAL）。流式写入只动 WAL 时复用上一轮 `scan_sessions`；`store.db`/meta 真正 checkpoint 或进程启停仍会失效。**禁止**为「预览要看见 WAL」把 `-wal` 加回列表签名——预览/对话缓存与列表签名是两套版本键。
 2. **macOS `ps -axo` 在约 1s 内跨 agent/pi 签名复用**；同一轮 `_merge_scanned` / `_merge_live_state` 内 `tmux list-sessions` 只列一次（`liveness.tmux_list_wave`），禁止跨刷新 TTL（会串单测 mock）。
 3. **`SessionStore.refresh`：签名全命中且距上次完整合并 <12s 时走 `_merge_live_state`**（只刷新托管标注与关注圆点，不整表替换）；事件里 `reason=refresh_live`、`cache_hit=true`。完整合并仍兜住新会话与集合变化。
 4. **轻量合并前必须 `_memory_keys_match_scan(scanned)`**：内存会话键集合与本轮扫描键不一致时强制完整 `_merge_scanned`。乐观删除先清空内存、磁盘删除失败后若仍走 live merge，侧栏会空着不回来（2026-09-12 修 live 路径时踩过）。禁止「签名命中就永远不看 scanned」。**比较必须忽略 `provisional` 占位**（v0.24.212）：未转正托管卡是故意多出来的键，算进去会让 `refresh_live` 永不出现。
 
-**修完后验收**：必须完全退出再开 TUI（旧进程仍跑旧代码）。再读 `~/.cache/corral/events.log`：助手流式写入期间应出现 `reason=refresh_live` + `cache_hit=true`；若仍全是 `reason=refresh` 且每 3–4s 一条、`duration_ms` 经常数百毫秒以上，先核版本号与 SessKit ≥0.1.2，再查是否两扇窗口 / `remote on` 同盘重复扫。
+**修完后验收**：必须完全退出再开 TUI（旧进程仍跑旧代码）。再读 `~/.cache/corral/events.log`：助手流式写入期间应出现 `reason=refresh_live` + `cache_hit=true`；若仍全是 `reason=refresh` 且每 3–4s 一条、`duration_ms` 经常数百毫秒以上，先核版本号与 SeshKit ≥0.1.2，再查是否两扇窗口 / `remote on` 同盘重复扫。
 
-### Warm list scans rebuild only changed sessions (SessKit 0.2.19, 2026-10-25)
+### Warm list scans rebuild only changed sessions (SeshKit 0.2.19, 2026-10-25)
 
-Symptom: with five live OpenCode TUIs writing history, `corral.scan_worker` (child of `corral remote _serve`) held a steady ~50% of one core and accumulated 14.5 min CPU in 1.5 h. `sample`/`py-spy` showed the worker inside SessKit's list path, not Corral orchestration; the 2 s poll floor and churn backoff were working as designed, but every pass still re-parsed every listed session.
+Symptom: with five live OpenCode TUIs writing history, `corral.scan_worker` (child of `corral remote _serve`) held a steady ~50% of one core and accumulated 14.5 min CPU in 1.5 h. `sample`/`py-spy` showed the worker inside SeshKit's list path, not Corral orchestration; the 2 s poll floor and churn backoff were working as designed, but every pass still re-parsed every listed session.
 
-Two SessKit list-path defects, both invisible from Corral:
+Two SeshKit list-path defects, both invisible from Corral:
 
 1. OpenCode's list-level `scan_signature` hashed every tracked row value, so each WAL change read ~1 GB of message bodies: 1.2–1.5 s CPU per fingerprint.
 2. `scan_sessions` rebuilt every listed record on every pass: OpenCode decoded all 470 v2 transcripts and Pi reread all 210 listed JSONL files whenever one session changed.
 
-Fix (SessKit 0.2.19, published as a versioned artifact): message bodies contribute their byte length (`octet_length`; `length` before SQLite 3.43) instead of content, and a bounded `ListRecordMemo` reuses built records keyed by native source state (OpenCode: session row plus message count/max/sum `time_updated`/sum `seq`/sum byte length; Pi: inode, size, mtime and ctime in ns) plus the host's cache tag and excerpt transform. A version mismatch always rebuilds, versions are read before the build. **0.2.20 supersedes the single-session half:** `refresh_session` now shares the same memo instead of always rebuilding (see the 0.2.20 section above). Corral consumes it through the complete pin: `scripts/sesskit_dep.py`, `pyproject.toml` (`sesskit>=` plus the uv source), the `install.sh` curl|bash fallback, the `updater.py` mirror and `uv.lock`.
+Fix (SeshKit 0.2.19, published as a versioned artifact): message bodies contribute their byte length (`octet_length`; `length` before SQLite 3.43) instead of content, and a bounded `ListRecordMemo` reuses built records keyed by native source state (OpenCode: session row plus message count/max/sum `time_updated`/sum `seq`/sum byte length; Pi: inode, size, mtime and ctime in ns) plus the host's cache tag and excerpt transform. A version mismatch always rebuilds, versions are read before the build. **0.2.20 supersedes the single-session half:** `refresh_session` now shares the same memo instead of always rebuilding (see the 0.2.20 section above). Corral consumes it through the complete pin: `scripts/seshkit_dep.py`, `pyproject.toml` (`seshkit>=` plus the uv source), the `install.sh` curl|bash fallback, the `updater.py` mirror and `uv.lock`.
 
 Measured on the 988 MB live database with one session appending between passes: pass CPU 3.70 s → 0.40 s (9.4×), wall 2.48 s → 0.25 s; the restarted worker then held 2% of one core. List output stayed byte-identical on a fixed snapshot and on live data (only the actively written session differed, as expected). Parity and timing scripts: dump `scan_sessions` from both interpreters and diff the JSON; never judge this from one warm pass, because `registry.scan_all` reuses its in-process signature cache when the database is quiet and hides the churn cost.
 
@@ -553,7 +563,7 @@ Remaining, separate from this fix: the native Mac client's terminal repaint was 
 
 **已落地（v0.24.308，2026-10-15 异机 Pi 现场实锤）**：周期整机卡死 13~16s（`tui_stall` / `tui_stall_recovered` 同 `stall_id`、同 `pid`），根因不是扫描慢，而是 `_merge_scanned` 持 `SessionStore.lock` 的区间内逐占位卡 fork `tmux has-session`（`_reconcile_provisional_sessions` → `pane_liveness` / `is_alive`，忙时单次可达 1.5s；509 会话 × 约 25~30ms ≈ 13~16s），0.5s UI 标题轮询（`poll_title_updates`）撞同一把锁。现场栈：UI 线程停在 `with self.lock` 的 C 级 acquire，刷新线程停在 `subprocess._wait`。修法：锁外快照存活态（`_probe_provisional_liveness`；`alive`/`dead` 短路、仅 `unknown` 走 `is_alive`），锁内只查表、不确定保卡。回归：`test_provisional_order.py` 断言探测时锁空闲（旧代码必挂）。禁止把探测加回锁内；存活态禁止跨刷新 TTL 缓存（沿 v0.24.185 第 2 条）。
 
-**P1 裁定（2026-10-15，用户体验优先，机主授权 agent 定）**：OpenCode 列表签名覆盖 `message` / `session_message` 含 `data` 列（SessKit `parsers/opencode.py` `_SIGNATURE_TABLES`），流式输出每块都改变指纹 → `cache_hit` 永 False；本机实测 632MB 库单次签名约 1s 且背靠背不稳定。**不做消息不敏感签名**：`_merge_live_state` 只刷新托管标注与关注态，`_freshen_from_disk` 只覆盖 `claude/codex/pi` 文件型运行时——opencode 卡片的相对时间在签名稳定期间会冻住，这是可见倒退，而后台 CPU 是 P0/P2 之后不可见的。注意：P2 共享命中后 TUI 直接跳过签名计算，P1 的界面影响自然消失，只剩后台单解析进程的固有哈希成本。纯降本（不改变翻转语义，如按计数而非 data 哈希）可后续单独立项，需 SessKit 发版 + 升 pin，本轮不做。
+**P1 裁定（2026-10-15，用户体验优先，机主授权 agent 定）**：OpenCode 列表签名覆盖 `message` / `session_message` 含 `data` 列（SeshKit `parsers/opencode.py` `_SIGNATURE_TABLES`），流式输出每块都改变指纹 → `cache_hit` 永 False；本机实测 632MB 库单次签名约 1s 且背靠背不稳定。**不做消息不敏感签名**：`_merge_live_state` 只刷新托管标注与关注态，`_freshen_from_disk` 只覆盖 `claude/codex/pi` 文件型运行时——opencode 卡片的相对时间在签名稳定期间会冻住，这是可见倒退，而后台 CPU 是 P0/P2 之后不可见的。注意：P2 共享命中后 TUI 直接跳过签名计算，P1 的界面影响自然消失，只剩后台单解析进程的固有哈希成本。纯降本（不改变翻转语义，如按计数而非 data 哈希）可后续单独立项，需 SeshKit 发版 + 升 pin，本轮不做。
 
 **已落地（v0.24.313，2026-10-16 现场 `shared_miss` 定点）**：`shared_index` 恒 False 的第一根子因是窄发布抢写——TUI/标题进程每轮把 `limit:50` 索引盖掉 worker 的 `limit:200`，深度 200 的消费方（daemon、worker 自己）永远 `published_limit < need`。修法：发布前经 `published_meta()` 检查同 cohort 的现有索引；其深度覆盖本次请求且年龄在 `DEFAULT_TTL_SECONDS` 内时，保留现有索引，避免窄发布覆盖宽索引。过期、未来时间、cohort / 版本不匹配或不可读时照常发布；不再把 worker 存活作为覆盖证据。窄消费方仍可从宽索引收窄消费。keep_ids 侧（TUI 缺 shell 1 条、pi 缺 186/400）待稳定单发布源后用现场 keep 集合复核，再定是布局库抖动还是 pi id 不稳——不先猜修。
 
@@ -577,7 +587,7 @@ Remaining, separate from this fix: the native Mac client's terminal repaint was 
 3. **远程**：同样事件唤醒（会话落盘可早于 15s 醒来）；完整扫描最短间隔与空闲 reconcile 仍为 **15s**（不低于旧节奏，保证手机关注态 / 列表不过久冻住）；标题缓存同周期轻量轮询。
 4. **诚实提示**：筛选框在列表距上次成功扫描 ≥10s 时显示「N 秒前更新」（`filter.placeholder_*_stale`）；`SessionStore.last_refresh_at` / `refresh_age_seconds()`。
 
-**仍未完（阶段 3）**：SessKit 增量尾读 JSONL/DB，让「有写入」时也不必整 runtime 重解析——空闲成本才能真正趋近 0。
+**仍未完（阶段 3）**：SeshKit 增量尾读 JSONL/DB，让「有写入」时也不必整 runtime 重解析——空闲成本才能真正趋近 0。
 
 **禁止的误修**：不要为了降占用把刷新固定改成 15s（牺牲空闲新鲜度）；不要砍实时画面帧率；不要把列表签名再塞回 WAL；不要在无 FS 监视的平台上把 reconcile 留在 60s 却不显示陈旧提示。
 
@@ -599,7 +609,7 @@ Remaining, separate from this fix: the native Mac client's terminal repaint was 
 
 马上减占用：在调度界面结束不看的托管会话（结束进程不删历史）；少开几格正在刷屏的实时画面。不要为了这次去关图形版 Cursor，也不要给抓帧再加一层中间态过滤。
 
-还没做、且值得做的（不要先砍帧率）：变化驱动的增量索引（阶段 2）。跨进程共用扫描结果已在 v0.24.186 以 `scan_index` 落地（见上节「已落地」）；列表级 WAL 容错与签名命中后的轻量合并已在 v0.24.185 / SessKit 0.1.2 落地。
+还没做、且值得做的（不要先砍帧率）：变化驱动的增量索引（阶段 2）。跨进程共用扫描结果已在 v0.24.186 以 `scan_index` 落地（见上节「已落地」）；列表级 WAL 容错与签名命中后的轻量合并已在 v0.24.185 / SeshKit 0.1.2 落地。
 
 ### 高输出时的画面降载原则（2026-08-31）
 
@@ -715,15 +725,24 @@ A/B 实测（同一进程内把挂载协程换回旧实现对照，n=6，口径�
 
 ## 全文搜索索引
 
+### Rust search index architecture (2026-12-06)
+
+After the pure-Rust cutover, `corral-core::search_index` restores the persisted, background-warmed search architecture across `corral-rs serve` (Mac/iPhone) and `corral-tui` (Ctrl+F):
+
+- **Persistent derived cache (`~/.cache/corral/search-index.sqlite3`)**: `SearchCacheDb` stores zlib-compressed cleaned conversation lines keyed by `session_key`, file/session signature (`dev`/`ino`/`size`/`mtime_ns` for JSONL files; per-session `size_bytes`/`file_mtime`/`mtime` for shared SQLite runtimes so unrelated writes do not invalidate all sessions), and format/provider revision. Respects `CORRAL_CACHE_DIR`, `CORRAL_CACHE=0`, and `CORRAL_CACHE_MAX_MB` (default 128 MiB LRU). Uses SQLite WAL + `synchronous=NORMAL` + `busy_timeout >= 1500ms` + batched `BEGIN IMMEDIATE` writes; corruption or lock errors degrade cleanly to cache misses.
+- **Complete corpus (`SearchCatalog`)**: Progressive per-runtime widening (`256 -> 1024 -> 4096 -> ...` until exhausted) across the 6 active runtimes (excluding dormant `kimi`), with no 200-session ceiling. Both `search.fulltext` and non-empty `sessions.list q=` query the complete catalog merged with live/hosted sidebar overlay, while unbounded normal browsing stays on the bounded sidebar snapshot.
+- **Lock-free two-pass queries (`ConversationIndex`)**: Immutable `Arc<IndexSnapshot>` holds per-session cleaned lines and a pre-lowercased body blob. Queries never block on background refreshes: Pass 1 checks literal whitespace-AND terms (preserving 1/2-char CJK queries) against current titles/metadata + `blob_lower`, records exact `total` before truncation, and sorts newest-first; Pass 2 extracts snippets and character-offset highlight spans only for the top `top` matches.
+- **Background lifecycle & wire parity**: `corral-rs serve` starts `SearchService` off the request path (fast Stage-1 warm from `sidebar-snapshot.json` + SQLite cache restore, followed by full-corpus expansion and periodic incremental signature reconciliation). `search.fulltext` returns complete `session` summary payloads (matching `sessions.list`) and exact `total`, enforces bounded concurrent search execution, and uses exact `\uXXXX` escape checking in the synchronous fallback prefilter so non-ASCII queries are never defeated by ASCII `\u001b` escapes. `corral-tui` warms the shared cache off-thread after first paint and falls back to cancellable candidate search only before readiness.
+
 ### Complete search corpus (2026-10-26)
 
 Search must not inherit the recent-list scan limit. The reported exact-title miss
 was an eligible OpenCode session at position 82: a limit-50 scan omitted it,
 limit 100 found it, and the live sidebar snapshot did not contain its key.
-This is Corral-owned catalog scope, not a SessKit interpretation defect.
+This is Corral-owned catalog scope, not a SeshKit interpretation defect.
 
 Keep normal browsing and first paint bounded. Prepare a separate metadata-only
-history catalog off the UI thread, using the existing runtime/SessKit scanners
+history catalog off the UI thread, using the existing runtime/SeshKit scanners
 and their eligibility rules (including missing-cwd and dormant exclusions).
 Widen each runtime's requested depth until its returned list is exhausted;
 there is no fixed search-depth ceiling. Serialize preparation, reuse successful
@@ -795,7 +814,7 @@ The isolated real-tmux keyboard path found the historical title (`1/300`) in
 private server and socket were removed. Linux/other-Python matrix and physical
 Apple search screens were not established by this local Mac/Python 3.12 gate.
 
-Installed acceptance: source `aba03c6`, active pipx Corral 0.24.355, pinned SessKit
+Installed acceptance: source `aba03c6`, active pipx Corral 0.24.355, pinned SeshKit
 0.2.21, successful native-extension import and `pip check`. The installed
 interpreter repeated the isolated real-tmux title/body/preview path in 286 ms
 for the title step, and light/dark rendered search/clear/open checks passed.
@@ -815,7 +834,7 @@ The native Mac full-text search must return useful, complete results in under 50
 
 Real-path verification (2026-10-07): an already-paired read-only encrypted local client listed 898 sessions and repeated ten queries each for `timeout`, `搜索`, `的` and a missing term. Median response times were 35 / 23 / 47 / 16 ms; maxima 74 / 60 / 112 / 76 ms. Counts were 46 / 141 / 696 / 0 with the existing top-40 limit. History watches returned nonempty pages for all five supported runtimes. A fresh in-process index restored 895 entries in 0.78 s while reading only three changed conversations, rather than rereading the full corpus; restoration is preparation time, not interactive query time. A real-catalog Textual modal also returned body matches and literal Chinese queries without foreground history parsing (its pilot/render timing under concurrent builds is not a native latency percentile). First-ever cache creation and changing provider cohorts still require preparation. The [Apple search contract](../../apple/docs/PERFORMANCE_KNOWLEDGE_BASE.md#global-search-interaction-requirements-2026-10-06) owns client debounce and window acceptance.
 
-Final native acceptance with the host fix and a 50 ms client wait returned the three measured queries in 375–486 ms from settled input to result publication; see the linked Apple contract for per-query samples and limits. This is Corral-owned cache/preparation policy, not native history interpretation, so the search fix does not duplicate or change SessKit parsers. The whole-host CI run covered 2,318 test IDs with two skips and passed its isolated retries; subsequent dependency updates must pass their own current-source/environment gate before publication.
+Final native acceptance with the host fix and a 50 ms client wait returned the three measured queries in 375–486 ms from settled input to result publication; see the linked Apple contract for per-query samples and limits. This is Corral-owned cache/preparation policy, not native history interpretation, so the search fix does not duplicate or change SeshKit parsers. The whole-host CI run covered 2,318 test IDs with two skips and passed its isolated retries; subsequent dependency updates must pass their own current-source/environment gate before publication.
 
 关键结论：正文体量远小于历史文件体量，别被 JSONL 的大小吓退。本机实测（默认 `limit=50` 共 168 个会话；`limit=200` 共 461 个会话）：
 
@@ -850,7 +869,7 @@ Final native acceptance with the host fix and a 50 ms client wait returned the t
 - **全局重读准入**：`session.messages/toolDetail/prompts/userPrompts`、`media.image`、`search(.fulltext)` 在每连接 8 槽之外再共享进程级 8 槽；饱和立即返回可重试 `unavailable`，不排队，元数据读取不受影响，输入/终端控制始终即时。
 - **出站传输**：每个物理 socket/lane 单写者，字节+帧数准入计入 in-flight；通道 8 MiB、lane 12 MiB、transport 32 MiB（LAN 与 relay 各一个 transport 实例）。512 个 64 KiB 帧打向停滞 sink：保留 33.9 → 12.3 MiB，挂起发送任务 512 → 1；溢出只重置该通道/lane，不丢活动计数器里的密文。数据面入站队列按字节+条数封顶，溢出只关该数据面。
 - **委派监控**：已提交但连续 150 s 没有可用原生历史（未绑定或已绑定但不可读）的 supervisor 写入可恢复的 `execution=unknown` 后退出；有效长任务只要产生过可读证据就不受时长上限。绝不据此推断终端死亡、重发 brief 或中断。
-- **SessKit 读取**：JSONL/Pi 冷建索引改为 1 MiB 分批流式解析，不再同时持有整文件 bytes、全部 split 行、全部 parsed rows。最大真实样本（Claude 63.7 MB / Codex 66.1 MB / Pi 39.9 MB）冷开+80 事件页：traced 峰值 195.7→36.3 / 238.4→54.8 / 125.4→63.9 MiB，进程 footprint 223.2→70.6 / 291.6→107.7 / 160.1→125.6 MiB。保留的 event 生成与 Pi 原生 entry 树是公开契约，没有假装成有界 tail。
+- **SeshKit 读取**：JSONL/Pi 冷建索引改为 1 MiB 分批流式解析，不再同时持有整文件 bytes、全部 split 行、全部 parsed rows。最大真实样本（Claude 63.7 MB / Codex 66.1 MB / Pi 39.9 MB）冷开+80 事件页：traced 峰值 195.7→36.3 / 238.4→54.8 / 125.4→63.9 MiB，进程 footprint 223.2→70.6 / 291.6→107.7 / 160.1→125.6 MiB。保留的 event 生成与 Pi 原生 entry 树是公开契约，没有假装成有界 tail。
 - **原生客户端**：Mac 暖 pane 按全部保留负载（正文、工具正文、提问投影）计费，单 pane 4 MiB、休眠合计 12 MiB、最多 4 个；图片缓存改为全 App 共享 48 MiB（原先每个会话各 48 MiB 软上限），Markdown 8 MiB、图片引用 1 MiB、列表预览 256 KiB，均带 cost；系统内存压力只清这些可重建缓存并释放休眠 pane，历史、草稿、阅读位置、选择与终端状态不动。
 - **不做**：Go relay 当前约 18 MiB cgroup 内存，8 MiB/目的地队列已是有界设计，不做推测性重写；搜索索引「原文行 + 小写 blob」的双份正文（17–30 MiB）暂不为省内存改成丢角色/时间戳的方案。
 
@@ -879,8 +898,8 @@ Final native acceptance with the host fix and a 50 ms client wait returned the t
 ### 缓存版本绑定 provider 合约（2026-10-01 consumer-upgrade，别改回去）
 
 `session_meta` / `conversation` 的 `parser_version` = Corral `_PARSER_VERSION` +
-`sesskit-<本进程实际安装版>`（`cache.provider_cohort()`，单一起源），host-tag
-（SessKit 的 `host_cache_tag`）追加在后。SessKit 一升级，cohort 就变：旧行读
+`seshkit-<本进程实际安装版>`（`cache.provider_cohort()`，单一起源），host-tag
+（SeshKit 的 `host_cache_tag`）追加在后。SeshKit 一升级，cohort 就变：旧行读
 直接未命中走新鲜解析，冷刷的 `prune_stale_sessions` 按 cohort 前缀清掉旧合约
 行。注意两处曾经写反的版本比较（2026-10-01 修好）：
 
@@ -928,10 +947,6 @@ Final native acceptance with the host fix and a 50 ms client wait returned the t
 python3 scripts/benchmark.py
 CORRAL_NATIVE=0 python3 scripts/benchmark.py
 python3 -c "import time; from corral.runtime import default_registry; r
-
-<!-- 该文档整理/压缩于 2026-09-29 -->
-
-
 ### Relay recovery release diagnostic assessment (2026-10-17)
 
 The complete six-worker CLI gate ran 2562 tests with zero failures and two explicit environment skips (installed zeroconf makes the missing-dependency branch inapplicable; fish is absent). It emitted no Python runtime/resource/deprecation warnings. The deliberate `test_observe` crash-hook fixture prints `ValueError: fatal flash`; its shard passes and the exception is the test input, not an uncaught product failure.
@@ -966,10 +981,57 @@ Asyncio debug mode also reported 101 existing UI fixture callbacks over its 100m
 「打开一个会话要等几秒、终端一直转 Connecting、电脑忙时整机卡」在会话量大时由开发机侧决定，不是客户端渲染问题。权威规则、协议约束与验收口径见 [远程知识库](REMOTE_KNOWLEDGE_BASE.md#session-open-path-per-session-locks-and-bounded-read-dispatch-2026-10-25)，本节只留性能结论：
 
 - 单份历史的解析锁必须是**按会话**的，不是进程级；同一会话并发只解析一次（single-flight），不同会话并行。
-- 落盘 transcript 对「文件没变」是权威：`exact` 命中时**禁止再 poll**，否则恢复的 SessKit 游标会把整份历史重新物化（缓存命中≈解析成本）。`st_dev` 不参与比较。
+- 落盘 transcript 对「文件没变」是权威：`exact` 命中时**禁止再 poll**，否则恢复的 SeshKit 游标会把整份历史重新物化（缓存命中≈解析成本）。`st_dev` 不参与比较。
 - `session.userPrompts` 的投影必须持久化，不能在每次打开时回溯整份历史。
 - 慢只读 RPC（`session.get/messages/toolDetail/prompts/userPrompts`、`media.image`、`search*`、`projects.list`、`runtimes.list`、`terminal.peek`）走每连接有界并发；输入、attach、布局与变更帧保持原顺序。饱和立即返回可重试 `unavailable`，**禁止**加长客户端超时或排队。
 
 本机实测（988–994 会话，目录每 runtime 上限 200）：未变更会话重开 **119–1157 ms → 2–72 ms**，`userPrompts` 重开 **92–572 ms → 1–104 ms**，两会话并发/串行比 **0.81 → 1.38**，慢读后的 `terminal.attach`/`input.text` **756 ms → 1.5–6.2 ms**；冷解析本身不变（129–972 ms）。`PARSER_VERSION` 提升仍会使全部行失效，这是正确性取舍。
 
 复现：`scripts/remote_open_benchmark.py --json /tmp/x.json`（transcript-cold、隔离临时缓存、不启动扫描 worker）。跨运行不要比绝对毫秒，只比同一次运行里的并发/串行比与重开列。
+
+## 2026-12-05 常驻 CPU 与物理内存治理
+
+跨项目通用机制（不可变历史缓存原则与 macOS `libmalloc` `MALLOC_LARGE` 64 槽缓存陷阱）已沉淀至共享权威 `~/.config/agentsync/docs/MAC_PERFORMANCE_GOVERNANCE_GUIDE.md`，本仓保留产品内实现与实测边界：
+
+- **单会话状态刷新零全量扫描**：`_seshkit_native.py` 的 `refresh_session()` 改用 `seshkit show "<runtime>:<sid>" --messages 0`（替代原 `seshkit list --limit 100`），单次刷新从 ~510 ms / 216 MB 降至 **17.6 ms / 5.7 MB**；`store.py` `_turn_probe` 增加 `(stamp, None)` 负缓存，避免不可刷新会话每 1s 空转重扫。
+- **全文正文索引与元数据目录解耦**：`remote/sessions.py` 拆出独立的 `_fulltext_demanded_at`，客户端重连（`_retained_snapshot`）与侧栏元数据过滤（`_listed_payloads`）不再触发 3,000+ 会话正文加载进 `ConversationIndex`；`SearchCatalog._REUSE_SECONDS` 保持 `30.0`（单测契约依赖 `< 60`）。
+- **大活跃会话写盘合并（消除 `MALLOC_LARGE` 282 MB 脏页）**：`remote/sessions.py` `_Transcript` 增加 `dirty` / `last_persisted_at`，对 `bytes_estimate >= 256 KiB` 的大活跃会话在 `_append_transcript()` 期间将 `TranscriptCache.put()` 节流至最多每 `15.0s` 一次（实时内存与客户端增量推送不变），并在 `unwatch_conversation()`、`_trim_transcripts()` 与 `stop()` 边界强制刷盘；`corral remote _worker` 重启后物理足迹从 **411.9 MB（64 块 `Malloc Large (empty)` 281.8 MB）** 降至 **137.0 MB（9 块 32.6 MB）**。
+- **桌面活跃波形帧率节流**：`apple/macOS/Design/MacActiveTitleWave.swift` 将 `frameInterval` 从 `1/60` 降至 `1/30`，`Corral.app` 1 小时累计 CPU 从 7m21s（1h53m）降至 14.11s（1h03m）。
+
+## 2026-12-06 Rust TUI (`corral-tui`) 全链路 Profiling 与性能优化
+
+Against a live corpus of ~1,007 sessions (472 split groups, 4,018 attention rows, 1.3 MB `sidebar-snapshot.json`, 523 KB `titles.json`) plus a live `sample` profile of `corral-tui-rs` (272 active samples / 2,199 total = 12.4% of 1 core), CPU time split into `ui::render` (67.6%: `VtScreen::render_to_buf` `Cell::set_symbol` 14%, Kasuari `Layout::split` solver 14%, `render_sidebar` `Paragraph`/`Graphemes` 12%, redundant full-screen `Paragraph::new("")` clear 10%), Ratatui `BufferDiff` `Cell::cell_width` / `Cell::eq` (27.9%), and per-frame `Terminal::autoresize()` `open("/dev/tty") + ioctl` (3.0%).
+
+### Key optimizations
+
+- **Direct-to-`Buffer` rendering & layout arithmetic (`ui/{mod,chrome,sidebar,pane}.rs`, `core/vt.rs`)**: Replaced Kasuari `Layout::split` calls with exact `Rect` arithmetic; removed redundant full-screen background `Paragraph` overdraw; rendered top bar, footer, sidebar, pane headers/footers, and static previews directly into `Buffer` cells with `CellDiffOption::ForcedWidth(1|2)` (bypassing `unicode_width::str_width` in `BufferDiff`) and preserving `symbol: None` on blank cells.
+- **Zero-allocation VT100 emulator (`core/vt.rs`)**: Replaced `ParserState::Csi(Vec<u8>)` with inline `[u8; 64]` + stack `[usize; 16/24]` parameter parsing, added an O(width) `row_origin` ring buffer for full-screen scrolling, an ASCII printable fast run in `feed()`, and zero-copy `load_full_capture()`.
+- **Terminal & event-loop overhead (`terminal/mod.rs`, `infra/watcher.rs`, `main.rs`)**: Switched Ratatui to `Viewport::Fixed` with explicit `handle_resize()` / `sync_size()` (eliminating per-frame `/dev/tty` open+ioctl); wrapped `Stdout` in a 64 KiB `BufWriter`; added a macOS self-pipe wakeup fd on `kqueue` (0 idle wakeups/sec instead of 3.3/sec); adaptive 8 ms (within 500 ms of input) / 16 ms (passive streaming) `%output` coalescing; single-flight `reload_in_flight` guard on cache watcher events.
+- **Startup, sidebar & search hot paths (`infra/data.rs`, `app/state/{mod,sidebar,modals,input}.rs`, `core/fuzzy.rs`, `corral-core/src/search.rs`)**: Parallelized `load_real_workspace()` I/O with `std::thread::scope`; added mtime/size cache for `titles.json`; single-row `SELECT value FROM layout_meta WHERE key = 'revision'` and single-connection SQLite reads; pre-parsed `FuzzyQuery` with SIMD-friendly `(b | 0x20) == first` ASCII fast path; O(log N) `row_line_offsets` prefix sum for sidebar scrolling; O(1) `cached_projects` and `hud_prompt_cache`; lazy `rendered_plain_lines`; 120 ms debounced, `AtomicBool`-cancellable parallel `search_fulltext_candidates()` with 256 KiB streaming zero-copy JSONL prefilter (covering `claude`, `codex`, `pi`, and `antigravity` `.jsonl`).
+
+### Measured before / after (`--release`, ~1,007 real sessions)
+
+Reproducible via `cargo test --release -p corral-tui --test perf_profile -- --ignored --nocapture` and `corral-tui-rs --bench`.
+
+| Operation | Baseline | After | Speedup |
+|---|---:|---:|---:|
+| `corral-tui-rs --bench` cold startup (1,007 sessions) | 46.77 ms | 23.58 ms | 2.0× |
+| `corral-tui-rs --bench` render (200f, 140×40, median / p95) | 0.573 / 1.577 ms | 0.080 / 0.190 ms | 7.2× / 8.3× |
+| `load_real_workspace()` total | 31.88 ms | 11.89 ms | 2.7× |
+| `SidebarLayoutDb::read_revision()` | 1,340.2 µs | 278.6 µs | 4.8× |
+| `draw` 140×40 1-pane live VT / 4-pane split live VT | 403.6 / 720.8 µs | 91.1 / 98.4 µs | 4.4× / 7.3× |
+| `draw` 140×40 static preview (warm) / deep sidebar scroll (~1,000) | 534.0 / 610.8 µs | 102.2 / 101.6 µs | 5.2× / 6.0× |
+| `draw` 220×60 1-pane live VT / 4-pane split live VT | 691.5 / 887.8 µs | 199.5 / 225.1 µs | 3.5× / 3.9× |
+| `VtScreen::feed()` 500-line scroll burst | 2,701.6 µs | 208.0 µs | 13.0× |
+| `rebuild_rows()` default / `filter_query="corral tui"` | 562.8 / 1,114.5 µs | 273.2 / 449.7 µs | 2.1× / 2.5× |
+| `all_projects()` (`ProjectPicker` open) | 79.5 µs | 1.3 µs | 61× |
+| `refresh_search_modal` (0 convs / 16 cached convs miss) | 4,764.5 / 29,345.9 µs | 590.9 / 2,549.4 µs | 8.1× / 11.5× |
+| TUI disk fulltext `search_fulltext_candidates("corral")` | 17,768.6 ms | 3,344.1 ms | 5.3× (debounced & cancellable) |
+| CLI `search_fulltext("corral")` | 17,768.6 ms | 5,942.7 ms | 3.0× |
+| Live isolated `corral-tui-rs --read-only` idle CPU (2 s window) | 3.3 wakeups/s (`kqueue` poll) | 0.0% CPU (100% `kevent` sleep) | — |
+
+### Remaining boundary
+
+The ~3.3 s floor on disk fulltext search (`search_fulltext_candidates`) is dominated by per-session `seshkit_core::commands::read_history()` SQLite queries over `cursor` (200 `.db` files) and `opencode` (200 sessions in a 1.88 GiB shared `.db`). Native SQLite history schemas belong to `SeshKit` (`~/Codes/SeshKit`), so Corral intentionally does not duplicate DB queries; further reduction belongs upstream in `seshkit-core` (e.g., pooled or batched fulltext search APIs).
+
+<!-- 该文档整理/压缩于 2026-12-06 -->

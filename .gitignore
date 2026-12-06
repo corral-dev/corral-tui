@@ -20,3 +20,5 @@ env/
 .DS_Store
 .codebase-memory/
 .doc-init-*.json
+
+archive/

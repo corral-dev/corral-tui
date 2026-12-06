@@ -21,7 +21,7 @@
 
 新增或升级一个活跃助手运行时前，按顺序核齐以下 6 层入口（Kimi 保持 dormant，不暴露新 UI/CLI 入口）：
 
-1. **SessKit 上游解析与模型**（`~/Codes/SessKit`）：原生历史格式、时间、状态、transcript/activity 投影与增量读；发版后同步抬升 `Corral/cli` 依赖钉并清空/递增派生缓存版本号。
+1. **SeshKit 上游解析与模型**（`~/Codes/SeshKit`）：原生历史格式、时间、状态、transcript/activity 投影与增量读；发版后同步抬升 `Corral/cli` 依赖钉并清空/递增派生缓存版本号。
 2. **Corral 运行时注册与适配器**（`src/corral/runtime/`）：`BaseRuntime` 子类、可执行探测与直启/`--resume` 命令、空白新建与接力计划、`build_passthrough_plan`、`composer_region`（`tests/test_runtime_composer.py`）与样式/图标/配色元数据。
 3. **CLI 参数、直启与管理接口**（`cli.py`、`projects.py`、`agent_api.py`、`shim.py`）：子命令校验、环境变量清洗与可观测诊断字段；确认活跃运行时 allowlist 与提示文案同步更新。
 4. **TUI 与 Apple 双端展示**（`ui/` 与 `apple/Shared/`、`apple/iOS/`、`apple/macOS/`）：筛选器、运行时配色/徽章、会话详情预览与输入/提问状态展示（跨端改一处须同轮检查三端）。
@@ -110,30 +110,22 @@ sequenceDiagram
 
 ## §2.5 物理路径速查
 
-| 目录或文件（相对 cli 根） | 内容 | 关键类/文件 |
+> 2026-12-05 已切换为纯 Rust 单一 Workspace（`corral-rs/`）；上游会话解析真源在 `~/Codes/SeshKit`（`seshkit-core`），旧 Python `src/corral/runtime/` 与 `src/corral/scan/` 已移除。
+
+| 路径（相对 `cli/` 项目根） | 内容 | 关键模块 / 职责 |
 |---|---|---|
-| `src/corral/runtime/base.py` | 助手运行时抽象、统一导出接力信息、工作目录校验 | `BaseRuntime`、`LaunchError` |
-| `src/corral/runtime/registry.py` | 默认注册、并发扫描、同助手恢复与跨助手编排 | `RuntimeRegistry`、`default_registry` |
-| `src/corral/runtime/claude.py` | Claude 对照实现 | `ClaudeRuntime` |
-| `src/corral/runtime/codex.py` | Codex 对照实现 | `CodexRuntime` |
-| `src/corral/runtime/opencode.py` | OpenCode 对照实现；单文件数据库签名优化 | `OpenCodeRuntime` |
-| `src/corral/runtime/kimi.py` | Kimi 对照实现；接力目标的非交互限制 | `KimiRuntime` |
-| `src/corral/runtime/cursor.py` | Cursor 对照实现 | `CursorRuntime` |
-| `src/corral/runtime/antigravity.py` | Antigravity（`agy`）对照实现；规则线内嵌输入区与子命令透传 | `AntigravityRuntime` |
-| `src/corral/scan/claude.py` | Claude JSONL 扫描、噪音过滤和预览 | Claude 扫描器 |
-| `src/corral/scan/codex.py` | Codex rollout JSONL 扫描和子助手过滤 | Codex 扫描器 |
-| `src/corral/scan/opencode.py` | OpenCode SQLite 只读扫描 | OpenCode 扫描器 |
-| `src/corral/scan/kimi.py` | Kimi `state.json` / `wire.jsonl` 扫描 | Kimi 扫描器 |
-| `src/corral/scan/cursor.py` | Cursor CLI 目录、JSON 与 SQLite 扫描 | Cursor 扫描器 |
-| `src/corral/scan/pi.py` | Pi JSONL 扫描、活动分支回溯与对话预览 | Pi 扫描器 |
-| `src/corral/scan/antigravity.py` | SessKit `sesskit.parsers.antigravity` 模块别名 | Antigravity 扫描器 |
-| `src/corral/transcript.py` | `corral share` 统一事件流（thinking / 工具调用） | `load_events`、`_parse_<id>` |
-| `src/corral/remote/richmsg.py` | 手机远程富消息；漏登记则详情空白 | `_PARSERS`、`_parse_plain` |
-| `src/corral/remote/transcript_cache.py` | 规范化消息本机缓存 | `PARSER_VERSION` |
-| `src/corral/models.py` | 统一会话、接力和启动计划数据模型 | `SessionInfo`、`Handoff`、`LaunchPlan` |
-| `src/corral/theme.py` | 运行时配色唯一来源 | `RUNTIME_LABEL_STYLES`、`runtime_label_style` |
-| `src/corral/cli.py`、`src/corral/bootstrap.py` | 启动入口与直启分发 | `main()`、`_dispatch_direct_launch()` |
-| `tests/test_runtime.py` | 运行时、注册、接力、缓存和透传参数测试 | `RuntimeTests` |
+| `corral-rs/crates/corral-core/src/scanner.rs` | 活跃运行时 allowlist、SeshKit 扫描桥接与对话加载 | `corral-core::scanner` |
+| `corral-rs/crates/corral-core/src/handoff.rs` | 同助手恢复、跨助手接力与启动计划编排 | `corral-core::handoff` |
+| `corral-rs/crates/corral-core/src/direct_launch.rs` | 直启子命令（`corral claude` 等）与放行参数组装 | `corral-core::direct_launch` |
+| `corral-rs/crates/corral-core/src/control.rs` | 托管会话控制与启动/输入适配（对接 `SeshCtl`） | `corral-core::control` |
+| `corral-rs/crates/corral-core/src/identity.rs` | 托管会话身份 claim 与 Pi/Codex 关联 | `corral-core::identity` |
+| `corral-rs/crates/corral-core/src/attention.rs` | 关注状态（黄/绿/红）裁决与证据归一 | `corral-core::attention` |
+| `corral-rs/crates/corral-cli/src/main.rs` | CLI 入口、直启分发与子命令注册 | `corral-cli::main` |
+| `corral-rs/crates/corral-cli/src/queries.rs` | 只读查询（`list`/`search`/`show`/`export`/`share`/`describe`） | `corral-cli::queries` |
+| `corral-rs/crates/corral-tui/src/core/theme.rs` | 运行时配色唯一来源与深浅主题令牌 | `corral-tui::core::theme` |
+| `corral-rs/crates/corral-remote/src/rpc/sessions.rs` | 远程会话详情、新建与接力 RPC | `corral-remote::rpc::sessions` |
+| `corral-rs/crates/corral-remote/src/rpc/session_list.rs` | 远程会话列表投影与活跃 allowlist 过滤 | `corral-remote::rpc::session_list` |
+| `corral-rs/crates/corral-remote/src/message_cache.rs` | 规范化消息本机缓存与版本失效 | `corral-remote::message_cache` |
 
 ## §3 本域代码入口索引
 
@@ -167,7 +159,7 @@ sequenceDiagram
 | OpenCode 历史 | `~/.local/share/opencode/opencode.db` 或配置的数据目录 | SQLite 只读扫描与预览 | 处理 WAL；必须只读连接并保留读失败语义 |
 | Kimi 历史 | `~/.kimi-code/sessions/<工作区>/<会话>/agents/main/wire.jsonl` | 状态与预览 | 只读主助手流水，忽略旁路子助手 |
 | Cursor CLI 历史 | `~/.cursor/chats/<工作区>/<会话>/` | 元数据、提示词和 SQLite 预览 | 只扫 CLI 历史，不扫 IDE 转录目录 |
-| Antigravity CLI 历史 | `~/.gemini/antigravity-cli/`（及 IDE/ACP 根目录） | `brain/<cid>/.system_generated/logs/transcript_full.jsonl`、`conversation_summaries.db`、`presence/<cid>.lock` | `agy` 长驻进程在 `presence/<cid>.lock` 持 `flock`；由 SessKit 扫历史与解析，Corral `liveness` 联合 `lsof`/`ps` 精确绑 PID |
+| Antigravity CLI 历史 | `~/.gemini/antigravity-cli/`（及 IDE/ACP 根目录） | `brain/<cid>/.system_generated/logs/transcript_full.jsonl`、`conversation_summaries.db`、`presence/<cid>.lock` | `agy` 长驻进程在 `presence/<cid>.lock` 持 `flock`；由 SeshKit 扫历史与解析，Corral `liveness` 联合 `lsof`/`ps` 精确绑 PID |
 | 待接入新助手历史 | `<助手私有目录>/<工作区或项目>/<会话文件或数据库>` | 需要在真机先确认 | 先确定读权限、生命周期、子任务标记和写入时机 |
 
 ## §5 本域流程与组件入口索引
@@ -272,4 +264,4 @@ sequenceDiagram
 
 <!-- 该文档由 doc-init 生成于 2026-07-19；定位：AI 修改新助手接入域前的快速参考文档 -->
 
-<!-- 该文档整理/压缩于 2026-10-20 -->
+<!-- 该文档整理/压缩于 2026-12-05 -->

@@ -7,7 +7,7 @@ import { DaySection, Message, Task, Thread, newId, openQuestion } from "./model"
 import type { State, Store } from "./store";
 import { attachmentTokens, contentText } from "./input/content";
 
-const PROJECTS = ["Corral", "Notely", "Beacon", "SessKit", "Grove"];
+const PROJECTS = ["Corral", "Notely", "Beacon", "SeshKit", "Grove"];
 const ASSISTANTS = ["Codex", "Claude Code", "Pi", "OpenCode", "Cursor"];
 const zh = lang === "zh";
 
@@ -319,15 +319,15 @@ function seedDays(): { offset: number; extra?: string; items: (SeedItem | string
         offset: -1,
         items: [
           {
-            sentence: "SessKit 里 Codex 会话的标题有时是空的，查一下原因。",
+            sentence: "SeshKit 里 Codex 会话的标题有时是空的，查一下原因。",
             build: (at) => ({
               read: true,
               summary: "已完成并核对。",
               questions: [],
-              tasks: [seedTask("查清 Codex 空标题原因", "SessKit", "Pi", "done", at + 40 * min)],
+              tasks: [seedTask("查清 Codex 空标题原因", "SeshKit", "Pi", "done", at + 40 * min)],
               messages: [
-                say("coordinator", "交给 Pi 在 SessKit 里排查。", at + min),
-                result("新版 Codex 把标题写进了另一条记录，读取时补上了这一路。", "用 12 份真实 Codex 历史回放，标题全部正确；解析测试新增 3 项并通过。", "Pi", "SessKit", 38, at + 41 * min),
+                say("coordinator", "交给 Pi 在 SeshKit 里排查。", at + min),
+                result("新版 Codex 把标题写进了另一条记录，读取时补上了这一路。", "用 12 份真实 Codex 历史回放，标题全部正确；解析测试新增 3 项并通过。", "Pi", "SeshKit", 38, at + 41 * min),
               ],
             }),
           },
@@ -446,15 +446,15 @@ function seedDays(): { offset: number; extra?: string; items: (SeedItem | string
       offset: -1,
       items: [
         {
-          sentence: "Codex session titles in SessKit are sometimes empty. Find out why.",
+          sentence: "Codex session titles in SeshKit are sometimes empty. Find out why.",
           build: (at) => ({
             read: true,
             summary: "Done and checked.",
             questions: [],
-            tasks: [seedTask("Find the cause of empty Codex titles", "SessKit", "Pi", "done", at + 40 * min)],
+            tasks: [seedTask("Find the cause of empty Codex titles", "SeshKit", "Pi", "done", at + 40 * min)],
             messages: [
-              say("coordinator", "Pi is looking into this in SessKit.", at + min),
-              result("Newer Codex versions write the title to a different record; the reader now covers it.", "Replayed 12 real Codex histories: every title is correct. 3 new parser tests pass.", "Pi", "SessKit", 38, at + 41 * min),
+              say("coordinator", "Pi is looking into this in SeshKit.", at + min),
+              result("Newer Codex versions write the title to a different record; the reader now covers it.", "Replayed 12 real Codex histories: every title is correct. 3 new parser tests pass.", "Pi", "SeshKit", 38, at + 41 * min),
             ],
           }),
         },

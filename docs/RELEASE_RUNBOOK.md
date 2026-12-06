@@ -18,7 +18,7 @@ read only this page. Open another guide only when a phase failure names it.
   workflow's install step and its `cache-dependency-path`: the release resolves through
   `uv sync --frozen`, so a pin missing from CI turns `main` red and stalls the release
   workflow's `require-tests` job without failing any release lane (2026-11-16,
-  `agent-session-control` 0.1.3).
+  `seshctl` 0.1.3).
 - Versions below 1.0 jump straight to 1.0.0 (owner, 2026-11-19): select those components and pass
   `--bump major`, which takes each of them to `1.0.0` in one step. A component already at 1.0 or
   above keeps its normal step and stays unpublished when only the 0.x components are being
@@ -68,7 +68,7 @@ python3 cli/scripts/release.py rehearse --components mac,ios   # non-publishing 
 under `## Unreleased` has the same effect. `Release: hold <reason>` keeps the component out
 of the default scope.
 
-When default `python3` is 3.15+ while `agent-session-control` pins `<3.15`, run `release.py`
+When default `python3` is 3.15+ while `seshctl` pins `<3.15`, run `release.py`
 with Python 3.12 and `CORRAL_CLEAN_PYTHON=/opt/homebrew/bin/python3.12` so `cli.env` and
 clean-venv install checks resolve a compatible wheel (details: `DEVELOPMENT_ENVIRONMENT_GUIDE.md`).
 Environment-improvement item: have `release.py` auto-select a supported `<3.15` interpreter for
@@ -96,7 +96,7 @@ agents apply, and a busy resource is awaited rather than failed:
 
 | Lane | Phases |
 |---|---|
-| CLI | `cli.env` → `cli.gate` (full macOS suite) → `cli.build` (macOS universal2 plus four Linux wheels and sdist; warnings gate) → `cli.linux` (built manylinux wheel and full suite on the Linux host; failures gate) → `cli.tag` → `cli.publish` (GitHub assets, checksums, Homebrew formula) → `cli.verify` → `cli.install` (local editable install and Homebrew upgrade/test) |
+| CLI | `cli.env` (verify Rust toolchain + tmux) → `cli.gate` (pure-Rust fmt, clippy, cargo test & smoke) → `cli.build` (4 pure-Rust tarballs `corral-{version}-{target}.tar.gz` for macOS arm64/x86_64 & Linux x86_64/arm64; warnings gate) → `cli.linux` (verify Linux binary archive & pure-Rust suite on Linux host) → `cli.tag` → `cli.publish` (GitHub archives, `SHA256SUMS`, pure-Rust Homebrew formula) → `cli.verify` → `cli.install` (install `corral-rs`, `corral-tui-rs` & `corral` symlink to `~/.local/bin`, plus Homebrew upgrade/test) |
 | iPhone | `ios.build` (Release device build; warnings gate) → `ios.deliver` (`ios-deliver`: AppShelf upload plus direct install when the phone is reachable) → `ios.push` (only without a Mac release, which pushes the commit itself) |
 | Mac | `mac.export` (sanitized public tree; privacy preflight) → `mac.public` (public checkout commit) → `mac.analyze` (Debug build and static analysis; warnings gate) → `mac.prepare` (Developer ID archive; warnings gate) → `mac.install` (local install, relaunch, host connection check) → `mac.publish` (notarization, GitHub release, update feed, Homebrew Cask) |
 

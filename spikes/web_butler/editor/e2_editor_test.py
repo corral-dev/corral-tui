@@ -223,10 +223,10 @@ async def main() -> int:
               s["md"] == "a ~~b~~ c <!--coordinator-->ask?<!--/coordinator--> d" and s["text"] == "a b c ask? d", s)
 
         # T12 project hints
-        await reset("Corral 要改一下，SessKit 也是。Go ahead and go.")
+        await reset("Corral 要改一下，SeshKit 也是。Go ahead and go.")
         await asyncio.sleep(0.1)
         hits = await p.js("[...document.querySelectorAll('.cm-project')].map(e => e.textContent)")
-        check("T12 project hints (expect Corral, SessKit)", "Corral" in hits and "SessKit" in hits, hits)
+        check("T12 project hints (expect Corral, SeshKit)", "Corral" in hits and "SeshKit" in hits, hits)
 
         # T13 a done span split by a project hint still opens its result at the final
         # fragment; clicking any fragment must leave the editor caret outside it.

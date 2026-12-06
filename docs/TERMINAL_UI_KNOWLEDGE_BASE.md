@@ -1,6 +1,18 @@
 # 终端界面领域知识库
 
-终端界面是 corral 面向人的唯一交互入口：用户在左栏会话列表与右栏（最多四格均分）中浏览会话、筛选项目、预览已结束会话的完整对话，并可新建、恢复、接力或结束会话。主实现是 Textual 的 `MainScreen` / `CorralApp`；文档正文统一称为“终端界面”。
+终端界面是 corral 面向人的唯一交互入口：用户在左栏会话列表与右栏（最多四格均分）中浏览会话、筛选项目、预览已结束会话的完整对话，并可新建、恢复、接力或结束会话。当前活跃实现为纯 Rust（`corral-rs/crates/corral-tui`，Ratatui + Tokio），完整承接原 Python Textual `MainScreen` / `CorralApp` 已拍板的交互与快捷键契约；文档正文统一称为“终端界面”（下文保留的历史 Textual 细节供对照，新改动以 `corral-rs/crates/corral-tui` 为准）。
+
+### Rust TUI 快捷键与能力契约（2026-12-05 机主纠正）
+
+Rust 迁移版（`corral-tui-rs`）不得擅自替换或删减原 Python 版的快捷键与能力（通用原则见 [共享终端 UI 指南](~/.config/agentsync/docs/TERMINAL_UI_GUIDE.md#composited-tui-key-routing-contract-during-rewrites)）：
+
+- **主屏全局壳层键（侧栏与右栏实时终端内均拦截）**：`Ctrl+N` 新建、`Ctrl+F` 搜索（带入侧栏筛选词，命中隐藏项时自动清冲突筛选）、`Ctrl+P` 置顶（右栏持焦时置顶当前格或其分屏组）、`Ctrl+T` 会话高级菜单、`Ctrl+X` 删除会话/整组、`F8` 插件管理、`F12` 截图（`~/.cache/corral/screenshots/`）、`Ctrl+\` 回侧栏、`Ctrl+Q` 退出。底栏固定顺序：`^n New  ^f Search  ^p Pin  ^t Actions  ^x Delete`，右端 `x0c/corral vX.Y.Z`。
+- **禁止在实时终端内劫持的键**：移除 `Ctrl+K` 命令面板、`Ctrl+B` 侧栏显隐（仅顶栏 `◀/▶` 点击）与 `Ctrl+W` 关格；`Ctrl+G`（Prompts 小窗）与 `F2`（深浅主题）仅在非实时终端焦点时生效，确保 `Ctrl+K / B / G / A / O / W` 原样透传给助手与 Shell。
+- **侧栏与弹窗能力**：侧栏 `Space` 切换多选（显示 `✓`，最多 `MAX_PANES=4`）+ `Enter` 直接开分屏、`Esc` 清多选；`Home/End/PgUp/PgDn` 滚动静态预览；`Ctrl+T` 菜单包含 Export JSONL、Copy session（原生分叉/克隆）、Restart session（仅已托管非 Shell 可用）、Copy Corral ID（SHA-256 8 位 Crockford Base32 `<runtime>:<8-char>`）及 6 个活跃运行时读历史新建（默认光标落第一个已安装的其他助手）；`Ctrl+X` 调用 `corral_core::delete::delete_session_history` 真实删除并同步 `SidebarLayoutDb`；`F8` 接入 `corral_core::plugins`（启停/卸载/诊断/刷新）。
+- **Rust 代码锚点与回归**：`crates/corral-tui/src/app/state/{input.rs,modals.rs,mod.rs,panes.rs}`、`src/core/i18n.rs`、`src/ui/{chrome.rs,modals.rs,sidebar.rs,pane.rs}`、`src/main.rs`；回归单测 `python_global_keys_intercept_in_live_pane_and_terminal_keys_pass_through`、`sidebar_space_multiselect_opens_split_view_and_esc_clears`、`renders_clean_demo_frame_with_modern_elements`、`ux_p0_ctrl_backslash_legacy_vt_encodings_exit_live_pane`、`ux_p0_shell_pane_stays_out_of_sidebar_and_kills_tmux_on_close`、`ux_p0_search_ranks_exact_match_above_loose_fuzzy_and_scrolls_cursor`、`ux_p1_filter_row_keeps_focus_chip_visible_with_antigravity_at_39_cols`、`ux_p1_new_session_blocks_uninstalled_runtime_and_sets_cursor`、`ux_p2_wrap_text_breaks_on_word_boundaries`。
+- **实机 PTY 交互兜底（2026-12-06 UX 测试固化）**：`crossterm 0.29` 在传统 VT 模式下将 `Ctrl+\`（ASCII `0x1c`）解码为 `Ctrl+4`，`input.rs` 同时匹配 `Char('\\' | '4' | '\x1c') + CONTROL` 与裸 `'\x1c'`，保证任意实时终端内都能可靠退出到侧栏；自由 `Terminal` 格（`shell:*`）保留在 `data.sessions` 但不进 `data.order` 也不写分屏组，关闭时发 `Effect::KillTmuxSession` 回收底层 tmux 会话；冷启动无快照时通过 `Effect::ColdScanWorkspace` 立即执行一次本地扫描并自动预览首条会话；支持 `CORRAL_LANG` / 系统 `LC_ALL` / `LANG` 自动切换中英文界面。
+- **侧栏双向纵向堆叠分组锚点（2026-12-06 机主拍板，仅 TUI + Mac，iPhone 不做）**：会话列表滚动时，滚出视口上方的分组头（`Pinned` / `Today` / `Yesterday`）纵向堆叠吸附在列表顶部，位于视口下方的分组头纵向堆叠吸附在列表底部；TUI 锚点行直接复用侧栏分组分割线样式（`─── Pinned↑ ───`、`─── Today↑ ───` / `─── Yesterday↓ ───`、`─── Older↓ ───`），小终端高度不足时自动收起/限高以保护列表正文区；点击任意堆叠行立刻跳转到该分组起点并选中首条会话。`New session` 弹窗中 Project 与 Agent 两列同时保留清晰高光（激活列 `selection_bg` + `▎`，已选非激活列 `split_active` + `✓`）、Quick Start 制表按列对齐，且通过 `Ctrl+N` / `+ New session` 新建的会话以单屏打开（仅 `+ New pane` / Fork / Handoff 追加分屏）。
+- **Live conversation & `Your prompts` HUD freshness (`corral-tui`, 2026-12-06)**: Open panes never freeze on their first loaded conversation snapshot. `AppState` tracks per-session metadata stamps (`path`, `mtime`, `loop_count`, `last_user_msg`, `last_agent_msg`) and backing-file fingerprints (`mtime`/`size`, SQLite `-wal`/`-shm`, and Antigravity companion `conversations/<cid>.db` + `-wal`; OpenCode stays metadata-only so shared `opencode.db` writes from other sessions never falsely invalidate unrelated panes). `WorkspaceReloaded`, periodic focused checks (`viewer_tick`), HUD expand (`Ctrl+G`/click), and window focus regain (`FocusChanged(true)`) trigger stale-while-revalidate background reloads without clearing the visible HUD/preview, and increment per-session load generation so both `Your prompts` and static previews refresh cleanly even when message count is unchanged.
 
 ## §0 目录索引
 
@@ -119,7 +131,7 @@ Textual 8.2.8 `Checkbox`/`ToggleButton` and `ListView` disabled-item skipping
 [ListView](https://textual.textualize.io/widgets/list_view/)). The Mac sidebar
 (`apple/macOS/Sidebar/MacSidebarFilters.swift`) keeps its native inline filter
 buttons; iPhone keeps its filter rows. This is a TUI shell redesign with no
-SessKit or Apple change. Preview code blocks were checked: their black boxes in
+SeshKit or Apple change. Preview code blocks were checked: their black boxes in
 SVG captures come from the exporter painting the terminal-default background;
 real terminals show their own background, so the preview is unchanged.
 
@@ -142,7 +154,7 @@ background/stripe rendering, the v0.24.346 native dark/light captures, and Apple
 client action pair and the existing Textual [Theme API](https://textual.textualize.io/guide/design/),
 adapting surface brightness and stripe strength for terminal reading. Both Apple
 roots already consume the shared green accent; their existing native surfaces
-need no change. This is Corral TUI presentation, with no SessKit change.
+need no change. This is Corral TUI presentation, with no SeshKit change.
 Research exemption: the palette refinement is an owner-approved subjective
 visual decision; the existing inspected public Theme contract remains unchanged.
 
@@ -195,7 +207,7 @@ flat text-width fill with a one-cell gap, instead of endcaps consuming two cells
 per choice; the five full assistant names then fit beside the label. New Session
 quick-start chips retain their existing endcaps and wrapping. Public Button contract:
 <https://textual.textualize.io/widgets/button/>. This TUI layout leaves Apple
-filter controls and SessKit semantics unchanged. Mac/iPhone use separate native
+filter controls and SeshKit semantics unchanged. Mac/iPhone use separate native
 filter rows with accessibility labels; this source comparison does not establish
 their first-use clarity or fresh device visual acceptance.
 
@@ -551,7 +563,7 @@ New Session provides **More… → Open Folder…** in the project column. A ter
 
 Verification (2026-11-05, source `bf17540`): the complete suite ran 3,070 tests with zero failures and two environment-conditional skips; focused modal tests drove More… → directory picker with a real temporary folder and rejected a missing path without closing the picker. `docs/screenshots/new-session.png` was rendered with the maintained capture entry and inspected; `DirectoryPickerModal` renders `▶`/`▼` instead of Textual's emoji icons, which were tofu in the capture font. The desktop command path was exercised against the installed host: dry run returned the resolved folder, and a foreign host ID or missing folder exited 2 without writing. The picker itself was not driven inside an installed terminal copy.
 
-Inspected references: existing `TextInputModal` for input/dismissal, `NewSessionModal` for project selection and the public [Textual DirectoryTree](https://textual.textualize.io/widgets/directory_tree/) for filesystem navigation. Reuse those native Textual controls rather than drawing a file browser. This is Corral launch/presentation policy; SessKit remains unchanged.
+Inspected references: existing `TextInputModal` for input/dismissal, `NewSessionModal` for project selection and the public [Textual DirectoryTree](https://textual.textualize.io/widgets/directory_tree/) for filesystem navigation. Reuse those native Textual controls rather than drawing a file browser. This is Corral launch/presentation policy; SeshKit remains unchanged.
 
 #### New Session Quick Start combinations (2026-10-14 owner correction)
 
@@ -690,20 +702,24 @@ terminal smoke checks pass; fixture sockets are removed at cleanup.
 
 ## §2.5 物理路径速查
 
-Runtime/project quick filters live in `src/corral/ui/quick_filters.py` (`QuickFilters`, `FilterChip`, `_ChipClear`, `FilterPickerModal`, `_PickerSelectionList`, `project_options`), with per-window selection state in `ui/nav.py` and the intersection in `SessionListView.visible_sessions()`. When an Agent/Project filter dimension has active selections and its `FilterPickerModal` dropdown is collapsed, the chip hides its `▾` suffix and reveals an adjacent `×` clear button (`#agent-filter-clear` / `#project-filter-clear`, reusing the non-focus-stealing pattern of `main_screen._FilterClear`) on the right edge so one click cancels that filter dimension directly while clicking the chip body still opens the picker. `_PickerSelectionList` keeps the native SelectionList behavior but replaces its inner `X` segment with `✓` for selected rows and a space otherwise. The installed Textual controls are reused directly; API references: [Button](https://textual.textualize.io/widgets/button/), [SelectionList](https://textual.textualize.io/widgets/selection_list/), [Checkbox](https://textual.textualize.io/widgets/checkbox/). Global full-text result navigation clears text/Active and conflicting runtime/project selections to reveal the chosen session.
+> 2026-12-05 已切换为纯 Rust TUI（`corral-tui`）；旧 Python Textual `src/corral/ui/` 已移除。
 
-2026-10-11 acceptance: CLI 0.24.283 uses the same runtime colors in quick filters, New Session and handoff. The installed interpreter passed native terminal self-test (12 checks), full lint/test coverage (2343 tests, two environment-conditional skips), dark/light rendered captures, real mouse/keyboard toggles, More search, resize at 20/26/38/39 cells, adjacent runtime/project rows, unchanged option positions and deselection without underline. An ended unread-only fixture retained its red dot but disappeared under Active; opened idle fixtures were excluded too. The public still is generated from isolated sample sessions.
-
-
-| 目录（相对项目根） | 内容 | 关键文件 |
+| 路径（相对 `cli/` 项目根） | 内容 | 关键模块 / 职责 |
 |---|---|---|
-| `src/corral/ui/` | Textual 终端界面组件、状态、终端主题监听与弹窗 | `main_screen.py`、`app.py`、`footer.py`、`terminal_theme.py`、`session_list.py`、`nav.py`、`modals.py`、`embed_pane.py`、`split_pane_area.py`、`runtime_top_bar.py`、`dragon_easter_egg.py`、`dragon_splash.py`、`ui/assets/dragon-grid.json` |
-| `ui/controllers/` | `MainScreen` 按领域拆出的方法容器（mixin，状态仍挂在 MainScreen 实例上；`MainScreen.<method>` 经继承仍全部可解析，文档锚点不失效） | `layout_controller.py`（分屏布局/会话组）、`attention_reader.py`（关注已读）、`host_controller.py`（内嵌托管）、`hud_controller.py`（会话小窗）、`update_controller.py`（更新浮层） |
-| 项目根 | 侧边栏记忆（会话组 / 置顶 / 折叠 / 上次焦点 / 侧栏显隐） | `split_layout.py`、`ui_prefs.py` → `~/.cache/corral/sidebar-layout.sqlite3` |
-| `docs/screenshots/` | 虚构演示数据的截图验收脚本与产物位置 | `capture.py` |
-| `docs/` | 维护约束、相邻领域知识库与截图说明 | `MAINTAINER_GUIDE.md`、本文件 |
-| `src/corral/` | 启动、会话关注状态、状态证据、Cursor 观察器、宽度计算与可观测入口 | `cli.py`、`attention.py`、`attention_signals.py`、`cursor_observer.py`、`i18n.py`、`observe.py`、`textutil.py`、`display.py`、`projects.py` |
-| 项目根 | Textual Pilot 界面测试与语言测试 | `test_ui.py`、`test_i18n.py` |
+| `corral-rs/crates/corral-tui/src/main.rs` | TUI 主循环、无头 `--demo --render-test` / `--bench` 与终端初始化 | `corral-tui::main` |
+| `corral-rs/crates/corral-tui/src/app/mod.rs` | 应用主状态机与事件编排 | `corral-tui::app` |
+| `corral-rs/crates/corral-tui/src/app/state/input.rs` | 全局壳层键拦截（`Ctrl+N/F/P/T/X`/`F8`/`F12`/`Ctrl+\`/`Ctrl+Q`）与实时终端透传 | `corral-tui::app::state::input` |
+| `corral-rs/crates/corral-tui/src/app/state/sidebar.rs` | 侧边栏列表、多选（`Space`）、筛选、置顶、日期桶与 `OlderStackCard` | `corral-tui::app::state::sidebar` |
+| `corral-rs/crates/corral-tui/src/app/state/panes.rs` | 右栏分屏格（最多 4 格）、焦点与会话组联动 | `corral-tui::app::state::panes` |
+| `corral-rs/crates/corral-tui/src/app/state/modals.rs` | 弹窗状态（新建、搜索、高级菜单 `Ctrl+T`、删除 `Ctrl+X`、插件 `F8`） | `corral-tui::app::state::modals` |
+| `corral-rs/crates/corral-tui/src/ui/sidebar.rs` | 侧边栏渲染（固定头、三行会话卡、框线会话组、四档时间亮度） | `corral-tui::ui::sidebar` |
+| `corral-rs/crates/corral-tui/src/ui/pane.rs` | 右栏实时终端与静态对话预览渲染 | `corral-tui::ui::pane` |
+| `corral-rs/crates/corral-tui/src/ui/chrome.rs` | 顶栏、底栏固定快捷键提示与版本尾标 | `corral-tui::ui::chrome` |
+| `corral-rs/crates/corral-tui/src/ui/modals.rs` | 弹窗组件渲染 | `corral-tui::ui::modals` |
+| `corral-rs/crates/corral-tui/src/core/theme.rs` | 运行时配色与深浅主题 | `corral-tui::core::theme` |
+| `corral-rs/crates/corral-core/src/layout.rs` | 侧边栏布局库（`~/.cache/corral/sidebar-layout.sqlite3`）事务读写 | `corral-core::layout` |
+| `corral-rs/crates/corral-core/src/delete.rs` | 会话历史真实删除与布局同步 | `corral-core::delete` |
+| `corral-rs/crates/corral-core/src/plugins.rs` | `F8` 插件管理接口 | `corral-core::plugins` |
 
 ## §3 本域代码入口索引
 
@@ -1060,16 +1076,16 @@ CORRAL_LANG=zh python3 -m corral --limit 5
 <!-- 该文档由 doc-init 生成于 2026-07-19；定位：AI 修改终端界面业务域前的快速参考文档 -->
 ### Your prompts preview line budget
 
-Owner correction (2026-10-11): each expanded prompt uses up to four wrapped body lines, truncating only when a fifth line exists. Two-, three- and exactly four-line prompts remain complete; short prompts do not reserve unused lines. The collapsed summary remains compact. Reuse `SessionHud._entry_lines` and its cell-width-aware wrapping, time-column alignment and scrolling. This is Corral presentation, not a SessKit parser change.
+Owner correction (2026-10-11): each expanded prompt uses up to four wrapped body lines, truncating only when a fifth line exists. Two-, three- and exactly four-line prompts remain complete; short prompts do not reserve unused lines. The collapsed summary remains compact. Reuse `SessionHud._entry_lines` and its cell-width-aware wrapping, time-column alignment and scrolling. This is Corral presentation, not a SeshKit parser change.
 
 Verification: the focused HUD render/summary suite passes 25 tests, including exact two/three/four-line ASCII and CJK bodies. The complete CLI gate covers 2345 tests. The synthetic production TUI screenshot shows a complete three-line prompt, a complete four-line prompt and truncation only in the fourth line of longer content.
 
 ### Session card loop count indicator (owner decision, 2026-11-19)
 
-Session rows display session size via SessKit's cross-runtime `loop_count` (agent loop rounds, not token or byte size, and without text unit labels):
+Session rows display session size via SeshKit's cross-runtime `loop_count` (agent loop rounds, not token or byte size, and without text unit labels):
 
 - **Placement:** on `SessionCard` row 2 left side (`↻ <count>`), leaving row 1 (title), row 2 right-aligned runtime name, and row 3 right-aligned relative time column intact and still keeping the fixed 3-row card height.
 - **Formatting & suppression:** `None` or `<= 0` is omitted (blank); `>= 1000` formats compactly as `1.2k` (`textutil.format_loop_count`). Narrow columns reserve space for the right-aligned runtime column first and drop/truncate the loop indicator only if insufficient width remains.
 - **Visual hierarchy:** monochrome `$foreground` alpha tiers (`1–3`: 38%, `4–30`: 58%, `> 30`: 78%) without new hue accents, capsules, or `dim` SGR attributes; `_compute_signature()` includes `loop_count` so in-place updates repaint when a session completes a new loop.
 
-<!-- 该文档整理/压缩于 2026-10-20 -->
+<!-- 该文档整理/压缩于 2026-12-05 -->

@@ -108,7 +108,7 @@ def run_case(case: dict, args, binary: str) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="Invoke configured Pi/model; may incur usage")
-    parser.add_argument("--skills-root", type=Path, default=ROOT / "src/corral/skills")
+    parser.add_argument("--skills-root", type=Path, default=ROOT / "skills")
     parser.add_argument("--cases", type=Path, default=ROOT / "scripts/fixtures/skill_trigger_cases.json")
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--model", help="Inherit the configured runtime default when omitted")

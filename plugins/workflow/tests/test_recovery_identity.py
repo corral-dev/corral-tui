@@ -1662,7 +1662,7 @@ return {{"ok": True}}
     def test_timer_completes_at_the_recorded_deadline_and_does_not_repause_on_replay(self) -> None:
         marker = self.work / "timer-expiry-marker.txt"
         deadline_file = self.work / "deadline-expiry.txt"
-        original = time.time() + 0.4
+        original = time.time() + 1.5
         deadline_file.write_text(str(original), encoding="utf-8")
         script = (
             f'with open({str(deadline_file)!r}, encoding="utf-8") as fh:\n'

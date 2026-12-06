@@ -4,6 +4,25 @@ Status: **design for owner review**. No implementation in this document and none
 
 Registration note: this file is not yet linked from the root `AGENTS.md` navigation. Root edits belong to the `agents-md-edit` skill, which this task did not have; the owner's next documentation pass should add one summary line under the design-document links.
 
+
+## Contents
+
+- [0. Why this exists (measured, 2026-11-15)](#0-why-this-exists-measured-2026-11-15)
+- [1. What already exists (read from source, 2026-11-15)](#1-what-already-exists-read-from-source-2026-11-15)
+- [2. State machine](#2-state-machine)
+- [3. Signals](#3-signals)
+- [4. Policy for 16 GB / 8 cores](#4-policy-for-16-gb-8-cores)
+- [5. Safety invariants](#5-safety-invariants)
+- [6. Retire and resume, per runtime](#6-retire-and-resume-per-runtime)
+- [7. Server loss as a first-class case](#7-server-loss-as-a-first-class-case)
+- [8. Surfacing (behaviour only; no SwiftUI here)](#8-surfacing-behaviour-only-no-swiftui-here)
+- [9. Rollout and revert](#9-rollout-and-revert)
+- [10. Acceptance](#10-acceptance)
+- [11. Decisions the owner must make](#11-decisions-the-owner-must-make)
+- [12. What this design does not know](#12-what-this-design-does-not-know)
+- [References](#references)
+- [13. Owner rulings recorded after the first draft (2026-11-15)](#13-owner-rulings-recorded-after-the-first-draft-2026-11-15)
+
 ## 0. Why this exists (measured, 2026-11-15)
 
 One `tmux -D -L corral-keepalive` server, launchd-parented, hosted 43 agent sessions (33 pi, 9 antigravity) on a MacBook Pro 18,3: Apple M1 Pro, 8 cores (6 performance + 2 efficiency), 16 GB unified memory. 34 of those sessions sat at 0.0 % CPU for hours. Their RSS was ~15 MB each; their `phys_footprint` was 100-275 MB each. Aggregate ~4.2 GB — most of the 3.0 GB of swap that was in use, plus compressor. One parked `pi` measured RSS 13 MB / `phys_footprint` 129 MB.
@@ -17,7 +36,7 @@ The owner's decision: the fix belongs in Corral. Sessions are retired automatica
 ### 0.1 What this design must not do
 
 - Not a new service, daemon, sidecar, CLI or binary. The mechanism lands in the existing modules and the existing background tick.
-- Not a change to SessKit's parsing or to the relay protocol.
+- Not a change to SeshKit's parsing or to the relay protocol.
 - Not a scrollback cut, a frame-rate throttle or a scan cadence change dressed up as a memory fix.
 - Never a user-visible notification on the normal path. The existing silent contract ([`MAINTAINER_GUIDE.md`](../MAINTAINER_GUIDE.md) "Silent automatic reclaim") stands.
 
@@ -51,7 +70,7 @@ Two structural facts drive the rest of this document.
 
 | State | Meaning | Observed today by | Fidelity |
 |---|---|---|---|
-| `working` | A turn is being produced: model streaming or tool executing | `attention.phase == "working"` from SessKit history evidence or observer events (Cursor hooks, Pi `agentPhase`); `busycheck` non-helper descendant | Good. Absence of evidence is not idleness, but presence is reliable |
+| `working` | A turn is being produced: model streaming or tool executing | `attention.phase == "working"` from SeshKit history evidence or observer events (Cursor hooks, Pi `agentPhase`); `busycheck` non-helper descendant | Good. Absence of evidence is not idleness, but presence is reliable |
 | `waiting_on_tool` | A tool call is issued and not yet returned | **Not a state today.** Partially covered: `status_tag == pending` blocks retirement; `busycheck` sees live descendants; `attention_signals` already tracks unpaired tool ids per runtime but discards them into `phase` | Needs a name and a per-runtime reader (§3.4) |
 | `waiting_on_user` | A structured question is open and the agent cannot proceed | `attention.phase == "waiting"` (yellow dot). Per owner ruling 2026-11-09 this is *only* structured questions (`_QUESTION_TOOLS`), not "the prompt is empty" | Good for the narrow meaning; the broad meaning ("agent finished, human has not replied") is `parked` |
 | `parked` | Turn finished, process alive, nobody is using it | Today: the `evaluate` "inactive" verdict — history `status_tag` in {done, aborted} **and** old `session_activity` **and** old history time **and** no background work. Never recorded as a state | The predicate exists; the state does not |
@@ -61,8 +80,8 @@ Two structural facts drive the rest of this document.
 
 Mapping to existing Corral vocabulary, so no parallel taxonomy appears in the UI:
 
-- `live` (SessKit) = "an associated process was observed"; it stays true in `parked` and false in `retired`/`died`.
-- `status_tag` (SessKit) = persisted turn outcome; it stays `✅已完成` in `parked`, `retired` and most `died`.
+- `live` (SeshKit) = "an associated process was observed"; it stays true in `parked` and false in `retired`/`died`.
+- `status_tag` (SeshKit) = persisted turn outcome; it stays `✅已完成` in `parked`, `retired` and most `died`.
 - `hosted` = `bool(keepalive_name)`; true in `working`/`waiting_*`/`parked`, false in `retired`/`died`.
 - `attention.phase` = work evidence only; never a lifetime state.
 - `pane_liveness` = the authoritative death check for a *named* pane.
@@ -137,7 +156,7 @@ Each signal is listed with how it is read, what it proves, and how it lies. A si
 
 ### 3.4 S4 — transcript mtime and tail content
 
-**Read.** `History.active_at` = max of the session dict's `event_time`, `mtime`, `file_mtime`; `History.status_tag` from SessKit; `busycheck.claude_pending_background` for the Claude tail.
+**Read.** `History.active_at` = max of the session dict's `event_time`, `mtime`, `file_mtime`; `History.status_tag` from SeshKit; `busycheck.claude_pending_background` for the Claude tail.
 
 **Proves.** A turn is over when the transcript's last record is terminal (`✅已完成`, `⚠️已中断`). A tool call is pending when the tail has a `tool_use` without its `tool_result`, an enqueue without a remove, or a "moved to the background" without a completion.
 
@@ -145,7 +164,7 @@ Each signal is listed with how it is read, what it proves, and how it lies. A si
 
 - An open turn can write nothing for a long time (long tool, slow model). Old mtime with a live turn is the normal case, not an anomaly; it is why S1/S2 exist.
 - Metadata-only writes move mtime without a turn: Pi identity claims, `agentPhase`, title-side effects. The current `max(event_time, mtime, file_mtime)` makes a claim write look like fresh work, which errs protective. Keep.
-- `status_tag` is a localized display string (`✅已完成` / `⏳待回复` / `⚠️已中断`, `sesskit/titles.py`), not a machine enum. Comparing it means importing presentation. SessKit already maps it to English in `sesskit/cli.py`; the retirement record and the audit must carry the machine form, and a future SessKit rename must not silently flip the verdict. A tag outside the known set is `unknown` and blocks.
+- `status_tag` is a localized display string (`✅已完成` / `⏳待回复` / `⚠️已中断`, `seshkit/titles.py`), not a machine enum. Comparing it means importing presentation. SeshKit already maps it to English in `seshkit/cli.py`; the retirement record and the audit must carry the machine form, and a future SeshKit rename must not silently flip the verdict. A tag outside the known set is `unknown` and blocks.
 - Tail windows miss older markers. `busycheck` documents a 256 KiB tail for histories over 8 MiB and a partition-based drop of a cut first line; a pending task older than the window reads as idle. The process tree is the stated backstop; for runtimes where it is not (§6.4) this is an accepted miss that must appear in the audit.
 - Only Claude has a transcript marker check today. Pi, Codex, OpenCode and Antigravity rely on the process tree. That is a **known incompleteness**, not a design property.
 
@@ -484,3 +503,5 @@ These supersede any conflicting sentence above; where the two disagree, this sec
 | Swap size is not a lever (see the host's performance governance guide). | Retirement exists to lower the working set; "add more swap" is never the answer to memory pressure. |
 | Idle 60 min, 8-session normal budget, uncapped per pass, 5-min cadence, pressure kills all > 60 min without dropping to 30 min (2026-11-18). | Normal mode keeps the 8 newest parked sessions and retires excess idle ≥ 60 min; armed pressure drops the resident budget to 0 and retires all eligible sessions idle ≥ 60 min with no per-pass cap; passes run every 5 minutes (`300 s`). |
 | Never auto-launch agent sessions in the background on reboot or server loss (2026-11-18). | Supersedes §7.6 / 2026-11-15 auto-restore: `SessionHub` never calls `_heal_lost_server` or auto-resumes sessions from `hosted-inventory.json`; `hosted_lifecycle` records `machine_reboot` vs `server_lost` purely for diagnostics, and pre-boot `resume-retries.json` entries are discarded. |
+
+<!-- 该文档整理/压缩于 2026-12-05 -->

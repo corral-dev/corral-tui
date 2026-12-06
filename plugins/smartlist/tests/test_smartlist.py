@@ -1,0 +1,773 @@
+"""Comprehensive unit and integration tests for the official ``smartlist`` plugin."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+# Ensure plugin src is importable without importing corral Core.
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+_PLUGIN_SRC = _PLUGIN_ROOT / "src"
+if str(_PLUGIN_SRC) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_SRC))
+
+from corral_smartlist import cli, ingest, llm, state_machine  # noqa: E402
+from corral_smartlist.engine import SmartlistEngine  # noqa: E402
+from corral_smartlist.rpc import SmartlistRpcServer  # noqa: E402
+from corral_smartlist.storage import SmartlistStore  # noqa: E402
+
+
+class _FakeClock:
+    def __init__(self, start: float = 1_765_000_000.0) -> None:
+        self.now = float(start)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += float(seconds)
+
+
+class _ScriptedTransport:
+    channel = "gateway"
+
+    def __init__(self, handler, *, available: bool = True) -> None:
+        self._handler = handler
+        self._available = available
+        self.calls: list[tuple[str, str]] = []
+
+    def is_available(self) -> bool:
+        return self._available
+
+    def complete(self, prompt: str, *, track: str, timeout: int = 45) -> llm.LlmCallResult:
+        self.calls.append((track, prompt))
+        return self._handler(track, prompt)
+
+
+def _sess(
+    key: str,
+    *,
+    title: str,
+    mtime: float,
+    user_intent: str = "",
+    project: str = "Corral",
+    live: bool = False,
+    attention: str = "none",
+    initiated_by: str = "human",
+    evidence: list[str] | None = None,
+    title_state: str = "stable",
+    superseded_by: str | None = None,
+    provisional: bool = False,
+) -> dict[str, Any]:
+    runtime, sid = key.split(":", 1)
+    rec: dict[str, Any] = {
+        "key": key,
+        "ref": key,
+        "runtime": runtime,
+        "id": sid,
+        "title": title,
+        "title_state": title_state,
+        "user_intent": user_intent or title,
+        "project": project,
+        "cwd": f"/Users/dev/Codes/{project}",
+        "mtime": mtime,
+        "live": live,
+        "attention": attention,
+        "initiated_by": initiated_by,
+        "origin": {"initiated_by": initiated_by, "evidence": list(evidence or [])},
+        "provisional": provisional,
+    }
+    if superseded_by:
+        rec["superseded_by"] = superseded_by
+    return rec
+
+
+class CandidateFilterAndProjectionTests(unittest.TestCase):
+    def test_layer1_filtering_and_stale_live_isolation(self) -> None:
+        now = 1_765_000_000.0
+        raw = [
+            _sess("claude:human1", title="Fix remote push", mtime=now - 300),
+            # Human-initiated handoff must be KEPT even if evidence has wrapper marker.
+            _sess(
+                "codex:handoff1",
+                title="Continue push fix",
+                mtime=now - 200,
+                evidence=["corral.handoff_wrapper.v1", "corral.agent_header"],
+            ),
+            # System/subagent noise must be DROPPED.
+            _sess("codex:sub1", title="Subagent run", mtime=now - 100, evidence=["codex.thread_source=subagent"]),
+            _sess("claude:sys1", title="System job", mtime=now - 100, initiated_by="system"),
+            # Superseded & provisional must be DROPPED.
+            _sess("claude:sup1", title="Old continuation", mtime=now - 100, superseded_by="claude:human1"),
+            _sess("pi:prov1", title="Provisional card", mtime=now - 100, provisional=True),
+            # Self-pollution marker must be DROPPED.
+            _sess("claude:self1", title="[corral-smartlist:fast] classify", mtime=now - 50),
+            # Insufficient title must be DROPPED.
+            _sess("pi:insuf1", title="hi", mtime=now - 50, title_state="insufficient"),
+            # Stale (> 72h) live session -> pinned_active (NOT in active_sessions).
+            _sess("pi:stale_live", title="Old live tmux", mtime=now - 90 * 3600, live=True),
+            # Stale (> 72h) attention session -> pinned_active.
+            _sess("claude:stale_wait", title="Old waiting", mtime=now - 80 * 3600, attention="waiting"),
+            # Stale (> 72h) inactive session -> dropped from both.
+            _sess("claude:stale_dead", title="Old dead", mtime=now - 100 * 3600),
+        ]
+
+        active, pinned = ingest.normalize_and_filter_sessions(raw, now=now)
+        self.assertEqual([s["key"] for s in active], ["codex:handoff1", "claude:human1"])
+        self.assertEqual([s["key"] for s in pinned], ["claude:stale_wait", "pi:stale_live"])
+
+    def test_probe_source_signature_tracks_rust_cache_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sig0 = ingest.probe_source_signature(root)
+            self.assertIn("sidebar-snapshot.json:missing", sig0)
+            self.assertIn("session-attention.sqlite3:missing", sig0)
+            self.assertIn("titles.json:missing", sig0)
+            self.assertNotIn("scan-index", sig0)
+
+            (root / "sidebar-snapshot.json").write_text('{"sessions":[]}', encoding="utf-8")
+            sig1 = ingest.probe_source_signature(root)
+            self.assertNotEqual(sig0, sig1)
+
+            (root / "session-attention.sqlite3").write_bytes(b"sqlite")
+            sig2 = ingest.probe_source_signature(root)
+            self.assertNotEqual(sig1, sig2)
+
+            (root / "titles.json").write_text("{}", encoding="utf-8")
+            sig3 = ingest.probe_source_signature(root)
+            self.assertNotEqual(sig2, sig3)
+
+    def test_rust_list_json_fields_ingest_cleanly(self) -> None:
+        now = 1_765_000_000.0
+        raw = [
+            {
+                "runtime": "codex",
+                "id": "rust1",
+                "corral_id": "ABCDEFGH",
+                "title": "",
+                "first_user_msg": "Refactor Rust sidebar snapshot",
+                "cwd": "/Users/dev/Codes/Corral",
+                "mtime": now - 600,
+                "file_mtime": now - 30,
+                "live": True,
+                "initiated_by": "human",
+            },
+            {
+                "runtime": "codex",
+                "id": "rust_superseded",
+                "first_user_msg": "Old session",
+                "mtime": now - 100,
+                "initiated_by": "human",
+                "superseded_by": "codex:rust1",
+            },
+            {
+                "runtime": "claude",
+                "id": "rust_sys",
+                "first_user_msg": "Automated task",
+                "mtime": now - 50,
+                "initiated_by": "system",
+            },
+        ]
+        active, pinned = ingest.normalize_and_filter_sessions(raw, now=now)
+        self.assertEqual(len(active), 1)
+        self.assertEqual(pinned, [])
+        self.assertEqual(active[0]["key"], "codex:rust1")
+        self.assertEqual(active[0]["ref"], "ABCDEFGH")
+        self.assertEqual(active[0]["effective_active_at"], now - 30)
+        self.assertEqual(active[0]["title"], "Refactor Rust sidebar snapshot")
+
+
+class DynamicDomainAreaStateMachineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = SmartlistStore(Path(self.tmp.name) / "smartlist")
+        self.clock = _FakeClock()
+
+    def test_split_persistence_hysteresis_depth_cap_and_collapse_redirects(self) -> None:
+        now = self.clock.now
+        sessions = [_sess(f"pi:s{i}", title=f"Corral task {i}", mtime=now - i * 60) for i in range(1, 11)]
+
+        def handler(track: str, _prompt: str) -> llm.LlmCallResult:
+            if track == "flush":
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={
+                        "reactivate": [],
+                        "create": [
+                            {
+                                "name": "Corral",
+                                "desc": "Corral work",
+                                "sids": [f"s{i}" for i in range(1, 11)],
+                            }
+                        ],
+                        "keep_unassigned": [],
+                    },
+                    model="fake",
+                )
+            if track == "split":
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={
+                        "action": "split",
+                        "sub_groups": [
+                            {"subtopic": "Remote", "desc": "Remote protocol", "sids": ["s1", "s2", "s3", "s4", "s5"]},
+                            {"subtopic": "UI", "desc": "Desktop UI", "sids": ["s6", "s7", "s8", "s9", "s10"]},
+                        ],
+                    },
+                    model="fake",
+                )
+            return llm.LlmCallResult(ok=True, parsed={"decisions": {}}, model="fake")
+
+        transport = _ScriptedTransport(handler)
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=transport,
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            signature_prober=lambda: "sig1",
+            clock=self.clock,
+        )
+
+        # Pass 1: flush creates root "Corral" with 10 sessions; split streak = 1 (must NOT split yet!).
+        r1 = engine.refresh(force=True)
+        self.assertEqual(r1["actions"]["flush_created"], 1)
+        self.assertEqual(r1["actions"]["splits"], [])
+        self.assertEqual(len(r1["snapshot"]["groups"]), 1)
+
+        # Pass 2: streak hits 2 consecutive checks -> localized split fires!
+        self.clock.advance(60)
+        r2 = engine.refresh(force=True)
+        self.assertEqual(len(r2["actions"]["splits"]), 1)
+        parent_id = r2["actions"]["splits"][0]["parent_id"]
+        child_ids = r2["actions"]["splits"][0]["child_ids"]
+        self.assertEqual(len(child_ids), 2)
+
+        # Parent/child mutual exclusion: snapshot shows ONLY the 2 children, never parent.
+        snap_ids = {g["id"] for g in r2["snapshot"]["groups"]}
+        self.assertEqual(snap_ids, set(child_ids))
+        self.assertNotIn(parent_id, snap_ids)
+        for grp in r2["snapshot"]["groups"]:
+            self.assertEqual(grp["parent_domain_id"], parent_id)
+            self.assertTrue(grp["name"].startswith("Corral · "))
+
+        # Hard depth cap = 2: even if a child has >= 9 sessions, should_split_group is False.
+        state = self.store.load()
+        self.assertFalse(state_machine.should_split_group(state, child_ids[0], 12, now=self.clock.now))
+
+        # Collapse hysteresis: drop active sessions to 3, advance only 2h (< 24h) -> must NOT collapse!
+        sessions_small = sessions[:3]
+        engine._session_fetcher = lambda: sessions_small
+        self.clock.advance(2 * 3600)
+        r3 = engine.refresh(force=True)
+        self.assertEqual(r3["actions"]["collapses"], [])
+
+        # Advance past 24h since split -> atomic collapse-back into parent!
+        self.clock.advance(23 * 3600)
+        r4 = engine.refresh(force=True)
+        self.assertEqual(r4["actions"]["collapses"], [parent_id])
+        self.assertEqual([g["id"] for g in r4["snapshot"]["groups"]], [parent_id])
+
+        # Collapsed children are removed from dormant reactivation pool & have tombstones/redirects.
+        st_after = self.store.load()
+        for cid in child_ids:
+            self.assertEqual(st_after["groups"][cid]["status"], "collapsed")
+            self.assertEqual(st_after["group_redirects"][cid], parent_id)
+        dormant_pool = state_machine.dormant_reactivation_pool(st_after, now=self.clock.now)
+        for cid in child_ids:
+            self.assertNotIn(cid, dormant_pool)
+
+        # Resurrected session pointing to collapsed child redirects cleanly to parent.
+        resurrected = _sess("pi:s10", title="Corral task 10", mtime=self.clock.now - 10)
+        st_after["assignments"]["pi:s10"]["group_id"] = child_ids[1]
+        self.store.save_direct(st_after, now=self.clock.now, bump_revision=False)
+        norm_active, _ = ingest.normalize_and_filter_sessions([*sessions_small, resurrected], now=self.clock.now)
+        snap = state_machine.project_snapshot(self.store.load(), norm_active, [], now=self.clock.now)
+        self.assertEqual(len(snap["groups"]), 1)
+        self.assertEqual(snap["groups"][0]["id"], parent_id)
+        self.assertIn("pi:s10", {s["key"] for s in snap["groups"][0]["sessions"]})
+
+    def test_keep_unified_sets_24h_cooldown_and_bypass_delta(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        gid = "grp_root"
+        state["groups"][gid] = state_machine.make_group_record(name="Work", desc="Work", now=now)
+        state["split_streaks"][gid] = {"first_seen_at": now - 3600, "last_seen_at": now, "checks": 3}
+        self.assertTrue(state_machine.should_split_group(state, gid, 9, now=now))
+
+        state_machine.apply_keep_unified(state, gid, 9, now=now)
+        state["split_streaks"][gid] = {"first_seen_at": now, "last_seen_at": now + 60, "checks": 2}
+        # Within 24h and count < 9 + 4 -> blocked by cooldown.
+        self.assertFalse(state_machine.should_split_group(state, gid, 12, now=now + 3600))
+        # Surge >= +4 sessions (13) bypasses cooldown.
+        self.assertTrue(state_machine.should_split_group(state, gid, 13, now=now + 3600))
+        # After 24h cooldown expires -> eligible again at 9.
+        self.assertTrue(state_machine.should_split_group(state, gid, 9, now=now + 24 * 3600 + 1))
+
+    def test_resurrected_session_whose_parent_split_routes_strictly_to_children(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_p"] = state_machine.make_group_record(name="Corral", desc="Corral", now=now - 5000)
+        state["groups"]["grp_p"]["status"] = "split"
+        state["groups"]["grp_p"]["last_split_at"] = now - 3600
+        state["groups"]["grp_p"]["split_children"] = ["grp_c1", "grp_c2"]
+        state["groups"]["grp_c1"] = state_machine.make_group_record(
+            name="Corral · Remote", desc="Remote", now=now - 4000, parent_domain_id="grp_p", parent_domain_name="Corral"
+        )
+        state["groups"]["grp_c2"] = state_machine.make_group_record(
+            name="Corral · UI", desc="UI", now=now - 4000, parent_domain_id="grp_p", parent_domain_name="Corral"
+        )
+        state["groups"]["grp_other"] = state_machine.make_group_record(name="Other", desc="Other", now=now - 4000)
+        state["assignments"]["pi:old"] = {
+            "group_id": "grp_p",
+            "input_fp": "v1:old",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 100_000,
+        }
+        self.store.save_direct(state, now=now)
+
+        seen_prompts: list[str] = []
+
+        def handler(track: str, prompt: str) -> llm.LlmCallResult:
+            seen_prompts.append(prompt)
+            return llm.LlmCallResult(
+                ok=True,
+                parsed={"decisions": {"s1": {"action": "assign_active", "gid": "g1", "fit": "fit"}}},
+                model="fake",
+            )
+
+        resurrected = [_sess("pi:old", title="Remote reconnect fix", mtime=now - 30)]
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: resurrected,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        res = engine.refresh(force=True)
+        self.assertEqual(res["actions"]["fast_assigned"], 1)
+        # Prompt must include ONLY parent's children, NOT unrelated "Other".
+        self.assertTrue(seen_prompts)
+        self.assertIn("Corral · Remote", seen_prompts[0])
+        self.assertNotIn("Other", seen_prompts[0])
+        self.assertEqual(self.store.load()["assignments"]["pi:old"]["group_id"], "grp_c1")
+
+
+class LlmPipelineAndResilienceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = SmartlistStore(Path(self.tmp.name) / "smartlist")
+        self.clock = _FakeClock()
+
+    def test_title_upgrade_triggers_single_reevaluation(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_a"] = state_machine.make_group_record(name="Alpha", desc="Alpha work", now=now)
+        state["groups"]["grp_b"] = state_machine.make_group_record(name="Beta", desc="Beta work", now=now)
+        state["assignments"]["claude:keep_b"] = {
+            "group_id": "grp_b",
+            "input_fp": "v1:keep_b",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 30,
+        }
+        self.store.save_direct(state, now=now)
+
+        # Initially fallback title, older than 45s -> eligible for Fast Track.
+        current_sessions = [
+            _sess("claude:x1", title="temp", mtime=now - 60, title_state="fallback"),
+            _sess("claude:keep_b", title="Beta anchor", mtime=now - 30, title_state="stable"),
+        ]
+        fast_calls = 0
+
+        def handler(track: str, _prompt: str) -> llm.LlmCallResult:
+            nonlocal fast_calls
+            if track == "fast":
+                fast_calls += 1
+                gid = "g1" if fast_calls == 1 else "g2"
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={"decisions": {"s1": {"action": "assign_active", "gid": gid, "fit": "fit"}}},
+                    model="fake",
+                )
+            return llm.LlmCallResult(ok=True, parsed={"merges": [], "desc_updates": {}}, model="fake")
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: current_sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        engine.refresh(force=True)
+        self.assertEqual(self.store.load()["assignments"]["claude:x1"]["group_id"], "grp_a")
+
+        # Upgrade title fallback -> stable -> triggers exactly ONE re-evaluation.
+        current_sessions[0]["title"] = "Beta payment refactor"
+        current_sessions[0]["title_state"] = "stable"
+        engine.refresh(force=True)
+        self.assertEqual(fast_calls, 2)
+        self.assertEqual(self.store.load()["assignments"]["claude:x1"]["group_id"], "grp_b")
+
+        # Subsequent refresh must NOT re-evaluate again.
+        engine.refresh(force=True)
+        self.assertEqual(fast_calls, 2)
+
+    def test_truncated_llm_preserves_previous_snapshot_and_records_audit(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_a"] = state_machine.make_group_record(name="Alpha", desc="Alpha work", now=now)
+        state["assignments"]["pi:k1"] = {
+            "group_id": "grp_a",
+            "input_fp": "v1:k1",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 60,
+        }
+        self.store.save_direct(state, now=now)
+
+        sessions = [
+            _sess("pi:k1", title="Existing", mtime=now - 60),
+            _sess("pi:k2", title="New session", mtime=now - 30),
+        ]
+
+        def trunc_handler(_track: str, _prompt: str) -> llm.LlmCallResult:
+            return llm.LlmCallResult(
+                ok=False,
+                error_reason="truncated",
+                finish_reason="length",
+                model="budget-chat",
+                channel="gateway",
+                latency_ms=420,
+            )
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(trunc_handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        res = engine.refresh(force=True)
+        self.assertEqual(res["snapshot"]["groups"][0]["id"], "grp_a")
+        self.assertEqual([s["key"] for s in res["snapshot"]["fallback_recent"]], ["pi:k2"])
+        st = self.store.load()
+        self.assertEqual(st["failure_state"]["reason"], "truncated")
+        audit = self.store.read_recent_audit(limit=5)
+        self.assertEqual(len(audit), 1)
+        self.assertEqual(audit[0]["parse_status"], "truncated")
+        self.assertEqual(audit[0]["finish_reason"], "length")
+        # Privacy guarantee: no raw prompt or title text in audit.jsonl.
+        raw_audit = self.store.audit_path.read_text(encoding="utf-8")
+        self.assertNotIn("New session", raw_audit)
+
+    def test_two_phase_cold_start_bootstrap_for_over_12_sessions(self) -> None:
+        now = self.clock.now
+        sessions = [_sess(f"claude:b{i}", title=f"Task {i}", mtime=now - i * 30) for i in range(1, 15)]
+        tracks_seen: list[str] = []
+
+        def handler(track: str, _prompt: str) -> llm.LlmCallResult:
+            tracks_seen.append(track)
+            if track == "bootstrap":
+                sids = [f"s{i}" for i in range(1, 10)] if len(tracks_seen) == 1 else [f"s{i}" for i in range(1, 6)]
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={
+                        "groups": [
+                            {"name": "Corral", "desc": "Corral tasks", "sids": sids[: len(sids) // 2 + 1]},
+                            {"name": "Infra", "desc": "Infra tasks", "sids": sids[len(sids) // 2 + 1 :]},
+                        ],
+                        "unassigned": [],
+                    },
+                    model="fake",
+                )
+            if track == "consolidate":
+                return llm.LlmCallResult(ok=True, parsed={"merges": [], "desc_updates": {}}, model="fake")
+            return llm.LlmCallResult(ok=True, parsed={"decisions": {}}, model="fake")
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        res = engine.refresh(force=True)
+        self.assertEqual(tracks_seen[:2], ["bootstrap", "bootstrap"])
+        self.assertIn("consolidate", tracks_seen)
+        self.assertEqual(res["actions"]["bootstrap_created"], 2)
+        self.assertEqual(len(res["snapshot"]["groups"]), 2)
+
+
+class RpcAndCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = SmartlistStore(Path(self.tmp.name) / "smartlist")
+        self.clock = _FakeClock()
+
+    def test_rpc_readonly_enforcement_and_watch_events(self) -> None:
+        now = self.clock.now
+        sessions = [_sess("pi:r1", title="RPC test", mtime=now - 10)]
+        emitted: list[dict[str, Any]] = []
+
+        def handler(track: str, _prompt: str) -> llm.LlmCallResult:
+            if track == "flush":
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={
+                        "reactivate": [],
+                        "create": [{"name": "RPC", "desc": "RPC work", "sids": ["s1"]}],
+                        "keep_unassigned": [],
+                    },
+                    model="fake",
+                )
+            return llm.LlmCallResult(ok=True, parsed={"decisions": {}}, model="fake")
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        server = SmartlistRpcServer(engine, emit_fn=emitted.append, poll_interval_sec=0.2)
+        try:
+            # Readonly client can call snapshot, status, watch, unwatch.
+            snap = server.handle_request("smartlist.watch", {}, readonly=True)
+            self.assertEqual(len(snap["fallback_recent"]), 1)
+            st = server.handle_request("smartlist.status", {}, readonly=True)
+            self.assertEqual(st["revision"], 0)
+
+            # Readonly client is rejected on smartlist.refresh.
+            with self.assertRaises(Exception) as ctx:
+                server.handle_request("smartlist.refresh", {}, readonly=True)
+            self.assertEqual(getattr(ctx.exception, "code", ""), "unauthorized")
+
+            # Full-access client triggers refresh -> emits smartlist event to watcher.
+            refreshed = server.handle_request("smartlist.refresh", {"force": True}, readonly=False)
+            self.assertEqual(len(refreshed["snapshot"]["groups"]), 1)
+            self.assertTrue(any(f.get("event") is True and f.get("channel") == "smartlist" for f in emitted))
+
+            self.assertEqual(server.handle_request("smartlist.unwatch", {}, readonly=True), {"ok": True})
+        finally:
+            server.stop()
+
+    def test_cli_list_status_reset_commands(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_1"] = state_machine.make_group_record(
+            name="PinnedDomain", desc="Locked", now=now, locked_name=True
+        )
+        state["assignments"]["pi:p1"] = {
+            "group_id": "grp_1",
+            "input_fp": "v1:p1",
+            "title_state": "stable",
+            "source": "user",
+            "pinned": True,
+            "assigned_at": now,
+        }
+        self.store.save_direct(state, now=now)
+
+        sessions = [_sess("pi:p1", title="Pinned task", mtime=now - 20)]
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(
+                lambda _t, _p: llm.LlmCallResult(ok=False, error_reason="missing_config"),
+                available=False,
+            ),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        try:
+            sys.stdout = buf
+            rc = cli.main(["smartlist", "list", "--format", "tsv"], engine=engine)
+        finally:
+            sys.stdout = old_stdout
+        self.assertEqual(rc, 0)
+        self.assertIn("PinnedDomain", buf.getvalue())
+
+        # Reset without --yes fails with confirmation_required.
+        buf2 = io.StringIO()
+        try:
+            sys.stdout = buf2
+            rc2 = cli.main(["sl", "reset", "--json"], engine=engine)
+        finally:
+            sys.stdout = old_stdout
+        self.assertEqual(rc2, 2)
+        self.assertEqual(json.loads(buf2.getvalue())["error"]["code"], "confirmation_required")
+
+        # Reset with --yes preserves locked group & pinned assignment.
+        buf3 = io.StringIO()
+        try:
+            sys.stdout = buf3
+            rc3 = cli.main(["sl", "reset", "--yes", "--json"], engine=engine)
+        finally:
+            sys.stdout = old_stdout
+        self.assertEqual(rc3, 0)
+        data = json.loads(buf3.getvalue())["data"]
+        self.assertTrue(data["reset"])
+        self.assertGreaterEqual(data["preserved_locks"], 2)
+
+
+class PluginLifecycleAndRpcBridgeIntegrationTests(unittest.TestCase):
+    """End-to-end integration with native Rust `corral` plugin lifecycle and stdio RPC bridge."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.xdg = Path(self.tmp.name) / "xdg"
+        self.cli_root = _PLUGIN_ROOT.parent.parent
+        self.corral_bin = self._resolve_corral_bin()
+        self.staged_plugin = self._stage_installable_plugin()
+
+    def _resolve_corral_bin(self) -> str:
+        candidates = [
+            self.cli_root / "corral-rs" / "target" / "debug" / "corral",
+            self.cli_root / "corral-rs" / "target" / "release" / "corral",
+            Path.home() / ".local" / "bin" / "corral",
+        ]
+        for cand in candidates:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        import shutil
+
+        found = shutil.which("corral")
+        if found:
+            return found
+        self.skipTest("native Rust `corral` binary not found in target/ or PATH")
+        raise AssertionError("unreachable")
+
+    def _stage_installable_plugin(self) -> Path:
+        staged = Path(self.tmp.name) / "staged-smartlist"
+        bin_dir = staged / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("plugin.json", "describe.json"):
+            src_file = _PLUGIN_ROOT / fname
+            if src_file.is_file():
+                (staged / fname).write_text(src_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+        wrapper = bin_dir / "corral-smartlist"
+        src_dir = _PLUGIN_ROOT / "src"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f'PYTHONPATH="{src_dir}${{PYTHONPATH:+:$PYTHONPATH}}" '
+            f'exec "{sys.executable}" -c "import sys; from corral_smartlist.cli import main; sys.exit(main())" "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        return staged
+
+    def _run_corral(self, *args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["XDG_CONFIG_HOME"] = str(self.xdg)
+        env["CORRAL_SMARTLIST_STATE_DIR"] = str(self.xdg / "corral" / "smartlist")
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [self.corral_bin, *args],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_install_enable_disable_doctor_describe_and_rpc_bridge(self) -> None:
+        inst = self._run_corral("plugin", "install", str(self.staged_plugin), "--json")
+        self.assertEqual(inst.returncode, 0, inst.stderr or inst.stdout)
+        self.assertEqual(json.loads(inst.stdout)["data"]["name"], "smartlist")
+
+        listed = self._run_corral("plugin", "list", "--json")
+        self.assertEqual(listed.returncode, 0, listed.stderr or listed.stdout)
+        plugin_names = [item["name"] for item in json.loads(listed.stdout)["data"]["plugins"]]
+        self.assertIn("smartlist", plugin_names)
+
+        desc = self._run_corral("describe", "smartlist", "--json")
+        self.assertEqual(desc.returncode, 0, desc.stderr or desc.stdout)
+        desc_payload = json.loads(desc.stdout)
+        self.assertTrue(desc_payload["ok"])
+
+        st = self._run_corral("sl", "status", "--json")
+        self.assertEqual(st.returncode, 0, st.stderr or st.stdout)
+        self.assertTrue(json.loads(st.stdout)["ok"])
+
+        doc = self._run_corral("plugin", "doctor", "--json")
+        self.assertEqual(doc.returncode, 0, doc.stderr or doc.stdout)
+        doc_data = json.loads(doc.stdout)["data"]
+        self.assertTrue(doc_data.get("healthy", doc_data.get("ok", True)))
+
+        # Verify installed index.json entrypoint + rpc_args serve stdio JSONL RPC end-to-end.
+        index_path = self.xdg / "corral" / "plugins" / "index.json"
+        self.assertTrue(index_path.is_file(), f"missing plugin index: {index_path}")
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        entry = index["plugins"]["smartlist"]
+        self.assertEqual(index["remote_namespaces"].get("smartlist."), "smartlist")
+
+        rpc_env = dict(os.environ)
+        rpc_env["XDG_CONFIG_HOME"] = str(self.xdg)
+        rpc_env["CORRAL_SMARTLIST_STATE_DIR"] = str(self.xdg / "corral" / "smartlist")
+        rpc_env["CORRAL_BIN"] = self.corral_bin
+        proc = subprocess.Popen(
+            [entry["entrypoint"], *entry.get("rpc_args", ["--rpc-stdio"])],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=rpc_env,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+
+            def rpc_call(req_id: int, method: str, params: dict[str, Any], readonly: bool = False) -> dict[str, Any]:
+                proc.stdin.write(
+                    json.dumps({"id": req_id, "method": method, "params": params, "readonly": readonly}) + "\n"
+                )
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                self.assertTrue(line.strip(), f"empty response for {method}")
+                return json.loads(line)
+
+            res_status = rpc_call(1, "smartlist.status", {}, readonly=True)
+            self.assertTrue(res_status["ok"], res_status)
+            self.assertEqual(res_status["data"]["revision"], 0)
+
+            res_snap = rpc_call(2, "smartlist.snapshot", {}, readonly=True)
+            self.assertTrue(res_snap["ok"], res_snap)
+            self.assertIn("groups", res_snap["data"])
+
+            res_refresh_ro = rpc_call(3, "smartlist.refresh", {}, readonly=True)
+            self.assertFalse(res_refresh_ro["ok"])
+            self.assertEqual(res_refresh_ro["error"]["code"], "unauthorized")
+
+            res_watch = rpc_call(4, "smartlist.watch", {}, readonly=True)
+            self.assertTrue(res_watch["ok"], res_watch)
+            res_unwatch = rpc_call(5, "smartlist.unwatch", {}, readonly=True)
+            self.assertTrue(res_unwatch["ok"], res_unwatch)
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=5)
+
+        dis = self._run_corral("plugin", "disable", "smartlist", "--json")
+        self.assertEqual(dis.returncode, 0, dis.stderr or dis.stdout)
+        rm = self._run_corral("plugin", "remove", "smartlist", "--json")
+        self.assertEqual(rm.returncode, 0, rm.stderr or rm.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

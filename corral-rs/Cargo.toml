@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/corral-core",
+    "crates/corral-tmux",
+    "crates/corral-daemon",
+    "crates/corral-remote",
+    "crates/corral-cli",
+    "crates/corral-tui",
+]
+
+[workspace.package]
+version = "1.0.20"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+seshctl-core = { git = "https://github.com/x0c/seshctl", rev = "92ef3ad73a5787bd1bb56835398955ec5ee9e4fd" }
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures = "0.3"
+libc = "0.2"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+seshkit-core = { git = "https://github.com/x0c/seshkit", rev = "1fc72ff5a674610c883d12c9871bd2f99bf3da5c" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+unicode-width = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = false

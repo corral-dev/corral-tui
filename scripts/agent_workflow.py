@@ -135,17 +135,28 @@ def identity(repo, steps=()):
             tools.append([str(path), stat.st_size, stat.st_mtime_ns])
         else:
             tools.append([argv[0], None])
-    packages = hashlib.sha256()
-    for metadata in sorted((repo / ".venv").glob("lib/python*/site-packages/*.dist-info/METADATA")):
-        packages.update(metadata.name.encode() + str(metadata.parent.name).encode() + metadata.read_bytes())
+    toolchain = hashlib.sha256()
+    cargo_lock = repo / "corral-rs" / "Cargo.lock"
+    if cargo_lock.is_file():
+        toolchain.update(b"Cargo.lock\0" + cargo_lock.read_bytes())
+    rustc_bin = shutil.which("rustc")
+    if rustc_bin:
+        try:
+            rustc_ver = subprocess.check_output([rustc_bin, "--version"], text=True, timeout=15).strip()
+        except (OSError, subprocess.SubprocessError):
+            rustc_ver = "unknown"
+    else:
+        rustc_ver = "missing"
+    toolchain.update(b"rustc\0" + rustc_ver.encode("utf-8"))
     return {
         "repo": str(repo),
         "commit": git(repo, "rev-parse", "HEAD").decode().strip(),
         "source_sha256": digest.hexdigest(),
         "python": sys.executable,
         "python_version": sys.version,
+        "rustc_version": rustc_ver,
         "tools": tools,
-        "checkout_packages_sha256": packages.hexdigest(),
+        "checkout_packages_sha256": toolchain.hexdigest(),
     }
 
 

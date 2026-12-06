@@ -1,0 +1,290 @@
+//! Pure TEA `Action` (inputs) and `Effect` (side-effect intents) definitions.
+//!
+//! Keeping all IO/tmux/SQLite side effects out of `AppState::update()` makes the
+//! entire state machine 100% deterministic and unit-testable without a terminal.
+
+use crate::app::modal::{PluginRow, SearchHit};
+use crate::core::theme::ThemeMode;
+use crate::infra::data::{ConversationMessage, SessionItem, WorkspaceData};
+use crate::infra::tmux::PaneState;
+use crate::infra::updater::UpdateOffer;
+use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionConvStamp {
+    pub path: String,
+    pub mtime_bits: u64,
+    pub loop_count: Option<u64>,
+    pub last_user_msg: String,
+    pub last_agent_msg: String,
+}
+
+impl SessionConvStamp {
+    pub fn from_session(s: &SessionItem) -> Self {
+        Self {
+            path: s.path.clone(),
+            mtime_bits: s.mtime.to_bits(),
+            loop_count: s.loop_count,
+            last_user_msg: s.last_user_msg.clone(),
+            last_agent_msg: s.last_agent_msg.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Paste(String),
+    Resize,
+    FocusChanged(bool),
+    // Background completion events
+    ConversationLoaded {
+        key: String,
+        messages: Vec<ConversationMessage>,
+        stamp: SessionConvStamp,
+        file_fp: u64,
+    },
+    LiveSnapshot {
+        tmux_name: String,
+        raw_ansi: String,
+        state: PaneState,
+        history_offset: usize,
+        gen: u64,
+    },
+    LiveCaptureFailed {
+        tmux_name: String,
+    },
+    LivePromptJumped {
+        tmux_name: String,
+        prompt_idx: usize,
+        history_offset: usize,
+        raw_ansi: String,
+        state: PaneState,
+    },
+    PromptLocateFailed {
+        tmux_name: String,
+        prompt_idx: usize,
+        reason: String,
+    },
+    WorkspaceReloaded(WorkspaceData),
+    LayoutReloaded(WorkspaceData),
+    HostedCreated {
+        key: String,
+        pending_key: Option<String>,
+        tmux_name: String,
+        runtime: String,
+        cwd: String,
+        as_split: bool,
+    },
+    HostedFailed {
+        pending_key: String,
+        runtime: String,
+        error: String,
+    },
+    StartupProcessExited {
+        key: String,
+        runtime: String,
+        exit_code: Option<i32>,
+        output_tail: Vec<String>,
+    },
+    FulltextResults {
+        query: String,
+        hits: Vec<SearchHit>,
+        total_matched: usize,
+        index_progress: Option<(usize, usize)>,
+    },
+    SidebarCatalogResults {
+        query: String,
+        extra_sessions: Vec<SessionItem>,
+    },
+    DeleteFailed {
+        sessions: Vec<SessionItem>,
+        error: String,
+    },
+    RestartFailed {
+        key: String,
+        error: String,
+    },
+    PluginsLoaded {
+        rows: Vec<PluginRow>,
+        status: String,
+    },
+    UpdateChecked(Option<UpdateOffer>),
+    ThemeChanged(ThemeMode),
+    Tick,
+    Toast(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum Effect {
+    Quit,
+    UpgradeAndRestart {
+        version: String,
+        channel: String,
+    },
+    DismissUpdate(String),
+    LoadConversation(SessionItem),
+    MarkSessionRead {
+        runtime: String,
+        session_id: String,
+    },
+    SetFocusMeta {
+        project_cwd: String,
+        focus_key: String,
+    },
+    CaptureSnapshot {
+        tmux_name: String,
+        history_offset: usize,
+        height: u16,
+    },
+    JumpToPrompt {
+        tmux_name: String,
+        runtime: String,
+        prompt_idx: usize,
+        prompt_text: String,
+        occurrence: usize,
+        total: usize,
+        prompt_texts: Vec<String>,
+        height: u16,
+        cancel: Arc<AtomicBool>,
+    },
+    ReturnToLatest {
+        tmux_name: String,
+        runtime: String,
+        height: u16,
+    },
+    SyncLivePaneSize {
+        tmux_name: String,
+        width: u16,
+        height: u16,
+        history_offset: usize,
+    },
+    #[allow(dead_code)]
+    EnsureHostViewActive {
+        tmux_name: String,
+        width: u16,
+        height: u16,
+        history_offset: usize,
+    },
+    ReleaseHostView(String),
+    ForwardKey {
+        tmux_name: String,
+        key: KeyEvent,
+    },
+    ForwardPaste {
+        tmux_name: String,
+        text: String,
+    },
+    ForwardPastedImage {
+        tmux_name: String,
+        image_bytes: Vec<u8>,
+    },
+    ForwardMouseButton {
+        tmux_name: String,
+        button: MouseButton,
+        kind: MouseEventKind,
+        mods: KeyModifiers,
+        col: u16,
+        row: u16,
+    },
+    ForwardMouseWheel {
+        tmux_name: String,
+        up: bool,
+        col: u16,
+        row: u16,
+    },
+    SpawnHosted {
+        pending_key: Option<String>,
+        runtime: String,
+        cwd: String,
+        width: u16,
+        height: u16,
+        as_split: bool,
+    },
+    ResumeSession {
+        session: SessionItem,
+        width: u16,
+        height: u16,
+    },
+    RestartSession {
+        session: SessionItem,
+        width: u16,
+        height: u16,
+    },
+    CopySession {
+        source: SessionItem,
+        width: u16,
+        height: u16,
+    },
+    HandoffSession {
+        target_runtime: String,
+        source: SessionItem,
+        messages: Vec<ConversationMessage>,
+        width: u16,
+        height: u16,
+    },
+    DeleteSessions {
+        sessions: Vec<SessionItem>,
+    },
+    RunFulltextSearch {
+        query: String,
+    },
+    RunSidebarCatalogSearch {
+        query: String,
+    },
+    SyncSplitGroup {
+        member_keys: Vec<String>,
+        project_cwd: String,
+        focus_key: Option<String>,
+    },
+    RemoveFromSplitGroup(String),
+    TogglePinSession(String),
+    TogglePinGroup(String),
+    SetGroupCollapsed {
+        group_id: String,
+        collapsed: bool,
+    },
+    SetSidebarWidth(u16),
+    SetSidebarVisible(bool),
+    RemoveQuickStart {
+        runtime_id: String,
+        cwd: String,
+        label: String,
+    },
+    ExportJsonl {
+        session: SessionItem,
+        messages: Vec<ConversationMessage>,
+    },
+    CopyClipboard(String),
+    RevealPath(PathBuf),
+    ResolveAndOpenPanePath {
+        tmux_name: Option<String>,
+        line_text: String,
+        click_col: usize,
+        cwd: String,
+    },
+    OpenUrl(String),
+    LoadPlugins,
+    TogglePlugin {
+        name: String,
+        enabled: bool,
+    },
+    InstallPlugin(String),
+    UpgradePlugin(String),
+    RemovePlugin(String),
+    DoctorPlugins,
+    RefreshPlugins,
+    InjectAllPaneThemes {
+        is_dark: bool,
+        tmux_names: Vec<String>,
+    },
+    SaveScreenshot,
+    CheckWorkspaceChanged,
+    CheckConversationFreshness,
+    KillTmuxSession(String),
+    ColdScanWorkspace,
+}

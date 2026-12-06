@@ -226,21 +226,21 @@ brew install x0c/tap/corral
 corral
 ```
 
-请使用完整 tap 名称：直接运行 `brew install corral` 会安装另一个同名工具。Homebrew 会自动补全 Python 与 `tmux`。
+请使用完整 tap 名称：直接运行 `brew install corral` 会安装另一个同名工具。Homebrew 会自动补全 `tmux`。
 
 更新执行 `brew update && brew upgrade x0c/tap/corral`，或运行 `corral update` 交互升级（会联动保持 `/Applications/Corral.app` 主版本一致，加 `--no-mac` 可跳过）。
 
 <details>
 <summary>不使用 Homebrew（macOS / Linux 安装脚本）</summary>
 
-依赖 **Python 3.10+** 与 **tmux 3.2+**（macOS 若未安装脚本会准备隔离环境）：
+发布为原生 **Rust** 二进制（`corral`、`corral-tui-rs`），仅依赖 **tmux 3.2+**（macOS 若未安装脚本会自动通过 Homebrew 安装）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.sh | bash
 corral
 ```
 
-若提示找不到 `corral`，请按脚本结尾输出补充 `PATH`。源码降级构建原生扩展需要 Rust。
+若提示找不到 `corral`，请按脚本结尾输出补充 `PATH`。从源码编译需要 Rust（`cargo`）。
 
 </details>
 
@@ -301,6 +301,6 @@ corral flex                        # 打开近 7 天活动统计动效卡（按 
 | **[subswap](https://github.com/x0c/subswap)** | 无需退出登录，一站式查看剩余额度并切换 Claude Code、Codex、Cursor、Kimi Code、OpenCode、Command Code 与 Antigravity 账号。 |
 | **[agentsync](https://github.com/x0c/agentsync)** | 从单一真实来源向各编程助手统一同步 `AGENTS.md`、`CLAUDE.md`、Skills 与 MCP 配置。 |
 | **[agent-doc-skills](https://github.com/x0c/agent-doc-skills)** | 为仓库构建可导航文档体系的技能集（`doc-init`、`doc-update`、`doc-compact`），减少助手每次重新摸索仓库。 |
-| **[sesskit](https://github.com/x0c/sesskit)** | 解析并导出 Claude Code、Codex、OpenCode、Cursor、Pi 与 Antigravity 的本地历史记录。 |
+| **[seshkit](https://github.com/x0c/seshkit)** | 解析并导出 Claude Code、Codex、OpenCode、Cursor、Pi 与 Antigravity 的本地历史记录。 |
 
 [MIT 许可协议](LICENSE)

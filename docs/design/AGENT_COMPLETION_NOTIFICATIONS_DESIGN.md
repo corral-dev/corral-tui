@@ -2,13 +2,13 @@
 
 > 状态：**待评审设计**（2026-09-19）。本轮只做设计与调研，不改产品代码。
 > 适用入口：规划或实现「会话结束系统通知 / 干完了推送 / 异常结束也要通知」、
-> 设置页通知开关、触发口径（SessKit）、推送投递与验收时，先读本文。
+> 设置页通知开关、触发口径（SeshKit）、推送投递与验收时，先读本文。
 > 验收硬门槛沿用 `REMOTE_KNOWLEDGE_BASE.md`：走中继上的整表订阅 +
 > **每个助手一条详情**，禁止用 5 条摘要、单条 Codex 或本机 unittest 冒充。
 
 ## 0. 一句话结论
 
-- **要改 SessKit，但只补“结束身份”**：让每个 `SessionInfo` 带一个
+- **要改 SeshKit，但只补“结束身份”**：让每个 `SessionInfo` 带一个
   `completion_id`（同一会话里每一轮结束唯一、重启可重算），并收紧
   Cursor 的已完成判定。通知开关、去重、投递、重试仍在 Corral。
 - **触发 = 现状轮询 + 去重键升级，不新增常驻监听**：`SessionHub`
@@ -25,7 +25,7 @@
 
 - 开发机 `SessionHub._detect_status_changes`
   （`cli/src/corral/remote/sessions.py`）在每次刷新后检测
-  SessKit `status_tag` 跃迁为 `STATUS_DONE` / `STATUS_ABORTED`，
+  SeshKit `status_tag` 跃迁为 `STATUS_DONE` / `STATUS_ABORTED`，
   经 `PushNotifier.on_status_change`（`cli/src/corral/remote/push.py`）
   加密后请中继代发 APNs（`RelayClient.send_push` →
   `relay/internal/hub` `forwardPush` → `internal/push`）。
@@ -45,9 +45,9 @@
    `(session_key, kind)` + 120 秒节流。同一会话 120 秒内完成两轮，
    第二轮被吞；重启后 `_last_sent` 与 `_last_status` 都从快照重建，
    语义是“启动基线不推”，不是持久去重。
-3. **Cursor 的已完成不可信**：SessKit `parsers/cursor.py`
+3. **Cursor 的已完成不可信**：SeshKit `parsers/cursor.py`
    `_build_session_info` 里“有标题或有用户话就 DONE”，会把“刚开了个头”
-   的会话标成已完成。Codex / Pi 的异常结束已在 SessKit ≥0.1.5 修好
+   的会话标成已完成。Codex / Pi 的异常结束已在 SeshKit ≥0.1.5 修好
    （`CONTRACT.md` “Verified gaps closed”），Cursor 仍是弱项。
 4. **`session_payload` 没带判定证据**：推送正文只带了 160 字 `last_agent`，
    没有 `file_mtime` / `size_bytes` / `event_time`，手机与日志都无法
@@ -61,16 +61,16 @@
   Pi 扩展事件）作为**唯一触发**：它们形态各异、版本差异大，且
   Pi `agent_settled` 后仍可自动重试（结束事件 ≠ 整轮结束）。
   官方钩子只作为可选的“早唤醒”（见 §4 可选增强），触发口径仍以
-  SessKit 快照为准。
+  SeshKit 快照为准。
 - 不监听进程退出：常驻 TUI 不退出时进程一直在；短命打印模式退出
   也不代表一轮结束。`REMOTE_KNOWLEDGE_BASE.md` 已明令禁止。
 - 不改 TUI 侧栏关注圆点语义：`live` / `status_tag` / 关注态三套状态
   各管各的（`SESSION_SCANNING_KNOWLEDGE_BASE.md` §6），通知只消费
   `status_tag` + 去重键。
 
-## 2. 触发口径：SessKit 只补 `completion_id` + 收紧 Cursor
+## 2. 触发口径：SeshKit 只补 `completion_id` + 收紧 Cursor
 
-### 2.1 SessKit 侧（小改，跨仓）
+### 2.1 SeshKit 侧（小改，跨仓）
 
 新增 `SessionInfo` 可选字段 `completion_id: str`（`total=False`，
 不进 `required`，旧 Corral 忽略未知字段仍可读）：
@@ -92,24 +92,24 @@
   禁止用文件 mtime。）
 - 要求：同一轮重复扫描必须算出同一个值；新一轮结束必须变；
   进程重启后对同一份历史重算仍得同一个值（持久去重不靠内存）。
-- **窗口稳定的身份输入（2026-10-01 验收驳回，SessKit ≥0.2.4）**：
+- **窗口稳定的身份输入（2026-10-01 验收驳回，SeshKit ≥0.2.4）**：
   滚动扫描窗口内用户/列表摘要“有没有”变化，不得改变同一原生终局事件的
   id——锚点与参与哈希的尾料都必须是终局锚点事件自身的确定性函数，
-  不能取自窗口摘要。已验证失败（SessKit 0.2.3 实装复现）：
+  不能取自窗口摘要。已验证失败（SeshKit 0.2.3 实装复现）：
   同一终局事件前后两次都是 DONE，64KB 尾部丢了用户摘要后 id 变化，
   同一真实完成连推两条。验收缺口更新（2026-10-01 当日）：
-  SessKit 0.2.4 已把 Claude 身份尾料改成锚点终局事件自身正文
-  （窗口稳定；展示摘要回填不变），Corral 0.24.243 / SessKit 0.2.4
+  SeshKit 0.2.4 已把 Claude 身份尾料改成锚点终局事件自身正文
+  （窗口稳定；展示摘要回填不变），Corral 0.24.243 / SeshKit 0.2.4
   已安装到两台开发机，升级缓存及窗口边界回归均通过。
   Corral 侧不做补偿、不改扫描，只按 `(session_key, completion_id)`
   去重语义消费。
 - **Provider upgrade baseline (2026-10-01 acceptance correction)**: a new
-  SessKit completion-identity contract must invalidate older derived session
+  SeshKit completion-identity contract must invalidate older derived session
   metadata and shared scanner snapshots before the remote service establishes
   its baseline. Preserve native histories and per-device notification ledgers.
   An upgrade or restart must not emit historical completions, and continued
   metadata appends must not re-notify the same terminal event. The coordinator
-  reproduced SessKit 0.2.4 returning an old completion id from Corral's warm
+  reproduced SeshKit 0.2.4 returning an old completion id from Corral's warm
   metadata cache for an unchanged native file; fresh native parsing returned the
   new id. Shared-worker upgrade behavior was verified in-tree this same day (see
   implementation note below). A dependency pin alone does not establish that the
@@ -123,7 +123,7 @@
   ledgers and preferences unchanged; no compensating push logic.
 - **Independent acceptance (2026-10-01)**: the coordinator seeded the actual
   previous cache contract (bare parser version plus host tag), then scanned an
-  unchanged native Claude history through SessKit 0.2.4 and the real Corral
+  unchanged native Claude history through SeshKit 0.2.4 and the real Corral
   cache. The stale row was rejected before baseline creation. Appending native
   metadata past the 64 KB boundary added zero captured sends; a fresh hub with
   reloaded ledgers added zero; a distinct native final event with identical text
@@ -131,7 +131,7 @@
   isolated sender, never a phone. Against the still-running old scanner, the new
   consumer rejected both its live heartbeat and shared snapshot. Post-install
   relay and physical notification acceptance remain separate evidence.
-- **Modern Codex correction (2026-10-01, Corral 0.24.244 / SessKit 0.2.5
+- **Modern Codex correction (2026-10-01, Corral 0.24.244 / SeshKit 0.2.5
   published and installed on both development hosts)**:
   First-candidate acceptance also rejected stale terminal inheritance: public
   native scans of prior completion/abort followed by a new modern turn and
@@ -158,7 +158,7 @@
   completed items, with no completed/aborted turn; additional activity followed
   its earlier final-answer item. The installed shared snapshot still projected
   DONE. This is a separate native-finality defect, not proof that cache cohorts
-  failed. See SessKit `docs/CONTRACT.md` Completion identity for the current
+  failed. See SeshKit `docs/CONTRACT.md` Completion identity for the current
   requirement and official protocol references. Private backups preserve the
   pre-containment preferences; the temporary mute is now removed after installed
   acceptance. Both encrypted-relay full-table subscriptions passed: one detail
@@ -190,15 +190,15 @@
   worker must anchor identities to actual native terminal evidence, preserving
   distinct turns and metadata/restart stability. Provider CONTRACT remains
   authoritative; no notification restoration or delivery claim is made yet.
-- Cursor 收紧（二选一，SessKit 仓内定）：
+- Cursor 收紧（二选一，SeshKit 仓内定）：
   A. 无明确“助手最终答复 / 结构化完成”证据时宁可 `STATUS_NONE`
   也不给 `STATUS_DONE`；B. 维持现状但 `completion_id` 为空，
   Corral 对空 `completion_id` 的 Cursor DONE 不推完成通知。
   推荐 A（与 CONTRACT “Prefer unknown over false DONE” 一致）。
 
-SessKit 验收沿用其 `CONTRACT.md` “Verification”：fixture +
-真机历史抽样，至少覆盖成功与异常各一条，且 Corral `sesskit_bridge`
-与 SessKit 注册表返回同一 `(role, text)` 序列。
+SeshKit 验收沿用其 `CONTRACT.md` “Verification”：fixture +
+真机历史抽样，至少覆盖成功与异常各一条，且 Corral `seshkit_bridge`
+与 SeshKit 注册表返回同一 `(role, text)` 序列。
 
 ### 2.2 Corral 侧消费（不改扫描，只改推送层）
 
@@ -210,10 +210,10 @@ SessKit 验收沿用其 `CONTRACT.md` “Verification”：fixture +
   （见 §3），内存 120 秒节流保留（防抖动），但**节流只跳过发送，
   不跳过去重记账**。
 - `STATUS_DONE` + 空 `completion_id`（无精确终局锚点的弱证据）：
-  默认不推完成通知，只记日志。这是永久安全闸（SessKit 以空 id 表达
+  默认不推完成通知，只记日志。这是永久安全闸（SeshKit 以空 id 表达
   unknown，Corral 永不据此推完成通知），不是上线初期的临时分支。
 
-## 3. 开关与投递（Corral + iOS + 中继，不动 SessKit）
+## 3. 开关与投递（Corral + iOS + 中继，不动 SeshKit）
 
 ### 3.1 开关语义（两层，默认全开）
 
@@ -307,7 +307,7 @@ search crawl 2026-09-30):
   选分类：`waiting` 沿用 `CORRAL_WAITING`（快捷回复）；完成/中断用新分类
   `CORRAL_COMPLETED`（动作：打开会话；暂不加快捷回复，避免误发指令）。
 - 正文：完成 = `last_agent` 的纯文本预览（先转换 Markdown 再截至 160 字；Apple 两端规则见 [Apple notification preview contract](../../../apple/docs/UI_DESIGN_KNOWLEDGE_BASE.md#notification-plain-text-previews-owner-approved-2026-10-12)），为空回退“Session finished”；
-  中断 = `last_agent` 报错摘要（SessKit ≥0.1.5 已保留 429/限流原文），
+  中断 = `last_agent` 报错摘要（SeshKit ≥0.1.5 已保留 429/限流原文），
   为空回退“Session stopped with an error”。成功与异常文案永不混用。
 - `userInfo` 沿用 `session_key` + `host_id`；点击通知按现有
   `PushRegistrar.didReceive` 路径进详情（无文本时不发 `input.text`）。
@@ -396,7 +396,7 @@ search crawl 2026-09-30):
 
 1. **官方钩子做早唤醒**：Claude `Stop` hook / Codex `notify`
    (`agent-turn-complete`) / Cursor `afterAgentResponse` / Pi 扩展
-   `agent_settled` 只负责“叫醒一次提前扫描”，触发仍以 SessKit 快照为准。
+   `agent_settled` 只负责“叫醒一次提前扫描”，触发仍以 SeshKit 快照为准。
    每个都是可选安装、失败开放，绝不单独成触发。
 2. **Pi `agentPhase` 辅助**：`agent_settled` 后进入“疑似结束”观察窗
    （如 30 秒），窗内 jsonl 落盘且 `status_tag` 翻成 DONE 才推；
@@ -406,10 +406,10 @@ search crawl 2026-09-30):
 
 ## 5. 实施切片（建议 4 步，每步可独立验收）
 
-- **Slice 0 — SessKit `completion_id` + Cursor 收紧**（跨仓）：
-  改 `sesskit/models.py`（可选字段）、各 parser 尾哈希、
+- **Slice 0 — SeshKit `completion_id` + Cursor 收紧**（跨仓）：
+  改 `seshkit/models.py`（可选字段）、各 parser 尾哈希、
   `schemas/session.v1.json`（root + wheel 内两份同改）；
-  单测 + CONTRACT 真机抽样。Corral 侧 `sesskit>=0.1.6`（待定号）。
+  单测 + CONTRACT 真机抽样。Corral 侧 `seshkit>=0.1.6`（待定号）。
 - **Slice 1 — Corral 去重与证据透传**：
   `session_payload` 加三个只读字段；`PushNotifier` 去重键 + 落盘已发集合；
   `test_remote_push.py` 加“同会话两轮都推 / 重启不重推 / 节流不吞第二轮”用例。
@@ -439,25 +439,22 @@ Slice 1/2 可先按“有 `completion_id` 则用、无则对 DONE 保守静默�
 
 - [ ] 同一会话 120 秒内完成两轮，两条都推（去重键含 `completion_id`）。
 - [ ] 开发机重启后，旧完成不重推，新完成照推。
-- [ ] Cursor “有标题就算 DONE”的弱证据不推完成通知（或 SessKit 修好后推对的）。
+- [ ] Cursor “有标题就算 DONE”的弱证据不推完成通知（或 SeshKit 修好后推对的）。
 - [ ] Codex 额度耗尽推的是中断不是完成；Pi 429 同理。
 - [ ] 设置页关“完成”后开发机不发完成、仍发中断；关“中断”反之；都关则只剩 waiting。
 - [ ] 老手机（不发偏好字段）行为与今天一致。
 - [ ] 中继验收：整表订阅 + 每个助手一条详情（REMOTE_KB 硬门槛）。
-
-<!-- 该文档整理/压缩于 2026-09-29 -->
-
 ### Transient abort classification and settle window (owner decision 2026-10-25)
 
 机主反馈：agent runtime 抛出的网络中断、超时一类异常多数会自行重试，这类“临时异常”
 不必叫回手机；而真正的失败（鉴权、额度耗尽、崩溃）仍要通知。此前只有
 `completed` / `aborted` 两个开关，任何 `ABORTED` 都会立刻推送，两者无法区分。
 
-- **分类来源**：SessKit 在终局证据里输出 `terminal_error_kind` 与
-  `terminal_error_retryable`，复用 `sesskit.errors` 的封闭分类与 `retryable`
+- **分类来源**：SeshKit 在终局证据里输出 `terminal_error_kind` 与
+  `terminal_error_retryable`，复用 `seshkit.errors` 的封闭分类与 `retryable`
   语义；只从决定 `STATUS_ABORTED` 的同一份有界尾部证据推导，禁止 Corral 对
   `last_agent` 文本做第二套正则判断。仅 `aborted` 行带这两个字段；其它状态省略。
-- **重试已用尽不算“临时异常”**（2026-10-25 review 修正，SessKit 0.2.18）：
+- **重试已用尽不算“临时异常”**（2026-10-25 review 修正，SeshKit 0.2.18）：
   运行时已经重试并放弃（`after N retry attempts` 等）属于终局失败，
   `terminal_error_retryable=False`；确定性的请求校验错误
   （`bad_request` / `invalid_request` / `invalid_output`）同样不可重试。
@@ -473,7 +470,7 @@ Slice 1/2 可先按“有 `completion_id` 则用、无则对 DONE 保守静默�
   `completed` 语义与默认值不变。iPhone 设置页新增第三行
   「临时异常时通知」，随 `push.register` 上报；Mac 本地通知新增同名开关。
   `hello capabilities.transient_notify` 标注开发机支持该偏好。
-- **兼容**：老 SessKit 没有分类字段 → 走沉降窗口后仍按 `aborted` 推，行为
+- **兼容**：老 SeshKit 没有分类字段 → 走沉降窗口后仍按 `aborted` 推，行为
   只延迟不丢失；老手机不发 `notify_transient` → 开发机保持默认关；老开发机
   忽略该字段 → 新手机上的开关不生效，升级开发机后一致。
 - **验收**：分类单测（每个活跃运行时至少一条真实异常历史）、hub 沉降/恢复/
@@ -486,7 +483,7 @@ Both owned hosts were verified to retain disabled completion/abort preferences f
 
 ### Delivery record (2026-10-25)
 
-- **SessKit 0.2.17** published with `terminal_error_kind` /
+- **SeshKit 0.2.17** published with `terminal_error_kind` /
   `terminal_error_retryable` for aborted rows (wheel digest verified after
   download). Real-history probe: 600 sessions, 97 aborted, all classified —
   54 quota, 22 user interrupt, 13 retryable provider/timeout, 4 auth,
@@ -494,7 +491,7 @@ Both owned hosts were verified to retain disabled completion/abort preferences f
 - **Corral 0.24.352** shipped the `transient` push kind, per-device
   `notify_transient` (default off), the 75-second settle window for retryable
   or unclassified aborts, and `hello capabilities.transient_notify`. The
-  running remote service reloaded Corral 0.24.352 with SessKit 0.2.17.
+  running remote service reloaded Corral 0.24.352 with SeshKit 0.2.17.
 - **Device preference path verified live**: iPhone app 1.0.195 (205)
   re-registered after the host restart and the host persisted
   `notify_transient: false` for it (the Mac test device also defaults off).
@@ -513,7 +510,7 @@ Both owned hosts were verified to retain disabled completion/abort preferences f
   `transient: false`. Limit: the Release has no inspection entry, so its
   Settings window itself was not opened. The 0.3.148 release notes were
   amended to include the switch without changing signed feed bytes.
-- **Verification**: SessKit 565 tests, Corral full gate 2765 tests with
+- **Verification**: SeshKit 565 tests, Corral full gate 2765 tests with
   complete coverage (known flakes passed on retry), Apple Core 422 tests,
   Ruff clean, Mac/iOS Release builds without new warnings.
 - **Limits**: no live transient push was observed on a phone (the switch is off
@@ -530,7 +527,14 @@ Both owned hosts were verified to retain disabled completion/abort preferences f
 ### Antigravity terminal-only completion notifications (owner correction, 2026-11-14)
 
 - **Owner rule:** completion notifications fire strictly on terminal state (the final agent reply when all work stops), never on intermediate turns.
-- **Root causes fixed (`SessKit 0.3.4` + `Corral 0.24.365`):**
-  1. `_reset_turn` in `sesskit.parsers.antigravity` cleared `pending_async` on ordinary `USER_EXPLICIT` follow-up prompts while background tasks/subagents were still running, letting intermediate no-tool replies report `STATUS_DONE` with distinct `completion_id`s and spam notifications mid-task. `_reset_turn(clear_async=...)` now preserves unresolved `pending_async` across ordinary follow-up prompts until `<SYSTEM_MESSAGE>`, `manage_task`/`manage_subagents` cancel/kill, or an aborted `USER_INPUT` settles it.
+- **Root causes fixed (`SeshKit 0.3.4` + `Corral 0.24.365`):**
+  1. `_reset_turn` in `seshkit.parsers.antigravity` cleared `pending_async` on ordinary `USER_EXPLICIT` follow-up prompts while background tasks/subagents were still running, letting intermediate no-tool replies report `STATUS_DONE` with distinct `completion_id`s and spam notifications mid-task. `_reset_turn(clear_async=...)` now preserves unresolved `pending_async` across ordinary follow-up prompts until `<SYSTEM_MESSAGE>`, `manage_task`/`manage_subagents` cancel/kill, or an aborted `USER_INPUT` settles it.
   2. `scan_signature()` passed a bare `str` path to `stat_signature(Sequence[str])`, hashing character-by-character paths into a constant empty signature and freezing list caches at `⏳待回复` after completion. Passing the explicit `list[str]` of Antigravity DB/WAL/history/lock/transcript paths plus `live_pid_snapshot("agy")` invalidates immediately on completion.
-- **Verification & delivery:** prefix-by-prefix replay across real multi-hundred-step Antigravity transcripts verified zero mid-turn notifications, zero duplicates, and immediate `⏳待回复` → `✅已完成` invalidation. Shipped in `SessKit 0.3.4`, `AgentSessionControl 0.1.2`, `AgentFlex 0.3.2`, `Corral CLI 0.24.365`, `Mac 0.3.174 (180)`, and `iPhone 1.0.218 (231)`.
+- **Verification & delivery:** prefix-by-prefix replay across real multi-hundred-step Antigravity transcripts verified zero mid-turn notifications, zero duplicates, and immediate `⏳待回复` → `✅已完成` invalidation. Shipped in `SeshKit 0.3.4`, `SeshCtl 0.1.2`, `AgentFlex 0.3.2`, `Corral CLI 0.24.365`, `Mac 0.3.174 (180)`, and `iPhone 1.0.218 (231)`.
+
+### Rust `PushEngine` + `seshkit-core` parity (2026-12-06)
+
+- **`seshkit-core` (commit `55e42f2`)**: emits native `completion_id`, `terminal_error_kind`, and `terminal_error_retryable` on `SessionInfo` across active runtimes (Cursor heuristic DONE keeps empty `completion_id`).
+- **`corral-daemon::push::PushEngine`**: consumes `SnapshotSession.completion_id` directly (preserving Cursor's empty-`completion_id` permanent safety gate), tracks `last_completion_id` so consecutive `DONE -> DONE` turns fire cleanly, implements `KIND_TRANSIENT` with the 75-second abort settle window for retryable errors, wires `KIND_WAITING` transitions from reconciled `session_attention`, and returns `LocalNotificationEvent`s that `corral-rs serve` broadcasts as `kind: "notification"` on the `"sessions"` Server Push channel to connected Mac/iOS clients.
+
+<!-- 该文档整理/压缩于 2026-12-05 -->

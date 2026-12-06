@@ -22,6 +22,21 @@ native history recording and task completion; the September experiments below
 remain historical evidence, not the current delivery contract. The editor and
 coordinator proposals in this document remain outside that bounded CLI work.
 
+
+## Contents
+
+- [1. Owner requirements (2026-09-29)](#1-owner-requirements-2026-09-29)
+- [2. Existing capability (verified in source, 2026-09-29)](#2-existing-capability-verified-in-source-2026-09-29)
+- [3. Core architecture (*Proposed*)](#3-core-architecture-proposed)
+- [4. Editor (*Proposed*)](#4-editor-proposed)
+- [5. When the coordinator is prompted (*Proposed*)](#5-when-the-coordinator-is-prompted-proposed)
+- [6. Edge cases](#6-edge-cases)
+- [7. Risks](#7-risks)
+- [8. Owner decisions (2026-09-29)](#8-owner-decisions-2026-09-29)
+- [9. Research and experiment findings (2026-09-29)](#9-research-and-experiment-findings-2026-09-29)
+- [10. Implementation plan (*Proposed*, for design freeze)](#10-implementation-plan-proposed-for-design-freeze)
+- [11. References](#11-references)
+
 ## 1. Owner requirements (2026-09-29)
 
 1. Use Corral's project discovery to know every local project.
@@ -72,7 +87,7 @@ coordinator proposals in this document remain outside that bounded CLI work.
     completion-locking requirements. The proposed state model and result placement are in
     §3.1; the opening surface, reply nesting and storage/export format remain design questions.
 14. Questions awaiting the owner are also pushed to the phone.
-15. SessKit and OpenConductor may be changed, optimized, used as references, and have modules
+15. SeshKit and OpenConductor may be changed, optimized, used as references, and have modules
     extracted or updated for reuse.
 16. Use an explicitly selected low-cost model, such as Haiku or Luna, when calling real agents
     for debugging and risk experiments; do not silently use the CLI's default model.
@@ -162,7 +177,7 @@ The checkpoint advice has three questions; only the second one is covered by the
 | Project list and name matching | `projects.discover()` / `match_projects()` (session cwds ∪ git roots) | Aliases; common-word names (`Go`, `Mirror`, `Research`, `planet`) cause false matches |
 | Create a hosted session | `SessionHub.new_session()` in `remote/sessions.py`, tmux keepalive backend | Lives in the phone daemon; needs a shared session-control layer usable by a local web service and by the coordinator |
 | Send text into a running session | `SessionHub.send_text()` (tmux paste + Enter, phone path always steers) | Delivery can be partial (`PartialInjectionError`); the coordinator needs a confirmed-delivery result |
-| Know a turn finished / was interrupted | SessKit `completion_id` (see `AGENT_COMPLETION_NOTIFICATIONS_DESIGN.md`), attention `waiting` | A finished *turn* is not a finished *task*; needs the coordinator's judgement plus the worker's final summary |
+| Know a turn finished / was interrupted | SeshKit `completion_id` (see `AGENT_COMPLETION_NOTIFICATIONS_DESIGN.md`), attention `waiting` | A finished *turn* is not a finished *task*; needs the coordinator's judgement plus the worker's final summary |
 | Machine-readable queries for agents | `agent_api.py` (read-only list/search/show/export) | No write commands (create task, dispatch, steer, ask, mark done) |
 | Local web service | None (`websockets` is already a dependency) | New |
 
@@ -472,7 +487,7 @@ Each item still needs an acceptance check (mechanics) or an evaluation case (coo
    itself runs on whichever assistant runtime is available — no fixed requirement.
 4. **One draft document** per owner.
 5. **Kimi is out of scope** (owner, 2026-09-30). The coordinator and workers never run on
-   Kimi, and no butler work targets Kimi's signals. SessKit made the same call: Kimi stays
+   Kimi, and no butler work targets Kimi's signals. SeshKit made the same call: Kimi stays
    on its legacy parser and is left out of the unified activity model. Kimi findings below
    (F4, F6) are kept as history; Corral's existing Kimi support is unchanged.
 6. **Sent on take-up; minimal first** (owner, 2026-11-03). Taken-up text is read-only and
@@ -509,7 +524,7 @@ mid-turn second instruction → verify from history files and produced files.
 
 | Assistant | Startup gate | Mid-turn instruction | Evidence of delivery in history | Completion signal |
 |---|---|---|---|---|
-| Claude Code 2.1.284 | Folder trust, default **No, exit** | Absorbed mid-turn | `queue-operation enqueue` (received) and `remove … absorbed_mid_turn` (seen by model); the human text also lands as `attachment/queued_command`, which SessKit now surfaces as a user message (`queue-operation` rows stay ignored so each prompt counts once) | Correct |
+| Claude Code 2.1.284 | Folder trust, default **No, exit** | Absorbed mid-turn | `queue-operation enqueue` (received) and `remove … absorbed_mid_turn` (seen by model); the human text also lands as `attachment/queued_command`, which SeshKit now surfaces as a user message (`queue-operation` rows stay ignored so each prompt counts once) | Correct |
 | Codex 0.158 | Folder trust, appears **seconds after** the composer looks ready | Held until the current tool call ends ("Messages to be submitted after next tool call"; Esc sends immediately) | Recorded once submitted | **Three "completed" signals inside one turn**, the first while `sleep` still ran |
 | Cursor Agent 2026.09 | Workspace trust (`[a]`/Enter) | Not testable: weekly quota exhausted | — | Quota error shown as **completed** |
 | Pi | none | Absorbed | Recorded as a user message | Correct — full pass |
@@ -527,10 +542,10 @@ Findings that change the design or existing Corral behavior:
 - **F3 Delivery must be confirmed from history.** Paste + Enter can succeed while the text is
   lost (Codex dialog race) or stays in the composer (Enter before paste settled). Claude
   records mid-turn input as queue-operation rows plus an `attachment/queued_command`
-  entry carrying the human text; SessKit now surfaces that entry as a user message
+  entry carrying the human text; SeshKit now surfaces that entry as a user message
   (2026-09-29 fix, verified on a 3-prompt session showing Your prompts = 3), so mid-turn
   messages — including phone messages — appear in Corral's conversation view.
-  SessKit change (landed).
+  SeshKit change (landed).
 - **F4 A finished turn is not a finished task.** Codex emits several completion ids within a
   single turn; Cursor reports a quota error as completed; an unlogged Kimi shows as waiting. The coordinator must verify completion content;
   quota exhaustion and "not logged in" must be distinct availability states that the coordinator can act on
@@ -791,12 +806,12 @@ Captures: [desktop](assets/web-task-butler-preview.png),
 [dark](assets/web-task-butler-dark-preview.png),
 [390 px](assets/web-task-butler-mobile-preview.png).
 
-### 9.8 Corral / SessKit change list derived so far
+### 9.8 Corral / SeshKit change list derived so far
 
 1. Session-control layer shared by the phone daemon, the web service and the coordinator (create, send with
    confirmed delivery, interrupt, observe), extracted from `SessionHub`.
 2. Per-assistant adapters for startup gates, readiness and mid-turn submission.
-3. SessKit: surface mid-turn user input (Claude queue records — landed 2026-09-29:
+3. SeshKit: surface mid-turn user input (Claude queue records — landed 2026-09-29:
    `attachment/queued_command` prompts surface as user messages; `queue-operation`
    rows ignored); one completion per turn
    (Codex); quota/limit as its own status (Cursor, others).
@@ -878,7 +893,7 @@ used for real. The 2026-09-29 slice table is replaced by the one below; it is st
 for freeze, not approval to implement.
 
 Since the September plan, the reusable session-control layer has been built
-(`control*.py` over `~/Codes/AgentSessionControl`, see
+(`control*.py` over `~/Codes/SeshCtl`, see
 [Agent session delegation](AGENT_SESSION_DELEGATION_DESIGN.md)); workers use it instead of a
 new extraction. Each slice ships behind no user-facing entry until slice 5 (unfinished
 features are not exposed).
@@ -886,7 +901,7 @@ features are not exposed).
 | Slice | What | Acceptance |
 |---|---|---|
 | 1 | **Ledger and state machines** (§3.1): spans, discussions, replies, questions, tasks, pending intents and audit log in one SQLite under `~/.config/corral/butler/`; boundary from `contract.py` extended to the §3.1 transition table. | One deterministic test per legal and illegal transition; audit row per mutation in the same transaction; restart reconciliation of pending intents; E6 replay rewritten with replies. |
-| 2 | **Worker lifecycle on existing session control**: host per task, confirmed delivery, turn completion → `review`, quota/login/crash → `stalled`, reassign, stop. Missing SessKit facts (one completion per Codex turn; quota and login as their own states) are fixed upstream in SessKit first. | Live end-to-end on a disposable project with a cheap explicit model: task → worker → verified report → `done`; fake unavailable assistant → `stalled` → reassign. |
+| 2 | **Worker lifecycle on existing session control**: host per task, confirmed delivery, turn completion → `review`, quota/login/crash → `stalled`, reassign, stop. Missing SeshKit facts (one completion per Codex turn; quota and login as their own states) are fixed upstream in SeshKit first. | Live end-to-end on a disposable project with a cheap explicit model: task → worker → verified report → `done`; fake unavailable assistant → `stalled` → reassign. |
 | 3 | **Coordinator runner**: one hosted session, standing prompt, rounds per §5 and §3.1 coordinator round, one retry on rejection, restart from the ledger. | E3 scenarios rewritten for take-up and replies through the real runner; restart test; S16 and S14 re-measured. |
 | 4 | **Minimal page**: loopback server (token, origin check, single editing tab, versioned saves) with a plain-text canvas in date sections that fold after a week, a 60 s settle countdown, read-only taken spans with a collapsed status annotation, a discussion panel with replies and result posts, and the "pick up here" summary. No project highlighting, margin stacking, move tracking or strikethrough on delete. | Browser screenshots (light, dark, narrow); write → take-up → question → reply → done path in the real page; never-lose-draft restart test. |
 | 5 | **Entry and return**: `corral ideas` opens the page; worker sessions listed in Corral and grouped. | Installed command opens the page; sessions visible in the TUI and Mac list. |
@@ -1174,4 +1189,4 @@ is not a claim that those backend capabilities ship.
 - A2A task lifecycle (task states, interrupted and terminal states, follow-up tasks):
   https://a2a-protocol.org/latest/specification/
 
-<!-- 该文档整理/压缩于 2026-09-29 -->
+<!-- 该文档整理/压缩于 2026-12-05 -->

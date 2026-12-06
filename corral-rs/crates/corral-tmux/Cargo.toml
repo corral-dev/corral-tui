@@ -1,0 +1,16 @@
+[package]
+name = "corral-tmux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared tmux -C control-channel pool, octal unescaper, pane state query, and resize primitives for Corral"
+
+[dependencies]
+corral-core = { path = "../corral-core" }
+seshctl-core = { workspace = true }
+tokio = { workspace = true }
+unicode-width = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

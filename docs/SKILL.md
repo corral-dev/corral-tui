@@ -32,8 +32,8 @@ SQLite 数据库（`~/.local/share/opencode/opencode.db`，只读打开）下的
 
 仅当 `corral` 不在 PATH、报错缺少预期参数，或明确处于 `Corral` 源码开发排查多副本冲突时，再做定位/安装/诊断（用户要这个能力即已授权用户目录安装；`sudo`/系统目录/覆盖已装版本仍需显式授权）：
 
-- 可信源：`github.com/corral-dev/corral-tui`（`corral` 不在 PyPI，无 `pipx install corral`）。安装渠道三选一：`brew install x0c/tap/corral`、`curl -fsSL https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.sh | bash`、源码树内 `bash cli/scripts/dev-install.sh`（editable，供开发）。
-- 仅在刚安装完、或怀疑 PATH 上存在多份旧副本时，用 `corral diagnose` 检查 `package_file` / `install_channel` / `stale_source_warning` 与 `keepalive_server`（`clamped: true` 表示保活 tmux server 被 macOS 限流，需重启一次 server，见 `docs/MAINTAINER_GUIDE.md`「Keepalive server scheduling class」）。
+- 可信源：`github.com/corral-dev/corral-tui`（`corral` 不在 PyPI，无 `pipx install corral`）。安装渠道三选一：`brew install x0c/tap/corral`、`curl -fsSL https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.sh | bash`、源码树内 `bash cli/scripts/dev-install.sh`（从源码编译安装 Rust 二进制，供开发）。
+- 仅在刚安装完、或怀疑 PATH 上存在多份旧副本时，用 `corral diagnose` 检查 `version` / `install_channel` / `keepalive_server`（`clamped: true` 表示保活 tmux server 被 macOS 限流，需重启一次 server，见 `docs/MAINTAINER_GUIDE.md`「Keepalive server scheduling class」）。
 - 源码树开发测试前用 `python3 scripts/dev_env.py check --repo .` 确认就绪（未就绪时 `prepare`），隔离验收见 [测试环境指南](TEST_ENVIRONMENT_GUIDE.md)。安装/依赖失败应按环境问题处理，不要误判成会话查询结果为空。
 
 ## 命令
@@ -209,7 +209,7 @@ corral list --live --keepalive --compact
   ——`--out` 默认按 **JSONL** 写出（每行一条会话对象，便于 `jq`/DuckDB/按行读取；加 `--format json` 可写回完整 JSON
   envelope），stdout 只回文件路径、字节数、格式、会话数与消息总数；不加 `--out` 时传 `--format jsonl` 可直接向
   stdout 流式输出 JSONL，省略 `--format` 则保持统一 JSON envelope。时间过滤按会话的 `mtime`（最后更新时间）判定。
-- `corral share` 是给其他 Agent 做元认知 / 迭代用的统一 transcript：`data.schema` 为 `sesskit.transcript/v1`（兼容读旧 `corral.share/v1`），
+- `corral share` 是给其他 Agent 做元认知 / 迭代用的统一 transcript：`data.schema` 为 `seshkit.transcript/v1`（兼容读旧 `corral.share/v1`），
   `data.events[]` 按原始历史顺序包含 `user_message` / `assistant_message` / `thinking` / `tool_call` /
   `tool_result`（工具参数与结果不截断）。**不要用 `show`/`export` 的 `messages` 充当这一用途**——那两条
   命令仍然只出纯文本。大结果同样优先 `--out`：**`--out` 默认写为 JSONL**（第 1 行为 `type: "session_meta"` 的会话元数据与统计，
@@ -325,9 +325,9 @@ corral remote allow-project ~/scratch --host-id <id> --dry-run --json
 
 TUI 卡顿、卡死、按键极慢、侧边栏不刷新、内嵌面板异常时（本机可观测，无远程遥测）：
 
-1. 先跑 `corral diagnose`，看 `data.last_error`（最近一次完整 traceback；无记录则为 null），并核 `corral --version`。
+1. 先跑 `corral diagnose`，核对 `data.version` / `data.install_channel` / `data.keepalive_server` 与 `corral --version`。
 2. Read `~/.cache/corral/events.log` and, if needed, `events.log.1`; events include `pid`. Match `tui_stall` / `tui_stall_recovered` by `stall_id`, then inspect `stacks.log` for the same pid/time. Compare only that process's `scan_all`, `list_rebuild`, `capture_slow` and `error` events. Slow uncached `refresh` scans are a candidate load source, not proof they blocked the UI; see `docs/PERFORMANCE_KNOWLEDGE_BASE.md` and `docs/OBSERVABILITY_KNOWLEDGE_BASE.md`.
-3. For exception history, read `~/.cache/corral/embed-error.log` and, if needed, `embed-error.log.1`; these hold background and crash tracebacks.
+3. For runtime error logs, read `~/.cache/corral/embed-error.log` and, if needed, `embed-error.log.1`.
 4. 真机 TUI 内按 **F12** 导出当前画面到 `~/.cache/corral/screenshots/`（勿把含真实对话的截图提交仓库）。
 5. 需要细日志时设 `CORRAL_DEBUG=1` 后重启 TUI。
 ## Agent control workflow
@@ -342,7 +342,7 @@ session with an optional `--model`. OpenCode rejects explicit model selection.
 Use `run status`, bounded `run wait` (`--until actionable|settled|delivered`),
 cursor-based `run events` and `run result` to observe the same durable operation.
 `delivery: accepted` means queued locally (not sent yet); use `run wait <run_id>
---until delivered --timeout 125` for a 120-second peer queue, then inspect each
+--until delivered --timeout 125` for a bounded delivery check, then inspect each
 run's `delivery`: only `native_recorded` confirms native history, while
 `rejected` identifies a failed delivery. A wait timeout, uncertain delivery,
 stopped supervisor or other non-confirmed state remains unresolved. `run status` exposes
@@ -392,7 +392,7 @@ drains its messages in order instead of starting a supervisor per message.
 `send` defaults to `--on-busy reject`; a known busy foreground target is
 rejected synchronously, but its state can change before dispatch. Use
 `--on-busy queue` for a peer shown as working; A2A queues are bounded to
-`1..120` seconds and can still expire (cannot disable timeout or use
+`1..10800` seconds and can still expire (cannot disable timeout or use
 `--on-busy steer`). Attention-only background work can be shown as working
 while the foreground can receive input.
 The older 12-per-10-minute burst guard still applies (`rate_limited`).
@@ -412,7 +412,7 @@ agent sent.
 
 The CLI's `describe run submit`, `describe run create`, `describe search` and
 `describe skills install` output is the command
-authority. The packaged [corral](../src/corral/skills/corral/SKILL.md) skill
+authority. The packaged [corral](../skills/corral/SKILL.md) skill
 teaches the end-to-end search, inspection, delegation, and peer-coordination flow.
 `corral skills status` is read-only; `skills install --dry-run`
 previews registration. Official installation registers the bundle, with a bounded
@@ -422,4 +422,4 @@ or modified skills are preserved and reported as conflicts.
 Search `history_read_failures` and `potentially_limited` distinguish incomplete
 conversation/activity reads from a proven no-hit result.
 
-<!-- 该文档整理/压缩于 2026-10-20 -->
+<!-- 该文档整理/压缩于 2026-12-05 -->

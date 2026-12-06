@@ -191,4 +191,4 @@ Host relay events use `lane` (`interaction`/`bulk`) and a monotonic attempt numb
 
 Read these events alongside the existing Apple [client diagnostic entry](../../apple/docs/design/IOS_OPTIMIZATION_PROGRAM.md#agent-diagnostic-entry). Phone records cannot be copied when the device is unavailable. Absence of a phone attempt start prevents claiming its complete wait or blaming its network. Incident evidence, recovery rules and physical acceptance limits are maintained in [Relay recovery](REMOTE_KNOWLEDGE_BASE.md#relay-recovery-and-connection-evidence-2026-10-17).
 
-<!-- 该文档整理/压缩于 2026-10-20 -->
+<!-- 该文档整理/压缩于 2026-12-05 -->

@@ -1,0 +1,15 @@
+[package]
+name = "corral-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust background scanner and attention daemon for Corral"
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+corral-core = { path = "../corral-core" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true

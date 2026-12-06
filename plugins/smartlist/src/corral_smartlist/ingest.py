@@ -1,0 +1,325 @@
+"""Zero-coupling session ingestion from Corral Core and Layer 1 candidate filtering."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from corral_smartlist.errors import EXIT_ERROR, SmartlistError
+from corral_smartlist.storage import cache_dir
+
+DEFAULT_SESSION_TTL_SECONDS = 72 * 3600.0
+DEFAULT_FETCH_LIMIT = 200
+
+_AUTOMATION_EVIDENCE_MARKERS = (
+    "codex.thread_source=subagent",
+    "seshkit.relation=subagent",
+    "corral.agent_header",
+    "corral.run_marker",
+)
+_HANDOFF_PREFIX = "corral.handoff_wrapper"
+_BARE_COMMAND_RE = re.compile(r"^[/!]?[a-z0-9._-]{1,24}$", re.IGNORECASE)
+_HIDDEN_PROMPT_PREFIXES = ("[corral-smartlist:", "[corral-wf:")
+
+
+def probe_source_signature(cache_root: Path | None = None) -> str:
+    """Stat-only (< 1 ms) change probe over Core's snapshot, attention, and title cache files."""
+    root = cache_root if cache_root is not None else cache_dir()
+    targets = [
+        root / "sidebar-snapshot.json",
+        root / "session-attention.sqlite3",
+        root / "session-attention.sqlite3-wal",
+        root / "titles.json",
+    ]
+    parts: list[str] = []
+    for path in targets:
+        try:
+            st = path.stat()
+            parts.append(f"{path.name}:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}")
+        except OSError:
+            parts.append(f"{path.name}:missing")
+    return "|".join(parts)
+
+
+def load_title_states(cache_root: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read optional ``titles.json`` from ``$CORRAL_CACHE_DIR`` for ``title_state`` enrichment."""
+    root = cache_root if cache_root is not None else cache_dir()
+    path = root / "titles.json"
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("entries") if isinstance(raw.get("entries"), dict) else raw
+    out: dict[str, dict[str, Any]] = {}
+    for key, value in entries.items():
+        if isinstance(key, str) and isinstance(value, dict):
+            out[key] = value
+    return out
+
+
+def fetch_corral_sessions(
+    *,
+    corral_bin: str | None = None,
+    limit: int = DEFAULT_FETCH_LIMIT,
+    timeout: float = 20.0,
+) -> list[dict[str, Any]]:
+    """Pull authoritative live session metadata via ``$CORRAL_BIN list --json --limit 200``."""
+    binary = (corral_bin or os.environ.get("CORRAL_BIN") or "corral").strip()
+    cmd = [binary, "list", "--json", "--limit", str(max(200, int(limit)))]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SmartlistError(
+            "core_ingest_failed",
+            f"Failed invoking Corral CLI ({binary}): {exc}",
+            EXIT_ERROR,
+            retryable=True,
+        ) from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:300]
+        raise SmartlistError(
+            "core_ingest_failed",
+            f"Corral list exited with {proc.returncode}: {detail}",
+            EXIT_ERROR,
+            retryable=True,
+        )
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise SmartlistError(
+            "core_ingest_invalid_json",
+            f"Corral list returned invalid JSON: {exc}",
+            EXIT_ERROR,
+            retryable=True,
+        ) from exc
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, dict):
+        if payload.get("ok") is False:
+            err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+            raise SmartlistError(
+                str(err.get("code") or "core_ingest_failed"),
+                str(err.get("message") or "Corral list returned an error."),
+                EXIT_ERROR,
+                retryable=True,
+            )
+        data = payload.get("data")
+        if isinstance(data, dict) and isinstance(data.get("sessions"), list):
+            return [item for item in data["sessions"] if isinstance(item, dict)]
+        if isinstance(payload.get("sessions"), list):
+            return [item for item in payload["sessions"] if isinstance(item, dict)]
+    return []
+
+
+def canonical_session_key(raw: dict[str, Any]) -> str:
+    explicit = str(raw.get("key") or "").strip()
+    if explicit and ":" in explicit:
+        return explicit
+    runtime = str(raw.get("runtime") or raw.get("source") or "").strip()
+    sid = str(raw.get("id") or "").strip()
+    if runtime and sid:
+        return f"{runtime}:{sid}"
+    ref = str(raw.get("ref") or raw.get("corral_id") or "").strip()
+    return ref
+
+
+def _extract_origin(raw: dict[str, Any]) -> tuple[str, list[str]]:
+    origin = raw.get("origin")
+    initiated_by = str(raw.get("initiated_by") or "").strip().lower()
+    evidence: list[str] = []
+    if isinstance(origin, dict):
+        if not initiated_by:
+            initiated_by = str(origin.get("initiated_by") or "").strip().lower()
+        raw_ev = origin.get("evidence")
+        if isinstance(raw_ev, list):
+            evidence.extend(str(item) for item in raw_ev if item)
+        elif isinstance(raw_ev, str) and raw_ev:
+            evidence.append(raw_ev)
+    raw_top_ev = raw.get("evidence")
+    if isinstance(raw_top_ev, list):
+        evidence.extend(str(item) for item in raw_top_ev if item)
+    elif isinstance(raw_top_ev, str) and raw_top_ev:
+        evidence.append(raw_top_ev)
+    return initiated_by or "human", evidence
+
+
+def _is_automation_noise(raw: dict[str, Any]) -> bool:
+    initiated_by, evidence = _extract_origin(raw)
+    has_handoff = any(ev.startswith(_HANDOFF_PREFIX) for ev in evidence)
+    if initiated_by == "system":
+        return True
+    if not has_handoff:
+        for ev in evidence:
+            for marker in _AUTOMATION_EVIDENCE_MARKERS:
+                if marker in ev:
+                    return True
+    return False
+
+
+def _is_low_intent(raw: dict[str, Any], title: str, user_intent: str, title_state: str) -> bool:
+    if title_state == "insufficient":
+        return True
+    if raw.get("is_shell") or str(raw.get("runtime") or "").strip().lower() == "shell":
+        return True
+    for prefix in _HIDDEN_PROMPT_PREFIXES:
+        if title.startswith(prefix) or user_intent.startswith(prefix):
+            return True
+    combined = (user_intent or title).strip()
+    if not combined:
+        return True
+    if not title.strip() and _BARE_COMMAND_RE.match(combined):
+        return True
+    return False
+
+
+def _effective_active_at(raw: dict[str, Any]) -> float:
+    mtime = float(raw.get("mtime") or 0.0)
+    file_mtime = float(raw.get("file_mtime") or 0.0)
+    if mtime <= 0.0:
+        return file_mtime if file_mtime > 0.0 else 0.0
+    live = bool(raw.get("live"))
+    return max(mtime, file_mtime) if live else mtime
+
+
+def _derive_project(raw: dict[str, Any]) -> str:
+    explicit = str(raw.get("project") or "").strip()
+    if explicit:
+        return explicit
+    cwd_display = str(raw.get("cwd_display") or raw.get("cwd") or "").strip()
+    if not cwd_display:
+        return ""
+    cleaned = cwd_display.rstrip("/")
+    return Path(cleaned).name or cleaned
+
+
+def _attention_kind(raw: dict[str, Any]) -> str:
+    val = str(raw.get("attention_kind") or raw.get("attention") or "").strip().lower()
+    if val in {"", "none", "null"}:
+        return "none"
+    return val
+
+
+def compute_input_fingerprint(title: str, user_intent: str, project: str, title_state: str) -> str:
+    blob = f"{title_state}|{title.strip()}|{user_intent.strip()[:240]}|{project.strip()}"
+    digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+    return f"v1:{digest}"
+
+
+def normalize_and_filter_sessions(
+    raw_sessions: list[dict[str, Any]],
+    *,
+    now: float | None = None,
+    session_ttl: float = DEFAULT_SESSION_TTL_SECONDS,
+    title_cache: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Apply Layer 1 eligibility filtering and split into ``(active_sessions, pinned_active)``.
+
+    ``active_sessions`` contains eligible human sessions within ``session_ttl`` (default 72 h).
+    ``pinned_active`` contains stale (> ``session_ttl``) live or attention-bearing sessions
+    isolated from the LLM taxonomy and split counts.
+    """
+    ts = float(time.time() if now is None else now)
+    titles_map = title_cache if title_cache is not None else {}
+    active: list[dict[str, Any]] = []
+    pinned_active: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    for raw in raw_sessions:
+        if not isinstance(raw, dict):
+            continue
+        key = canonical_session_key(raw)
+        if not key or key in seen_keys:
+            continue
+        seen_keys.add(key)
+
+        if raw.get("superseded_by"):
+            continue
+        if bool(raw.get("provisional")):
+            continue
+        if _is_automation_noise(raw):
+            continue
+
+        effective_at = _effective_active_at(raw)
+        if effective_at <= 0.0:
+            continue
+
+        cached_title = titles_map.get(key) if isinstance(titles_map.get(key), dict) else {}
+        title_state = str(
+            raw.get("title_state")
+            or cached_title.get("state")
+            or cached_title.get("title_state")
+            or ("stable" if str(raw.get("title") or "").strip() else "fallback")
+        ).strip().lower()
+        title = str(raw.get("title") or cached_title.get("title") or "").strip()
+        user_intent = str(
+            raw.get("user_intent")
+            or raw.get("first_user_msg")
+            or raw.get("last_user")
+            or raw.get("summary")
+            or ""
+        ).strip()
+        if _is_low_intent(raw, title, user_intent, title_state):
+            continue
+
+        runtime = str(raw.get("runtime") or raw.get("source") or key.split(":", 1)[0]).strip()
+        project = _derive_project(raw)
+        cwd = str(raw.get("cwd") or raw.get("cwd_display") or "").strip()
+        live = bool(raw.get("live"))
+        attention = _attention_kind(raw)
+
+        record = {
+            "key": key,
+            "ref": str(raw.get("ref") or raw.get("corral_id") or key),
+            "runtime": runtime,
+            "title": title or user_intent[:80],
+            "title_state": title_state,
+            "user_intent": user_intent[:300],
+            "project": project,
+            "cwd": cwd,
+            "mtime": float(raw.get("mtime") or effective_at),
+            "effective_active_at": effective_at,
+            "live": live,
+            "attention_kind": attention,
+            "keepalive_name": str(raw.get("keepalive_name") or "") or None,
+            "input_fp": compute_input_fingerprint(title, user_intent, project, title_state),
+        }
+
+        if (ts - effective_at) <= session_ttl:
+            active.append(record)
+        elif live or attention != "none":
+            pinned_active.append(record)
+
+    active.sort(key=lambda item: (-item["effective_active_at"], item["key"]))
+    pinned_active.sort(key=lambda item: (-item["effective_active_at"], item["key"]))
+    return active, pinned_active
+
+
+def compact_member_summary(session: dict[str, Any]) -> dict[str, Any]:
+    """Compact member summary embedded in ``smartlist.snapshot`` to avoid Core's 80-row truncation."""
+    return {
+        "key": session["key"],
+        "ref": session.get("ref") or session["key"],
+        "title": session["title"],
+        "runtime": session["runtime"],
+        "mtime": session["mtime"],
+        "effective_active_at": session["effective_active_at"],
+        "live": bool(session.get("live")),
+        "attention_kind": session.get("attention_kind") or "none",
+        "project": session.get("project") or "",
+    }

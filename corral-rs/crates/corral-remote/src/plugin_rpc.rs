@@ -1,0 +1,797 @@
+//! On-demand Rust stdio JSONL RPC bridge for Corral plugins (`workflow.*`, `smartlist.*`,
+//! `quotas.*`, and any future `remote_namespaces` declared in `plugins/index.json`).
+//!
+//! Spawns plugin child processes lazily on first matching RPC, multiplexes request/response
+//! frames over stdin/stdout JSONL, forwards unsolicited `{"event": true, "channel", "data"}`
+//! push frames into `SubscriptionHub`, enforces readonly access boundaries, and reaps idle
+//! child processes automatically after `idle_timeout`.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use corral_core::plugins::{
+    load_plugin_index_from, resolve_remote_namespace_plugin_in, PluginIndex, PluginIndexEntry,
+};
+use serde_json::{json, Value};
+
+use crate::push::SubscriptionHub;
+
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Structured error returned by the plugin RPC bridge, mapped directly to wire error codes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRpcError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl PluginRpcError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self::new("unavailable", msg)
+    }
+
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new("forbidden", msg)
+    }
+}
+
+fn map_wire_error_code(raw: &str) -> &'static str {
+    match raw {
+        "usage_error" => "usage_error",
+        "not_found" => "not_found",
+        "unauthorized" => "unauthorized",
+        "forbidden" => "forbidden",
+        "conflict" => "conflict",
+        "unavailable" => "unavailable",
+        "rate_limited" => "rate_limited",
+        _ => "internal_error",
+    }
+}
+
+/// Returns `true` if a plugin RPC method is safe for read-only paired devices.
+pub fn is_readonly_plugin_method(method: &str) -> bool {
+    let suffix = method.rsplit('.').next().unwrap_or("");
+    matches!(
+        suffix,
+        "list"
+            | "snapshot"
+            | "watch"
+            | "unwatch"
+            | "status"
+            | "subscribe"
+            | "unsubscribe"
+            | "detail"
+            | "graph"
+            | "get"
+            | "describe"
+    )
+}
+
+type EventCallback = Arc<dyn Fn(&str, Value) + Send + Sync + 'static>;
+type PendingMap = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, PluginRpcError>>>>>;
+
+struct PluginProcess {
+    entrypoint: String,
+    rpc_args: Vec<String>,
+    child: Mutex<Child>,
+    stdin: Mutex<ChildStdin>,
+    pending: PendingMap,
+    alive: Arc<AtomicBool>,
+    last_used: Mutex<Instant>,
+    /// Tracks active watch/subscribe channels owned by this plugin so idle reaper
+    /// does not prematurely tear down a watched poller.
+    active_watches: Mutex<HashSet<String>>,
+}
+
+impl PluginProcess {
+    fn is_alive(&self) -> bool {
+        if !self.alive.load(Ordering::Relaxed) {
+            return false;
+        }
+        if let Ok(mut child) = self.child.lock() {
+            match child.try_wait() {
+                Ok(None) => true,
+                _ => {
+                    self.alive.store(false, Ordering::Relaxed);
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    }
+
+    fn touch(&self) {
+        if let Ok(mut t) = self.last_used.lock() {
+            *t = Instant::now();
+        }
+    }
+
+    fn idle_elapsed(&self) -> Duration {
+        self.last_used
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or_default()
+    }
+
+    fn has_active_watches(&self) -> bool {
+        self.active_watches
+            .lock()
+            .map(|w| !w.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn terminate(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            for (_, tx) in pending.drain() {
+                let _ = tx.send(Err(PluginRpcError::unavailable(
+                    "plugin RPC process stopped",
+                )));
+            }
+        }
+    }
+}
+
+struct ManagerInner {
+    plugins_root: Option<PathBuf>,
+    idle_timeout: Duration,
+    next_id: AtomicU64,
+    processes: Mutex<HashMap<String, Arc<PluginProcess>>>,
+    hubs: Mutex<Vec<SubscriptionHub>>,
+    callbacks: Mutex<Vec<EventCallback>>,
+}
+
+/// Thread-safe manager for on-demand plugin stdio JSONL RPC subprocesses.
+#[derive(Clone)]
+pub struct PluginRpcManager {
+    inner: Arc<ManagerInner>,
+}
+
+impl PluginRpcManager {
+    /// Creates a manager bound to an explicit `plugins_root` (ideal for tests and isolated roots).
+    pub fn new(plugins_root: PathBuf, idle_timeout: Duration) -> Self {
+        let mgr = Self {
+            inner: Arc::new(ManagerInner {
+                plugins_root: Some(plugins_root),
+                idle_timeout,
+                next_id: AtomicU64::new(1),
+                processes: Mutex::new(HashMap::new()),
+                hubs: Mutex::new(Vec::new()),
+                callbacks: Mutex::new(Vec::new()),
+            }),
+        };
+        mgr.spawn_reaper_thread();
+        mgr
+    }
+
+    /// Creates a manager that dynamically resolves `corral_core::paths::plugins_dir()`.
+    pub fn new_dynamic(idle_timeout: Duration) -> Self {
+        let mgr = Self {
+            inner: Arc::new(ManagerInner {
+                plugins_root: None,
+                idle_timeout,
+                next_id: AtomicU64::new(1),
+                processes: Mutex::new(HashMap::new()),
+                hubs: Mutex::new(Vec::new()),
+                callbacks: Mutex::new(Vec::new()),
+            }),
+        };
+        mgr.spawn_reaper_thread();
+        mgr
+    }
+
+    fn plugins_root(&self) -> PathBuf {
+        self.inner
+            .plugins_root
+            .clone()
+            .unwrap_or_else(corral_core::paths::plugins_dir)
+    }
+
+    pub fn load_index(&self) -> PluginIndex {
+        load_plugin_index_from(&self.plugins_root())
+    }
+
+    /// Attaches a `SubscriptionHub` so plugin push events are forwarded to subscribed channels.
+    pub fn attach_hub(&self, hub: SubscriptionHub) {
+        if let Ok(mut hubs) = self.inner.hubs.lock() {
+            hubs.push(hub);
+        }
+    }
+
+    /// Registers a custom event callback (useful in tests).
+    pub fn on_event<F>(&self, cb: F)
+    where
+        F: Fn(&str, Value) + Send + Sync + 'static,
+    {
+        if let Ok(mut cbs) = self.inner.callbacks.lock() {
+            cbs.push(Arc::new(cb));
+        }
+    }
+
+    fn dispatch_event(&self, channel: &str, data: Value) {
+        if let Ok(hubs) = self.inner.hubs.lock() {
+            for hub in hubs.iter() {
+                hub.broadcast_plugin_event(channel, data.clone());
+            }
+        }
+        if let Ok(cbs) = self.inner.callbacks.lock() {
+            for cb in cbs.iter() {
+                cb(channel, data.clone());
+            }
+        }
+    }
+
+    /// Returns `true` if any enabled plugin declares a `remote_namespaces` prefix matching `method`.
+    pub fn handles(&self, method: &str) -> bool {
+        resolve_remote_namespace_plugin_in(&self.plugins_root(), method)
+            .is_some_and(|(_, entry)| !entry.rpc_args.is_empty())
+    }
+
+    /// Returns the `hello.capabilities.plugins` object for all enabled remote-aware plugins.
+    pub fn capabilities_plugins(&self) -> Value {
+        let idx = self.load_index();
+        let mut map = serde_json::Map::new();
+        for (name, entry) in &idx.plugins {
+            if !entry.enabled || entry.remote_namespaces.is_empty() {
+                continue;
+            }
+            map.insert(
+                name.clone(),
+                json!({
+                    "version": entry.version,
+                    "namespaces": entry.remote_namespaces,
+                }),
+            );
+        }
+        Value::Object(map)
+    }
+
+    /// Returns `true` when a quotas-capable plugin (e.g. `subswap`) is installed and enabled.
+    pub fn has_quotas_plugin(&self) -> bool {
+        let idx = self.load_index();
+        idx.plugins.iter().any(|(name, entry)| {
+            entry.enabled
+                && (name == "subswap" || entry.remote_namespaces.iter().any(|ns| ns == "quotas."))
+        })
+    }
+
+    /// Returns names of currently running plugin RPC child processes.
+    pub fn active_plugin_names(&self) -> Vec<String> {
+        self.reap_idle();
+        let Ok(guard) = self.inner.processes.lock() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .filter(|(_, p)| p.is_alive())
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Stops a specific plugin child process (e.g. after `plugin.set_enabled(false)` or `remove`).
+    pub fn stop_plugin(&self, name: &str) {
+        let proc = self
+            .inner
+            .processes
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(name));
+        if let Some(p) = proc {
+            p.terminate();
+        }
+    }
+
+    /// Stops all active plugin child processes.
+    pub fn stop_all(&self) {
+        let procs: Vec<Arc<PluginProcess>> = self
+            .inner
+            .processes
+            .lock()
+            .ok()
+            .map(|mut g| g.drain().map(|(_, p)| p).collect())
+            .unwrap_or_default();
+        for p in procs {
+            p.terminate();
+        }
+    }
+
+    /// Reaps any dead or idle (past `idle_timeout` with no active watches) plugin processes.
+    pub fn reap_idle(&self) {
+        let timeout = self.inner.idle_timeout;
+        let to_stop: Vec<Arc<PluginProcess>> = {
+            let Ok(mut guard) = self.inner.processes.lock() else {
+                return;
+            };
+            let mut remove_keys = Vec::new();
+            for (name, proc) in guard.iter() {
+                if !proc.is_alive()
+                    || (!proc.has_active_watches() && proc.idle_elapsed() >= timeout)
+                {
+                    remove_keys.push(name.clone());
+                }
+            }
+            remove_keys
+                .into_iter()
+                .filter_map(|k| guard.remove(&k))
+                .collect()
+        };
+        for p in to_stop {
+            p.terminate();
+        }
+    }
+
+    fn spawn_reaper_thread(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        let sleep_step = self
+            .inner
+            .idle_timeout
+            .div_f32(2.0)
+            .clamp(Duration::from_millis(50), Duration::from_secs(15));
+        let _ = std::thread::Builder::new()
+            .name("corral-plugin-rpc-reaper".into())
+            .spawn(move || loop {
+                std::thread::sleep(sleep_step);
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let mgr = PluginRpcManager { inner };
+                mgr.reap_idle();
+            });
+    }
+
+    fn get_or_spawn(
+        &self,
+        plugin_name: &str,
+        entry: &PluginIndexEntry,
+    ) -> Result<Arc<PluginProcess>, PluginRpcError> {
+        {
+            let mut guard = self
+                .inner
+                .processes
+                .lock()
+                .map_err(|_| PluginRpcError::new("internal_error", "plugin lock poisoned"))?;
+            if let Some(existing) = guard.get(plugin_name) {
+                if existing.is_alive()
+                    && existing.entrypoint == entry.entrypoint
+                    && existing.rpc_args == entry.rpc_args
+                {
+                    existing.touch();
+                    return Ok(Arc::clone(existing));
+                }
+                if let Some(stale) = guard.remove(plugin_name) {
+                    stale.terminate();
+                }
+            }
+        }
+
+        let ep = Path::new(&entry.entrypoint);
+        if entry.entrypoint.is_empty() || !ep.is_file() {
+            return Err(PluginRpcError::unavailable(format!(
+                "plugin `{plugin_name}` entrypoint not found: {}",
+                entry.entrypoint
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let exec = std::fs::metadata(ep)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
+            if !exec {
+                return Err(PluginRpcError::unavailable(format!(
+                    "plugin `{plugin_name}` entrypoint is not executable: {}",
+                    entry.entrypoint
+                )));
+            }
+        }
+
+        let mut cmd = Command::new(ep);
+        if entry.rpc_args.is_empty() {
+            cmd.arg("--rpc-stdio");
+        } else {
+            cmd.args(&entry.rpc_args);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("CORRAL_BIN", exe);
+        }
+        cmd.env("CORRAL_PLUGIN_NAME", plugin_name);
+        if !entry.plugin_dir.is_empty() {
+            cmd.env("CORRAL_PLUGIN_DIR", &entry.plugin_dir);
+        }
+        cmd.env("CORRAL_CONFIG_DIR", corral_core::paths::config_dir());
+        cmd.env("CORRAL_STATE_DIR", corral_core::paths::config_state_dir());
+        cmd.env("CORRAL_CACHE_DIR", corral_core::paths::cache_dir());
+        cmd.env(
+            "CORRAL_ACTIVE_RUNTIMES",
+            "claude,codex,cursor,opencode,pi,antigravity",
+        );
+
+        let mut child = cmd.spawn().map_err(|e| {
+            PluginRpcError::unavailable(format!("failed spawning plugin `{plugin_name}`: {e}"))
+        })?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            PluginRpcError::unavailable(format!("plugin `{plugin_name}` stdin unavailable"))
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            PluginRpcError::unavailable(format!("plugin `{plugin_name}` stdout unavailable"))
+        })?;
+
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let reader_pending = Arc::clone(&pending);
+        let reader_alive = Arc::clone(&alive);
+        let reader_mgr = self.clone();
+        let pname_for_thread = plugin_name.to_string();
+
+        let _ = std::thread::Builder::new()
+            .name(format!("corral-plugin-rpc-{plugin_name}"))
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+                            if frame.get("event").and_then(Value::as_bool) == Some(true) {
+                                let ch = frame
+                                    .get("channel")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&pname_for_thread);
+                                let data = frame.get("data").cloned().unwrap_or_else(|| json!({}));
+                                reader_mgr.dispatch_event(ch, data);
+                                continue;
+                            }
+                            if let Some(id) = frame.get("id").and_then(Value::as_u64) {
+                                let waiter =
+                                    reader_pending.lock().ok().and_then(|mut g| g.remove(&id));
+                                if let Some(tx) = waiter {
+                                    let res = parse_rpc_response(&frame);
+                                    let _ = tx.send(res);
+                                }
+                            }
+                        }
+                    }
+                }
+                reader_alive.store(false, Ordering::Relaxed);
+                if let Ok(mut g) = reader_pending.lock() {
+                    for (_, tx) in g.drain() {
+                        let _ = tx.send(Err(PluginRpcError::unavailable(format!(
+                            "plugin `{pname_for_thread}` RPC process exited"
+                        ))));
+                    }
+                }
+            });
+
+        let proc = Arc::new(PluginProcess {
+            entrypoint: entry.entrypoint.clone(),
+            rpc_args: entry.rpc_args.clone(),
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            pending,
+            alive,
+            last_used: Mutex::new(Instant::now()),
+            active_watches: Mutex::new(HashSet::new()),
+        });
+
+        if let Ok(mut guard) = self.inner.processes.lock() {
+            guard.insert(plugin_name.to_string(), Arc::clone(&proc));
+        }
+        Ok(proc)
+    }
+
+    /// Calls a plugin RPC method over stdio JSONL, enforcing readonly checks and timeouts.
+    pub fn call(
+        &self,
+        method: &str,
+        params: Value,
+        readonly: bool,
+        timeout: Duration,
+    ) -> Result<Value, PluginRpcError> {
+        let Some((plugin_name, entry)) =
+            resolve_remote_namespace_plugin_in(&self.plugins_root(), method)
+        else {
+            return Err(PluginRpcError::unavailable(format!(
+                "no enabled plugin handles `{method}`"
+            )));
+        };
+
+        if readonly && !is_readonly_plugin_method(method) {
+            return Err(PluginRpcError::forbidden(format!(
+                "read-only pairing cannot call mutating plugin method `{method}`"
+            )));
+        }
+
+        let proc = self.get_or_spawn(&plugin_name, &entry)?;
+        let req_id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+
+        {
+            let mut pending = proc
+                .pending
+                .lock()
+                .map_err(|_| PluginRpcError::new("internal_error", "pending map poisoned"))?;
+            pending.insert(req_id, tx);
+        }
+
+        let req = json!({
+            "id": req_id,
+            "method": method,
+            "params": params,
+            "readonly": readonly,
+        });
+        let wire = serde_json::to_string(&req)
+            .map_err(|e| PluginRpcError::new("internal_error", e.to_string()))?;
+
+        {
+            let mut stdin = proc
+                .stdin
+                .lock()
+                .map_err(|_| PluginRpcError::unavailable("plugin stdin lock poisoned"))?;
+            if let Err(e) = writeln!(stdin, "{wire}").and_then(|_| stdin.flush()) {
+                if let Ok(mut pending) = proc.pending.lock() {
+                    pending.remove(&req_id);
+                }
+                self.stop_plugin(&plugin_name);
+                return Err(PluginRpcError::unavailable(format!(
+                    "failed writing to plugin `{plugin_name}`: {e}"
+                )));
+            }
+        }
+        proc.touch();
+
+        let result = match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut pending) = proc.pending.lock() {
+                    pending.remove(&req_id);
+                }
+                Err(PluginRpcError::unavailable(format!(
+                    "plugin `{plugin_name}` timed out handling `{method}`"
+                )))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(PluginRpcError::unavailable(format!(
+                "plugin `{plugin_name}` disconnected while handling `{method}`"
+            ))),
+        };
+
+        // Track watch/unwatch state on the process so idle reaper respects active watches.
+        if result.is_ok() {
+            if let Ok(mut watches) = proc.active_watches.lock() {
+                if let Some(ch) = plugin_watch_channel_for_method(method, &params) {
+                    if method.ends_with(".watch") || method.ends_with(".subscribe") {
+                        watches.insert(ch);
+                    } else if method.ends_with(".unwatch") || method.ends_with(".unsubscribe") {
+                        watches.remove(&ch);
+                    }
+                }
+            }
+        }
+
+        result
+    }
+}
+
+fn parse_rpc_response(frame: &Value) -> Result<Value, PluginRpcError> {
+    if let Some(ok) = frame.get("ok").and_then(Value::as_bool) {
+        if ok {
+            return Ok(frame
+                .get("data")
+                .cloned()
+                .unwrap_or_else(|| json!({ "ok": true })));
+        }
+        let err = frame.get("error").unwrap_or(&Value::Null);
+        let code = err
+            .get("code")
+            .and_then(Value::as_str)
+            .map(map_wire_error_code)
+            .unwrap_or("internal_error");
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("plugin RPC error")
+            .to_string();
+        return Err(PluginRpcError::new(code, msg));
+    }
+    // JSON-RPC 2.0 fallback (`result` / `error`)
+    if let Some(err) = frame.get("error").filter(|v| !v.is_null()) {
+        let code = err
+            .get("code")
+            .and_then(Value::as_str)
+            .map(map_wire_error_code)
+            .unwrap_or("internal_error");
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        return Err(PluginRpcError::new(code, msg));
+    }
+    Ok(frame
+        .get("result")
+        .cloned()
+        .unwrap_or_else(|| frame.clone()))
+}
+
+/// Maps a plugin watch/subscribe/unwatch/unsubscribe RPC to its push channel name.
+pub fn plugin_watch_channel_for_method(method: &str, params: &Value) -> Option<String> {
+    match method {
+        "smartlist.watch" | "smartlist.unwatch" => Some("smartlist".to_string()),
+        "workflow.watch" | "workflow.unwatch" => Some("workflows".to_string()),
+        "workflow.subscribe" | "workflow.unsubscribe" => params
+            .get("wf_id")
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .map(|id| format!("workflow:{id}")),
+        "quotas.watch" | "quotas.unwatch" => Some("quotas".to_string()),
+        _ => None,
+    }
+}
+
+/// Process-wide singleton `PluginRpcManager` used by `corral-remote` RPC handlers.
+pub fn global_plugin_rpc_manager() -> &'static PluginRpcManager {
+    static MGR: OnceLock<PluginRpcManager> = OnceLock::new();
+    MGR.get_or_init(|| PluginRpcManager::new_dynamic(DEFAULT_IDLE_TIMEOUT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn create_mock_plugin(root: &Path, name: &str, namespace: &str) {
+        let pdir = root.join(name);
+        let bin_dir = pdir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let script = bin_dir.join("mock-plugin");
+        let py = r#"#!/usr/bin/env python3
+import json, os, sys
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req["id"]
+    m = req["method"]
+    params = req.get("params") or {}
+    if m.endswith(".status"):
+        resp = {"id": rid, "ok": True, "data": {"pid": os.getpid(), "plugin": os.environ.get("CORRAL_PLUGIN_NAME", ""), "revision": 7}}
+        print(json.dumps(resp), flush=True)
+    elif m.endswith(".watch"):
+        print(json.dumps({"id": rid, "ok": True, "data": {"watching": True}}), flush=True)
+        print(json.dumps({"event": True, "channel": "smartlist", "data": {"revision": 8, "groups": []}}), flush=True)
+    elif m.endswith(".unwatch"):
+        print(json.dumps({"id": rid, "ok": True, "data": {"ok": True}}), flush=True)
+    elif m.endswith(".refresh"):
+        print(json.dumps({"id": rid, "ok": True, "data": {"refreshed": True}}), flush=True)
+    else:
+        print(json.dumps({"id": rid, "ok": False, "error": {"code": "usage_error", "message": f"unknown {m}"}}), flush=True)
+"#;
+        std::fs::write(&script, py).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        std::fs::write(
+            pdir.join("plugin.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 1,
+                "name": name,
+                "version": "0.1.0",
+                "description": "Mock RPC plugin",
+                "runtime": "executable",
+                "commands": [name],
+                "entrypoint": "bin/mock-plugin",
+                "rpc_args": ["--rpc-stdio"],
+                "remote_namespaces": [namespace],
+                "enabled": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        corral_core::plugins::rebuild_plugin_index_in(root).unwrap();
+    }
+
+    #[test]
+    fn lazy_spawn_reuses_process_pushes_events_enforces_readonly_and_reaps_idle() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("corral-plugin-rpc-{nanos}"));
+        create_mock_plugin(&root, "smartlist", "smartlist.");
+
+        let mgr = PluginRpcManager::new(root.clone(), Duration::from_millis(250));
+        assert!(mgr.handles("smartlist.status"));
+        assert!(!mgr.handles("unknown.status"));
+        assert!(mgr.active_plugin_names().is_empty());
+
+        let caps = mgr.capabilities_plugins();
+        assert_eq!(caps["smartlist"]["version"], "0.1.0");
+        assert_eq!(caps["smartlist"]["namespaces"], json!(["smartlist."]));
+
+        // Readonly enforcement on mutating RPC
+        let err = mgr
+            .call("smartlist.refresh", json!({}), true, Duration::from_secs(5))
+            .unwrap_err();
+        assert_eq!(err.code, "forbidden");
+
+        // Lazy spawn & reuse same PID
+        let r1 = mgr
+            .call("smartlist.status", json!({}), true, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(r1["revision"], 7);
+        assert_eq!(r1["plugin"], "smartlist");
+        let pid1 = r1["pid"].as_u64().unwrap();
+
+        let r2 = mgr
+            .call("smartlist.status", json!({}), false, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(r2["pid"].as_u64().unwrap(), pid1);
+        assert_eq!(mgr.active_plugin_names(), vec!["smartlist".to_string()]);
+
+        // Event forwarding to SubscriptionHub
+        let hub = SubscriptionHub::new();
+        let ch = [9u8; 16];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.register_channel(ch, tx);
+        hub.watch_plugin_channel(&ch, "smartlist");
+        mgr.attach_hub(hub);
+
+        let w = mgr
+            .call("smartlist.watch", json!({}), true, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(w["watching"], true);
+
+        // Give stdout reader thread a moment to forward the push frame
+        std::thread::sleep(Duration::from_millis(80));
+        let evt = rx.try_recv().expect("expected smartlist push event");
+        assert_eq!(evt["t"], "evt");
+        assert_eq!(evt["c"], "smartlist");
+        assert_eq!(evt["d"]["revision"], 8);
+
+        // Unwatch and wait for idle timeout reap
+        let _ = mgr
+            .call("smartlist.unwatch", json!({}), true, Duration::from_secs(5))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(
+            mgr.active_plugin_names().is_empty(),
+            "expected idle plugin process to be reaped"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

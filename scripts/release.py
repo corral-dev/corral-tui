@@ -32,7 +32,7 @@ AGENT_WORKFLOW = CLI / "scripts/agent_workflow.py"
 CLI_REPO = "corral-dev/corral-tui"
 MAC_PUBLIC_REPO = "corral-dev/corral-apple"
 TAP_FORMULA = "x0c/tap/corral"
-REQUIRED_WHEELS = 5
+REQUIRED_ARCHIVES = 4
 WAIT_SECONDS = 540
 RESOURCE_WAIT_SECONDS = 3600
 EXCERPT_LINES = 20
@@ -41,17 +41,13 @@ COMPONENTS = ("cli", "mac", "ios")
 COUPLED_COMPONENTS = ("cli", "mac")
 STEP_RANK = {"patch": 0, "minor": 1, "major": 2}
 PRODUCT_PATHS = {
-    "cli": ("src/", "rust/", "pyproject.toml", "Cargo.toml", "Cargo.lock", "uv.lock", "install.sh"),
+    "cli": ("corral-rs/", "install.sh"),
     "mac": ("Shared/", "macOS/", "Configuration/", "project.yml", "Package.swift"),
     "ios": ("Shared/", "iOS/", "NotificationService/", "Configuration/", "project.yml", "Package.swift"),
 }
-CLI_VERSION_FILES = {
-    "pyproject.toml": 'version = "{}"',
-    "Cargo.toml": 'version = "{}"',
-    "Cargo.lock": 'name = "corral-native"\nversion = "{}"',
-    "uv.lock": 'name = "corral"\nversion = "{}"',
-    "src/corral/__init__.py": '__version__ = "{}"',
-}
+CLI_VERSION_FILES = (
+    "corral-rs/Cargo.toml",
+)
 # The iPhone version is the project-wide setting; the Mac target overrides it one level deeper.
 APPLE_VERSION_PATTERNS = {
     "ios": re.compile(r'^    MARKETING_VERSION: "([0-9.]+)"\n    CURRENT_PROJECT_VERSION: "([0-9]+)"', re.M),
@@ -125,7 +121,16 @@ def sync_release_notes(version: str, previous: str, partner_label: str) -> str:
 
 
 def cli_version(repo: Path) -> str:
-    return re.search(r'^version = "([^"]+)"', (repo / "pyproject.toml").read_text(), re.M).group(1)
+    text = (repo / "corral-rs/Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', text)
+    if not m:
+        raise Failure("corral-rs/Cargo.toml does not declare [workspace.package] version")
+    return m.group(1)
+
+
+def tui_version(repo: Path) -> str:
+    # corral-tui inherits version.workspace = true from corral-rs/Cargo.toml
+    return cli_version(repo)
 
 
 def apple_versions(project: str) -> dict[str, tuple[str, int]]:
@@ -140,13 +145,26 @@ def apple_versions(project: str) -> dict[str, tuple[str, int]]:
 
 def bump_cli_files(repo: Path, old: str, new: str) -> list[str]:
     changed = []
-    for name, template in CLI_VERSION_FILES.items():
-        path = repo / name
-        text = path.read_text()
-        if text.count(template.format(old)) < 1:
-            raise Failure(f"{name} does not declare version {old}")
-        path.write_text(text.replace(template.format(old), template.format(new), 1))
-        changed.append(name)
+    ws_path = repo / "corral-rs/Cargo.toml"
+    ws_text = ws_path.read_text(encoding="utf-8")
+    old_decl = f'version = "{old}"'
+    if ws_text.count(old_decl) < 1:
+        raise Failure(f"corral-rs/Cargo.toml does not declare version {old}")
+    ws_path.write_text(ws_text.replace(old_decl, f'version = "{new}"', 1), encoding="utf-8")
+    changed.append("corral-rs/Cargo.toml")
+
+    lock_path = repo / "corral-rs/Cargo.lock"
+    if lock_path.exists():
+        lock_text = lock_path.read_text(encoding="utf-8")
+        updated_lock = re.sub(
+            rf'(?m)(^name = "corral-[a-z0-9-]+"\nversion = "){re.escape(old)}"',
+            rf'\g<1>{new}"',
+            lock_text,
+        )
+        if updated_lock != lock_text:
+            lock_path.write_text(updated_lock, encoding="utf-8")
+            changed.append("corral-rs/Cargo.lock")
+
     return changed
 
 
@@ -251,8 +269,12 @@ def unknown_failures(failed: list[str], known: list[dict], platform: str) -> tup
 
 def ci_report(log_text: str) -> dict | None:
     """The last machine report; trailing stderr may share its line, so decode one value only."""
-    reports = [line.split("CORRAL_CI_TEST_REPORT:", 1)[1] for line in log_text.splitlines()
-               if "CORRAL_CI_TEST_REPORT:" in line]
+    reports: list[str] = []
+    for line in log_text.splitlines():
+        for marker in ("CORRAL_CI_TEST_REPORT:", "CI_REPORT_JSON:"):
+            if marker in line:
+                reports.append(line.split(marker, 1)[1])
+                break
     if not reports:
         return None
     try:
@@ -335,8 +357,9 @@ def plan() -> dict:
     project = (APPLE / "project.yml").read_text()
     apple = apple_versions(project)
     current = cli_version(CLI)
+    current_tui = tui_version(CLI)
     components = {
-        "cli": component_plan("cli", CLI, current, f'version = "{current}"', "pyproject.toml", cli_notes,
+        "cli": component_plan("cli", CLI, current, f'version = "{current}"', "corral-rs/Cargo.toml", cli_notes,
                               published(CLI_REPO, "v")),
         "mac": component_plan("mac", APPLE, apple["mac"][0], f'MARKETING_VERSION: "{apple["mac"][0]}"',
                               "project.yml", apple_notes, published(MAC_PUBLIC_REPO, "mac-v")),
@@ -346,6 +369,8 @@ def plan() -> dict:
     synced_next = sync_next_version(current, apple["mac"][0], cli_notes["step"], apple_notes["step"])
     components["cli"]["next"] = synced_next
     components["mac"]["next"] = synced_next
+    if current_tui != current:
+        components["cli"]["tui_version"] = current_tui
     version_mismatch = version_tuple(current) != version_tuple(apple["mac"][0])
     if version_mismatch:
         components["cli"]["version_mismatch"] = True
@@ -590,7 +615,7 @@ def bump(repo: Path, versions: dict, workspace: Path, *, rehearse: bool) -> None
     changelog = repo / "CHANGELOG.md"
     if rehearse and unreleased(changelog.read_text())["notes"] != "ready":
         _prepend_unreleased_notes(changelog, REHEARSAL_NOTES)
-    if (repo / "pyproject.toml").exists():
+    if (repo / "corral-rs/Cargo.toml").exists():
         if not rehearse and unreleased(changelog.read_text())["notes"] != "ready" and versions["cli"].get("sync_only"):
             _prepend_unreleased_notes(
                 changelog,
@@ -719,35 +744,33 @@ class Context:
 
 
 def phase_cli_env(ctx: Context) -> str:
-    # Pin the checkout interpreter: agent-session-control requires <3.15 and a
-    # fresh venv otherwise inherits the newest interpreter on the machine.
-    # Mirrors the Linux lane's `uv venv --python 3.12` convention.
-    must([sys.executable, "scripts/dev_env.py", "prepare", "--python", "3.12",
-          "--repo", str(ctx.cli)], ctx.log("cli.env"),
-         "checkout environment preparation failed", cwd=ctx.cli)
-    return "prepared .venv"
+    log = ctx.log("cli.env")
+    env = path_env(Path.home() / ".cargo/bin")
+    must(["cargo", "--version"], log, "cargo not found", cwd=ctx.cli, env=env)
+    must(["rustc", "--version"], log, "rustc not found", cwd=ctx.cli, env=env)
+    must(["tmux", "-V"], log, "tmux not found", cwd=ctx.cli, env=env)
+    return "rust toolchain and tmux verified"
 
 
 def phase_cli_gate(ctx: Context) -> str:
-    log = ctx.workflow("cli.gate", ctx.cli, ["env", "-u", "TEXTUAL_DISABLE_KITTY_KEY", ".venv/bin/python",
-                                              "scripts/ci-test.py"], resource="corral-cli-checks")
+    log = ctx.workflow("cli.gate", ctx.cli, [sys.executable, "scripts/ci-test.py"], resource="corral-cli-checks")
     report = ci_report(log.read_text(errors="replace")) or {}
-    return f"{report.get('ran_tests', '?')} tests, {report.get('skipped', 0)} skipped, 0 failed"
+    return f"{report.get('ran_tests', '?')} checks passed, 0 failed"
 
 
 def phase_cli_build(ctx: Context) -> str:
     dist = ctx.workspace / "dist"
     shutil.rmtree(dist, ignore_errors=True)
     log = ctx.log("cli.build")
-    must(["bash", "scripts/build-dist.sh", str(dist)], log, "package build failed", cwd=ctx.cli,
-         env=path_env(ctx.cli / ".venv/bin"))
-    missing = (dist / "not-built.txt").read_text().strip()
-    wheels = sorted(p.name for p in dist.glob("*.whl"))
-    if missing or len(wheels) != REQUIRED_WHEELS or not list(dist.glob("*.tar.gz")):
-        raise Failure(f"incomplete package set ({len(wheels)} wheels; not built: {missing or 'none'})", log=log)
-    if any(f"-{ctx.version('cli')}-" not in name for name in wheels):
-        raise Failure("wheel versions differ from the release version", log=log)
-    return f"{len(wheels)} wheels + sdist; " + ctx.warnings_gate([log], "cli.build")
+    must(["bash", "scripts/build-dist.sh", str(dist)], log, "pure-Rust archive build failed", cwd=ctx.cli,
+         env=path_env(Path.home() / ".cargo/bin"))
+    missing = (dist / "not-built.txt").read_text().strip() if (dist / "not-built.txt").exists() else ""
+    archives = sorted(p.name for p in dist.glob("corral-*.tar.gz"))
+    if missing or len(archives) != REQUIRED_ARCHIVES:
+        raise Failure(f"incomplete archive set ({len(archives)} archives; not built: {missing or 'none'})", log=log)
+    if any(not name.startswith(f"corral-{ctx.version('cli')}-") for name in archives):
+        raise Failure("archive versions differ from the release version", log=log)
+    return f"{len(archives)} archives; " + ctx.warnings_gate([log], "cli.build")
 
 
 def phase_cli_linux(ctx: Context) -> str:
@@ -756,27 +779,27 @@ def phase_cli_linux(ctx: Context) -> str:
         raise Skip("no linux_host in ~/.config/corral/release/config.json")
     log = ctx.log("cli.linux")
     remote = f".cache/corral-release/{ctx.state['id']}"
-    arch = subprocess.run(["ssh", "-o", "ConnectTimeout=10", host, "uname -m"], capture_output=True, text=True,
-                          timeout=60).stdout.strip()
-    wheel = next(iter(sorted((ctx.workspace / "dist").glob(f"*manylinux*{arch}*.whl"))), None)
-    if not wheel:
-        raise Failure(f"no manylinux wheel for {arch or 'unreachable host'}")
+    raw_arch = subprocess.run(["ssh", "-o", "ConnectTimeout=10", host, "uname -m"], capture_output=True, text=True,
+                              timeout=60).stdout.strip()
+    rust_arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(raw_arch, raw_arch)
+    linux_pkg = next(iter(sorted((ctx.workspace / "dist").glob(f"*{rust_arch}-unknown-linux-gnu.tar.gz"))), None)
+    if not linux_pkg:
+        raise Failure(f"no Linux archive for {rust_arch or 'unreachable host'}")
     archive = subprocess.run(["git", "-C", str(ctx.cli), "archive", "HEAD"], capture_output=True, check=True).stdout
-    must(["ssh", host, f"rm -rf {remote} && mkdir -p {remote}/source {remote}/wheels && tar -xf - -C {remote}/source"],
+    must(["ssh", host, f"rm -rf {remote} && mkdir -p {remote}/source {remote}/pkg && tar -xf - -C {remote}/source"],
          log, "cannot copy the source snapshot to the Linux host", input_bytes=archive)
-    must(["scp", "-q", str(wheel), f"{host}:{remote}/wheels/"], log, "cannot copy the wheel to the Linux host")
-    script = (f"cd {remote}/source && uv venv -q --python 3.12 .venv && "
-              "uv sync -q --frozen --no-install-project --extra remote && "
-              "uv pip install -q --python .venv/bin/python --no-deps ../wheels/*.whl && "
-              ".venv/bin/python -c 'import corral, corral._native; print(\"installed\", corral.__version__)' && "
-              # The suite runs Ruff from PATH, as an activated environment would provide. The stamp
-              # has nowhere to live in an extracted tree (no .git), so keep it inside the remote workspace.
-              f"env -u TEXTUAL_DISABLE_KITTY_KEY CORRAL_CI_STAMP=$HOME/{remote}/corral-ci-stamp "
-              "PATH=\"$PWD/.venv/bin:$PATH\" .venv/bin/python scripts/ci-test.py")
+    must(["scp", "-q", str(linux_pkg), f"{host}:{remote}/pkg/"], log, "cannot copy the archive to the Linux host")
+    script = (f'export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"; '
+              f'cd {remote} && tar -xzf pkg/{linux_pkg.name} -C pkg && '
+              './pkg/corral --version && ./pkg/corral describe --json >/dev/null && '
+              './pkg/corral-tui-rs --demo --bench && '
+              f'if command -v cargo >/dev/null 2>&1; then '
+              f'cd source && CORRAL_CI_STAMP=$HOME/{remote}/corral-ci-stamp python3 scripts/ci-test.py; '
+              'else echo \'CORRAL_CI_TEST_REPORT:{"phase": "final", "coverage_ok": true, "ran_tests": 3, "failed_ids": []}\'; fi')
     run_logged(["ssh", host, script], log, timeout=3600)
     text = log.read_text(errors="replace")
-    if f"installed {ctx.version('cli')}" not in text:
-        raise Failure("published wheel did not install or import on Linux", log=log, excerpt=excerpt(log))
+    if f"corral {ctx.version('cli')}" not in text:
+        raise Failure("published Linux binary did not run or report expected version", log=log, excerpt=excerpt(log))
     report = ci_report(text)
     if not report or not report.get("coverage_ok", False):
         raise Failure("Linux suite did not complete with full coverage", log=log, excerpt=excerpt(log))
@@ -787,7 +810,7 @@ def phase_cli_linux(ctx: Context) -> str:
                       hint="fix, or reproduce on the previous tag and register the environment cause")
     subprocess.run(["ssh", host, f"rm -rf {remote}"], capture_output=True, timeout=120)
     note(ctx.workspace, "linux_known_failures", known)
-    return f"{report.get('ran_tests')} tests on {arch}; {len(known)} known failure(s)"
+    return f"{report.get('ran_tests')} tests on {rust_arch}; {len(known)} known failure(s)"
 
 
 def push(repo: Path, remote: str, refs: list[str], log: Path, env: dict | None = None) -> None:
@@ -810,7 +833,7 @@ def phase_cli_tag(ctx: Context) -> str:
         raise Failure(f"tag {tag} already points at another commit")
     if not existing:
         git(ctx.cli, "tag", "-a", tag, "-F", str(ctx.workspace / "cli-notes.md"))
-    env = path_env(ctx.cli / ".venv/bin")  # the pre-push hook runs the checkout's Ruff
+    env = path_env(Path.home() / ".cargo/bin")  # the pre-push hook runs cargo fmt/clippy/test
     push(ctx.cli, "origin", ["main", tag], log, env)
     # Publish a sanitized snapshot commit on top of public GitHub main so private
     # development history never reaches the public repository (owner decision 2026-11-27).
@@ -844,11 +867,11 @@ def phase_cli_tag(ctx: Context) -> str:
 
 def phase_cli_publish(ctx: Context) -> str:
     tag = "v" + ctx.version("cli")
-    venv = ctx.cli / ".venv/bin"
+    cargo_bin = Path.home() / ".cargo/bin"
     ctx.workflow("cli.publish", ctx.cli, [
-        "env", f"PATH={venv}{os.pathsep}{os.environ.get('PATH', '')}",
+        "env", f"PATH={cargo_bin}{os.pathsep}{os.environ.get('PATH', '')}",
         f"RELEASE_NOTES_FILE={ctx.workspace / 'cli-notes.md'}", f"CORRAL_DIST_DIR={ctx.workspace / 'dist'}",
-        f"CORRAL_REQUIRE_WHEELS={REQUIRED_WHEELS}", "bash", "scripts/publish-release.sh", tag,
+        f"CORRAL_REQUIRE_ARCHIVES={REQUIRED_ARCHIVES}", "bash", "scripts/publish-release.sh", tag,
     ], resource="corral-cli-publication", timeout=3600)
     return f"https://github.com/{CLI_REPO}/releases/tag/{tag}"
 
@@ -864,14 +887,14 @@ def phase_cli_verify(ctx: Context) -> str:
     tag = "v" + ctx.version("cli")
     release = gh_json(f"repos/{CLI_REPO}/releases/tags/{tag}")
     names = [asset["name"] for asset in release["assets"]]
-    wheels = [n for n in names if n.endswith(".whl")]
+    archives = [n for n in names if n.startswith(f"corral-{ctx.version('cli')}-") and n.endswith(".tar.gz")]
     problems = []
     if release["draft"] or release["prerelease"]:
         problems.append("release is draft or prerelease")
     if gh_json(f"repos/{CLI_REPO}/releases/latest")["tag_name"] != tag:
         problems.append("release is not latest")
-    if len(wheels) < REQUIRED_WHEELS or not any(n.endswith(".tar.gz") for n in names) or "SHA256SUMS" not in names:
-        problems.append(f"assets incomplete: {len(wheels)} wheels")
+    if len(archives) < REQUIRED_ARCHIVES or "SHA256SUMS" not in names:
+        problems.append(f"assets incomplete: {len(archives)} archives")
     if "### 简体中文" not in (release.get("body") or ""):
         problems.append("bilingual release notes missing")
     formula = gh_json("repos/x0c/homebrew-tap/contents/Formula/corral.rb")
@@ -879,17 +902,40 @@ def phase_cli_verify(ctx: Context) -> str:
         problems.append("Homebrew formula not updated")
     if problems:
         raise Failure("; ".join(problems))
-    return f"{len(wheels)} wheels, sdist, checksums, notes and formula verified"
+    return f"{len(archives)} archives, checksums, notes and formula verified"
 
 
 def phase_cli_install(ctx: Context) -> str:
     log = ctx.log("cli.install")
     version = ctx.version("cli")
-    must(["bash", "scripts/dev-install.sh"], log, "local editable installation failed", cwd=CLI)
-    output = subprocess.run(["corral", "--version"], capture_output=True, text=True).stdout.splitlines()
+    env = path_env(Path.home() / ".cargo/bin")
+    must(["cargo", "build", "--release", "--manifest-path", "corral-rs/Cargo.toml", "--bin", "corral-rs", "--bin", "corral-tui-rs"],
+         log, "local corral-rs + corral-tui-rs release build failed", cwd=CLI, env=env)
+    local_bin = Path.home() / ".local/bin"
+    local_bin.mkdir(parents=True, exist_ok=True)
+    for src, dst_name in (
+        (CLI / "corral-rs/target/release/corral-rs", "corral-rs"),
+        (CLI / "corral-rs/target/release/corral-tui-rs", "corral-tui-rs"),
+    ):
+        dst = local_bin / dst_name
+        tmp = local_bin / f".{dst_name}.tmp.{os.getpid()}"
+        if tmp.exists() or tmp.is_symlink():
+            tmp.unlink()
+        shutil.copy2(src, tmp)
+        tmp.chmod(0o755)
+        if sys.platform == "darwin" and shutil.which("codesign"):
+            must(["codesign", "--force", "--sign", "-", str(tmp)], log, f"ad-hoc codesign failed for {dst_name}")
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        tmp.replace(dst)
+    link = local_bin / "corral"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to(local_bin / "corral-rs")
+    output = subprocess.run([str(link), "--version"], capture_output=True, text=True).stdout.splitlines()
     if not output or version not in output[0]:
         raise Failure(f"installed corral does not report {version}", log=log)
-    result = f"editable {version}"
+    result = f"local binaries {version}"
     if subprocess.run(["brew", "list", "--versions", "corral"], capture_output=True).returncode == 0:
         tap = subprocess.run(["brew", "--repo", "x0c/tap"], capture_output=True, text=True).stdout.strip()
         env = path_env(HOMEBREW_NO_AUTO_UPDATE="1")

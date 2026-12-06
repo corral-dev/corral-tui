@@ -2,11 +2,11 @@
 """Canonical pinned non-PyPI Python dependencies for Corral.
 
 Single source of truth for external Python dependencies installed from GitHub
-Releases (``sesskit`` and ``agent-session-control``). Wheel requirements,
+Releases (``seshkit`` and ``seshctl``). Wheel requirements,
 Homebrew formula resource blocks, ``[tool.uv.sources]`` entries, digest
 verification, and status output are all generated from ``PINS``.
 
-Compatibility shims ``scripts/sesskit_dep.py`` and ``scripts/control_dep.py``
+Compatibility shims ``scripts/seshkit_dep.py`` and ``scripts/control_dep.py``
 delegate to this module so existing CLI/import callers keep working unchanged.
 """
 
@@ -268,48 +268,48 @@ class DependencyPin:
 
 
 # --- single source of truth -------------------------------------------------
-_SESSKIT_VERSION = "0.3.19"
-_SESSKIT_REPO = "x0c/sesskit"
-_SESSKIT_MACOS_NAME = (
-    f"sesskit-{_SESSKIT_VERSION}-cp310-abi3-"
+_SESHKIT_VERSION = "0.3.19"
+_SESHKIT_REPO = "x0c/seshkit"
+_SESHKIT_MACOS_NAME = (
+    f"seshkit-{_SESHKIT_VERSION}-cp310-abi3-"
     "macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl"
 )
-_SESSKIT_PURE_NAME = f"sesskit-{_SESSKIT_VERSION}-py3-none-any.whl"
-_SESSKIT_SDIST_NAME = f"sesskit-{_SESSKIT_VERSION}.tar.gz"
+_SESHKIT_PURE_NAME = f"seshkit-{_SESHKIT_VERSION}-py3-none-any.whl"
+_SESHKIT_SDIST_NAME = f"seshkit-{_SESHKIT_VERSION}.tar.gz"
 
-SESSKIT = DependencyPin(
-    key="sesskit",
-    package="sesskit",
-    version=_SESSKIT_VERSION,
-    repo=_SESSKIT_REPO,
+SESHKIT = DependencyPin(
+    key="seshkit",
+    package="seshkit",
+    version=_SESHKIT_VERSION,
+    repo=_SESHKIT_REPO,
     macos_wheel=ArtifactSpec(
         label="macos wheel",
-        name=_SESSKIT_MACOS_NAME,
-        url=_release_url(_SESSKIT_REPO, _SESSKIT_VERSION, _SESSKIT_MACOS_NAME),
+        name=_SESHKIT_MACOS_NAME,
+        url=_release_url(_SESHKIT_REPO, _SESHKIT_VERSION, _SESHKIT_MACOS_NAME),
         sha256="cad0661bbb7dff673022968301f1d607ba8acf6b791f3b8b8de8405e7546df34",
     ),
     pure_wheel=ArtifactSpec(
         label="pure wheel",
-        name=_SESSKIT_PURE_NAME,
-        url=_release_url(_SESSKIT_REPO, _SESSKIT_VERSION, _SESSKIT_PURE_NAME),
+        name=_SESHKIT_PURE_NAME,
+        url=_release_url(_SESHKIT_REPO, _SESHKIT_VERSION, _SESHKIT_PURE_NAME),
         sha256="1d7bf3a5898c788a4b39150aae6f7f9df5644c68ae411604dfb1c40c70e47b6e",
     ),
     sdist=ArtifactSpec(
         label="sdist",
-        name=_SESSKIT_SDIST_NAME,
-        url=_release_url(_SESSKIT_REPO, _SESSKIT_VERSION, _SESSKIT_SDIST_NAME),
+        name=_SESHKIT_SDIST_NAME,
+        url=_release_url(_SESHKIT_REPO, _SESHKIT_VERSION, _SESHKIT_SDIST_NAME),
         sha256="0792498ab90d57d53fc74a6bc47cabfe3e17ec2eeb365e6be0c141e4eb33ef1b",
     ),
-    sha256sums_url=_release_url(_SESSKIT_REPO, _SESSKIT_VERSION, "SHA256SUMS"),
+    sha256sums_url=_release_url(_SESHKIT_REPO, _SESHKIT_VERSION, "SHA256SUMS"),
 )
 
 _CONTROL_VERSION = "0.1.5"
-_CONTROL_REPO = "x0c/agent-session-control"
-_CONTROL_WHEEL_NAME = f"agent_session_control-{_CONTROL_VERSION}-py3-none-any.whl"
+_CONTROL_REPO = "x0c/seshctl"
+_CONTROL_WHEEL_NAME = f"seshctl-{_CONTROL_VERSION}-py3-none-any.whl"
 
 CONTROL = DependencyPin(
     key="control",
-    package="agent-session-control",
+    package="seshctl",
     version=_CONTROL_VERSION,
     repo=_CONTROL_REPO,
     pure_wheel=ArtifactSpec(
@@ -320,17 +320,17 @@ CONTROL = DependencyPin(
     ),
     sha256sums_url=_release_url(_CONTROL_REPO, _CONTROL_VERSION, "SHA256SUMS"),
     requires_python=">=3.10,<3.15",
-    local_repo_dirname="AgentSessionControl",
+    local_repo_dirname="SeshCtl",
 )
 
 PINS: dict[str, DependencyPin] = {
-    SESSKIT.key: SESSKIT,
+    SESHKIT.key: SESHKIT,
     CONTROL.key: CONTROL,
 }
 
 
 def get_pin(name: str) -> DependencyPin:
-    """Look up a pin by key (``sesskit``, ``control``) or package name."""
+    """Look up a pin by key (``seshkit``, ``control``) or package name."""
     if name in PINS:
         return PINS[name]
     for pin in PINS.values():

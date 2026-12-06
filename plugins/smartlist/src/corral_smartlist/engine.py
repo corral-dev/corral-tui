@@ -1,0 +1,726 @@
+"""Smartlist orchestration engine implementing UC1-UC8 over storage, ingest, state machine, and LLM."""
+
+from __future__ import annotations
+
+import copy
+import time
+from collections.abc import Callable
+from typing import Any
+
+from corral_smartlist import llm, state_machine
+from corral_smartlist.ingest import (
+    DEFAULT_SESSION_TTL_SECONDS,
+    fetch_corral_sessions,
+    load_title_states,
+    normalize_and_filter_sessions,
+    probe_source_signature,
+)
+from corral_smartlist.storage import SmartlistStore
+
+TITLE_READY_AGE_SECONDS = 45.0
+FAST_TRACK_BATCH_SIZE = 5
+FLUSH_MIN_COUNT = 2
+FLUSH_MAX_AGE_SECONDS = 5 * 60.0
+CONSOLIDATION_INTERVAL_SECONDS = 6 * 3600.0
+BOOTSTRAP_MIN_SESSIONS = 13
+BOOTSTRAP_CHUNK_SIZE = 9
+BOOTSTRAP_LOCAL_CLI_CAP = 24
+
+
+def _cooldown_seconds(reason: str, consecutive_failures: int) -> float:
+    if reason == "missing_config":
+        return 0.0
+    if reason == "auth":
+        return 300.0
+    if reason == "rate_limited":
+        return min(600.0, 60.0 * (2 ** min(consecutive_failures, 3)))
+    return min(300.0, 30.0 * (2 ** min(consecutive_failures, 3)))
+
+
+def _is_title_ready(session: dict[str, Any], *, now: float) -> bool:
+    tstate = str(session.get("title_state") or "").lower()
+    if tstate in {"stable", "failed", "insufficient"}:
+        return True
+    age = now - float(session.get("effective_active_at") or now)
+    return age >= TITLE_READY_AGE_SECONDS
+
+
+class SmartlistEngine:
+    """High-level coordinator for smartlist snapshots, refresh cycles, and status."""
+
+    def __init__(
+        self,
+        *,
+        store: SmartlistStore | None = None,
+        transport: llm.LlmTransport | None = None,
+        session_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
+        title_loader: Callable[[], dict[str, dict[str, Any]]] | None = None,
+        signature_prober: Callable[[], str] | None = None,
+        clock: Callable[[], float] | None = None,
+        session_ttl: float = DEFAULT_SESSION_TTL_SECONDS,
+    ) -> None:
+        self.store = store or SmartlistStore()
+        self._transport = transport
+        self._session_fetcher = session_fetcher
+        self._title_loader = title_loader
+        self._signature_prober = signature_prober
+        self._clock = clock or time.time
+        self.session_ttl = float(session_ttl)
+
+    def _now(self) -> float:
+        return float(self._clock())
+
+    def _get_transport(self) -> llm.LlmTransport:
+        if self._transport is not None:
+            return self._transport
+        return llm.resolve_default_transport()
+
+    def _fetch_sessions(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        raw = self._session_fetcher() if self._session_fetcher is not None else fetch_corral_sessions()
+        titles_map = self._title_loader() if self._title_loader is not None else load_title_states()
+        return normalize_and_filter_sessions(
+            raw,
+            now=self._now(),
+            session_ttl=self.session_ttl,
+            title_cache=titles_map,
+        )
+
+    def snapshot(self, *, session_ttl: float | None = None) -> dict[str, Any]:
+        """Return a real-time local TTL projection without calling any LLM."""
+        now = self._now()
+        ttl = self.session_ttl if session_ttl is None else float(session_ttl)
+        state = self.store.load()
+        raw = self._session_fetcher() if self._session_fetcher is not None else fetch_corral_sessions()
+        titles_map = self._title_loader() if self._title_loader is not None else load_title_states()
+        active, pinned = normalize_and_filter_sessions(raw, now=now, session_ttl=ttl, title_cache=titles_map)
+        return state_machine.project_snapshot(state, active, pinned, now=now, session_ttl=ttl)
+
+    def status(self, *, audit_limit: int = 10) -> dict[str, Any]:
+        state = self.store.load()
+        groups = state.get("groups") or {}
+        active_groups = sum(1 for g in groups.values() if isinstance(g, dict) and g.get("status") == "active")
+        dormant_groups = sum(1 for g in groups.values() if isinstance(g, dict) and g.get("status") == "dormant")
+        split_groups = sum(1 for g in groups.values() if isinstance(g, dict) and g.get("status") == "split")
+        collapsed_groups = sum(1 for g in groups.values() if isinstance(g, dict) and g.get("status") == "collapsed")
+        return {
+            "schema_version": int(state.get("schema_version") or 1),
+            "revision": int(state.get("revision") or 0),
+            "updated_at": float(state.get("updated_at") or 0.0),
+            "last_consolidation_at": float(state.get("last_consolidation_at") or 0.0),
+            "active_groups": active_groups,
+            "dormant_groups": dormant_groups,
+            "split_groups": split_groups,
+            "collapsed_groups": collapsed_groups,
+            "assignments_count": len(state.get("assignments") or {}),
+            "unassigned_count": len(state.get("unassigned_since") or {}),
+            "failure_state": dict(state.get("failure_state") or {}),
+            "recent_audit": self.store.read_recent_audit(limit=audit_limit),
+        }
+
+    def reset(self, *, purge_locks: bool = False) -> dict[str, Any]:
+        fresh, preserved = self.store.reset(purge_locks=purge_locks, now=self._now())
+        return {
+            "reset": True,
+            "revision": fresh["revision"],
+            "preserved_locks": preserved,
+        }
+
+    def _record_failure(self, state: dict[str, Any], reason: str, *, now: float) -> None:
+        fs = state.setdefault("failure_state", {})
+        consecutive = int(fs.get("consecutive_failures") or 0) + 1
+        cooldown = _cooldown_seconds(reason, consecutive)
+        state["failure_state"] = {
+            "reason": reason,
+            "failed_at": float(now),
+            "cooldown_until": float(now) + cooldown if cooldown > 0 else 0.0,
+            "consecutive_failures": consecutive,
+        }
+
+    def _clear_failure(self, state: dict[str, Any]) -> None:
+        state["failure_state"] = {
+            "reason": None,
+            "failed_at": 0.0,
+            "cooldown_until": 0.0,
+            "consecutive_failures": 0,
+        }
+
+    def _audit(
+        self,
+        *,
+        track: str,
+        result: llm.LlmCallResult,
+        parse_status: str,
+        input_sessions: int,
+        active_groups: int,
+        actions_summary: dict[str, Any],
+    ) -> None:
+        self.store.append_audit(
+            {
+                "ts": round(self._now(), 3),
+                "track": track,
+                "model": result.model,
+                "channel": result.channel,
+                "latency_ms": result.latency_ms,
+                "parse_status": parse_status,
+                "finish_reason": result.finish_reason,
+                "input_sessions": input_sessions,
+                "active_groups": active_groups,
+                "actions_summary": actions_summary,
+            }
+        )
+
+    def _active_counts(
+        self,
+        state: dict[str, Any],
+        active_sessions: list[dict[str, Any]],
+    ) -> tuple[dict[str, int], dict[str, list[dict[str, Any]]]]:
+        redirects = state.get("group_redirects") or {}
+        assignments = state.get("assignments") or {}
+        counts: dict[str, int] = {}
+        members: dict[str, list[dict[str, Any]]] = {}
+        for sess in active_sessions:
+            asn = assignments.get(sess["key"])
+            if not isinstance(asn, dict) or not asn.get("group_id"):
+                continue
+            gid = state_machine.resolve_redirect(str(asn["group_id"]), redirects)
+            if gid in (state.get("groups") or {}):
+                counts[gid] = counts.get(gid, 0) + 1
+                members.setdefault(gid, []).append(sess)
+        return counts, members
+
+    def refresh(self, *, consolidate: bool = False, force: bool = False) -> dict[str, Any]:
+        """Run one refresh pass (UC1-UC8) without holding ``LOCK_EX`` across LLM calls."""
+        now = self._now()
+        sig = self._signature_prober() if self._signature_prober is not None else probe_source_signature()
+        initial_state = self.store.load()
+        transport = self._get_transport()
+
+        # Check failure cooldown (missing_config retries immediately once transport is available).
+        fs = initial_state.get("failure_state") or {}
+        in_cooldown = False
+        if not force and fs.get("reason"):
+            if fs.get("reason") == "missing_config":
+                in_cooldown = not transport.is_available()
+            else:
+                in_cooldown = now < float(fs.get("cooldown_until") or 0.0)
+
+        active_sessions, pinned_active = self._fetch_sessions()
+        active_by_key = {s["key"]: s for s in active_sessions}
+
+        # Work on an in-memory copy during LLM calls, then merge atomically under LOCK_EX.
+        working = copy.deepcopy(initial_state)
+        actions: dict[str, Any] = {
+            "bootstrap_created": 0,
+            "fast_assigned": 0,
+            "flush_reactivated": 0,
+            "flush_created": 0,
+            "splits": [],
+            "keep_unified": [],
+            "collapses": [],
+            "merges": 0,
+            "llm_skipped_reason": None,
+        }
+
+        # 1. Local collapse-back evaluation (requires no LLM call).
+        collapses = state_machine.evaluate_collapses(working, active_by_key, now=now)
+        actions["collapses"] = collapses
+
+        # Update group last_active_at for currently active sessions.
+        redirects = working.get("group_redirects") or {}
+        assignments = working.setdefault("assignments", {})
+        groups = working.setdefault("groups", {})
+        unassigned_since = working.setdefault("unassigned_since", {})
+
+        # Clean up unassigned_since for sessions no longer active.
+        for skey in list(unassigned_since.keys()):
+            if skey not in active_by_key:
+                unassigned_since.pop(skey, None)
+
+        # Resolve resurrected sessions & classify pending sessions.
+        resurrected_split_queue: dict[str, list[dict[str, Any]]] = {}
+        pending_fast: list[dict[str, Any]] = []
+
+        for sess in active_sessions:
+            skey = sess["key"]
+            asn = assignments.get(skey)
+            if isinstance(asn, dict) and asn.get("group_id"):
+                resolved_gid = state_machine.resolve_redirect(str(asn["group_id"]), redirects)
+                grp = groups.get(resolved_gid)
+                if isinstance(grp, dict) and grp.get("status") == "split" and grp.get("split_children"):
+                    # Resurrected session whose parent split: localize strictly among active children.
+                    resurrected_split_queue.setdefault(resolved_gid, []).append(sess)
+                    continue
+                if isinstance(grp, dict) and grp.get("status") in {"active", "dormant"}:
+                    asn["group_id"] = resolved_gid
+                    grp["status"] = "active"
+                    grp["last_active_at"] = max(float(grp.get("last_active_at") or 0.0), sess["effective_active_at"])
+                    unassigned_since.pop(skey, None)
+                    # UC7: Allow one automatic re-evaluation when title upgrades fallback -> stable.
+                    prev_ts = str(asn.get("title_state") or "")
+                    if (
+                        not asn.get("pinned")
+                        and prev_ts == "fallback"
+                        and sess["title_state"] == "stable"
+                        and not asn.get("reevaluated_on_stable")
+                    ):
+                        pending_fast.append(sess)
+                    continue
+            # Unassigned or pointing to deleted group.
+            if _is_title_ready(sess, now=now):
+                if skey not in unassigned_since:
+                    pending_fast.append(sess)
+                elif sess["title_state"] == "stable" and not (
+                    isinstance(asn, dict) and asn.get("reevaluated_on_stable")
+                ):
+                    pending_fast.append(sess)
+
+        # Check if we can skip LLM work entirely.
+        if in_cooldown:
+            actions["llm_skipped_reason"] = str(fs.get("reason") or "cooldown")
+        elif not transport.is_available():
+            self._record_failure(working, "missing_config", now=now)
+            actions["llm_skipped_reason"] = "missing_config"
+        else:
+            llm_failed = False
+
+            # UC1: Two-phase Cold-Start Bootstrap when groups are empty and > 12 active sessions.
+            if not groups and len(active_sessions) >= BOOTSTRAP_MIN_SESSIONS:
+                cap = BOOTSTRAP_LOCAL_CLI_CAP if transport.channel == "local_cli" else len(active_sessions)
+                seed_pool = active_sessions[:cap]
+                name_to_gid: dict[str, str] = {}
+                for offset in range(0, len(seed_pool), BOOTSTRAP_CHUNK_SIZE):
+                    chunk = seed_pool[offset : offset + BOOTSTRAP_CHUNK_SIZE]
+                    prompt, sid_map = llm.build_bootstrap_prompt(chunk, list(name_to_gid.keys()), now=now)
+                    res = transport.complete(prompt, track="bootstrap")
+                    if not res.ok:
+                        self._record_failure(working, res.error_reason or "unreachable", now=now)
+                        self._audit(
+                            track="bootstrap",
+                            result=res,
+                            parse_status=res.error_reason or "error",
+                            input_sessions=len(chunk),
+                            active_groups=len(groups),
+                            actions_summary={"error": res.error_reason},
+                        )
+                        llm_failed = True
+                        break
+                    validated, verr = llm.validate_bootstrap_response(res.parsed, sid_map)
+                    if verr or validated is None:
+                        self._record_failure(working, verr or "schema_rejected", now=now)
+                        self._audit(
+                            track="bootstrap",
+                            result=res,
+                            parse_status=verr or "schema_rejected",
+                            input_sessions=len(chunk),
+                            active_groups=len(groups),
+                            actions_summary={"error": verr},
+                        )
+                        llm_failed = True
+                        break
+                    self._clear_failure(working)
+                    for g_spec in validated["groups"]:
+                        norm_name = g_spec["name"].strip().lower()
+                        gid = name_to_gid.get(norm_name)
+                        if gid is None:
+                            gid = state_machine.new_group_id("grp")
+                            groups[gid] = state_machine.make_group_record(
+                                name=g_spec["name"], desc=g_spec["desc"], now=now
+                            )
+                            name_to_gid[norm_name] = gid
+                            actions["bootstrap_created"] += 1
+                        for skey in g_spec["session_keys"]:
+                            sess = active_by_key[skey]
+                            assignments[skey] = {
+                                "group_id": gid,
+                                "input_fp": sess["input_fp"],
+                                "title_state": sess["title_state"],
+                                "source": "llm",
+                                "pinned": False,
+                                "assigned_at": now,
+                            }
+                            groups[gid]["last_active_at"] = max(
+                                float(groups[gid].get("last_active_at") or 0.0), sess["effective_active_at"]
+                            )
+                            unassigned_since.pop(skey, None)
+                    for skey in validated["unassigned"]:
+                        unassigned_since.setdefault(skey, now)
+                    self._audit(
+                        track="bootstrap",
+                        result=res,
+                        parse_status="ok",
+                        input_sessions=len(chunk),
+                        active_groups=len(state_machine.active_assignable_groups(working)),
+                        actions_summary={"created": actions["bootstrap_created"]},
+                    )
+                if not llm_failed and len(state_machine.active_root_groups(working)) >= 2:
+                    consolidate = True
+                # Bootstrap already classified the active pool; clear pending_fast.
+                pending_fast = []
+
+            # UC7b: Resurrected sessions whose parent split -> localize strictly among parent's active children.
+            if not llm_failed:
+                for pid, sess_list in resurrected_split_queue.items():
+                    parent = groups.get(pid) or {}
+                    child_ids = [cid for cid in (parent.get("split_children") or []) if cid in groups]
+                    child_groups = {
+                        cid: groups[cid]
+                        for cid in child_ids
+                        if isinstance(groups.get(cid), dict) and groups[cid].get("status") == "active"
+                    }
+                    if not child_groups:
+                        continue
+                    for offset in range(0, len(sess_list), FAST_TRACK_BATCH_SIZE):
+                        batch = sess_list[offset : offset + FAST_TRACK_BATCH_SIZE]
+                        prompt, sid_map, gid_map = llm.build_fast_track_prompt(child_groups, batch, now=now)
+                        res = transport.complete(prompt, track="fast")
+                        if not res.ok:
+                            self._record_failure(working, res.error_reason or "unreachable", now=now)
+                            llm_failed = True
+                            break
+                        decisions, verr = llm.validate_fast_track_response(res.parsed, sid_map, gid_map)
+                        if verr or decisions is None:
+                            self._record_failure(working, verr or "schema_rejected", now=now)
+                            llm_failed = True
+                            break
+                        self._clear_failure(working)
+                        for skey, chosen_gid in decisions.items():
+                            sess = active_by_key[skey]
+                            if chosen_gid:
+                                assignments[skey] = {
+                                    "group_id": chosen_gid,
+                                    "input_fp": sess["input_fp"],
+                                    "title_state": sess["title_state"],
+                                    "source": "llm",
+                                    "pinned": False,
+                                    "assigned_at": now,
+                                }
+                                groups[chosen_gid]["last_active_at"] = max(
+                                    float(groups[chosen_gid].get("last_active_at") or 0.0),
+                                    sess["effective_active_at"],
+                                )
+                                unassigned_since.pop(skey, None)
+                                actions["fast_assigned"] += 1
+                            else:
+                                unassigned_since.setdefault(skey, now)
+
+            # UC2: Fast Track Incremental Assignment (against active groups only).
+            assignable = state_machine.active_assignable_groups(working)
+            if not llm_failed and pending_fast:
+                if not assignable:
+                    # No active groups yet -> move directly into unassigned buffer for Flush.
+                    for sess in pending_fast:
+                        unassigned_since.setdefault(sess["key"], now)
+                else:
+                    for offset in range(0, len(pending_fast), FAST_TRACK_BATCH_SIZE):
+                        batch = pending_fast[offset : offset + FAST_TRACK_BATCH_SIZE]
+                        prompt, sid_map, gid_map = llm.build_fast_track_prompt(assignable, batch, now=now)
+                        res = transport.complete(prompt, track="fast")
+                        if not res.ok:
+                            self._record_failure(working, res.error_reason or "unreachable", now=now)
+                            self._audit(
+                                track="fast",
+                                result=res,
+                                parse_status=res.error_reason or "error",
+                                input_sessions=len(batch),
+                                active_groups=len(assignable),
+                                actions_summary={"error": res.error_reason},
+                            )
+                            llm_failed = True
+                            break
+                        decisions, verr = llm.validate_fast_track_response(res.parsed, sid_map, gid_map)
+                        if verr or decisions is None:
+                            self._record_failure(working, verr or "schema_rejected", now=now)
+                            self._audit(
+                                track="fast",
+                                result=res,
+                                parse_status=verr or "schema_rejected",
+                                input_sessions=len(batch),
+                                active_groups=len(assignable),
+                                actions_summary={"error": verr},
+                            )
+                            llm_failed = True
+                            break
+                        self._clear_failure(working)
+                        batch_assigned = 0
+                        for skey, chosen_gid in decisions.items():
+                            sess = active_by_key[skey]
+                            prev = assignments.get(skey) if isinstance(assignments.get(skey), dict) else {}
+                            reeval_flag = bool(
+                                prev.get("title_state") == "fallback" and sess["title_state"] == "stable"
+                            )
+                            if chosen_gid:
+                                assignments[skey] = {
+                                    "group_id": chosen_gid,
+                                    "input_fp": sess["input_fp"],
+                                    "title_state": sess["title_state"],
+                                    "source": "llm",
+                                    "pinned": bool(prev.get("pinned", False)),
+                                    "assigned_at": now,
+                                    "reevaluated_on_stable": reeval_flag or bool(prev.get("reevaluated_on_stable")),
+                                }
+                                groups[chosen_gid]["last_active_at"] = max(
+                                    float(groups[chosen_gid].get("last_active_at") or 0.0),
+                                    sess["effective_active_at"],
+                                )
+                                unassigned_since.pop(skey, None)
+                                batch_assigned += 1
+                                actions["fast_assigned"] += 1
+                            else:
+                                # Omitted sids remain pending; explicit unassigned enters buffer.
+                                if skey in assignments and not prev.get("pinned"):
+                                    assignments[skey]["reevaluated_on_stable"] = True
+                                else:
+                                    unassigned_since.setdefault(skey, now)
+                        self._audit(
+                            track="fast",
+                            result=res,
+                            parse_status="ok",
+                            input_sessions=len(batch),
+                            active_groups=len(assignable),
+                            actions_summary={"assigned": batch_assigned},
+                        )
+
+            # UC3: Unassigned Buffer Flush (when len >= 2 or oldest >= 5 min or force).
+            if not llm_failed and unassigned_since:
+                buffered_keys = [k for k in unassigned_since if k in active_by_key]
+                oldest_age = max((now - unassigned_since[k] for k in buffered_keys), default=0.0)
+                should_flush = bool(buffered_keys) and (
+                    len(buffered_keys) >= FLUSH_MIN_COUNT
+                    or oldest_age >= FLUSH_MAX_AGE_SECONDS
+                    or force
+                    or not state_machine.active_assignable_groups(working)
+                )
+                if should_flush:
+                    buffered_sessions = [active_by_key[k] for k in buffered_keys[:10]]
+                    dormant_pool = state_machine.dormant_reactivation_pool(working, now=now)
+                    active_names = [
+                        str(g.get("name") or "") for g in state_machine.active_root_groups(working).values()
+                    ]
+                    prompt, sid_map, gid_map = llm.build_flush_prompt(
+                        buffered_sessions, dormant_pool, active_names, now=now
+                    )
+                    res = transport.complete(prompt, track="flush")
+                    if not res.ok:
+                        self._record_failure(working, res.error_reason or "unreachable", now=now)
+                        self._audit(
+                            track="flush",
+                            result=res,
+                            parse_status=res.error_reason or "error",
+                            input_sessions=len(buffered_sessions),
+                            active_groups=len(active_names),
+                            actions_summary={"error": res.error_reason},
+                        )
+                        llm_failed = True
+                    else:
+                        validated, verr = llm.validate_flush_response(res.parsed, sid_map, gid_map)
+                        if verr or validated is None:
+                            self._record_failure(working, verr or "schema_rejected", now=now)
+                            self._audit(
+                                track="flush",
+                                result=res,
+                                parse_status=verr or "schema_rejected",
+                                input_sessions=len(buffered_sessions),
+                                active_groups=len(active_names),
+                                actions_summary={"error": verr},
+                            )
+                            llm_failed = True
+                        else:
+                            self._clear_failure(working)
+                            for item in validated["reactivate"]:
+                                gid = item["group_id"]
+                                grp = groups.get(gid)
+                                if not isinstance(grp, dict) or grp.get("status") != "dormant":
+                                    continue
+                                grp["status"] = "active"
+                                actions["flush_reactivated"] += 1
+                                for skey in item["session_keys"]:
+                                    sess = active_by_key[skey]
+                                    assignments[skey] = {
+                                        "group_id": gid,
+                                        "input_fp": sess["input_fp"],
+                                        "title_state": sess["title_state"],
+                                        "source": "llm",
+                                        "pinned": False,
+                                        "assigned_at": now,
+                                    }
+                                    grp["last_active_at"] = max(
+                                        float(grp.get("last_active_at") or 0.0), sess["effective_active_at"]
+                                    )
+                                    unassigned_since.pop(skey, None)
+                            for item in validated["create"]:
+                                gid = state_machine.new_group_id("grp")
+                                grp = state_machine.make_group_record(name=item["name"], desc=item["desc"], now=now)
+                                groups[gid] = grp
+                                actions["flush_created"] += 1
+                                for skey in item["session_keys"]:
+                                    sess = active_by_key[skey]
+                                    assignments[skey] = {
+                                        "group_id": gid,
+                                        "input_fp": sess["input_fp"],
+                                        "title_state": sess["title_state"],
+                                        "source": "llm",
+                                        "pinned": False,
+                                        "assigned_at": now,
+                                    }
+                                    grp["last_active_at"] = max(
+                                        float(grp.get("last_active_at") or 0.0), sess["effective_active_at"]
+                                    )
+                                    unassigned_since.pop(skey, None)
+                            self._audit(
+                                track="flush",
+                                result=res,
+                                parse_status="ok",
+                                input_sessions=len(buffered_sessions),
+                                active_groups=len(state_machine.active_assignable_groups(working)),
+                                actions_summary={
+                                    "reactivated": actions["flush_reactivated"],
+                                    "created": actions["flush_created"],
+                                },
+                            )
+
+            # UC5: Dynamic Domain Area Localized Split evaluation.
+            counts, members_by_group = self._active_counts(working, active_sessions)
+            state_machine.update_split_streaks(working, counts, now=now)
+            if not llm_failed:
+                for gid, count in list(counts.items()):
+                    if not state_machine.should_split_group(working, gid, count, now=now):
+                        continue
+                    grp = groups[gid]
+                    group_sessions = members_by_group.get(gid, [])
+                    prompt, sid_map = llm.build_split_prompt(
+                        str(grp.get("name") or ""), str(grp.get("desc") or ""), group_sessions, now=now
+                    )
+                    res = transport.complete(prompt, track="split")
+                    if not res.ok:
+                        self._record_failure(working, res.error_reason or "unreachable", now=now)
+                        self._audit(
+                            track="split",
+                            result=res,
+                            parse_status=res.error_reason or "error",
+                            input_sessions=len(group_sessions),
+                            active_groups=len(state_machine.active_assignable_groups(working)),
+                            actions_summary={"error": res.error_reason},
+                        )
+                        llm_failed = True
+                        break
+                    validated, verr = llm.validate_split_response(res.parsed, sid_map)
+                    if verr or validated is None:
+                        self._record_failure(working, verr or "schema_rejected", now=now)
+                        self._audit(
+                            track="split",
+                            result=res,
+                            parse_status=verr or "schema_rejected",
+                            input_sessions=len(group_sessions),
+                            active_groups=len(state_machine.active_assignable_groups(working)),
+                            actions_summary={"error": verr},
+                        )
+                        llm_failed = True
+                        break
+                    self._clear_failure(working)
+                    if validated["action"] == "keep_unified":
+                        state_machine.apply_keep_unified(working, gid, count, now=now)
+                        actions["keep_unified"].append(gid)
+                        self._audit(
+                            track="split",
+                            result=res,
+                            parse_status="ok",
+                            input_sessions=len(group_sessions),
+                            active_groups=len(state_machine.active_assignable_groups(working)),
+                            actions_summary={"action": "keep_unified", "group_id": gid},
+                        )
+                    else:
+                        child_ids = state_machine.apply_split(working, gid, validated["sub_groups"], now=now)
+                        actions["splits"].append({"parent_id": gid, "child_ids": child_ids})
+                        self._audit(
+                            track="split",
+                            result=res,
+                            parse_status="ok",
+                            input_sessions=len(group_sessions),
+                            active_groups=len(state_machine.active_assignable_groups(working)),
+                            actions_summary={"action": "split", "parent_id": gid, "children": len(child_ids)},
+                        )
+
+            # UC6: Periodic Slow-Track Consolidation.
+            due_consolidation = consolidate or (
+                (now - float(working.get("last_consolidation_at") or 0.0)) >= CONSOLIDATION_INTERVAL_SECONDS
+            )
+            assignable_now = state_machine.active_assignable_groups(working)
+            if not llm_failed and due_consolidation and len(assignable_now) >= 2:
+                _, members_by_group = self._active_counts(working, active_sessions)
+                titles_by_group = {
+                    gid: [s["title"] for s in slist] for gid, slist in members_by_group.items()
+                }
+                prompt, gid_map = llm.build_consolidate_prompt(assignable_now, titles_by_group)
+                res = transport.complete(prompt, track="consolidate")
+                if not res.ok:
+                    self._record_failure(working, res.error_reason or "unreachable", now=now)
+                    self._audit(
+                        track="consolidate",
+                        result=res,
+                        parse_status=res.error_reason or "error",
+                        input_sessions=len(active_sessions),
+                        active_groups=len(assignable_now),
+                        actions_summary={"error": res.error_reason},
+                    )
+                else:
+                    validated, verr = llm.validate_consolidate_response(res.parsed, gid_map, assignable_now)
+                    if verr or validated is None:
+                        self._record_failure(working, verr or "schema_rejected", now=now)
+                        self._audit(
+                            track="consolidate",
+                            result=res,
+                            parse_status=verr or "schema_rejected",
+                            input_sessions=len(active_sessions),
+                            active_groups=len(assignable_now),
+                            actions_summary={"error": verr},
+                        )
+                    else:
+                        self._clear_failure(working)
+                        for merge in validated["merges"]:
+                            target_id = merge["target_id"]
+                            if target_id not in groups:
+                                continue
+                            for src_id in merge["source_ids"]:
+                                if src_id not in groups or src_id == target_id:
+                                    continue
+                                working.setdefault("group_redirects", {})[src_id] = target_id
+                                groups[src_id]["status"] = "collapsed"
+                                for asn in assignments.values():
+                                    if (
+                                        isinstance(asn, dict)
+                                        and asn.get("group_id") == src_id
+                                        and not asn.get("pinned")
+                                    ):
+                                        asn["group_id"] = target_id
+                                actions["merges"] += 1
+                        for gid, new_desc in validated["desc_updates"].items():
+                            if gid in groups and isinstance(groups[gid], dict):
+                                groups[gid]["desc"] = new_desc
+                        working["last_consolidation_at"] = now
+                        self._audit(
+                            track="consolidate",
+                            result=res,
+                            parse_status="ok",
+                            input_sessions=len(active_sessions),
+                            active_groups=len(state_machine.active_assignable_groups(working)),
+                            actions_summary={
+                                "merges": actions["merges"],
+                                "desc_updates": len(validated["desc_updates"]),
+                            },
+                        )
+
+        # Finalize active/dormant statuses and GC expired >14d dormant groups.
+        final_counts, _ = self._active_counts(working, active_sessions)
+        state_machine.sync_dormant_statuses(working, final_counts, now=now)
+        working["source_signature"] = sig
+
+        # Persist atomically under LOCK_EX, preserving concurrent user pins/renames.
+        saved = self.store.update_merged(lambda _cur: working, now=now, bump_revision=True)
+        snap = state_machine.project_snapshot(
+            saved, active_sessions, pinned_active, now=now, session_ttl=self.session_ttl
+        )
+        return {
+            "revision": saved["revision"],
+            "actions": actions,
+            "snapshot": snap,
+        }

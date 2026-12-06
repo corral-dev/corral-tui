@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "name": "smartlist",
+  "version": "0.1.0",
+  "description": "LLM-powered active work-domain grouping and recent smart session list.",
+  "core_api": ">=1.0,<2.0",
+  "runtime": "python-venv",
+  "commands": ["smartlist", "sl"],
+  "entrypoint": "bin/corral-smartlist",
+  "rpc_args": ["--rpc-stdio"],
+  "describe_file": "describe.json",
+  "skills_dir": "skills",
+  "session_hide_prefixes": ["[corral-smartlist:"],
+  "remote_namespaces": ["smartlist."]
+}

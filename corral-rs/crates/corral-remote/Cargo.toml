@@ -1,0 +1,27 @@
+[package]
+name = "corral-remote"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust high-availability WebSocket/UDS remote gateway, E2E crypto, and worker for Corral (zero PyO3)"
+
+[dependencies]
+anyhow.workspace = true
+seshctl-core.workspace = true
+base64 = "0.22"
+corral-core = { path = "../corral-core" }
+corral-tmux = { path = "../corral-tmux" }
+data-encoding = "2.11"
+flate2 = "1.1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.2"
+ring = "0.17"
+rusqlite.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+seshkit-core.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "process", "macros"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake", "connect", "rustls-tls-webpki-roots"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }

@@ -31,22 +31,7 @@ VALID_TARGETS = ("tui", "mac", "iphone")
 
 
 def _tui_command() -> list[str]:
-    if shutil.which("uv"):
-        return [
-            "uv",
-            "run",
-            "--python",
-            "3.12",
-            "--with",
-            "cairosvg",
-            "--with",
-            "pillow",
-            "python",
-            "docs/screenshots/capture.py",
-        ]
-    venv_py = CLI_ROOT / ".venv" / "bin" / "python"
-    py = str(venv_py) if venv_py.is_file() else sys.executable
-    return [py, "docs/screenshots/capture.py"]
+    return [sys.executable, "docs/screenshots/capture.py"]
 
 
 def _verify_readme_links() -> list[str]:
