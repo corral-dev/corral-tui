@@ -3747,11 +3747,24 @@ mod tests {
                 app.data.pinned_sessions.insert(key.into(), mtime);
             }
         };
+        let local_noon = |days_ago: i64| -> f64 {
+            use chrono::{Duration, Local, NaiveTime, TimeZone};
+            let date = Local::now().date_naive() - Duration::days(days_ago);
+            let naive = date.and_time(NaiveTime::from_hms_opt(12, 0, 0).unwrap());
+            Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .map(|dt| dt.timestamp() as f64)
+                .unwrap_or(now - 86400.0 * days_ago as f64)
+        };
+        let today_ts = local_noon(0);
+        let yest_ts = local_noon(1);
+        let older_ts = local_noon(10);
         for i in 0..3 {
             add(
                 &mut app,
                 &format!("claude:pin-{i}"),
-                now - 10.0 - i as f64,
+                today_ts - 10.0 - i as f64,
                 true,
             );
         }
@@ -3759,23 +3772,18 @@ mod tests {
             add(
                 &mut app,
                 &format!("codex:today-{i}"),
-                now - 120.0 - i as f64,
+                today_ts - 120.0 - i as f64,
                 false,
             );
         }
         for i in 0..4 {
-            add(
-                &mut app,
-                &format!("pi:yest-{i}"),
-                now - 86400.0 - i as f64,
-                false,
-            );
+            add(&mut app, &format!("pi:yest-{i}"), yest_ts - i as f64, false);
         }
         for i in 0..5 {
             add(
                 &mut app,
                 &format!("cursor:old-{i}"),
-                now - 86400.0 * 4.0 - i as f64,
+                older_ts - i as f64,
                 false,
             );
         }

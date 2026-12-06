@@ -1361,6 +1361,7 @@ fn p1_p2_plugins_internal_sqlite_skills_and_remote_account() {
     assert_eq!(lease_rel["data"]["released"], true);
 
     // 3. `skills status --runtime claude`.
+    std::fs::create_dir_all(env.home.join(".claude").join("skills")).unwrap();
     let sk = env.run_json(&["skills", "status", "--runtime", "claude"]);
     assert_eq!(sk["meta"]["version"], 1);
     assert_eq!(sk["data"]["targets"].as_array().unwrap().len(), 1);
