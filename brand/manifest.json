@@ -1,13 +1,13 @@
 {
-  "source_sha256": "b03a7798ac1e7829572f13c920dd49b7fcbe5f329560f6527028741a5759aed6",
-  "background": "Cream yellow with dense sage and golden scalloped flowers; bold cream outline around the hat",
-  "composition": "Floral 04 ground with a bold thick cream-white contour around the hat",
+  "source_sha256": "da784e0467553e21745a847c06a18b3981c4e37086ea4ed1719ce9f34f171fd3",
+  "background": "Pure crisp white (#FFFFFF) fine cotton-paper ground",
+  "composition": "Simplified tilted calligraphic cowboy hat floating over two offset flowing wave blocks in turquoise-mint and bright sky blue",
   "refined_hat_sha256": "ed983fb655c552b90ab4b2dd60e754449e256d71da421b20b55789f4a7c8a5cf",
-  "artwork": "Approved yellow-green cowboy hat wrapped in a bold cream-white outline; Floral 04 repeating flower background",
-  "generation": "gpt-image edit of the approved master adding one thick cream-white hat contour (owner pick, 2026-11-22)",
+  "artwork": "Deep ink-teal calligraphic cowboy hat over offset turquoise-mint and sky-blue flowing wave blocks on pure white",
+  "generation": "gpt-image multi-stage simplification from Corral's original hat (C01 -> V09 -> BG1 -> P03 -> P03-Colors 08; owner pick 2026-12-06)",
   "outputs": {
-    "brand/AppIcon-1024.png": "73cb93a9809a1eb70832442eb9ef565c5d3c4d52b7edfb9132678aa211464a5a",
-    "docs/screenshots/corral-icon.png": "c1351a272189f34df1c7d5a0b9d65b7253e243c6133da7b3f874f4b4b5740dee",
-    "docs/screenshots/social-preview.png": "0ef4ea763ec203fe443edd0d313ee9ad7f5b2c17ba7c1a2caef332ee783eea9f"
+    "brand/AppIcon-1024.png": "95326958215c2c7045ddd5b53dfcc2e6242e7886b0c327a7a08e210b651dcd52",
+    "docs/screenshots/corral-icon.png": "9e547930e60dcc01a3606536ceab3d95dd87339fd7b1bb5b7659b022d106d283",
+    "docs/screenshots/social-preview.png": "4a37ce6ccb2113a62d2a1f9a11e4d150aeac7ff6ba7c1a563a87631428b4c344"
   }
 }
