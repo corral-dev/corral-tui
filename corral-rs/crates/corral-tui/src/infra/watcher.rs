@@ -208,7 +208,7 @@ fn run_kqueue_loop(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run_fallback_loop(dir: &PathBuf, tx: &UnboundedSender<WatchEvent>, stop: &AtomicBool) {
+fn run_fallback_loop(dir: &std::path::Path, tx: &UnboundedSender<WatchEvent>, stop: &AtomicBool) {
     let mut last_mtime = std::fs::metadata(dir.join("sidebar-snapshot.json"))
         .and_then(|m| m.modified())
         .ok();
