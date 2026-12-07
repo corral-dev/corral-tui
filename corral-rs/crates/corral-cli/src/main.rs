@@ -2350,12 +2350,21 @@ fn dispatch_command(command: Commands) -> Result<()> {
 
                 let status_tracker = corral_remote::status::RemoteStatusTracker::new();
                 let allowed_device_keys = paired_device_public_keys(&state);
+                let host_mldsa65_seed = match corral_remote::config::load_or_create_mldsa65_seed_in(&dir) {
+                    Ok(seed) => Some(seed),
+                    Err(e) => {
+                        eprintln!("[corral-remote] warning: failed loading mldsa65.key: {e}");
+                        None
+                    }
+                };
                 let wk_cfg = WorkerConfig {
                     bridge_socket: bridge_sock,
                     heartbeat_interval: Duration::from_secs(10),
                     version: version.clone(),
                     host_static_private: Some(id_key),
                     allowed_device_keys: allowed_device_keys.clone(),
+                    host_mldsa65_seed,
+                    allowed_device_pq_keys: std::collections::HashMap::new(),
                     compress_responses: true,
                     status_tracker: Some(status_tracker.clone()),
                 };
@@ -2402,6 +2411,8 @@ fn dispatch_command(command: Commands) -> Result<()> {
                         identity_private: id_key,
                         host_ed25519_seed: host_ed_key,
                         allowed_device_keys,
+                        host_mldsa65_seed,
+                        allowed_device_pq_keys: std::collections::HashMap::new(),
                         version: version.clone(),
                         compress_responses: true,
                         status_tracker: Some(status_tracker.clone()),

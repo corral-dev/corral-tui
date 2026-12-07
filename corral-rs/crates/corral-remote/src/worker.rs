@@ -19,8 +19,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 
-use crate::config::{remote_dir, resolve_live_device_access, DeviceAccessState};
+use crate::config::{
+    remote_dir, resolve_live_device_access, resolve_pinned_device_pq_pubkey, DeviceAccessState,
+};
 use crate::crypto::{Handshake, SecureChannel};
+use crate::pq_crypto::{
+    decode_v3_device_finish, decode_v3_device_init, encode_v3_host_ack, encode_v3_host_hello,
+    MlDsa65Identity, PqHostHandshake, V3_DEVICE_FINISH_LEN, V3_DEVICE_INIT_LEN, V3_HELLO_TAG,
+};
 use crate::protocol::{
     decode_frame, encode_frame, err_response, ok_response, pack, unpack, ChannelId, CHANNEL_ID_LEN,
     FRAME_DATA, FRAME_HELLO, MAX_UDS_BODY_BYTES, OP_CLOSE, OP_FRAME, OP_OPEN, OP_PING, OP_PONG,
@@ -47,6 +53,12 @@ pub struct WorkerConfig {
     /// channels. Fail-closed: when `host_static_private` is `Some`, any device
     /// public key not in this set is rejected during `FRAME_HELLO`.
     pub allowed_device_keys: HashSet<[u8; 32]>,
+    /// Optional 32-byte FIPS 204 ML-DSA-65 seed enabling `corral/remote/v3`
+    /// X-Wing + ML-DSA-65 post-quantum `FRAME_HELLO` handshakes.
+    pub host_mldsa65_seed: Option<[u8; 32]>,
+    /// Optional static pinned device ML-DSA-65 public keys (1952 B) keyed by
+    /// the device's 32-byte routing/access key.
+    pub allowed_device_pq_keys: HashMap<[u8; 32], Vec<u8>>,
     pub compress_responses: bool,
     pub status_tracker: Option<RemoteStatusTracker>,
 }
@@ -63,6 +75,8 @@ impl WorkerConfig {
             version,
             host_static_private: None,
             allowed_device_keys: HashSet::new(),
+            host_mldsa65_seed: None,
+            allowed_device_pq_keys: HashMap::new(),
             compress_responses: false,
             status_tracker: None,
         }
@@ -81,8 +95,15 @@ pub struct RpcContext {
     pub readonly: bool,
 }
 
+struct PendingPqHandshake {
+    handshake: PqHostHandshake,
+    device_pubkey: [u8; 32],
+    access: DeviceAccessState,
+}
+
 struct ChannelSession {
     secure: Option<SecureChannel>,
+    pending_pq: Option<PendingPqHandshake>,
     compression_enabled: bool,
     device_pubkey: Option<[u8; 32]>,
     was_paired: bool,
@@ -285,6 +306,7 @@ pub async fn run_worker_async(
                             ch,
                             ChannelSession {
                                 secure: None,
+                                pending_pq: None,
                                 compression_enabled: false,
                                 device_pubkey: None,
                                 was_paired: false,
@@ -328,6 +350,113 @@ pub async fn run_worker_async(
                                 let Some(host_priv) = cfg.host_static_private else {
                                     continue;
                                 };
+                                // v3 Post-Quantum Msg 1: [0x03 || dev_static(32) || device_nonce(32)]
+                                if payload.len() == V3_DEVICE_INIT_LEN && payload[0] == V3_HELLO_TAG {
+                                    let Some(host_pq_seed) = cfg.host_mldsa65_seed else {
+                                        let _ = write_uds_msg(&mut writer, OP_CLOSE, &ch, &[]).await;
+                                        hub.remove_channel(&ch);
+                                        channels.remove(&ch);
+                                        continue;
+                                    };
+                                    let Ok((dev_static, device_nonce)) = decode_v3_device_init(payload) else {
+                                        let _ = write_uds_msg(&mut writer, OP_CLOSE, &ch, &[]).await;
+                                        hub.remove_channel(&ch);
+                                        channels.remove(&ch);
+                                        continue;
+                                    };
+                                    let access = resolve_live_device_access(
+                                        &remote_dir(),
+                                        &host_priv,
+                                        &dev_static,
+                                        &cfg.allowed_device_keys,
+                                        true,
+                                    );
+                                    if access == DeviceAccessState::Rejected {
+                                        eprintln!("[corral-worker] rejected unauthorized device key during v3 FRAME_HELLO");
+                                        let _ = write_uds_msg(&mut writer, OP_CLOSE, &ch, &[]).await;
+                                        hub.remove_channel(&ch);
+                                        channels.remove(&ch);
+                                        continue;
+                                    }
+                                    let initiated = MlDsa65Identity::from_seed(&host_pq_seed)
+                                        .and_then(|id| PqHostHandshake::initiate(&id, device_nonce));
+                                    match initiated {
+                                        Ok((pq_hs, host_xwing_pk, host_sig)) => {
+                                            if let Ok(hello_body) = encode_v3_host_hello(&host_xwing_pk, &host_sig) {
+                                                if let Some(sess) = channels.get_mut(&ch) {
+                                                    sess.pending_pq = Some(PendingPqHandshake {
+                                                        handshake: pq_hs,
+                                                        device_pubkey: dev_static,
+                                                        access,
+                                                    });
+                                                }
+                                                let reply = encode_frame(FRAME_HELLO, &ch, &hello_body);
+                                                write_uds_msg(&mut writer, OP_FRAME, &ch, &reply).await?;
+                                            } else {
+                                                let _ = write_uds_msg(&mut writer, OP_CLOSE, &ch, &[]).await;
+                                                hub.remove_channel(&ch);
+                                                channels.remove(&ch);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            let _ = write_uds_msg(&mut writer, OP_CLOSE, &ch, &[]).await;
+                                            hub.remove_channel(&ch);
+                                            channels.remove(&ch);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                // v3 Post-Quantum Msg 3: [0x03 || dev_mldsa65_pk(1952) || xwing_ct(1120) || dev_sig(3309)]
+                                if payload.len() == V3_DEVICE_FINISH_LEN && payload[0] == V3_HELLO_TAG {
+                                    let pending = channels.get_mut(&ch).and_then(|s| s.pending_pq.take());
+                                    let (Some(pending), Ok((dev_mldsa_pk, xwing_ct, dev_sig))) =
+                                        (pending, decode_v3_device_finish(payload))
+                                    else {
+                                        let _ = write_uds_msg(&mut writer, OP_CLOSE, &ch, &[]).await;
+                                        hub.remove_channel(&ch);
+                                        channels.remove(&ch);
+                                        continue;
+                                    };
+                                    if let Some(pinned_pk) = resolve_pinned_device_pq_pubkey(
+                                        &remote_dir(),
+                                        &pending.device_pubkey,
+                                        &cfg.allowed_device_pq_keys,
+                                    ) {
+                                        if pinned_pk.as_slice() != dev_mldsa_pk {
+                                            eprintln!("[corral-worker] rejected mismatched device ML-DSA-65 public key");
+                                            let _ = write_uds_msg(&mut writer, OP_CLOSE, &ch, &[]).await;
+                                            hub.remove_channel(&ch);
+                                            channels.remove(&ch);
+                                            continue;
+                                        }
+                                    }
+                                    match pending.handshake.finalize(dev_mldsa_pk, xwing_ct, dev_sig) {
+                                        Ok(sec) => {
+                                            if let Some(sess) = channels.get_mut(&ch) {
+                                                sess.secure = Some(sec);
+                                                sess.device_pubkey = Some(pending.device_pubkey);
+                                                sess.was_paired = matches!(pending.access, DeviceAccessState::Paired { .. });
+                                            }
+                                            if let Some(ref tracker) = cfg.status_tracker {
+                                                tracker.mark_channel_connected(
+                                                    &ch,
+                                                    "local",
+                                                    Some(&pending.device_pubkey),
+                                                );
+                                            }
+                                            let ack = encode_v3_host_ack();
+                                            let reply = encode_frame(FRAME_HELLO, &ch, &ack);
+                                            write_uds_msg(&mut writer, OP_FRAME, &ch, &reply).await?;
+                                        }
+                                        Err(_) => {
+                                            let _ = write_uds_msg(&mut writer, OP_CLOSE, &ch, &[]).await;
+                                            hub.remove_channel(&ch);
+                                            channels.remove(&ch);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                // v2 X25519 4-DH compatibility path (64 bytes)
                                 if payload.len() != 64 {
                                     let _ = write_uds_msg(&mut writer, OP_CLOSE, &ch, &[]).await;
                                     hub.remove_channel(&ch);
@@ -689,6 +818,8 @@ mod tests {
             version: "0.1.0-enc".into(),
             host_static_private: Some(host_priv),
             allowed_device_keys: HashSet::from([dev_pub]),
+            host_mldsa65_seed: None,
+            allowed_device_pq_keys: HashMap::new(),
             compress_responses: true,
             status_tracker: Some(tracker.clone()),
         };
@@ -947,6 +1078,8 @@ mod tests {
             version: "1.0.19-test".to_string(),
             host_static_private: Some(host_priv),
             allowed_device_keys: allowed,
+            host_mldsa65_seed: None,
+            allowed_device_pq_keys: HashMap::new(),
             compress_responses: true,
             status_tracker: None,
         };
@@ -1206,6 +1339,169 @@ mod tests {
             ),
             "expected close/EOF on superseded control WS, got {superseded_close:?}"
         );
+
+        let _ = sd_tx.send(true);
+        let _ = wk.await;
+        let _ = gw.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gateway_and_rust_worker_v3_pq_xwing_mldsa65_handshake_and_rpc() {
+        use crate::crypto::{generate_private_key_bytes, public_key_bytes};
+        use crate::gateway::{run_gateway_async, GatewayConfig};
+        use crate::pq_crypto::{
+            decode_v3_host_hello, encode_v3_device_finish, encode_v3_device_init, is_v3_host_ack,
+            pq_device_respond, MlDsa65Identity,
+        };
+        use crate::protocol::{FRAME_DEVICE_OPEN, FRAME_HELLO, SUBPROTOCOL};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let dir = std::env::temp_dir().join(format!(
+            "corral-rs-pq-v3-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("bridge.sock");
+
+        let host_priv = generate_private_key_bytes().unwrap();
+        let dev_priv = generate_private_key_bytes().unwrap();
+        let dev_pub = public_key_bytes(&dev_priv);
+
+        let host_pq_seed = [0x33u8; 32];
+        let host_pq_id = MlDsa65Identity::from_seed(&host_pq_seed).unwrap();
+        let dev_pq_id = MlDsa65Identity::generate().unwrap();
+        let mut pinned_pq = HashMap::new();
+        pinned_pq.insert(dev_pub, dev_pq_id.public_key_bytes());
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let gw_cfg = GatewayConfig {
+            listen_host: "127.0.0.1".into(),
+            local_port: port,
+            bridge_socket: sock.clone(),
+            version: "1.0.21-test".into(),
+            worker_argv: Vec::new(),
+            worker_heartbeat_timeout_secs: 10,
+        };
+        let gw = tokio::spawn(run_gateway_async(gw_cfg, sd_rx.clone()));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let wk_cfg = WorkerConfig {
+            bridge_socket: sock.clone(),
+            heartbeat_interval: Duration::from_secs(5),
+            version: "1.0.21-test".into(),
+            host_static_private: Some(host_priv),
+            allowed_device_keys: HashSet::from([dev_pub]),
+            host_mldsa65_seed: Some(host_pq_seed),
+            allowed_device_pq_keys: pinned_pq,
+            compress_responses: true,
+            status_tracker: None,
+        };
+        let wk_sd = sd_rx.clone();
+        let wk = tokio::spawn(async move {
+            let _ = run_worker_async(wk_cfg, wk_sd).await;
+        });
+
+        // Wait briefly for worker UDS registration
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut req = format!("ws://127.0.0.1:{port}/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_static(SUBPROTOCOL),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+        let Some(Ok(Message::Binary(open_raw))) = ws.next().await else {
+            panic!("expected FRAME_DEVICE_OPEN");
+        };
+        let (open_ft, ch_id, _) = decode_frame(&open_raw).unwrap();
+        assert_eq!(open_ft, FRAME_DEVICE_OPEN);
+
+        // Msg 1: Device -> Host v3 init
+        let device_nonce = [0x5Au8; 32];
+        let init_body = encode_v3_device_init(&dev_pub, &device_nonce);
+        ws.send(Message::Binary(encode_frame(
+            FRAME_HELLO,
+            &ch_id,
+            &init_body,
+        )))
+        .await
+        .unwrap();
+
+        // Msg 2: Host -> Device v3 host hello (X-Wing pk + ML-DSA-65 sig)
+        let Some(Ok(Message::Binary(hello_raw))) = ws.next().await else {
+            panic!("expected v3 host FRAME_HELLO");
+        };
+        let (hft, _, hpayload) = decode_frame(&hello_raw).unwrap();
+        assert_eq!(hft, FRAME_HELLO);
+        let (host_xwing_pk, host_sig) = decode_v3_host_hello(hpayload).unwrap();
+
+        // Msg 3: Device verifies host, encapsulates X-Wing, signs, sends finish
+        let (xwing_ct, dev_sig, mut dev_sec) = pq_device_respond(
+            &dev_pq_id,
+            &host_pq_id.public_key_bytes(),
+            host_xwing_pk,
+            host_sig,
+            device_nonce,
+        )
+        .unwrap();
+        let finish_body =
+            encode_v3_device_finish(&dev_pq_id.public_key_bytes(), &xwing_ct, &dev_sig).unwrap();
+        ws.send(Message::Binary(encode_frame(
+            FRAME_HELLO,
+            &ch_id,
+            &finish_body,
+        )))
+        .await
+        .unwrap();
+
+        // Msg 4: Host -> Device v3 ACK
+        let Some(Ok(Message::Binary(ack_raw))) = ws.next().await else {
+            panic!("expected v3 host ACK");
+        };
+        let (aft, _, apayload) = decode_frame(&ack_raw).unwrap();
+        assert_eq!(aft, FRAME_HELLO);
+        assert!(is_v3_host_ack(apayload));
+
+        // Encrypted RPC over the v3 post-quantum SecureChannel!
+        let rpc_req = pack(
+            &json!({
+                "t": "req",
+                "id": "pq-1",
+                "m": "hello",
+                "p": { "name": "PQ-Device" }
+            }),
+            false,
+        )
+        .unwrap();
+        let ct = dev_sec.encrypt(&rpc_req).unwrap();
+        ws.send(Message::Binary(encode_frame(FRAME_DATA, &ch_id, &ct)))
+            .await
+            .unwrap();
+
+        let Some(Ok(Message::Binary(resp_raw))) = ws.next().await else {
+            panic!("expected encrypted FRAME_DATA response");
+        };
+        let (rft, _, rpayload) = decode_frame(&resp_raw).unwrap();
+        assert_eq!(rft, FRAME_DATA);
+        let pt = dev_sec.decrypt(rpayload).unwrap();
+        let val = unpack(&pt).unwrap();
+        assert_eq!(val["t"], "res");
+        assert_eq!(val["id"], "pq-1");
+        assert_eq!(val["ok"], true);
 
         let _ = sd_tx.send(true);
         let _ = wk.await;

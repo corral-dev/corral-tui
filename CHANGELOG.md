@@ -6,6 +6,20 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.22
+
+### English
+
+- Added post-quantum E2EE v3 (**XWing (ML-KEM-768)** hybrid key exchange + **ML-DSA-65** identity signatures) across the remote worker, relay client, and host configuration.
+- Switched `corral-remote` rustls crypto provider to `aws-lc-rs` with `prefer-post-quantum` TLS key exchange enabled by default.
+- Hardened CI regression tests for clean runner environments (isolated `~/.claude/skills` setup, midnight-safe sticky header timestamps, and live-host guards in `apple_protocol_e2e`) and fixed Linux `clippy::ptr_arg` in the TUI watcher fallback.
+
+### 简体中文
+
+- 在远程 worker、中继客户端与宿主配置中新增后量子端到端加密 v3（**XWing (ML-KEM-768)** 混合密钥交换 + **ML-DSA-65** 身份签名）。
+- 将 `corral-remote` 的 rustls 加密后端切换为 `aws-lc-rs`，默认启用 `prefer-post-quantum` 后量子 TLS 密钥交换。
+- 加固干净 CI 环境下的回归测试（隔离 `~/.claude/skills` 目录、修复午夜跨日吸顶分组头测试抖动、为 `apple_protocol_e2e` 补齐实机前置守卫），并修复 Linux 下 TUI watcher 的 `clippy::ptr_arg` 警告。
+
 ## 1.0.21
 
 ### English

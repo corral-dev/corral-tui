@@ -18,10 +18,16 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::config::{remote_dir, resolve_live_device_access, DeviceAccessState};
+use crate::config::{
+    remote_dir, resolve_live_device_access, resolve_pinned_device_pq_pubkey, DeviceAccessState,
+};
 use crate::crypto::{
     public_key_bytes, routing_id_from_x25519, sign_host_assertion, sign_host_lane_attach,
     Handshake, SecureChannel,
+};
+use crate::pq_crypto::{
+    decode_v3_device_finish, decode_v3_device_init, encode_v3_host_ack, encode_v3_host_hello,
+    MlDsa65Identity, PqHostHandshake, V3_DEVICE_FINISH_LEN, V3_DEVICE_INIT_LEN, V3_HELLO_TAG,
 };
 use crate::protocol::{
     decode_frame, encode_frame, pack, unpack, ChannelId, FRAME_DATA, FRAME_DEVICE_CLOSE,
@@ -50,6 +56,8 @@ pub struct RelayClientConfig {
     /// Paired device X25519 static public keys authorized to connect over the relay.
     /// Fail-closed: any device public key not in this set is rejected during `FRAME_HELLO`.
     pub allowed_device_keys: HashSet<[u8; 32]>,
+    pub host_mldsa65_seed: Option<[u8; 32]>,
+    pub allowed_device_pq_keys: HashMap<[u8; 32], Vec<u8>>,
     pub version: String,
     pub compress_responses: bool,
     pub status_tracker: Option<RemoteStatusTracker>,
@@ -204,12 +212,14 @@ pub async fn run_relay_once(
     cfg: &RelayClientConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let req = build_relay_request(cfg)?;
     let (ws_stream, _) = tokio_tungstenite::connect_async(req).await?;
     let (mut sink, mut source) = ws_stream.split();
 
     let mut channels: HashMap<ChannelId, Option<RelayChannelState>> = HashMap::new();
+    let mut pending_pq: HashMap<ChannelId, (PqHostHandshake, [u8; 32], DeviceAccessState)> =
+        HashMap::new();
     let (rpc_tx, mut rpc_rx) = mpsc::unbounded_channel::<(ChannelId, Value, bool)>();
     let hub = SubscriptionHub::new();
     crate::plugin_rpc::global_plugin_rpc_manager().attach_hub(hub.clone());
@@ -333,6 +343,7 @@ pub async fn run_relay_once(
                                         tracker.mark_channel_disconnected(&ch_id);
                                     }
                                     channels.remove(&ch_id);
+                                    pending_pq.remove(&ch_id);
                                 }
                                 FRAME_PING => {
                                     let pong = encode_frame(FRAME_PONG, &ch_id, &[]);
@@ -347,6 +358,153 @@ pub async fn run_relay_once(
                                     }
                                 }
                                 FRAME_HELLO => {
+                                    if payload.len() == V3_DEVICE_INIT_LEN && payload[0] == V3_HELLO_TAG {
+                                        let Some(host_pq_seed) = cfg.host_mldsa65_seed else {
+                                            channels.remove(&ch_id);
+                                            let _ = sink
+                                                .send(Message::Binary(encode_frame(
+                                                    FRAME_DEVICE_CLOSE,
+                                                    &ch_id,
+                                                    &[],
+                                                )))
+                                                .await;
+                                            continue;
+                                        };
+                                        let Ok((dev_static, device_nonce)) =
+                                            decode_v3_device_init(payload)
+                                        else {
+                                            channels.remove(&ch_id);
+                                            let _ = sink
+                                                .send(Message::Binary(encode_frame(
+                                                    FRAME_DEVICE_CLOSE,
+                                                    &ch_id,
+                                                    &[],
+                                                )))
+                                                .await;
+                                            continue;
+                                        };
+                                        let access = resolve_live_device_access(
+                                            &remote_dir(),
+                                            &cfg.identity_private,
+                                            &dev_static,
+                                            &cfg.allowed_device_keys,
+                                            true,
+                                        );
+                                        if access == DeviceAccessState::Rejected {
+                                            eprintln!("[corral-relay] rejected unauthorized device key during v3 FRAME_HELLO");
+                                            channels.remove(&ch_id);
+                                            let _ = sink
+                                                .send(Message::Binary(encode_frame(
+                                                    FRAME_DEVICE_CLOSE,
+                                                    &ch_id,
+                                                    &[],
+                                                )))
+                                                .await;
+                                            continue;
+                                        }
+                                        let initiated = MlDsa65Identity::from_seed(&host_pq_seed)
+                                            .and_then(|id| {
+                                                PqHostHandshake::initiate(&id, device_nonce)
+                                            });
+                                        if let Ok((pq_hs, host_xwing_pk, host_sig)) = initiated {
+                                            if let Ok(hello_body) =
+                                                encode_v3_host_hello(&host_xwing_pk, &host_sig)
+                                            {
+                                                pending_pq.insert(ch_id, (pq_hs, dev_static, access));
+                                                let reply =
+                                                    encode_frame(FRAME_HELLO, &ch_id, &hello_body);
+                                                sink.send(Message::Binary(reply)).await?;
+                                                continue;
+                                            }
+                                        }
+                                        channels.remove(&ch_id);
+                                        let _ = sink
+                                            .send(Message::Binary(encode_frame(
+                                                FRAME_DEVICE_CLOSE,
+                                                &ch_id,
+                                                &[],
+                                            )))
+                                            .await;
+                                        continue;
+                                    }
+                                    if payload.len() == V3_DEVICE_FINISH_LEN && payload[0] == V3_HELLO_TAG {
+                                        let (Some((pq_hs, dev_static, access)), Ok((dev_mldsa_pk, xwing_ct, dev_sig))) =
+                                            (pending_pq.remove(&ch_id), decode_v3_device_finish(payload))
+                                        else {
+                                            channels.remove(&ch_id);
+                                            let _ = sink
+                                                .send(Message::Binary(encode_frame(
+                                                    FRAME_DEVICE_CLOSE,
+                                                    &ch_id,
+                                                    &[],
+                                                )))
+                                                .await;
+                                            continue;
+                                        };
+                                        if let Some(pinned_pk) = resolve_pinned_device_pq_pubkey(
+                                            &remote_dir(),
+                                            &dev_static,
+                                            &cfg.allowed_device_pq_keys,
+                                        ) {
+                                            if pinned_pk.as_slice() != dev_mldsa_pk {
+                                                eprintln!("[corral-relay] rejected mismatched device ML-DSA-65 public key");
+                                                channels.remove(&ch_id);
+                                                let _ = sink
+                                                    .send(Message::Binary(encode_frame(
+                                                        FRAME_DEVICE_CLOSE,
+                                                        &ch_id,
+                                                        &[],
+                                                    )))
+                                                    .await;
+                                                continue;
+                                            }
+                                        }
+                                        if let Ok(sec) = pq_hs.finalize(dev_mldsa_pk, xwing_ct, dev_sig) {
+                                            channels.insert(
+                                                ch_id,
+                                                Some(RelayChannelState {
+                                                    secure: sec,
+                                                    compression_enabled: false,
+                                                    device_pubkey: dev_static,
+                                                    was_paired: matches!(access, DeviceAccessState::Paired { .. }),
+                                                    instance_id: String::new(),
+                                                    is_data_plane: false,
+                                                    pinned_to_bulk: false,
+                                                }),
+                                            );
+                                            let (ch_push_tx, mut ch_push_rx) =
+                                                mpsc::unbounded_channel::<Value>();
+                                            let forward_tx = rpc_tx.clone();
+                                            tokio::spawn(async move {
+                                                while let Some(evt) = ch_push_rx.recv().await {
+                                                    if forward_tx.send((ch_id, evt, false)).is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            });
+                                            hub.register_channel(ch_id, ch_push_tx);
+                                            if let Some(ref tracker) = cfg.status_tracker {
+                                                tracker.mark_channel_connected(
+                                                    &ch_id,
+                                                    "relay",
+                                                    Some(&dev_static),
+                                                );
+                                            }
+                                            let ack = encode_v3_host_ack();
+                                            let reply = encode_frame(FRAME_HELLO, &ch_id, &ack);
+                                            sink.send(Message::Binary(reply)).await?;
+                                        } else {
+                                            channels.remove(&ch_id);
+                                            let _ = sink
+                                                .send(Message::Binary(encode_frame(
+                                                    FRAME_DEVICE_CLOSE,
+                                                    &ch_id,
+                                                    &[],
+                                                )))
+                                                .await;
+                                        }
+                                        continue;
+                                    }
                                     if payload.len() != 64 {
                                         channels.remove(&ch_id);
                                         let _ = sink
@@ -665,6 +823,8 @@ mod tests {
             identity_private: host_priv,
             host_ed25519_seed: host_ed,
             allowed_device_keys: HashSet::from([dev_pub]),
+            host_mldsa65_seed: None,
+            allowed_device_pq_keys: HashMap::new(),
             version: "0.1.0-relay".into(),
             compress_responses: true,
             status_tracker: Some(tracker.clone()),
@@ -773,6 +933,8 @@ mod tests {
             identity_private: host_priv,
             host_ed25519_seed: host_ed,
             allowed_device_keys: HashSet::from([dev_pub]),
+            host_mldsa65_seed: None,
+            allowed_device_pq_keys: HashMap::new(),
             version: "0.1.0-push".into(),
             compress_responses: true,
             status_tracker: None,
@@ -874,6 +1036,8 @@ mod tests {
             identity_private: host_priv,
             host_ed25519_seed: host_ed,
             allowed_device_keys: HashSet::from([dev_pub]),
+            host_mldsa65_seed: None,
+            allowed_device_pq_keys: HashMap::new(),
             version: "1.0.18".into(),
             compress_responses: true,
             status_tracker: None,
