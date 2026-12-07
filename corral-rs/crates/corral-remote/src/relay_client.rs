@@ -441,23 +441,34 @@ pub async fn run_relay_once(
                                                 .await;
                                             continue;
                                         };
-                                        if let Some(pinned_pk) = resolve_pinned_device_pq_pubkey(
+                                        // Fail-closed: v3 handshakes require a previously pinned ML-DSA-65 public key.
+                                        let Some(pinned_pk) = resolve_pinned_device_pq_pubkey(
                                             &remote_dir(),
                                             &dev_static,
                                             &cfg.allowed_device_pq_keys,
-                                        ) {
-                                            if pinned_pk.as_slice() != dev_mldsa_pk {
-                                                eprintln!("[corral-relay] rejected mismatched device ML-DSA-65 public key");
-                                                channels.remove(&ch_id);
-                                                let _ = sink
-                                                    .send(Message::Binary(encode_frame(
-                                                        FRAME_DEVICE_CLOSE,
-                                                        &ch_id,
-                                                        &[],
-                                                    )))
-                                                    .await;
-                                                continue;
-                                            }
+                                        ) else {
+                                            eprintln!("[corral-relay] rejected v3 FRAME_HELLO for device without pinned ML-DSA-65 public key");
+                                            channels.remove(&ch_id);
+                                            let _ = sink
+                                                .send(Message::Binary(encode_frame(
+                                                    FRAME_DEVICE_CLOSE,
+                                                    &ch_id,
+                                                    &[],
+                                                )))
+                                                .await;
+                                            continue;
+                                        };
+                                        if pinned_pk.as_slice() != dev_mldsa_pk {
+                                            eprintln!("[corral-relay] rejected mismatched device ML-DSA-65 public key");
+                                            channels.remove(&ch_id);
+                                            let _ = sink
+                                                .send(Message::Binary(encode_frame(
+                                                    FRAME_DEVICE_CLOSE,
+                                                    &ch_id,
+                                                    &[],
+                                                )))
+                                                .await;
+                                            continue;
                                         }
                                         if let Ok(sec) = pq_hs.finalize(dev_mldsa_pk, xwing_ct, dev_sig) {
                                             channels.insert(

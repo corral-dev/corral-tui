@@ -49,6 +49,7 @@ pub struct AttentionEvidence {
     pub observed_at: f64,
     pub source: String,
     pub background_only: bool,
+    pub stale_pre_birth: bool,
 }
 
 impl AttentionEvidence {
@@ -60,6 +61,7 @@ impl AttentionEvidence {
             observed_at,
             source: "history".to_string(),
             background_only: false,
+            stale_pre_birth: false,
         }
     }
 
@@ -76,6 +78,7 @@ impl AttentionEvidence {
             observed_at,
             source: "history".to_string(),
             background_only: false,
+            stale_pre_birth: false,
         }
     }
 
@@ -265,6 +268,39 @@ fn advance_observed(current: f64, vals: &[Option<&Value>]) -> f64 {
     current
 }
 
+/// Clock/startup slack when comparing historical transcript timestamps against the current
+/// live process's OS birth time. An unclosed turn or background task whose last event predates
+/// the current process by more than this slack belongs to a dead predecessor process.
+pub const PROCESS_BIRTH_SLACK_SECS: f64 = 5.0;
+
+fn effective_process_start_secs(session: &SnapshotSession) -> Option<f64> {
+    if !session.live {
+        return None;
+    }
+    session.pid_started_at.filter(|&s| s > 0).map(|s| s as f64)
+}
+
+fn apply_process_birth_guard(
+    session: &SnapshotSession,
+    mut ev: AttentionEvidence,
+) -> AttentionEvidence {
+    if !session.live
+        || ev.source != "history"
+        || !matches!(ev.phase.as_str(), "working" | "waiting")
+    {
+        return ev;
+    }
+    if let Some(proc_start) = effective_process_start_secs(session) {
+        if ev.observed_at > 0.0 && ev.observed_at < proc_start - PROCESS_BIRTH_SLACK_SECS {
+            ev.phase = "idle".to_string();
+            ev.question_token = None;
+            ev.background_only = false;
+            ev.stale_pre_birth = true;
+        }
+    }
+    ev
+}
+
 fn finalize_history_phase(phase: &str, live: bool) -> &'static str {
     if matches!(phase, "working" | "waiting") && !live {
         return "idle";
@@ -440,6 +476,7 @@ fn merge_pi_claim_phase(
             observed_at: claim_ts.max(history.observed_at),
             source: "observer".to_string(),
             background_only: false,
+            stale_pre_birth: false,
         };
     }
     if claim_phase == "idle"
@@ -457,6 +494,7 @@ fn merge_pi_claim_phase(
             observed_at: claim_ts,
             source: "observer".to_string(),
             background_only: false,
+            stale_pre_birth: false,
         };
     }
     history
@@ -1820,7 +1858,9 @@ pub fn inspect_opencode(session: &SnapshotSession) -> AttentionEvidence {
             } else if !call_id.is_empty() {
                 pending_map.remove(call_id);
             }
-        } else if matches!(status, "pending" | "running") {
+        } else if matches!(status, "pending" | "running")
+            && (newest_id.is_empty() || mid == newest_id)
+        {
             running_tools = true;
         }
     }
@@ -2257,6 +2297,9 @@ pub fn antigravity_pending_async(session: &SnapshotSession) -> HashSet<String> {
     for (idx, entry) in merge_turn_errors(path, raw_entries.into_iter()).enumerate() {
         tracker.observe(&entry, idx + 1);
     }
+    if let Some(proc_start) = effective_process_start_secs(session) {
+        tracker.prune_async_before(proc_start - PROCESS_BIRTH_SLACK_SECS);
+    }
     tracker.real_pending_async().into_iter().collect()
 }
 
@@ -2285,6 +2328,8 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
     let mut observed_at = stable_observed_at(session);
     let mut pending_question: Option<String> = None;
     let mut open_tools = 0usize;
+    let proc_birth_cutoff =
+        effective_process_start_secs(session).map(|ts| ts - PROCESS_BIRTH_SLACK_SECS);
     let mut tracker = AntigravityTurnTracker::new();
     let mut last_entry: Option<&Value> = None;
 
@@ -2352,7 +2397,7 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
             } else {
                 pending_question = None;
                 open_tools = 0;
-                let has_real_async = tracker.has_real_pending_async();
+                let has_real_async = tracker.has_real_pending_async_since(proc_birth_cutoff);
                 if status == "RUNNING" {
                     phase = "working";
                     if let Some(tok) = native
@@ -2435,6 +2480,9 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
         }
     }
 
+    if let Some(cutoff) = proc_birth_cutoff {
+        tracker.prune_async_before(cutoff);
+    }
     let has_pending_async = tracker.has_real_pending_async();
     let tail_ended = last_entry.is_some_and(|e| {
         let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
@@ -2534,13 +2582,14 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
     if final_phase != "working" {
         background_only = false;
     }
-    AttentionEvidence::history(final_phase, activity_token, None, observed_at)
-        .with_background_only(background_only)
+    let ev = AttentionEvidence::history(final_phase, activity_token, None, observed_at)
+        .with_background_only(background_only);
+    apply_process_birth_guard(session, ev)
 }
 
 /// Dispatches structured attention evidence extraction for any active runtime.
 pub fn inspect_session(session: &SnapshotSession, pi_claims: &[PiClaim]) -> AttentionEvidence {
-    match session.source.as_str() {
+    let ev = match session.source.as_str() {
         "pi" => inspect_pi(session, pi_claims),
         "claude" => inspect_claude(session),
         "codex" => inspect_codex(session),
@@ -2548,7 +2597,8 @@ pub fn inspect_session(session: &SnapshotSession, pi_claims: &[PiClaim]) -> Atte
         "cursor" => inspect_cursor(session),
         "antigravity" => inspect_antigravity(session),
         _ => AttentionEvidence::unknown(stable_observed_at(session)),
-    }
+    };
+    apply_process_birth_guard(session, ev)
 }
 
 #[cfg(test)]
@@ -2587,6 +2637,7 @@ mod tests {
             status_tag: String::new(),
             live,
             pid: None,
+            pid_started_at: None,
             first_user_msg: "hi".into(),
             last_user_msg: "hi".into(),
             last_agent_msg: "ok".into(),

@@ -216,34 +216,40 @@ fn run_summary_obj(run: &Value) -> Value {
         .get("execution")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
+    let settled = is_settled(Some(exec));
     let run_id = run.get("run_id").and_then(|v| v.as_str()).unwrap_or("");
-    let sup_alive = if !is_settled(Some(exec)) && !run_id.is_empty() {
-        supervisor_is_alive(&control_root(), run_id)
+    let sup_alive = if !settled && !run_id.is_empty() {
+        Some(supervisor_is_alive(&control_root(), run_id))
     } else {
-        false
+        None
     };
-    json!({
+    let actor = run.get("actor").and_then(|v| v.as_str()).unwrap_or("");
+    let from_agent = run.get("from_agent").and_then(|v| v.as_str());
+    let mut obj = json!({
         "run_id": run_id,
         "mode": run.get("mode"),
-        "runtime": run.get("runtime"),
         "session_ref": run.get("session_ref").and_then(|v| v.as_str()).unwrap_or(""),
         "execution": exec,
         "delivery": run.get("delivery").and_then(|v| v.as_str()).unwrap_or("accepted"),
-        "settled": is_settled(Some(exec)),
+        "settled": settled,
         "version": run_version(run),
-        "actor": run.get("actor").and_then(|v| v.as_str()).unwrap_or(""),
-        "from_agent": run.get("from_agent"),
-        "chain_id": run.get("chain_id"),
+        "from_agent": from_agent,
         "parent_run_id": run.get("parent_run_id"),
-        "hop": run.get("hop"),
         "on_busy": run.get("on_busy"),
-        "queue_timeout": run.get("queue_timeout"),
-        "created_at": run.get("created_at"),
-        "updated_at": run.get("updated_at"),
-        "questions": run.get("questions").cloned().unwrap_or_else(|| json!([])),
-        "error": run.get("error").cloned().unwrap_or(Value::Null),
-        "supervisor": { "alive": sup_alive },
-    })
+        "questions": run.get("questions"),
+        "error": run.get("error"),
+    });
+    if let Some(map) = obj.as_object_mut() {
+        // Keep `actor` only when it differs from `from_agent` (avoids duplicate identity).
+        if !actor.is_empty() && from_agent != Some(actor) {
+            map.insert("actor".into(), Value::String(actor.to_string()));
+        }
+        // Only surface supervisor status when the run is still active.
+        if let Some(alive) = sup_alive {
+            map.insert("supervisor_alive".into(), Value::Bool(alive));
+        }
+    }
+    obj
 }
 
 pub fn cmd_run_list(
@@ -1025,8 +1031,8 @@ fn submit_internal(
         "target": target_info,
         "run": run_summary_obj(&fresh_rec),
         "next_commands": [
-            format!("corral run wait {run_id} --timeout 60"),
-            format!("corral run status {run_id}"),
+            format!("corral run wait {run_id} --until delivered --timeout 125"),
+            format!("corral run status {run_id} --compact"),
         ],
     });
     if fmt.is_json() {

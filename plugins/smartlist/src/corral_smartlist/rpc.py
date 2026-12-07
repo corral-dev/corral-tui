@@ -10,7 +10,7 @@ from typing import Any
 from corral_smartlist.engine import SmartlistEngine
 from corral_smartlist.errors import EXIT_USAGE, SmartlistError
 
-_DEFAULT_POLL_INTERVAL_SEC = 20.0
+_DEFAULT_POLL_INTERVAL_SEC = 10.0
 
 
 class SmartlistRpcServer:
@@ -59,6 +59,16 @@ class SmartlistRpcServer:
         stable = {k: v for k, v in payload.items() if k != "generated_at"}
         return json.dumps(stable, sort_keys=True, ensure_ascii=False)
 
+    def _emit_snapshot_if_changed(self, payload: dict[str, Any]) -> None:
+        sig = self._snapshot_sig(payload)
+        emit = False
+        with self._watch_lock:
+            if self._watching and sig != self._last_sig:
+                self._last_sig = sig
+                emit = True
+        if emit:
+            self._emit_frame({"event": True, "channel": "smartlist", "data": payload})
+
     def _poll_loop(self) -> None:
         while not self._stop_event.wait(self._poll_interval):
             with self._watch_lock:
@@ -67,15 +77,16 @@ class SmartlistRpcServer:
             if not watching:
                 continue
             try:
+                try:
+                    self.engine.refresh(
+                        force=False,
+                        consolidate=False,
+                        on_progress=self._emit_snapshot_if_changed,
+                    )
+                except Exception:
+                    pass
                 payload = self.engine.snapshot(session_ttl=ttl)
-                sig = self._snapshot_sig(payload)
-                emit = False
-                with self._watch_lock:
-                    if self._watching and sig != self._last_sig:
-                        self._last_sig = sig
-                        emit = True
-                if emit:
-                    self._emit_frame({"event": True, "channel": "smartlist", "data": payload})
+                self._emit_snapshot_if_changed(payload)
             except Exception:
                 pass
 

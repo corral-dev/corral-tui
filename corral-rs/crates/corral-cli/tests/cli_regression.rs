@@ -565,16 +565,23 @@ fn remote_subcommands_contract() {
             .expect("exec corral-rs")
     };
 
-    // 1. status --json returns full Mac-compatible contract even when stopped/uninitialized.
+    // 1. status --json returns lean Mac-compatible contract even when stopped/uninitialized,
+    //    omitting the bulky `device_list` unless `--devices` is explicitly passed.
     let status = run_cli(&["remote", "status", "--json"]);
     assert_eq!(status.status.code(), Some(0));
     let st_json: Value = serde_json::from_slice(&status.stdout).expect("status json");
     assert_eq!(st_json["ok"], true);
     assert_eq!(st_json["data"]["running"], false);
     assert_eq!(st_json["data"]["wanted"], false);
-    assert!(st_json["data"]["version"].is_string());
-    assert!(st_json["data"]["device_list"].is_array());
-    assert!(st_json["data"]["online"].is_array());
+    assert_eq!(st_json["data"]["paired_devices"], 0);
+    assert!(st_json["data"].get("device_list").is_none());
+
+    let status_with_devices = run_cli(&["remote", "status", "--devices", "--json"]);
+    assert_eq!(status_with_devices.status.code(), Some(0));
+    let st_dev_json: Value =
+        serde_json::from_slice(&status_with_devices.stdout).expect("status --devices json");
+    assert_eq!(st_dev_json["ok"], true);
+    assert_eq!(st_dev_json["data"]["paired_devices"], 0);
 
     // 2. pair --dry-run does not create identity or pairing.json.
     let pair_dry = run_cli(&["remote", "pair", "--readonly", "--dry-run", "--json"]);
@@ -873,7 +880,7 @@ fn p0_default_json_envelopes_and_schema_parity() {
     )
     .unwrap();
 
-    // 1. Default JSON envelopes (NO --json passed) + integer meta.version == 1.
+    // 1. Default JSON envelopes (NO --json passed) + integer meta.version == 1 + lean default projection.
     let list = env.run_json(&["list"]);
     assert_eq!(list["ok"], true);
     assert_eq!(list["meta"]["version"], 1);
@@ -882,39 +889,50 @@ fn p0_default_json_envelopes_and_schema_parity() {
         .iter()
         .find(|s| s["runtime"] == "codex")
         .expect("codex session in list");
-    let cid_str = codex["corral_id"].as_str().unwrap();
+    let cid_str = codex["ref"].as_str().unwrap();
     assert!(cid_str.starts_with("codex:"));
     assert_eq!(cid_str.split_once(':').unwrap().1.len(), 8);
-    assert_eq!(codex["ref"], codex["corral_id"]);
     assert!(matches!(
         codex["status"].as_str().unwrap(),
         "done" | "pending" | "aborted" | "unknown"
     ));
-    assert!(codex.get("status_tag").is_some());
-    assert!(matches!(
-        codex["initiated_by"].as_str().unwrap(),
-        "human" | "agent" | "system" | "unknown"
-    ));
-    assert!(codex["resumable"].is_boolean());
-    assert!(codex["resume_command"].is_string());
-    assert!(codex["history_path"].is_string());
-    assert!(codex["size_kb"].is_number());
-    assert!(codex.get("time").is_some());
-    assert!(codex.get("last_msg_role").is_some());
+    assert!(codex["display_time"].is_string());
+    assert!(codex["cwd_display"].is_string());
+    // Default list omits noisy internal fields unless requested via --fields.
+    assert!(codex.get("history_path").is_none());
+    assert!(codex.get("resume_command").is_none());
+    assert!(codex.get("corral_id").is_none());
+    assert!(codex.get("keepalive_name").is_none());
 
-    // 2. `--compact` forces JSON and uses COMPACT_FIELDS.
+    // Explicit `--fields` can still project any full session field on demand.
+    let list_fields = env.run_json(&[
+        "list",
+        "--fields",
+        "ref,runtime,corral_id,history_path,resume_command,size_kb",
+    ]);
+    let full_codex = list_fields["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["runtime"] == "codex")
+        .unwrap();
+    assert_eq!(full_codex["ref"], full_codex["corral_id"]);
+    assert!(full_codex["history_path"].is_string());
+    assert!(full_codex["resume_command"].is_string());
+    assert!(full_codex["size_kb"].is_number());
+
+    // 2. `--compact` forces JSON and uses lean COMPACT_FIELDS.
     let list_compact = env.run_json(&["list", "--compact"]);
     assert_eq!(list_compact["ok"], true);
     let compact_codex = list_compact["data"]["sessions"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["runtime"] == "codex")
+        .find(|s| s["ref"].as_str().is_some_and(|r| r.starts_with("codex:")))
         .unwrap();
-    assert!(compact_codex.get("corral_id").is_some());
+    assert!(compact_codex.get("ref").is_some());
     assert!(compact_codex.get("attention").is_some());
-    assert!(compact_codex.get("resumable").is_some());
-    assert!(compact_codex.get("resume_command").is_some());
+    assert!(compact_codex.get("resume_command").is_none());
     assert!(compact_codex.get("first_user").is_none());
 
     // 3. Unknown `--fields` emits exit code 2 (`usage_error`).
@@ -934,22 +952,21 @@ fn p0_default_json_envelopes_and_schema_parity() {
     assert_eq!(bad_flag_json["ok"], false);
     assert_eq!(bad_flag_json["error"]["code"], "usage_error");
 
-    // 5. `search`: default JSON, `--compact` preserves search metadata, `--deep` returns snippet, bad `--scope` exits 2.
+    // 5. `search`: default JSON uses `sessions` (no duplicate `hits`), `--compact` preserves search metadata, `--deep` returns snippet, bad `--scope` exits 2.
     let search = env.run_json(&["search", "QuantumWidget77"]);
     assert_eq!(search["ok"], true);
     assert_eq!(search["meta"]["version"], 1);
-    assert!(search["data"].get("history_read_failures").is_some());
-    assert!(search["data"].get("failed_runtimes").is_some());
+    assert!(search["data"].get("hits").is_none());
+    assert!(search["data"]["sessions"].is_array());
 
     let search_compact = env.run_json(&["search", "QuantumWidget77", "--compact"]);
-    let hit = &search_compact["data"]["hits"][0];
-    assert!(hit.get("score").is_some());
+    let hit = &search_compact["data"]["sessions"][0];
     assert!(hit.get("matched_fields").is_some());
     assert_eq!(hit["matched_via"], "quick");
 
     let search_deep = env.run_json(&["search", "DeepNeedle42", "--deep", "--scope", "activity"]);
-    assert_eq!(search_deep["data"]["hits"][0]["matched_via"], "deep");
-    assert!(search_deep["data"]["hits"][0]["snippet"]
+    assert_eq!(search_deep["data"]["sessions"][0]["matched_via"], "deep");
+    assert!(search_deep["data"]["sessions"][0]["snippet"]
         .as_str()
         .unwrap()
         .contains("DeepNeedle42"));
@@ -961,7 +978,7 @@ fn p0_default_json_envelopes_and_schema_parity() {
     assert_eq!(bad_scope.status.code(), Some(2));
 
     // 6. `show` flat payload + `control` + `session_origin` + `--out` summary.
-    let cid = codex["corral_id"].as_str().unwrap();
+    let cid = codex["ref"].as_str().unwrap();
     let show = env.run_json(&["show", cid]);
     assert_eq!(show["meta"]["version"], 1);
     assert_eq!(show["data"]["runtime"], "codex");
@@ -974,6 +991,13 @@ fn p0_default_json_envelopes_and_schema_parity() {
     assert!(first_msg.get("text").is_some());
     assert!(first_msg.get("origin").is_some());
 
+    // `show --compact` strips internal metadata (`control`, `session_origin`, `resume_command`).
+    let show_compact = env.run_json(&["show", cid, "--compact"]);
+    assert!(show_compact["data"].get("control").is_none());
+    assert!(show_compact["data"].get("session_origin").is_none());
+    assert!(show_compact["data"].get("resume_command").is_none());
+    assert!(show_compact["data"]["messages"].is_array());
+
     let show_out_file = env.root.join("show-out.json");
     let show_out = env.run_json(&["show", cid, "--out", show_out_file.to_str().unwrap()]);
     assert!(show_out_file.is_file());
@@ -983,18 +1007,19 @@ fn p0_default_json_envelopes_and_schema_parity() {
         show_out_file.to_string_lossy().as_ref()
     );
 
-    // 7. `peers` parity.
+    // 7. `peers` lean contract (no duplicated `touched_files`/`keepalive_name`/`last_agent` noise).
     let peers = env.run_json(&["peers", "--files"]);
     assert_eq!(peers["meta"]["version"], 1);
-    assert!(peers["data"].get("self").is_some());
     assert!(peers["data"].get("next_commands").is_some());
     let first_peer = &peers["data"]["peers"][0];
+    assert!(first_peer.get("ref").is_some());
+    assert!(first_peer.get("state").is_some());
     assert!(first_peer.get("same_project").is_some());
     assert!(first_peer.get("control").is_some());
     assert!(first_peer.get("reachable").is_some());
-    assert!(first_peer.get("last_user").is_some());
-    assert!(first_peer.get("last_agent").is_some());
-    assert!(first_peer.get("touched_files").is_some());
+    assert!(first_peer.get("touched_files").is_none());
+    assert!(first_peer.get("keepalive_name").is_none());
+    assert!(first_peer.get("last_agent").is_none());
 
     // 8. `share`: untruncated by default + `--format jsonl` stdout + `--tail`.
     let share = env.run_json(&["share", cid]);
@@ -1342,7 +1367,7 @@ fn p1_p2_plugins_internal_sqlite_skills_and_remote_account() {
     assert_eq!(prm["data"]["removed"], true);
 
     // 2. `internal lease` and `internal hidden` + list hiding integration.
-    let list_before = env.run_json(&["list"]);
+    let list_before = env.run_json(&["list", "--fields", "runtime,key"]);
     let codex_ref = list_before["data"]["sessions"]
         .as_array()
         .unwrap()
@@ -1366,14 +1391,14 @@ fn p1_p2_plugins_internal_sqlite_skills_and_remote_account() {
     let hid_list = env.run_json(&["internal", "hidden", "list"]);
     assert_eq!(hid_list["data"]["sessions"].as_array().unwrap().len(), 1);
 
-    let list_hidden = env.run_json(&["list"]);
+    let list_hidden = env.run_json(&["list", "--fields", "runtime,key"]);
     assert!(!list_hidden["data"]["sessions"]
         .as_array()
         .unwrap()
         .iter()
         .any(|s| s["key"] == codex_ref));
 
-    let list_inc = env.run_json(&["list", "--include-hidden"]);
+    let list_inc = env.run_json(&["list", "--include-hidden", "--fields", "runtime,key"]);
     assert!(list_inc["data"]["sessions"]
         .as_array()
         .unwrap()

@@ -188,7 +188,13 @@ class SmartlistEngine:
                 members.setdefault(gid, []).append(sess)
         return counts, members
 
-    def refresh(self, *, consolidate: bool = False, force: bool = False) -> dict[str, Any]:
+    def refresh(
+        self,
+        *,
+        consolidate: bool = False,
+        force: bool = False,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         """Run one refresh pass (UC1-UC8) without holding ``LOCK_EX`` across LLM calls."""
         now = self._now()
         sig = self._signature_prober() if self._signature_prober is not None else probe_source_signature()
@@ -241,6 +247,8 @@ class SmartlistEngine:
         pending_fast: list[dict[str, Any]] = []
 
         for sess in active_sessions:
+            if sess.get("is_staging_new"):
+                continue
             skey = sess["key"]
             asn = assignments.get(skey)
             if isinstance(asn, dict) and asn.get("group_id"):
@@ -286,14 +294,17 @@ class SmartlistEngine:
             # UC1: Two-phase Cold-Start Bootstrap when groups are empty and > 12 active sessions.
             if not groups and len(active_sessions) >= BOOTSTRAP_MIN_SESSIONS:
                 cap = BOOTSTRAP_LOCAL_CLI_CAP if transport.channel == "local_cli" else len(active_sessions)
-                seed_pool = active_sessions[:cap]
+                seed_pool = [s for s in active_sessions if not s.get("is_staging_new")][:cap]
                 name_to_gid: dict[str, str] = {}
-                for offset in range(0, len(seed_pool), BOOTSTRAP_CHUNK_SIZE):
-                    chunk = seed_pool[offset : offset + BOOTSTRAP_CHUNK_SIZE]
+                pending_chunks: list[list[dict[str, Any]]] = [
+                    seed_pool[offset : offset + BOOTSTRAP_CHUNK_SIZE]
+                    for offset in range(0, len(seed_pool), BOOTSTRAP_CHUNK_SIZE)
+                ]
+                while pending_chunks:
+                    chunk = pending_chunks.pop(0)
                     prompt, sid_map = llm.build_bootstrap_prompt(chunk, list(name_to_gid.keys()), now=now)
                     res = transport.complete(prompt, track="bootstrap")
                     if not res.ok:
-                        self._record_failure(working, res.error_reason or "unreachable", now=now)
                         self._audit(
                             track="bootstrap",
                             result=res,
@@ -302,6 +313,11 @@ class SmartlistEngine:
                             active_groups=len(groups),
                             actions_summary={"error": res.error_reason},
                         )
+                        if res.error_reason == "truncated" and len(chunk) > 2:
+                            mid = len(chunk) // 2
+                            pending_chunks = [chunk[:mid], chunk[mid:], *pending_chunks]
+                            continue
+                        self._record_failure(working, res.error_reason or "unreachable", now=now)
                         llm_failed = True
                         break
                     validated, verr = llm.validate_bootstrap_response(res.parsed, sid_map)
@@ -352,6 +368,17 @@ class SmartlistEngine:
                         active_groups=len(state_machine.active_assignable_groups(working)),
                         actions_summary={"created": actions["bootstrap_created"]},
                     )
+                    if on_progress is not None and pending_chunks:
+                        try:
+                            working["revision"] = int(working.get("revision") or 0) + 1
+                            working["updated_at"] = self._now()
+                            on_progress(
+                                state_machine.project_snapshot(
+                                    working, active_sessions, pinned_active, now=self._now(), session_ttl=self.session_ttl
+                                )
+                            )
+                        except Exception:
+                            pass
                 if not llm_failed and len(state_machine.active_root_groups(working)) >= 2:
                     consolidate = True
                 # Bootstrap already classified the active pool; clear pending_fast.

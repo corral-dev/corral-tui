@@ -1077,6 +1077,7 @@ fn snapshot_session_to_seshkit(s: &SnapshotSession) -> seshkit_core::models::Ses
         superseded_by: s.superseded_by.clone(),
         live: s.live,
         pid: s.pid,
+        pid_started_at: s.pid_started_at,
         first_user_msg: s.first_user_msg.clone(),
         last_user_msg: s.last_user_msg.clone(),
         last_agent_msg: s.last_agent_msg.clone(),

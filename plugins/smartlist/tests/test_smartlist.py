@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -182,6 +183,53 @@ class CandidateFilterAndProjectionTests(unittest.TestCase):
         self.assertEqual(active[0]["ref"], "ABCDEFGH")
         self.assertEqual(active[0]["effective_active_at"], now - 30)
         self.assertEqual(active[0]["title"], "Refactor Rust sidebar snapshot")
+
+    def test_placeholder_empty_session_filtered_without_user_intent(self) -> None:
+        now = 1_765_000_000.0
+        raw = [
+            {
+                "key": "antigravity:empty1",
+                "runtime": "antigravity",
+                "title": "Antigravity · 新会话",
+                "mtime": now - 10,
+                "live": False,
+                "initiated_by": "unknown",
+            },
+            {
+                "key": "antigravity:real1",
+                "runtime": "antigravity",
+                "title": "Antigravity · 新会话",
+                "last_user": "帮我排查 smartlist 问题",
+                "mtime": now - 10,
+                "live": True,
+                "initiated_by": "human",
+            },
+        ]
+        active, _ = ingest.normalize_and_filter_sessions(raw, now=now)
+        self.assertEqual([s["key"] for s in active], ["antigravity:real1"])
+
+    def test_fetch_corral_sessions_requests_required_fields_and_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bin_path = Path(td) / "fake-corral"
+            args_log = Path(td) / "args.txt"
+            bin_path.write_text(
+                f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+Path({str(args_log)!r}).write_text(" ".join(sys.argv[1:]), encoding="utf-8")
+if "--fields" in sys.argv:
+    print(json.dumps({{"ok": True, "data": {{"sessions": [{{"key": "codex:f1", "mtime": 1765000000.0}}]}}}}))
+else:
+    print(json.dumps({{"ok": True, "data": {{"sessions": []}}}}))
+""",
+                encoding="utf-8",
+            )
+            bin_path.chmod(0o755)
+            rows = ingest.fetch_corral_sessions(corral_bin=str(bin_path))
+            self.assertEqual(len(rows), 1)
+            recorded = args_log.read_text(encoding="utf-8")
+            self.assertIn("--fields", recorded)
+            self.assertIn("mtime", recorded)
 
 
 class DynamicDomainAreaStateMachineTests(unittest.TestCase):
@@ -509,6 +557,42 @@ class LlmPipelineAndResilienceTests(unittest.TestCase):
         self.assertIn("consolidate", tracks_seen)
         self.assertEqual(res["actions"]["bootstrap_created"], 2)
         self.assertEqual(len(res["snapshot"]["groups"]), 2)
+
+    def test_bootstrap_bisects_truncated_chunk_instead_of_aborting(self) -> None:
+        now = self.clock.now
+        sessions = [_sess(f"claude:t{i}", title=f"Task {i}", mtime=now - i * 30) for i in range(1, 15)]
+        bootstrap_sizes: list[int] = []
+
+        def handler(track: str, prompt: str) -> llm.LlmCallResult:
+            if track == "bootstrap":
+                sids = re.findall(r"\b(s\d+)\b", prompt.split("Sessions:", 1)[-1])
+                bootstrap_sizes.append(len(sids))
+                if len(sids) >= 9:
+                    return llm.LlmCallResult(
+                        ok=False, error_reason="truncated", finish_reason="length", model="fake"
+                    )
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={
+                        "groups": [{"name": "Corral", "desc": "Corral tasks", "sids": sids}],
+                        "unassigned": [],
+                    },
+                    model="fake",
+                )
+            return llm.LlmCallResult(ok=True, parsed={"merges": [], "desc_updates": {}}, model="fake")
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        res = engine.refresh(force=True)
+        self.assertEqual(bootstrap_sizes, [9, 4, 5, 5])
+        self.assertIsNone(res["snapshot"]["failure_state"]["reason"])
+        self.assertEqual(len(res["snapshot"]["groups"]), 1)
+        self.assertEqual(res["snapshot"]["groups"][0]["session_count"], 14)
 
 
 class RpcAndCliTests(unittest.TestCase):

@@ -675,6 +675,7 @@ mod tests {
             superseded_by: None,
             live: false,
             pid: None,
+            pid_started_at: None,
             first_user_msg: "Fix APNs push notification delivery".into(),
             last_user_msg: "Verify receipts".into(),
             last_agent_msg: "Implemented FRAME_PUSH".into(),

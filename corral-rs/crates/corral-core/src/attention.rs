@@ -413,6 +413,7 @@ fn load_evidence_cache_map(conn: &Connection) -> HashMap<String, (String, Attent
                 observed_at: r.get::<_, f64>(6).unwrap_or(0.0),
                 source: r.get::<_, String>(7)?,
                 background_only: false,
+                stale_pre_birth: false,
             },
         ))
     }) {
@@ -620,7 +621,7 @@ pub fn sync_from_snapshot_with_pi_claims(
                 let current = existing.get(&key);
 
                 // Match Python `reconcile` liveness & waiting-recovery rules.
-                let mut suppress_synthetic_terminal = false;
+                let mut suppress_synthetic_terminal = ev.stale_pre_birth;
                 if !s.live
                     && (matches!(ev.phase.as_str(), "working" | "waiting")
                         || current
@@ -687,6 +688,22 @@ pub fn sync_from_snapshot_with_pi_claims(
                     // green dot never stays permanently stuck.
                     ev.phase = "idle".to_string();
                     ev.observed_at = current_fact_time(ev.observed_at, current, now);
+                } else if s.live
+                    && current.is_some_and(|c| {
+                        matches!(c.phase.as_str(), "working" | "waiting") && c.source == "history"
+                    })
+                    && ev.source == "history"
+                    && ev.phase == "idle"
+                {
+                    // Fresh live history inspection proved the session is idle (e.g. step
+                    // `created_at` slightly precedes `file_mtime` stored in `current.observed_at`,
+                    // or a pre-birth orphaned turn was pruned). Never let an older `history`
+                    // `working`/`waiting` row block a fresh `history` `idle` verdict.
+                    let cur_ts = current.map(|c| c.observed_at).unwrap_or(0.0);
+                    if ev.observed_at < cur_ts {
+                        ev.observed_at = cur_ts;
+                        suppress_synthetic_terminal = true;
+                    }
                 } else if s.live
                     && current.is_some_and(|c| c.phase == "waiting" && c.question_token.is_some())
                     && clean_token(ev.question_token.as_deref()).is_none()
@@ -874,6 +891,7 @@ pub fn mark_turn_submitted(
                 observed_at: current_fact_time(now, current, now),
                 source: "observer:submit".to_string(),
                 background_only: false,
+                stale_pre_birth: false,
             };
             let next = apply_evidence(current, &ev, false, now, false);
             conn.prepare_cached(
@@ -1270,9 +1288,10 @@ pub fn resolve_session_attention(
     let natively_terminal = session.status_tag == "⚠️已中断"
         || (session.status_tag == "✅已完成"
             && (session.source != "cursor" || !session.completion_id.is_empty()));
+    let explicitly_idle = db_row.is_some_and(|r| r.phase == "idle");
     let marker: &'static str = if matches!(attention, "waiting" | "working" | "unread") {
         attention
-    } else if natively_terminal {
+    } else if natively_terminal || explicitly_idle {
         ""
     } else if hosted && within_window(mtime, now, RECENT_ACTIVE_SECONDS) {
         "recent"
@@ -1327,6 +1346,7 @@ mod tests {
             status_tag: status_tag.into(),
             live,
             pid: None,
+            pid_started_at: None,
             first_user_msg: "hi".into(),
             last_user_msg: "hi".into(),
             last_agent_msg: "ok".into(),

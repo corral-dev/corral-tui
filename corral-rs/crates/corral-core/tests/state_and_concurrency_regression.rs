@@ -60,6 +60,7 @@ fn make_session(
         superseded_by: None,
         live,
         pid: live.then_some(4242),
+        pid_started_at: None,
         first_user_msg: "fix bug".into(),
         last_user_msg: "fix bug".into(),
         last_agent_msg: "done".into(),

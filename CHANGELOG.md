@@ -6,6 +6,22 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.26
+
+### English
+
+- Upgraded the `smartlist` plugin backend: pass required `--fields` to Rust `corral list --json`, add reasoning-model token budget (`8192`) and truncation chunk bisection, tighten retention to 36h with a 24-session soft cap, surface active/new sessions in `staging_new`, stream bootstrap chunks progressively over `smartlist.watch`, and keep domain naming language-neutral.
+- Improved attention accuracy for OpenCode v1 running tools, pre-birth orphaned turns/async tasks, and explicitly idle rows.
+- Hardened remote v3 handshake to fail-closed on unpinned device ML-DSA-65 keys.
+- Reduced CLI output context noise across query, run, and remote commands, fixed daemon wake-generation sampling, and improved TUI New Session hit area, clickable footer shortcuts, and Actions menu layout.
+
+### 简体中文
+
+- 升级 `smartlist` 智能会话列表后端：显式传入 Rust 版 `corral list --json` 所需 `--fields` 字段，提升推理模型 `max_tokens` 至 `8192` 并支持冷启动截断自动二分，收紧已完成会话窗口至 36 小时并增加 24 条软容量上限，新增 `staging_new` 新会话暂存区与冷启动分块流式推送，并统一语言中立的自然文法命名提示词。
+- 优化 OpenCode v1 运行态工具、历史残留异步任务与显式空闲行的关注状态判定。
+- 加固远程 v3 握手安全策略，对未固定设备 ML-DSA-65 公钥默认拒绝。
+- 精简查询、运行与远程命令的 CLI 输出噪音，修复守护进程唤醒代际采样问题，并优化 TUI 新建会话点击热区、页脚快捷入口与操作菜单布局。
+
 ## 1.0.25
 
 ### English

@@ -302,7 +302,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "corral-cli"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "anyhow",
  "chrono",
@@ -316,13 +316,13 @@ dependencies = [
  "serde",
  "serde_json",
  "seshctl-core",
- "seshkit-core",
+ "seshkit-core 0.4.0 (git+https://github.com/x0c/seshkit?rev=07f03771d506dfe082aae529648ad322106c78b9)",
  "tokio",
 ]
 
 [[package]]
 name = "corral-core"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "anyhow",
  "chrono",
@@ -332,13 +332,13 @@ dependencies = [
  "serde",
  "serde_json",
  "seshctl-core",
- "seshkit-core",
+ "seshkit-core 0.4.0 (git+https://github.com/x0c/seshkit?rev=07f03771d506dfe082aae529648ad322106c78b9)",
  "sha2",
 ]
 
 [[package]]
 name = "corral-daemon"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "anyhow",
  "base64",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "corral-remote"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -367,7 +367,7 @@ dependencies = [
  "serde",
  "serde_json",
  "seshctl-core",
- "seshkit-core",
+ "seshkit-core 0.4.0 (git+https://github.com/x0c/seshkit?rev=07f03771d506dfe082aae529648ad322106c78b9)",
  "sha3",
  "tokio",
  "tokio-tungstenite",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "corral-tmux"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "corral-core",
  "serde_json",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "corral-tui"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "anyhow",
  "chrono",
@@ -401,7 +401,7 @@ dependencies = [
  "serde",
  "serde_json",
  "seshctl-core",
- "seshkit-core",
+ "seshkit-core 0.4.0 (git+https://github.com/x0c/seshkit?rev=07f03771d506dfe082aae529648ad322106c78b9)",
  "sha2",
  "tokio",
  "unicode-width",
@@ -1504,10 +1504,23 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "seshkit-core",
+ "seshkit-core 0.4.0 (git+https://github.com/x0c/seshkit?rev=1fc72ff5a674610c883d12c9871bd2f99bf3da5c)",
  "sha2",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "seshkit-core"
+version = "0.4.0"
+source = "git+https://github.com/x0c/seshkit?rev=07f03771d506dfe082aae529648ad322106c78b9#07f03771d506dfe082aae529648ad322106c78b9"
+dependencies = [
+ "memchr",
+ "rayon",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "time",
 ]
 
 [[package]]
