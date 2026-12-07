@@ -6,6 +6,18 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.23
+
+### English
+
+- **`corral-tui` is now cross-platform across macOS, Linux, and native Windows (no WSL required):** Added native Windows x64 support powered by `psmux` (ConPTY multiplexer), including automatic sibling `psmux.exe` discovery, 1 ms `-C` control-mode handshake, Win32 process-tree & liveness detection (`CreateToolhelp32Snapshot` / `OpenProcess`), `PATHEXT` / `.cmd` / `.ps1` shim wrapping for npm-installed CLIs (`pi`, `claude`, `codex`), and a one-command PowerShell installer (`install.ps1`) with prebuilt `corral-<version>-x86_64-pc-windows-gnu.zip` release assets.
+- Advertised `host_pq_public_key` and auto-pinned device ML-DSA-65 keys during the `hello` RPC for zero-touch post-quantum E2EE v3 upgrades.
+
+### 简体中文
+
+- **`corral-tui` 现已正式支持全平台（macOS / Linux / 原生 Windows，无需 WSL）：** 新增原生 Windows x64 支持，基于 `psmux`（ConPTY 多路复用宿主）实现同目录自动发现、1 ms `-C` 控制模式握手、Win32 进程树与存活探测（`CreateToolhelp32Snapshot` / `OpenProcess`）、`PATHEXT` 与 `.cmd`/`.ps1` 脚本包装（原生兼容 npm 安装的 `pi`/`claude`/`codex`），并提供一键 PowerShell 安装脚本（`install.ps1`）与预编译 `corral-<version>-x86_64-pc-windows-gnu.zip` 发行包。
+- 在远程 `hello` RPC 中广播 `host_pq_public_key` 并自动绑定设备 ML-DSA-65 公钥，实现后量子端到端加密 v3 的无感升级。
+
 ## 1.0.22
 
 ### English

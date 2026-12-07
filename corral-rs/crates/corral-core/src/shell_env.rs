@@ -302,29 +302,109 @@ pub fn resolve_user_path_with(current: &str, shell_path: &str, home: &Path) -> S
 pub fn resolved_path() -> &'static str {
     static CACHE: OnceLock<String> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let current = std::env::var("PATH").unwrap_or_default();
-        let home = home_dir();
-        // Only pay for a login-shell probe when the inherited PATH is minimal (launchd/GUI).
-        let shell = if is_minimal_path(&current, &home) {
-            probe_login_shell_path(None)
-        } else {
-            String::new()
-        };
-        resolve_user_path_with(&current, &shell, &home)
+        #[cfg(windows)]
+        {
+            let mut entries: Vec<PathBuf> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut push_dir = |p: PathBuf| {
+                let s = p.to_string_lossy().into_owned();
+                let key = s.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+                if !key.is_empty() && seen.insert(key) {
+                    entries.push(p);
+                }
+            };
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    push_dir(dir.to_path_buf());
+                }
+            }
+            if let Some(cur) = std::env::var_os("PATH") {
+                for p in std::env::split_paths(&cur) {
+                    push_dir(p);
+                }
+            }
+            let home = home_dir();
+            for rel in [".cargo\\bin", ".local\\bin", ".bun\\bin", ".volta\\bin"] {
+                let d = home.join(rel);
+                if d.is_dir() {
+                    push_dir(d);
+                }
+            }
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                let npm = PathBuf::from(appdata).join("npm");
+                if npm.is_dir() {
+                    push_dir(npm);
+                }
+            }
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                let corral_bin = PathBuf::from(&local).join("Corral").join("bin");
+                if corral_bin.is_dir() {
+                    push_dir(corral_bin);
+                }
+            }
+            std::env::join_paths(&entries)
+                .map(|os| os.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| std::env::var("PATH").unwrap_or_default())
+        }
+        #[cfg(not(windows))]
+        {
+            let current = std::env::var("PATH").unwrap_or_default();
+            let home = home_dir();
+            // Only pay for a login-shell probe when the inherited PATH is minimal (launchd/GUI).
+            let shell = if is_minimal_path(&current, &home) {
+                probe_login_shell_path(None)
+            } else {
+                String::new()
+            };
+            resolve_user_path_with(&current, &shell, &home)
+        }
     })
 }
 
 /// Finds an executable on [`resolved_path`] (absolute paths are checked directly).
 pub fn which(bin: &str) -> Option<PathBuf> {
-    if bin.contains('/') {
-        let p = PathBuf::from(bin);
-        return is_executable(&p).then_some(p);
+    #[cfg(windows)]
+    {
+        if bin.contains('/') || bin.contains('\\') {
+            let p = PathBuf::from(bin);
+            return is_executable(&p).then_some(p);
+        }
+        let exts: Vec<String> = std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM;.PS1".to_string())
+            .split(';')
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let has_ext = Path::new(bin).extension().is_some();
+        for dir in std::env::split_paths(resolved_path()) {
+            if has_ext {
+                let cand = dir.join(bin);
+                if is_executable(&cand) {
+                    return Some(cand);
+                }
+            } else {
+                for ext in &exts {
+                    let cand = dir.join(format!("{bin}{ext}"));
+                    if is_executable(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        None
     }
-    resolved_path()
-        .split(':')
-        .filter(|d| !d.is_empty())
-        .map(|d| Path::new(d).join(bin))
-        .find(|p| is_executable(p))
+    #[cfg(not(windows))]
+    {
+        if bin.contains('/') {
+            let p = PathBuf::from(bin);
+            return is_executable(&p).then_some(p);
+        }
+        resolved_path()
+            .split(':')
+            .filter(|d| !d.is_empty())
+            .map(|d| Path::new(d).join(bin))
+            .find(|p| is_executable(p))
+    }
 }
 
 /// Applies [`resolved_path`] to a child command's environment.

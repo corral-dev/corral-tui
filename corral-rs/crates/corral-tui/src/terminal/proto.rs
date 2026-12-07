@@ -5,8 +5,12 @@
 //! - OSC 52 clipboard copy (pure-Rust Base64 + tmux DCS passthrough)
 
 use crate::core::theme::ThemeMode;
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +199,12 @@ pub fn parse_osc10_11_response(resp: &str) -> Option<TerminalColors> {
 
 /// Bounded OSC 10+11 foreground/background probe with tmux DCS passthrough and `tcflush`.
 /// Never blocks startup; returns `None` when piped or unresponsive.
+#[cfg(not(unix))]
+pub fn probe_terminal_colors() -> Option<TerminalColors> {
+    None
+}
+
+#[cfg(unix)]
 pub fn probe_terminal_colors() -> Option<TerminalColors> {
     let stdin = io::stdin();
     let fd = stdin.as_raw_fd();

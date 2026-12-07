@@ -41,6 +41,25 @@ impl IsolatedEnv {
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::create_dir_all(&project_dir).unwrap();
 
+        let now = chrono::Utc::now();
+        let ts0 = (now - chrono::Duration::seconds(120))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let ts1 = (now - chrono::Duration::seconds(115))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let codex_day = now.format("%Y/%m/%d").to_string();
+        let codex_file = "rollout-fixture-01a20000-0000-7000-8000-000000000002.jsonl";
+        let ts_c0 = (now - chrono::Duration::seconds(60))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let ts_c1 = (now - chrono::Duration::seconds(59))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let ts_c2 = (now - chrono::Duration::seconds(56))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+
         // Seed synthetic Claude Code session
         let claude_dir = home.join(".claude/projects/-tmp-proj-alpha");
         std::fs::create_dir_all(&claude_dir).unwrap();
@@ -49,26 +68,31 @@ impl IsolatedEnv {
             claude_dir.join("11111111-2222-4333-8444-555555555555.jsonl"),
             format!(
                 concat!(
-                    "{{\"type\":\"user\",\"timestamp\":\"2026-12-06T03:10:00Z\",\"cwd\":\"{cwd}\",\"message\":{{\"role\":\"user\",\"content\":\"Implement FluxCapacitor99 check\"}}}}\n",
-                    "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-06T03:10:05Z\",\"cwd\":\"{cwd}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"FluxCapacitor99 verified.\"}}]}}}}\n"
+                    "{{\"type\":\"user\",\"timestamp\":\"{ts0}\",\"cwd\":\"{cwd}\",\"message\":{{\"role\":\"user\",\"content\":\"Implement FluxCapacitor99 check\"}}}}\n",
+                    "{{\"type\":\"assistant\",\"timestamp\":\"{ts1}\",\"cwd\":\"{cwd}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"FluxCapacitor99 verified.\"}}]}}}}\n"
                 ),
-                cwd = proj_str
+                cwd = proj_str,
+                ts0 = ts0,
+                ts1 = ts1
             ),
         )
         .unwrap();
 
         // Seed synthetic Codex session
-        let codex_dir = home.join(".codex/sessions/2026/12/06");
+        let codex_dir = home.join(".codex/sessions").join(&codex_day);
         std::fs::create_dir_all(&codex_dir).unwrap();
         std::fs::write(
-            codex_dir.join("rollout-2026-12-06T03-11-00-01a20000-0000-7000-8000-000000000002.jsonl"),
+            codex_dir.join(codex_file),
             format!(
                 concat!(
-                    "{{\"type\":\"session_meta\",\"timestamp\":\"2026-12-06T03:11:00Z\",\"payload\":{{\"id\":\"01a20000-0000-7000-8000-000000000002\",\"cwd\":\"{cwd}\"}}}}\n",
-                    "{{\"type\":\"event_msg\",\"timestamp\":\"2026-12-06T03:11:01Z\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Audit QuantumWidget77\"}}}}\n",
-                    "{{\"type\":\"event_msg\",\"timestamp\":\"2026-12-06T03:11:04Z\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t1\",\"last_agent_message\":\"QuantumWidget77 ok\"}}}}\n"
+                    "{{\"type\":\"session_meta\",\"timestamp\":\"{ts_c0}\",\"payload\":{{\"id\":\"01a20000-0000-7000-8000-000000000002\",\"cwd\":\"{cwd}\"}}}}\n",
+                    "{{\"type\":\"event_msg\",\"timestamp\":\"{ts_c1}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Audit QuantumWidget77\"}}}}\n",
+                    "{{\"type\":\"event_msg\",\"timestamp\":\"{ts_c2}\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t1\",\"last_agent_message\":\"QuantumWidget77 ok\"}}}}\n"
                 ),
-                cwd = proj_str
+                cwd = proj_str,
+                ts_c0 = ts_c0,
+                ts_c1 = ts_c1,
+                ts_c2 = ts_c2
             ),
         )
         .unwrap();
@@ -806,19 +830,45 @@ fn p0_default_json_envelopes_and_schema_parity() {
     // Seed a rich Codex rollout with a tool call and long (>500 char) output to verify `share`.
     let long_tool_out =
         "OUTPUT_MARKER_DeepNeedle42_".to_string() + &"X".repeat(620) + "_END_MARKER";
-    let codex_dir = env.home.join(".codex/sessions/2026/12/06");
+    let now = chrono::Utc::now();
+    let codex_dir = env
+        .home
+        .join(".codex/sessions")
+        .join(now.format("%Y/%m/%d").to_string());
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let rollout_name = "rollout-fixture-01a20000-0000-7000-8000-000000000002.jsonl";
+    let t0 = (now - chrono::Duration::seconds(30))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let t1 = (now - chrono::Duration::seconds(29))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let t2 = (now - chrono::Duration::seconds(28))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let t3 = (now - chrono::Duration::seconds(27))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let t4 = (now - chrono::Duration::seconds(26))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     std::fs::write(
-        codex_dir.join("rollout-2026-12-06T03-11-00-01a20000-0000-7000-8000-000000000002.jsonl"),
+        codex_dir.join(rollout_name),
         format!(
             concat!(
-                "{{\"type\":\"session_meta\",\"timestamp\":\"2026-12-06T03:11:00Z\",\"payload\":{{\"id\":\"01a20000-0000-7000-8000-000000000002\",\"cwd\":\"{cwd}\"}}}}\n",
-                "{{\"type\":\"event_msg\",\"timestamp\":\"2026-12-06T03:11:01Z\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Audit QuantumWidget77\"}}}}\n",
-                "{{\"type\":\"response_item\",\"timestamp\":\"2026-12-06T03:11:02Z\",\"payload\":{{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"{{\\\"cmd\\\":\\\"echo hi\\\"}}\",\"call_id\":\"call_tool_1\"}}}}\n",
-                "{{\"type\":\"response_item\",\"timestamp\":\"2026-12-06T03:11:03Z\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call_tool_1\",\"output\":\"{tool_out}\"}}}}\n",
-                "{{\"type\":\"event_msg\",\"timestamp\":\"2026-12-06T03:11:04Z\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t1\",\"last_agent_message\":\"QuantumWidget77 ok\"}}}}\n"
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{t0}\",\"payload\":{{\"id\":\"01a20000-0000-7000-8000-000000000002\",\"cwd\":\"{cwd}\"}}}}\n",
+                "{{\"type\":\"event_msg\",\"timestamp\":\"{t1}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Audit QuantumWidget77\"}}}}\n",
+                "{{\"type\":\"response_item\",\"timestamp\":\"{t2}\",\"payload\":{{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"{{\\\"cmd\\\":\\\"echo hi\\\"}}\",\"call_id\":\"call_tool_1\"}}}}\n",
+                "{{\"type\":\"response_item\",\"timestamp\":\"{t3}\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call_tool_1\",\"output\":\"{tool_out}\"}}}}\n",
+                "{{\"type\":\"event_msg\",\"timestamp\":\"{t4}\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t1\",\"last_agent_message\":\"QuantumWidget77 ok\"}}}}\n"
             ),
             cwd = env.project_dir.display(),
             tool_out = long_tool_out,
+            t0 = t0,
+            t1 = t1,
+            t2 = t2,
+            t3 = t3,
+            t4 = t4,
         ),
     )
     .unwrap();

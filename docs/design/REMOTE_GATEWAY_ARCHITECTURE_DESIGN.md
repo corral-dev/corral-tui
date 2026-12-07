@@ -112,3 +112,14 @@ When the worker is starting or restarting, `/healthz` still responds immediately
 - **Packaging**: `scripts/build-dist.sh` verifying macOS `universal2` + all 4 Linux cross-compiled wheels (`--zig`), followed by full `release.py` publication.
 
 <!-- 该文档整理/压缩于 2026-12-05 -->
+
+## Post-Quantum E2EE v3 (`XWing` + `ML-DSA-65`)
+
+- **Wire framing over `FRAME_HELLO` (`0x03`)** (zero Relay changes, disjoint payload lengths from v2 `64 B`/`32 B`):
+  1. Device → Host (`65 B`): `[0x03] || dev_static_x25519(32) || device_nonce(32)`
+  2. Host → Device (`4526 B`): `[0x03] || host_xwing_pk(1216) || host_mldsa65_sig(3309)`
+  3. Device → Host (`6382 B`): `[0x03] || dev_mldsa65_pk(1952) || xwing_ct(1120) || dev_mldsa65_sig(3309)`
+  4. Host → Device (`1 B`): `[0x03]` finalize ACK, then both sides switch to `ChaCha20-Poly1305` `SecureChannel` derived via `HKDF-SHA256` (`corral/remote/v3 d2h` / `h2d`).
+- **Key persistence & zero-touch upgrade**:
+  - Host stores its 32 B `ML-DSA-65` seed in `~/.local/state/corral/remote/mldsa65.key` (`0o600`), advertises `capabilities.pq_v3 = true` and `host_pq_public_key` in `hello`, and fail-closed pins each device's `pq_public_key` once in `remote.json`.
+  - Apple clients persist a 32 B `ML-DSA-65` seed in Keychain (`mldsa65`), send `pq_public_key` in `hello`, pin `host_pq_public_key` once in `HostStore`, and automatically negotiate v3 on the next reconnect without re-pairing.

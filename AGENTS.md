@@ -64,7 +64,7 @@ Read the documents whose described content is relevant before deciding or changi
 | 手机远程接力（开发机侧） | `cli/corral-rs/crates/corral-remote/src/` · `cli/docs/REMOTE_KNOWLEDGE_BASE.md`（公开默认关中继、无维护者域名） |
 | Apple 客户端（iPhone + Mac） | `apple/` · `apple/AGENTS.md` · `apple/{Shared/,macOS/}` · `apple/docs/UI_DESIGN_KNOWLEDGE_BASE.md` · `apple/docs/design/MACOS_CLIENT_DESIGN.md`（局域网优先；开源/自编译版禁内置共享中继） |
 | 零知识中继与 APNs | `relay/` · `relay/docs/PROTOCOL_V2.md` · 自建见 `relay/README.md`；多租户公网运维仅在私有 agentsync |
-| Windows / WSL 兼容（不做） | `cli/docs/design/WINDOWS_COMPATIBILITY_DESIGN.md` |
+| 原生 Windows 支持（`psmux`） | `cli/docs/design/WINDOWS_COMPATIBILITY_DESIGN.md` · `cli/install.ps1` |
 | 开源发布、安装与版本同步 | `cli/scripts/{release.py,build-dist.sh,publish-release.sh}` · `cli/docs/RELEASE_RUNBOOK.md` · `cli/install.sh` · `apple/macOS/Updates/MacCLISync.swift` |
 | CI 流水线与自检 | `cli/.github/workflows/test.yml` · `cli/scripts/ci-test.py` · `cli/.githooks/pre-push` · `cli/selftest.sh` |
 | 隐私与本地数据边界 | `cli/PRIVACY.md` |
@@ -106,7 +106,7 @@ Read the documents whose described content is relevant before deciding or editin
 - [Remote KB](docs/REMOTE_KNOWLEDGE_BASE.md) · [Mobile data plane](docs/design/MOBILE_REMOTE_DATA_PLANE_DESIGN.md) · [Mobile actions](docs/design/MOBILE_SESSION_ACTIONS_DESIGN.md) · [Remote gateway](docs/design/REMOTE_GATEWAY_ARCHITECTURE_DESIGN.md): Encrypted remote transport, streaming and gateway architecture.
 - [Delegation design](docs/design/AGENT_SESSION_DELEGATION_DESIGN.md) · [Hosted lifecycle](docs/design/HOSTED_SESSION_LIFECYCLE_DESIGN.md) · [Session identity](docs/design/PI_SESSION_IDENTITY_EXTENSION_DESIGN.md) · [Bundled skills](docs/design/BUNDLED_AGENT_SKILLS_DESIGN.md) · [SKILL](docs/SKILL.md): Agent control, [model selection](docs/design/AGENT_SESSION_DELEGATION_DESIGN.md#fresh-creation-and-model-selection), lifecycle and CLI contracts.
 - [Plugin architecture](docs/design/PLUGIN_ARCHITECTURE_DESIGN.md) · [Plugin dev guide](docs/PLUGIN_DEVELOPMENT_GUIDE.md) · [Workflow design](docs/design/CORRAL_WORKFLOW_DESIGN.md) · [Ideas mixed input](docs/design/IDEAS_MIXED_INPUT_DESIGN.md) · [Web task butler](docs/design/WEB_TASK_BUTLER_DESIGN.md): External plugins and orchestration.
-- [Session title](docs/design/SESSION_TITLE_DESIGN.md) · [Windows compat (declined)](docs/design/WINDOWS_COMPATIBILITY_DESIGN.md): Title generation/sync and platform scope.
+- [Session title](docs/design/SESSION_TITLE_DESIGN.md) · [Windows compat](docs/design/WINDOWS_COMPATIBILITY_DESIGN.md): Title generation/sync and native Windows (`psmux`) support.
 
 ## 架构与产品硬约束
 

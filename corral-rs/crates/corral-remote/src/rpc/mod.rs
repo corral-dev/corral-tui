@@ -387,7 +387,46 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         let _ = remember_client_theme(ctx, params);
     }
     let dir = remote_dir();
-    let state = load_state_from(&dir);
+    let mut state = load_state_from(&dir);
+    let host_pq_public_key = crate::config::load_or_create_mldsa65_seed_in(&dir)
+        .ok()
+        .and_then(|seed| crate::pq_crypto::MlDsa65Identity::from_seed(&seed).ok())
+        .map(|id| {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(id.public_key_bytes())
+        })
+        .unwrap_or_default();
+
+    // Auto-pin device ML-DSA-65 public key over the authenticated E2EE channel on first upgrade.
+    // Fail-closed: never silently overwrite an already-pinned device PQ key.
+    if !is_data_plane && ctx.is_some_and(|c| c.paired && !c.readonly) {
+        if let (Some(dev_pk), Some(pq_b64)) = (
+            ctx.and_then(|c| c.device_pubkey),
+            params
+                .get("pq_public_key")
+                .and_then(Value::as_str)
+                .map(str::trim),
+        ) {
+            if !pq_b64.is_empty() {
+                use base64::Engine;
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(pq_b64) {
+                    if decoded.len() == crate::pq_crypto::MLDSA65_PUBLIC_KEY_LEN {
+                        let pk_hex: String = dev_pk.iter().map(|b| format!("{b:02x}")).collect();
+                        if let Some(dev) = state
+                            .devices
+                            .iter_mut()
+                            .find(|d| d.public_key.eq_ignore_ascii_case(&pk_hex))
+                        {
+                            if dev.pq_public_key.is_empty() {
+                                dev.pq_public_key = pq_b64.to_string();
+                                let _ = crate::config::save_state_to(&dir, &state);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let pairing_open = has_open_pairing_window(&dir);
     let is_paired = ctx.map(|c| c.paired).unwrap_or(true);
     let runtimes = if is_paired {
@@ -439,6 +478,7 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         "session_create_receipts",
         "session_model_switch",
         "plugin_management",
+        "pq_v3",
     ];
     if has_quotas {
         features.push("quotas");
@@ -471,6 +511,7 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         "quotas": has_quotas,
         "plugin_management": true,
         "session_model_switch": true,
+        "pq_v3": true,
         "planes": ["control", "data"],
         "plugins": plugins_caps,
         "features": features,
@@ -492,6 +533,7 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         "local_enabled": state.local_enabled,
         "local_hints": local_hints,
         "runtimes": runtimes,
+        "host_pq_public_key": host_pq_public_key,
         "capabilities": capabilities,
     });
     if is_paired
@@ -1001,5 +1043,24 @@ mod tests {
         );
         assert_eq!(done["ok"], true);
         assert_eq!(done["d"]["status"], "delivered");
+    }
+
+    #[test]
+    fn hello_advertises_pq_v3_and_host_mldsa65_public_key() {
+        use base64::Engine;
+        let res = dispatch_rpc(
+            &json!({ "id": "pq-hello", "m": "hello", "p": {} }),
+            "1.0.21-test",
+        );
+        assert_eq!(res["ok"], true);
+        let d = &res["d"];
+        assert_eq!(d["capabilities"]["pq_v3"], true);
+        let features = d["capabilities"]["features"].as_array().unwrap();
+        assert!(features.iter().any(|v| v.as_str() == Some("pq_v3")));
+        let b64 = d["host_pq_public_key"].as_str().unwrap_or("");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64 host_pq_public_key");
+        assert_eq!(decoded.len(), crate::pq_crypto::MLDSA65_PUBLIC_KEY_LEN);
     }
 }

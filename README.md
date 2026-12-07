@@ -14,7 +14,7 @@
   <a href="https://github.com/corral-dev/corral-tui/releases/latest"><img src="https://img.shields.io/github/v/release/corral-dev/corral-tui?color=256B4C&label=release" alt="Latest release"></a>
   <a href="https://github.com/corral-dev/corral-tui/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/corral-dev/corral-tui/test.yml?label=tests" alt="Tests"></a>
   <a href="https://github.com/x0c/homebrew-tap"><img src="https://img.shields.io/badge/homebrew-x0c%2Ftap%2Fcorral-256B4C" alt="Homebrew"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-256B4C" alt="Platforms: macOS and Linux">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-256B4C" alt="Platforms: macOS, Linux, and Windows">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
@@ -211,7 +211,7 @@ Bring your own local CLI installations and subscriptions—no proxy billing, no 
 
 | Component | Role | Platform & Availability |
 | --- | --- | --- |
-| **[corral-tui](https://github.com/corral-dev/corral-tui)** | Terminal cockpit, live TUI host, A2A, workflows & CLI | macOS / Linux · MIT |
+| **[corral-tui](https://github.com/corral-dev/corral-tui)** | Terminal cockpit, live TUI host, A2A, workflows & CLI | macOS / Linux / Windows · MIT |
 | **[corral-apple](https://github.com/corral-dev/corral-apple)** | Native Mac (`macOS 26+`) & iPhone (`iOS 17+`) companions | Mac: [signed DMG](https://github.com/corral-dev/corral-apple/releases/latest) / Homebrew Cask · iPhone: Xcode source build · GPL-3.0 |
 | **[corral-relay](https://github.com/corral-dev/corral-relay)** | Self-hosted, E2EE WebSocket relay + optional APNs bridge | macOS / Linux / Windows · AGPL-3.0-only |
 
@@ -227,6 +227,15 @@ corral
 ```
 
 Use the full tap name: bare `brew install corral` installs an unrelated tool. Homebrew handles `tmux` automatically.
+
+On **Windows (native, no WSL required)** in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.ps1 | iex
+corral
+```
+
+Installs native `corral-tui-rs.exe` and `psmux.exe` (ConPTY multiplexer) into `%LOCALAPPDATA%\Corral\bin` and adds it to your user `PATH`.
 
 Upgrade with `brew update && brew upgrade x0c/tap/corral`, or run `corral update` for interactive self-updates (keeps `/Applications/Corral.app` aligned unless `--no-mac` is passed).
 

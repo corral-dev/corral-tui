@@ -6,7 +6,10 @@
 //! - `~/.pi/agent/extensions/corral-session-identity/` & `claims/v1/<instance_id>.json`
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

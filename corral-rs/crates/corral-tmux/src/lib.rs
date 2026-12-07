@@ -97,21 +97,9 @@ fn emit_stream_bytes(tmux_name: &str, bytes: Vec<u8>) {
     }
 }
 
-/// Resolves the `tmux` executable path (preferring `shell_env::which`, then Homebrew).
+/// Resolves the `tmux`-compatible executable path (`psmux.exe` / `tmux.exe` on Windows).
 pub fn tmux_bin() -> &'static str {
-    static BIN: OnceLock<String> = OnceLock::new();
-    BIN.get_or_init(|| {
-        if let Some(p) = corral_core::shell_env::which("tmux") {
-            return p.display().to_string();
-        }
-        if Path::new("/opt/homebrew/bin/tmux").exists() {
-            "/opt/homebrew/bin/tmux".to_string()
-        } else if Path::new("/usr/local/bin/tmux").exists() {
-            "/usr/local/bin/tmux".to_string()
-        } else {
-            "tmux".to_string()
-        }
-    })
+    corral_core::paths::resolve_tmux_bin()
 }
 
 /// Returns the active Corral tmux socket name (`CORRAL_TMUX_SOCKET` / `SC_TMUX_SOCKET` or default).
@@ -125,6 +113,7 @@ pub fn tmux_socket_name() -> String {
 pub fn apply_tmux_env(cmd: &mut Command) -> &mut Command {
     cmd.env_remove("LD_LIBRARY_PATH");
     cmd.env_remove("RUNNER_TRACKING_ID");
+    #[cfg(unix)]
     cmd.env("TMUX_TMPDIR", "/tmp");
     cmd.env("PATH", corral_core::shell_env::resolved_path());
     let lang = std::env::var("LANG")
@@ -302,7 +291,8 @@ impl ControlChannel {
             .spawn()
             .ok()?;
 
-        let stdin = child.stdin.take()?;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
 
         let pending: Arc<Mutex<VecDeque<PendingReq>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -311,6 +301,16 @@ impl ControlChannel {
             .lock()
             .unwrap()
             .push_back(PendingReq { tx: Some(init_tx) });
+
+        // psmux on Windows does not emit an unsolicited initial %begin/%end block on
+        // `-C attach-session`, so send a lightweight probe command to complete handshake immediately.
+        #[cfg(windows)]
+        {
+            if writeln!(stdin, "display-message -p ok").is_err() || stdin.flush().is_err() {
+                let _ = child.kill();
+                return None;
+            }
+        }
 
         let alive = Arc::new(AtomicBool::new(true));
         let stream_active = Arc::new(AtomicBool::new(initial_stream_active));
@@ -739,7 +739,14 @@ pub fn query_pane_state_via(ch: &ControlChannel, tmux_name: &str) -> Option<Pane
         tmux_quote(tmux_name)
     );
     let out = ch.request(&cmd, Duration::from_millis(400)).ok()?;
-    parse_pane_state_line(&out)
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut state = parse_pane_state_line(&out)?;
+    // psmux 3.4.0 may report cursor_flag=0 even when the hardware cursor is visible (upstream #810).
+    #[cfg(windows)]
+    {
+        state.cursor_visible = true;
+    }
+    Some(state)
 }
 
 /// Queries cursor, mouse flag, scrollback size, and cursor visibility via a one-shot `tmux display-message`.
@@ -752,7 +759,13 @@ pub fn query_pane_state_external(tmux_name: &str) -> Option<PaneState> {
     if !out.status.success() {
         return None;
     }
-    parse_pane_state_line(&String::from_utf8_lossy(&out.stdout))
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut state = parse_pane_state_line(&String::from_utf8_lossy(&out.stdout))?;
+    #[cfg(windows)]
+    {
+        state.cursor_visible = true;
+    }
+    Some(state)
 }
 
 /// Queries pane state using a pooled control channel, falling back to one-shot tmux.
@@ -853,6 +866,12 @@ pub fn resize_pane_window(tmux_name: &str, width: u16, height: u16) -> bool {
 }
 
 fn terminfo_exists(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = name;
+        true
+    }
+    #[cfg(not(windows))]
     Command::new("infocmp")
         .args(["-x", name])
         .stdout(Stdio::null())
@@ -1037,15 +1056,9 @@ fn keepalive_unix_socket_path(socket: &str) -> std::path::PathBuf {
         .join(socket)
 }
 
-#[cfg(unix)]
 #[cfg(target_os = "macos")]
 fn keepalive_server_connectable(socket: &str) -> bool {
     std::os::unix::net::UnixStream::connect(keepalive_unix_socket_path(socket)).is_ok()
-}
-
-#[cfg(not(unix))]
-fn keepalive_server_connectable(_socket: &str) -> bool {
-    false
 }
 
 fn xml_escape(s: &str) -> String {

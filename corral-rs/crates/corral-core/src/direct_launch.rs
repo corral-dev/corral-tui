@@ -78,16 +78,7 @@ fn new_short_ident() -> String {
 }
 
 fn tmux_bin() -> String {
-    if let Some(p) = crate::shell_env::which("tmux") {
-        return p.display().to_string();
-    }
-    if Path::new("/opt/homebrew/bin/tmux").exists() {
-        "/opt/homebrew/bin/tmux".to_string()
-    } else if Path::new("/usr/local/bin/tmux").exists() {
-        "/usr/local/bin/tmux".to_string()
-    } else {
-        "tmux".to_string()
-    }
+    crate::paths::resolve_tmux_bin().to_string()
 }
 
 fn is_runtime_subcommand(runtime: &str, token: &str) -> bool {
