@@ -6,6 +6,18 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.25
+
+### English
+
+- Added full-text search pagination across the remote protocol and CLI/TUI, fixing result truncation and historical hit coverage in `corral-tui`.
+- Fixed a Codex LRU panic in attention tracking, added daemon loop supervision, and closed status edge cases.
+
+### 简体中文
+
+- 为全文搜索新增分页支持，修复 `corral-tui` 搜索结果截断与历史命中不全的问题。
+- 修复关注状态追踪中的 Codex LRU 崩溃，补充守护进程循环监督并收口状态边界条件。
+
 ## 1.0.24
 
 ### English

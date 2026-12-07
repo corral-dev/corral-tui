@@ -1026,6 +1026,17 @@ fn render_actions_modal(
                     Span::styled(format!("{desc} "), Style::default().fg(pal.muted).bg(bg)),
                 ]));
             }
+            ActionChoice::DeleteSession => {
+                let lbl = "  Delete session";
+                let desc = "remove from history";
+                let pad = inner_w.saturating_sub(lbl.width() + desc.width() + 1);
+                lines.push(Line::from(vec![
+                    Span::styled(rail, Style::default().fg(pal.primary).bg(bg)),
+                    Span::styled(lbl, Style::default().fg(pal.error).bg(bg)),
+                    Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+                    Span::styled(format!("{desc} "), Style::default().fg(pal.muted).bg(bg)),
+                ]));
+            }
             ActionChoice::NewFromHistory {
                 runtime,
                 same_assistant,

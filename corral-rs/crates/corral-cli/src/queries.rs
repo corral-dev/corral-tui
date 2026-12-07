@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use corral_core::attention::{
-    load_attention_map, load_views_map, resolve_session_attention, AttentionRow,
+    load_attention_map, load_views_map, lookup_attention_row, resolve_session_attention,
+    AttentionRow,
 };
 use corral_core::control::{
     build_resume_argv, detect_installed_runtimes, load_active_runs, DelegatedRunInfo,
@@ -641,7 +642,7 @@ pub fn cmd_peers(
         let run = active_runs
             .get(&key)
             .or_else(|| active_runs.get(&short_key));
-        let att_row = attention_map.get(&key);
+        let att_row = lookup_attention_row(&attention_map, s);
         let resolved = resolve_session_attention(s, att_row, run, now);
         let state = peer_state(s, att_row, run, now);
         let control = session_control_mode(s);
@@ -885,7 +886,7 @@ pub fn cmd_list(
             let run = active_runs
                 .get(&key)
                 .or_else(|| active_runs.get(&short_key));
-            let obj = session_to_json(s, attention_map.get(&key), run, now);
+            let obj = session_to_json(s, lookup_attention_row(&attention_map, s), run, now);
             project_fields(obj, field_list.as_deref(), compact)
         })
         .collect();
@@ -1294,7 +1295,7 @@ pub fn cmd_search(
             let run = active_runs
                 .get(&key)
                 .or_else(|| active_runs.get(&short_key));
-            let mut obj = session_to_json(s, attention_map.get(&key), run, now);
+            let mut obj = session_to_json(s, lookup_attention_row(&attention_map, s), run, now);
             if let Some(m) = obj.as_object_mut() {
                 m.insert("score".into(), json!(h.score));
                 m.insert("matched_fields".into(), json!(h.matched_fields));
@@ -1508,7 +1509,12 @@ pub fn cmd_show(
     let run = active_runs
         .get(&key)
         .or_else(|| active_runs.get(&short_key));
-    let mut base_obj = session_to_json(&snap_sess, attention_map.get(&key), run, now);
+    let mut base_obj = session_to_json(
+        &snap_sess,
+        lookup_attention_row(&attention_map, &snap_sess),
+        run,
+        now,
+    );
 
     let first_raw = all_msgs
         .iter()
@@ -1552,7 +1558,12 @@ pub fn cmd_show(
         std::fs::write(&out_path, &bytes)
             .map_err(|e| CliError::usage(format!("failed writing {}: {e}", out_path.display())))?;
         let mut summary = project_fields(
-            session_to_json(&snap_sess, attention_map.get(&key), run, now),
+            session_to_json(
+                &snap_sess,
+                lookup_attention_row(&attention_map, &snap_sess),
+                run,
+                now,
+            ),
             field_list.as_deref(),
             compact,
         );
@@ -2087,7 +2098,7 @@ pub fn cmd_context(
             let run = active_runs
                 .get(&key)
                 .or_else(|| active_runs.get(&short_key));
-            session_to_json(s, attention_map.get(&key), run, now)
+            session_to_json(s, lookup_attention_row(&attention_map, s), run, now)
         })
         .collect();
     let active_count = rows

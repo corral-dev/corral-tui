@@ -107,10 +107,15 @@ pub fn handle_search_rpc(
 
 fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext>) -> Value {
     let q = params.get("q").and_then(Value::as_str).unwrap_or("").trim();
+    let offset = params
+        .get("offset")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0);
     let top = params
         .get("top")
         .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, 100))
+        .map(|n| (n as usize).clamp(1, 200))
         .unwrap_or(40);
     let max_lines = params
         .get("max_lines")
@@ -132,7 +137,10 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
         });
 
     if q.is_empty() {
-        return ok_response(req_id, json!({ "total": 0, "matches": [] }));
+        return ok_response(
+            req_id,
+            json!({ "total": 0, "offset": 0, "has_more": false, "matches": [] }),
+        );
     }
 
     let cancel = register_channel_search_cancel(ctx);
@@ -160,9 +168,10 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
 
     let svc = corral_core::search_index::global_search_service();
     let outcome = if svc.is_started() {
-        match svc.query_fulltext(
+        match svc.query_fulltext_page(
             q,
             runtime_filter.as_deref(),
+            offset,
             top,
             max_lines,
             &titles_map,
@@ -200,10 +209,11 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
                 entries,
                 updated_at: now,
             };
-            snap.search(
+            snap.search_page(
                 &overlay_sessions,
                 q,
                 runtime_filter.as_deref(),
+                offset,
                 top,
                 max_lines,
                 &titles_map,
@@ -251,8 +261,8 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
                 &cancel,
             );
             let total = hits.len();
-            let mut pairs = Vec::with_capacity(hits.len().min(top));
-            for h in hits.into_iter().take(top) {
+            let mut pairs = Vec::with_capacity(hits.len().saturating_sub(offset).min(top));
+            for h in hits.into_iter().skip(offset).take(top) {
                 if let Some(sess) = by_key.remove(&h.key) {
                     pairs.push((sess, h));
                 }
@@ -291,10 +301,13 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
         })
         .collect();
 
+    let has_more = offset.saturating_add(matches.len()) < outcome.total;
     ok_response(
         req_id,
         json!({
             "total": outcome.total,
+            "offset": offset,
+            "has_more": has_more,
             "matches": matches,
         }),
     )

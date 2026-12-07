@@ -39,7 +39,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let list_area = Rect::new(x0, area.y + 5, w, area.height - 5);
 
     // 1. + New session (row 0) + owned blank row (row 1)
-    app.hits.new_session_rect = Rect::new(x0, y_new, w, 1);
+    app.hits.new_session_rect = Rect::new(x0, y_new, w, 2);
     fill_row(buf, x0, y_new, w, pal.foreground, pal.surface);
     fill_row(buf, x0, y_new + 1, w, pal.foreground, pal.surface);
     let mut cx = draw_str(

@@ -21,6 +21,7 @@ pub enum ActionChoice {
         available: bool,
         unavailable_text: Option<String>,
     },
+    DeleteSession,
     NewFromHistory {
         runtime: String,
         same_assistant: bool,
@@ -32,7 +33,7 @@ impl ActionChoice {
     pub fn is_selectable(&self) -> bool {
         match self {
             Self::Header(_) => false,
-            Self::ExportJsonl => true,
+            Self::ExportJsonl | Self::DeleteSession => true,
             Self::CopySession { available, .. }
             | Self::RestartSession { available, .. }
             | Self::CopyCorralId { available, .. }

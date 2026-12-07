@@ -446,6 +446,7 @@ impl AppState {
                     Some("unavailable".to_string())
                 },
             },
+            ActionChoice::DeleteSession,
             ActionChoice::Header("New session from this history".to_string()),
         ];
         for rt in ACTIVE_RUNTIMES {
