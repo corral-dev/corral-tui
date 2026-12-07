@@ -9,6 +9,7 @@ description = "Pure-Rust high-availability WebSocket/UDS remote gateway, E2E cry
 [dependencies]
 anyhow.workspace = true
 seshctl-core.workspace = true
+aws-lc-rs = "1"
 base64 = "0.22"
 corral-core = { path = "../corral-core" }
 corral-tmux = { path = "../corral-tmux" }
@@ -18,9 +19,10 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 getrandom = "0.2"
 ring = "0.17"
 rusqlite.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
+sha3 = "0.10"
 seshkit-core.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "process", "macros"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake", "connect", "rustls-tls-webpki-roots"] }

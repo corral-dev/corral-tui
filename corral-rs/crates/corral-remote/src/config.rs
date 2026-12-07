@@ -87,6 +87,8 @@ pub struct PairedDevice {
     pub id: String,
     pub name: String,
     pub public_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pq_public_key: String,
     #[serde(default)]
     pub paired_at: f64,
     #[serde(default)]
@@ -229,6 +231,41 @@ pub fn load_or_create_host_key_in(dir: &Path) -> Result<[u8; 32]> {
     let key = generate_host_key_bytes()?;
     atomic_write_bytes(&path, &key)?;
     Ok(key)
+}
+
+pub fn load_or_create_mldsa65_seed_in(dir: &Path) -> Result<[u8; 32]> {
+    let path = dir.join("mldsa65.key");
+    if let Ok(raw) = fs::read(&path) {
+        if raw.len() == 32 {
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&raw);
+            return Ok(seed);
+        }
+    }
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed)
+        .map_err(|e| anyhow::anyhow!("CSPRNG failed generating ML-DSA-65 seed: {e}"))?;
+    atomic_write_bytes(&path, &seed)?;
+    Ok(seed)
+}
+
+pub fn resolve_pinned_device_pq_pubkey(
+    dir: &Path,
+    device_pubkey: &[u8; 32],
+    static_pinned: &std::collections::HashMap<[u8; 32], Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if let Some(pk) = static_pinned.get(device_pubkey) {
+        return Some(pk.clone());
+    }
+    let state = load_state_from(dir);
+    let dev = find_device_by_pubkey_bytes(&state, device_pubkey)?;
+    if dev.pq_public_key.trim().is_empty() {
+        return None;
+    }
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(dev.pq_public_key.trim())
+        .ok()
 }
 
 pub fn ensure_initialized_state(dir: &Path) -> Result<(RemoteState, [u8; 32], [u8; 32])> {
@@ -637,6 +674,7 @@ mod tests {
             id: "dev-1".into(),
             name: "iPhone".into(),
             public_key: "aa".repeat(32),
+            pq_public_key: String::new(),
             paired_at: 100.0,
             last_seen_at: 100.0,
             push_token: String::new(),
@@ -796,6 +834,7 @@ mod tests {
             id: "dev-ro".into(),
             name: "iPad RO".into(),
             public_key: dev_hex,
+            pq_public_key: String::new(),
             paired_at: 100.0,
             last_seen_at: 100.0,
             push_token: String::new(),

@@ -649,6 +649,12 @@ fn handle_pair(req_id: Value, params: &Value, ctx: Option<&RpcContext>) -> Value
         id: dev_id.clone(),
         name: dev_name.clone(),
         public_key: pk_b64,
+        pq_public_key: params
+            .get("pq_public_key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
         paired_at: now,
         last_seen_at: now,
         push_token: String::new(),

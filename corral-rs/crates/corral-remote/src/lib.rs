@@ -16,6 +16,7 @@ pub mod media;
 pub mod message_cache;
 pub mod model_switch;
 pub mod plugin_rpc;
+pub mod pq_crypto;
 pub mod protocol;
 pub mod push;
 pub mod questions;
