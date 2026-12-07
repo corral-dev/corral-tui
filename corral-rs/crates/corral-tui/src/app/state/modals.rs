@@ -386,7 +386,13 @@ impl AppState {
                     .ok()
                     .map(|p| p.to_string_lossy().into_owned())
             })
-            .or_else(|| std::env::var("HOME").ok())
+            .or_else(|| {
+                Some(
+                    corral_core::paths::home_dir()
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            })
     }
 
     pub fn open_actions_modal(&mut self) {

@@ -7,14 +7,13 @@ fn normalize_cwd_for_split(raw: &str) -> String {
 
 fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return corral_core::paths::home_dir().join(rest);
     } else if trimmed == "~" {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home);
-        }
+        return corral_core::paths::home_dir();
     }
     PathBuf::from(trimmed)
 }
@@ -737,7 +736,7 @@ impl AppState {
                                 .get(ns.project_cursor)
                                 .map(|(_, c)| PathBuf::from(c))
                                 .or_else(|| self.current_or_fallback_cwd().map(PathBuf::from))
-                                .unwrap_or_else(|| PathBuf::from("/"));
+                                .unwrap_or_else(corral_core::paths::home_dir);
                             ns.custom_dir_input = init_dir.to_string_lossy().into_owned();
                             ns.dir_tree = Some(crate::app::modal::DirTreeState::new(init_dir));
                             ns.custom_dir_mode = true;
@@ -839,7 +838,7 @@ impl AppState {
                                     let init_dir = self
                                         .current_or_fallback_cwd()
                                         .map(PathBuf::from)
-                                        .unwrap_or_else(|| PathBuf::from("/"));
+                                        .unwrap_or_else(corral_core::paths::home_dir);
                                     ns.custom_dir_input = init_dir.to_string_lossy().into_owned();
                                     ns.dir_tree =
                                         Some(crate::app::modal::DirTreeState::new(init_dir));
@@ -1246,7 +1245,7 @@ impl AppState {
                             let init_dir = self
                                 .current_or_fallback_cwd()
                                 .map(PathBuf::from)
-                                .unwrap_or_else(|| PathBuf::from("/"));
+                                .unwrap_or_else(corral_core::paths::home_dir);
                             if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
                                 ns.custom_dir_input = init_dir.to_string_lossy().into_owned();
                                 ns.dir_tree = Some(crate::app::modal::DirTreeState::new(init_dir));
