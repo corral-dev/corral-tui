@@ -3,12 +3,14 @@
 # for every target this host can produce.
 #
 # Output archive naming:
-#   corral-${VERSION}-${TARGET}.tar.gz
+#   corral-${VERSION}-${TARGET}.tar.gz  (macOS / Linux)
+#   corral-${VERSION}-x86_64-pc-windows-gnu.zip  (Windows native TUI)
 # where TARGET is one of:
 #   - aarch64-apple-darwin
 #   - x86_64-apple-darwin
 #   - x86_64-unknown-linux-gnu
 #   - aarch64-unknown-linux-gnu
+#   - x86_64-pc-windows-gnu
 #
 # Targets that could not be built on this host are listed in OUT/not-built.txt.
 #
@@ -56,6 +58,20 @@ package_target() {
   BUILT=$((BUILT + 1))
 }
 
+package_windows_tui() {
+  local target="x86_64-pc-windows-gnu"
+  echo "==> Building ${target} (corral-tui-rs.exe via mingw-w64)"
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+    cargo build --release --manifest-path corral-rs/Cargo.toml -p corral-tui --bin corral-tui-rs --target "$target"
+  local stage
+  stage="$(mktemp -d)"
+  cp "corral-rs/target/${target}/release/corral-tui-rs.exe" "$stage/corral-tui-rs.exe"
+  printf '@echo off\r\n"%%~dp0corral-tui-rs.exe" %%*\r\n' > "$stage/corral.cmd"
+  (cd "$stage" && zip -q -r "${OUT}/corral-${VERSION}-${target}.zip" corral-tui-rs.exe corral.cmd)
+  rm -rf "$stage"
+  BUILT=$((BUILT + 1))
+}
+
 have_rustup_target() {
   local target="$1"
   if command -v rustup >/dev/null 2>&1; then
@@ -89,6 +105,15 @@ case "$(uname -s)" in
     else
       NOT_BUILT+=("x86_64-unknown-linux-gnu (install zig + cargo-zigbuild or build in CI)")
       NOT_BUILT+=("aarch64-unknown-linux-gnu (install zig + cargo-zigbuild or build in CI)")
+    fi
+    if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 && command -v zip >/dev/null 2>&1; then
+      if have_rustup_target "x86_64-pc-windows-gnu"; then
+        package_windows_tui
+      else
+        NOT_BUILT+=("x86_64-pc-windows-gnu (install rustup target x86_64-pc-windows-gnu)")
+      fi
+    else
+      NOT_BUILT+=("x86_64-pc-windows-gnu (install mingw-w64 + zip)")
     fi
     ;;
   Linux)

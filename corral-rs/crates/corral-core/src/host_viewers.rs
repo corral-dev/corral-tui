@@ -26,16 +26,26 @@ pub fn default_db_path() -> PathBuf {
 
 /// Monotonic clock in seconds matching POSIX / Python `time.monotonic()`.
 pub fn monotonic_seconds() -> f64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: valid pointer to stack-allocated timespec.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    if rc == 0 {
-        (ts.tv_sec as f64) + (ts.tv_nsec as f64) * 1e-9
-    } else {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: valid pointer to stack-allocated timespec.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        if rc == 0 {
+            return (ts.tv_sec as f64) + (ts.tv_nsec as f64) * 1e-9;
+        }
         crate::attention::now_unix_f64()
+    }
+    #[cfg(not(unix))]
+    {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64()
     }
 }
 
@@ -43,13 +53,36 @@ fn pid_is_alive(pid: i64) -> bool {
     if pid <= 0 || pid > i64::from(i32::MAX) {
         return false;
     }
-    // SAFETY: `kill(pid, 0)` only checks process existence without sending a signal.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        return true;
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill(pid, 0)` only checks process existence without sending a signal.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM means the process exists (owned by another user); ESRCH means dead.
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
-    // EPERM means the process exists (owned by another user); ESRCH means dead.
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    #[cfg(windows)]
+    {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(handle: *mut std::ffi::c_void, code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+            if h.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code) != 0;
+            let _ = CloseHandle(h);
+            ok && code == STILL_ACTIVE
+        }
+    }
 }
 
 struct CachedConn {

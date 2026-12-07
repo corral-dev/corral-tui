@@ -55,13 +55,7 @@ impl Default for ScanConfig {
 }
 
 fn tmux_bin() -> &'static str {
-    if Path::new("/opt/homebrew/bin/tmux").exists() {
-        "/opt/homebrew/bin/tmux"
-    } else if Path::new("/usr/local/bin/tmux").exists() {
-        "/usr/local/bin/tmux"
-    } else {
-        "tmux"
-    }
+    crate::paths::resolve_tmux_bin()
 }
 
 pub fn parse_hosted_session_name(name: &str) -> Option<(String, String)> {
@@ -170,17 +164,61 @@ pub fn list_hosted_tmux_sessions() -> Vec<HostedTmuxSession> {
 
 fn build_ppid_map() -> std::collections::HashMap<u32, u32> {
     let mut map = std::collections::HashMap::new();
-    let Ok(output) = Command::new("/bin/ps").args(["-eo", "pid=,ppid="]).output() else {
-        return map;
-    };
-    if !output.status.success() {
-        return map;
+    #[cfg(unix)]
+    {
+        let Ok(output) = Command::new("/bin/ps").args(["-eo", "pid=,ppid="]).output() else {
+            return map;
+        };
+        if !output.status.success() {
+            return map;
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut it = line.split_whitespace();
+            if let (Some(p), Some(pp)) = (it.next(), it.next()) {
+                if let (Ok(pid), Ok(ppid)) = (p.parse::<u32>(), pp.parse::<u32>()) {
+                    map.insert(pid, ppid);
+                }
+            }
+        }
     }
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let mut it = line.split_whitespace();
-        if let (Some(p), Some(pp)) = (it.next(), it.next()) {
-            if let (Ok(pid), Ok(ppid)) = (p.parse::<u32>(), pp.parse::<u32>()) {
-                map.insert(pid, ppid);
+    #[cfg(windows)]
+    {
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+        #[repr(C)]
+        struct ProcessEntry32W {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_process_id: u32,
+            th32_default_heap_id: usize,
+            th32_module_id: u32,
+            cnt_threads: u32,
+            th32_parent_process_id: u32,
+            pc_pri_class_base: i32,
+            dw_flags: u32,
+            sz_exe_file: [u16; 260],
+        }
+        extern "system" {
+            fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut std::ffi::c_void;
+            fn Process32FirstW(snapshot: *mut std::ffi::c_void, entry: *mut ProcessEntry32W)
+                -> i32;
+            fn Process32NextW(snapshot: *mut std::ffi::c_void, entry: *mut ProcessEntry32W) -> i32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+                let mut entry: ProcessEntry32W = std::mem::zeroed();
+                entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+                if Process32FirstW(snap, &mut entry) != 0 {
+                    loop {
+                        map.insert(entry.th32_process_id, entry.th32_parent_process_id);
+                        if Process32NextW(snap, &mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseHandle(snap);
             }
         }
     }

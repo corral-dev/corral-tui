@@ -94,7 +94,7 @@ A 1 s implementation runnable through `npx` needs a native engine (npx cannot ru
 
 ### 10.5 Platforms (owner requirement 2026-11-04)
 
-`npx agentflex` supports macOS, Linux and Windows (x64 and arm64 per npm platform package). History discovery uses each runtime's actual Windows location, never a POSIX path joined by hand. Windows acceptance runs on the Windows 11 test VM (infra guide: `win` / `win-test`, QGA fallback while its SSH is down) with real assistant histories created there, plus a `windows-latest` CI job in the standalone repository. This does not change Corral's own decision not to support Windows ([Windows compatibility](WINDOWS_COMPATIBILITY_DESIGN.md)); `corral flex` remains a macOS/Linux entry point running the same engine.
+`npx agentflex` supports macOS, Linux and Windows (x64 and arm64 per npm platform package). History discovery uses each runtime's actual Windows location, never a POSIX path joined by hand. Windows acceptance runs on the Windows 11 test VM (infra guide: `win` / `win-test`) with real assistant histories created there, plus a `windows-latest` CI job in the standalone repository. Corral's own native Windows support (`corral-tui` + `psmux`, approved 2026-12-07) is tracked in [Windows compatibility](WINDOWS_COMPATIBILITY_DESIGN.md); `corral flex` runs the same engine.
 
 ### 10.6 Implementation status
 

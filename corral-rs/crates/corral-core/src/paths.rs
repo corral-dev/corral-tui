@@ -51,8 +51,52 @@ pub fn effective_uid() -> u32 {
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Resolves the tmux-compatible multiplexer executable (`tmux` on Unix;
+/// `CORRAL_TMUX_BIN`, sibling `psmux.exe`/`tmux.exe`, or PATH `psmux`/`tmux` on Windows).
+pub fn resolve_tmux_bin() -> &'static str {
+    static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Some(explicit) = corral_env("TMUX_BIN") {
+            return explicit;
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    for name in ["psmux.exe", "tmux.exe"] {
+                        let cand = dir.join(name);
+                        if cand.is_file() {
+                            return cand.display().to_string();
+                        }
+                    }
+                }
+            }
+            for name in ["psmux", "tmux"] {
+                if let Some(p) = crate::shell_env::which(name) {
+                    return p.display().to_string();
+                }
+            }
+            return "psmux".to_string();
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(p) = crate::shell_env::which("tmux") {
+                return p.display().to_string();
+            }
+            if std::path::Path::new("/opt/homebrew/bin/tmux").exists() {
+                "/opt/homebrew/bin/tmux".to_string()
+            } else if std::path::Path::new("/usr/local/bin/tmux").exists() {
+                "/usr/local/bin/tmux".to_string()
+            } else {
+                "tmux".to_string()
+            }
+        }
+    })
 }
 
 pub fn config_dir() -> PathBuf {

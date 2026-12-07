@@ -11,7 +11,19 @@
 pub mod a2a;
 pub mod attention;
 pub mod attention_signals;
+#[cfg(unix)]
 pub mod codex_proxy;
+#[cfg(not(unix))]
+pub mod codex_proxy {
+    use anyhow::{bail, Result};
+    use std::path::Path;
+    pub fn wrap_codex_proxy_argv(_corral_bin: &Path, argv: &[String]) -> Vec<String> {
+        argv.to_vec()
+    }
+    pub fn run_codex_proxy(_args: &[String]) -> Result<i32> {
+        bail!("codex_proxy is not supported on Windows")
+    }
+}
 pub mod control;
 pub mod corral_id;
 pub mod delete;

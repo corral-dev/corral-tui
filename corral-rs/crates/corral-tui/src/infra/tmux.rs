@@ -16,20 +16,33 @@ pub use corral_tmux::{
     register_stream_sink, tmux_cmd, tmux_quote, LiveHostEntry, PaneState, TmuxStreamEvent,
 };
 
-/// Opens a local file or URL using `open` on macOS and `xdg-open` on Linux/Unix.
+/// Opens a local file or URL using `open` on macOS, `cmd /c start` on Windows, and `xdg-open` on Linux/Unix.
 #[allow(dead_code)]
 pub fn open_path(path: &Path) -> bool {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    std::process::Command::new(opener)
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(opener)
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
 }
 
 fn strip_path_location_and_punct(token: &str) -> &str {
@@ -100,9 +113,12 @@ pub fn resolve_token_against_cwd(token: &str, cwd: Option<&Path>) -> Option<Path
         return None;
     }
     let expanded = if cleaned == "~" {
-        PathBuf::from(std::env::var("HOME").ok()?)
-    } else if let Some(rest) = cleaned.strip_prefix("~/") {
-        PathBuf::from(std::env::var("HOME").ok()?).join(rest)
+        corral_core::paths::home_dir()
+    } else if let Some(rest) = cleaned
+        .strip_prefix("~/")
+        .or_else(|| cleaned.strip_prefix("~\\"))
+    {
+        corral_core::paths::home_dir().join(rest)
     } else {
         let p = Path::new(cleaned);
         if p.is_absolute() {
@@ -116,7 +132,7 @@ pub fn resolve_token_against_cwd(token: &str, cwd: Option<&Path>) -> Option<Path
     if normalized.exists() {
         return Some(normalized);
     }
-    if !cleaned.contains('/') {
+    if !cleaned.contains('/') && !cleaned.contains('\\') {
         return None;
     }
     let parent = normalized.parent()?;
@@ -319,23 +335,7 @@ pub fn detect_installed_runtimes() -> HashMap<String, bool> {
 }
 
 fn command_exists(name: &str) -> bool {
-    let mut dirs: Vec<String> = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect();
-    if let Ok(home) = std::env::var("HOME") {
-        dirs.push(format!("{home}/.local/bin"));
-    }
-    dirs.push("/opt/homebrew/bin".to_string());
-    dirs.push("/usr/local/bin".to_string());
-    for dir in dirs {
-        if Path::new(&dir).join(name).is_file() {
-            return true;
-        }
-    }
-    false
+    corral_core::shell_env::which(name).is_some()
 }
 
 pub fn resize_pane(tmux_name: &str, width: u16, height: u16) {
@@ -799,19 +799,41 @@ fn runtime_executable(runtime: &str) -> Option<String> {
         }),
         "pi" => Some("pi".to_string()),
         "antigravity" => Some("agy".to_string()),
-        "shell" => Some(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string())),
+        "shell" => {
+            #[cfg(windows)]
+            {
+                if command_exists("pwsh") {
+                    Some("pwsh".to_string())
+                } else if command_exists("powershell") {
+                    Some("powershell".to_string())
+                } else {
+                    Some(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()))
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                Some(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string()))
+            }
+        }
         _ => None,
     }
 }
 
 fn claude_allows_auto_approve() -> bool {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    if euid != 0 {
-        return true;
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 {
+            return true;
+        }
+        std::env::var("IS_SANDBOX").is_ok_and(|v| !v.is_empty())
+            || std::env::var("CLAUDE_CODE_BUBBLEWRAP").is_ok_and(|v| !v.is_empty())
     }
-    std::env::var("IS_SANDBOX").is_ok_and(|v| !v.is_empty())
-        || std::env::var("CLAUDE_CODE_BUBBLEWRAP").is_ok_and(|v| !v.is_empty())
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn auto_approve_args(runtime: &str) -> Vec<&'static str> {
@@ -823,6 +845,70 @@ fn auto_approve_args(runtime: &str) -> Vec<&'static str> {
         "pi" => vec!["--approve"],
         "antigravity" => vec!["--dangerously-skip-permissions"],
         _ => Vec::new(),
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_spawn_argv(mut argv: Vec<String>) -> Vec<String> {
+    if argv.is_empty() {
+        return argv;
+    }
+    let resolved: PathBuf = {
+        let first = PathBuf::from(&argv[0]);
+        let ext = first
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("exe" | "com" | "cmd" | "bat" | "ps1")) && first.is_file()
+        {
+            first
+        } else if first.components().count() > 1 {
+            // npm / volta / scoop shims often sit next to an extensionless POSIX script;
+            // resolve sibling .exe / .cmd / .bat / .ps1 so CreateProcessW never hits error 193.
+            let mut found = None;
+            for suffix in ["exe", "cmd", "bat", "ps1"] {
+                let cand = PathBuf::from(format!("{}.{suffix}", argv[0]));
+                if cand.is_file() {
+                    found = Some(cand);
+                    break;
+                }
+            }
+            found.unwrap_or(first)
+        } else {
+            corral_core::shell_env::which(&argv[0]).unwrap_or(first)
+        }
+    };
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let resolved_str = resolved.display().to_string();
+    match ext.as_deref() {
+        Some("cmd" | "bat") => {
+            let mut wrapped = Vec::with_capacity(argv.len() + 2);
+            wrapped.push("cmd.exe".to_string());
+            wrapped.push("/C".to_string());
+            wrapped.push(resolved_str);
+            wrapped.extend(argv.into_iter().skip(1));
+            wrapped
+        }
+        Some("ps1") => {
+            let mut wrapped = Vec::with_capacity(argv.len() + 3);
+            wrapped.push(if command_exists("pwsh") {
+                "pwsh".to_string()
+            } else {
+                "powershell.exe".to_string()
+            });
+            wrapped.push("-NoProfile".to_string());
+            wrapped.push("-File".to_string());
+            wrapped.push(resolved_str);
+            wrapped.extend(argv.into_iter().skip(1));
+            wrapped
+        }
+        _ => {
+            argv[0] = resolved_str;
+            argv
+        }
     }
 }
 
@@ -845,6 +931,8 @@ fn spawn_tmux_argv(
     let conf = corral_tmux::prepare_keepalive_server(&socket);
     let (bound_argv, identity_env) =
         corral_core::identity::hosted_identity_bindings(runtime, argv, effective_cwd, ident);
+    #[cfg(windows)]
+    let bound_argv = normalize_windows_spawn_argv(bound_argv);
     let mut cmd = tmux_cmd();
     cmd.arg("-f").arg(&conf);
     cmd.args([
@@ -868,8 +956,8 @@ fn spawn_tmux_argv(
     cmd.args(&identity_env);
     cmd.arg("--");
     cmd.args(&bound_argv);
-    let status = cmd.status().ok()?;
-    if status.success() {
+    let out = cmd.output().ok()?;
+    if out.status.success() {
         let _ = corral_tmux::ensure_truecolor_on_socket(&socket);
         Some((format!("{runtime}:{ident}"), tmux_name))
     } else {

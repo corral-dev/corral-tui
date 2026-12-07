@@ -334,8 +334,10 @@ async fn main() -> Result<()> {
     res
 }
 
+#[cfg(unix)]
 static TERM_PIPE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+#[cfg(unix)]
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     let fd = TERM_PIPE_WR.load(std::sync::atomic::Ordering::Relaxed);
     if fd >= 0 {
@@ -347,6 +349,7 @@ extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 fn install_termination_signal_channel() -> mpsc::UnboundedReceiver<()> {
     let (tx, rx) = mpsc::unbounded_channel();
     let mut fds = [-1i32; 2];
@@ -379,6 +382,17 @@ fn install_termination_signal_channel() -> mpsc::UnboundedReceiver<()> {
             }
         });
     }
+    rx
+}
+
+#[cfg(not(unix))]
+fn install_termination_signal_channel() -> mpsc::UnboundedReceiver<()> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = tx.send(());
+        }
+    });
     rx
 }
 
@@ -2238,12 +2252,13 @@ fn execute_effects(
                 let tx_p = tx.clone();
                 tokio::task::spawn_blocking(move || {
                     let root = corral_core::paths::plugins_dir();
-                    let pre = corral_core::plugins::doctor_plugins_in(&root);
+                    let _pre = corral_core::plugins::doctor_plugins_in(&root);
+                    #[allow(unused_mut)]
                     let mut fixed = 0usize;
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        for entry in &pre {
+                        for entry in &_pre {
                             if entry.entrypoint_exists && !entry.entrypoint_executable {
                                 let p = std::path::Path::new(&entry.entrypoint);
                                 if std::fs::set_permissions(

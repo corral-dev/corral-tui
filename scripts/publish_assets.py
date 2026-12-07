@@ -31,9 +31,13 @@ def download(repo: str, tag: str, name: str, directory: pathlib.Path) -> None:
     raise RuntimeError(f"Download failed {DOWNLOAD_ATTEMPTS} times: {name}")
 
 
+def is_release_archive(name: str) -> bool:
+    return name.endswith(".tar.gz") or name.endswith(".zip")
+
+
 def publish(repo: str, tag: str, dist: pathlib.Path, require_archives: int = 0) -> None:
     assets = release_assets(repo, tag)
-    packages = sorted(p for p in dist.iterdir() if p.name.endswith(".tar.gz"))
+    packages = sorted(p for p in dist.iterdir() if is_release_archive(p.name))
     for package in packages:
         if package.name in assets:
             print(f"Preserving published package: {package.name}")
@@ -52,7 +56,7 @@ def publish(repo: str, tag: str, dist: pathlib.Path, require_archives: int = 0) 
         root = pathlib.Path(tmp)
         lines = []
         for name, asset in sorted(assets.items()):
-            if not name.endswith(".tar.gz"):
+            if not is_release_archive(name):
                 continue
             if pathlib.Path(name).name != name:
                 raise RuntimeError(f"Invalid release asset name: {name}")

@@ -14,7 +14,7 @@
   <a href="https://github.com/corral-dev/corral-tui/releases/latest"><img src="https://img.shields.io/github/v/release/corral-dev/corral-tui?color=256B4C&label=release" alt="最新发布"></a>
   <a href="https://github.com/corral-dev/corral-tui/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/corral-dev/corral-tui/test.yml?label=tests" alt="测试状态"></a>
   <a href="https://github.com/x0c/homebrew-tap"><img src="https://img.shields.io/badge/homebrew-x0c%2Ftap%2Fcorral-256B4C" alt="Homebrew"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-256B4C" alt="支持平台：macOS 与 Linux">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-256B4C" alt="支持平台：macOS、Linux 与 Windows">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT 许可"></a>
 </p>
 
@@ -211,7 +211,7 @@
 
 | 组件 | 定位 | 平台与协议 |
 | --- | --- | --- |
-| **[corral-tui](https://github.com/corral-dev/corral-tui)** | 终端工作台、实时 TUI 托管、A2A、工作流与宿主 CLI | macOS / Linux · MIT |
+| **[corral-tui](https://github.com/corral-dev/corral-tui)** | 终端工作台、实时 TUI 托管、A2A、工作流与宿主 CLI | macOS / Linux / Windows · MIT |
 | **[corral-apple](https://github.com/corral-dev/corral-apple)** | 原生 Mac（`macOS 26+`）与 iPhone（`iOS 17+`）伴侣端 | Mac：[公证 DMG](https://github.com/corral-dev/corral-apple/releases/latest) / Homebrew Cask · iPhone：Xcode 源码构建 · GPL-3.0 |
 | **[corral-relay](https://github.com/corral-dev/corral-relay)** | 可自建的端到端加密 WebSocket 中继及 APNs 推送桥 | macOS / Linux / Windows · AGPL-3.0-only |
 
@@ -227,6 +227,15 @@ corral
 ```
 
 请使用完整 tap 名称：直接运行 `brew install corral` 会安装另一个同名工具。Homebrew 会自动补全 `tmux`。
+
+在 **Windows（原生支持，无需 WSL）** PowerShell 下：
+
+```powershell
+irm https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.ps1 | iex
+corral
+```
+
+自动将原生 `corral-tui-rs.exe` 与 `psmux.exe`（ConPTY 多路复用宿主）安装至 `%LOCALAPPDATA%\Corral\bin` 并写入用户 `PATH`，安装完直接敲 `corral` 即可使用。
 
 更新执行 `brew update && brew upgrade x0c/tap/corral`，或运行 `corral update` 交互升级（会联动保持 `/Applications/Corral.app` 主版本一致，加 `--no-mac` 可跳过）。
 

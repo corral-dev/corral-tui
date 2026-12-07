@@ -965,7 +965,7 @@ Final native acceptance with the host fix and a 50 ms client wait returned the t
 
 - 原生扩展使用稳定的 Python 3.10 ABI，一个平台产物覆盖该平台的 Python 3.10 及以上版本。
 - 正式发布必须构建 macOS 通用轮子，以及 glibc/musl 的 Linux x86_64、aarch64 轮子，并附源代码包和校验和。
-- 一键安装脚本按操作系统、CPU 架构和 Linux libc 直接选择预编译轮子；找不到匹配产物时才退回源码安装。项目支持范围仍是 macOS 与 Linux，不声明 Windows 支持（阻碍面与档位见 [WINDOWS_COMPATIBILITY_DESIGN.md](design/WINDOWS_COMPATIBILITY_DESIGN.md)）。
+- 一键安装脚本按操作系统、CPU 架构和 Linux libc 直接选择预编译产物（Unix 走 `install.sh`，原生 Windows x64 走 `install.ps1` + `psmux`，架构与边界见 [WINDOWS_COMPATIBILITY_DESIGN.md](design/WINDOWS_COMPATIBILITY_DESIGN.md)）。
 - Homebrew 源码配方构建时必须声明 Maturin 与 Rust 构建依赖，并在隔离环境中生成轮子，不能继续调用旧的纯 Python 安装入口。
 - `CORRAL_NATIVE=0` 可强制走 Python 回退，用于差分测试和故障隔离；正常用户不需要设置。
 

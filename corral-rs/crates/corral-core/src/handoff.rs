@@ -5,7 +5,10 @@
 //! quota), preserving user messages verbatim, recent conversation tail, and git workspace
 //! state. Strictly enforces the 6 active runtimes allowlist (never exposes dormant `kimi`).
 
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
