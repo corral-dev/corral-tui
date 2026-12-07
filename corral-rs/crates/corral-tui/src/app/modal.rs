@@ -99,9 +99,7 @@ impl DirTreeState {
         let root = if initial.is_dir() {
             initial
         } else {
-            std::env::var("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from("/"))
+            corral_core::paths::home_dir()
         };
         let mut expanded = HashSet::new();
         expanded.insert(root.clone());
@@ -123,8 +121,15 @@ impl DirTreeState {
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("/")
-            .to_string();
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                let raw = self.root.to_string_lossy();
+                if raw.is_empty() {
+                    "/".to_string()
+                } else {
+                    raw.into_owned()
+                }
+            });
         let root_exp = self.expanded_dirs.contains(&self.root);
         self.entries.push(DirTreeEntry {
             path: self.root.clone(),

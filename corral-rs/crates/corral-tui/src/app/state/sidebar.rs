@@ -10,15 +10,18 @@ pub fn canonical_project_cwd(raw: &str) -> String {
 }
 
 pub fn shorten_home_path(path: &str) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        let h = home.trim_end_matches('/');
-        if !h.is_empty() {
-            if path == h {
-                return "~".to_string();
-            }
-            if let Some(rest) = path.strip_prefix(&format!("{h}/")) {
-                return format!("~/{rest}");
-            }
+    let home = corral_core::paths::home_dir();
+    let home_str = home.to_string_lossy();
+    let h = home_str.trim_end_matches(['/', '\\']);
+    if !h.is_empty() {
+        if path == h {
+            return "~".to_string();
+        }
+        if let Some(rest) = path.strip_prefix(&format!("{h}/")) {
+            return format!("~/{rest}");
+        }
+        if let Some(rest) = path.strip_prefix(&format!("{h}\\")) {
+            return format!("~\\{rest}");
         }
     }
     path.to_string()

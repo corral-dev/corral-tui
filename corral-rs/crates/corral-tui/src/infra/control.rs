@@ -51,14 +51,7 @@ pub fn control_root() -> PathBuf {
                 return PathBuf::from(dir);
             }
         }
-        let cfg = std::env::var("XDG_CONFIG_HOME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-                format!("{home}/.config")
-            });
-        PathBuf::from(cfg).join("corral").join("control")
+        corral_core::paths::config_dir().join("control")
     }
 }
 

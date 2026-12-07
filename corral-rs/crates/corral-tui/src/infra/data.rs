@@ -282,13 +282,7 @@ pub fn quick_start_path() -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    let cfg = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        format!("{home}/.config")
-    });
-    PathBuf::from(cfg)
-        .join("corral")
-        .join("recent-session-combos.json")
+    corral_core::paths::config_dir().join("recent-session-combos.json")
 }
 
 pub fn now_epoch() -> f64 {
@@ -1241,7 +1235,7 @@ fn load_conversation_in_process(session: &SessionItem) -> Option<Vec<Conversatio
         }
     }
 
-    let home = PathBuf::from(std::env::var("HOME").ok()?);
+    let home = corral_core::paths::home_dir();
     let opts = seshkit_core::parsers::ScanOptions {
         limit: 500,
         include_missing_cwd: true,
@@ -1279,12 +1273,17 @@ fn load_conversation_in_process(session: &SessionItem) -> Option<Vec<Conversatio
 }
 
 fn find_seshkit_bin() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let local = PathBuf::from(home).join(".local/bin/seshkit");
+    let home = corral_core::paths::home_dir();
+    let bin_name = if cfg!(windows) {
+        "seshkit.exe"
+    } else {
+        "seshkit"
+    };
+    let local = home.join(".local").join("bin").join(bin_name);
     if local.exists() {
         return Some(local);
     }
-    Some(PathBuf::from("seshkit"))
+    Some(PathBuf::from(bin_name))
 }
 
 fn extract_messages_from_json(val: &serde_json::Value) -> Option<Vec<ConversationMessage>> {

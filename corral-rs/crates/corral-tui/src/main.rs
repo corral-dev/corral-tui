@@ -83,7 +83,7 @@ fn parse_args() -> CliArgs {
                     let cwd = it.next().unwrap_or_else(|| {
                         std::env::current_dir()
                             .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| "/tmp".to_string())
+                            .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned())
                     });
                     args.direct_launch = Some((rt, cwd));
                 }
@@ -201,7 +201,9 @@ async fn main() -> Result<()> {
                             .to_string(),
                         std::env::current_dir()
                             .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| "/tmp".to_string()),
+                            .unwrap_or_else(|_| {
+                                std::env::temp_dir().to_string_lossy().into_owned()
+                            }),
                     )
                 });
             let action = Action::HostedCreated {

@@ -6,6 +6,16 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.24
+
+### English
+
+- Fixed native Windows `HOME` / `USERPROFILE` and fallback path handling across `corral-tui` (custom directory tree `DirTreeState`, `~` expansion, path shortening, embedded `seshkit-core` conversation loading, control/quick-start config paths, and temp-dir fallbacks), eliminating the `/` root fallback when `HOME` is unset on Windows.
+
+### 简体中文
+
+- 根治 `corral-tui` 在原生 Windows 下未设置 `HOME` 变量时的路径回退问题：统一通过 `corral_core::paths::home_dir()` / `config_dir()` 与系统临时目录处理自定义目录树（`DirTreeState`）、`~` 展开、侧栏路径缩写、内嵌 `seshkit-core` 会话加载及控制/快捷启动配置路径，消除目录树回退为 `/` 的缺陷。
+
 ## 1.0.23
 
 ### English
