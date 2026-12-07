@@ -673,7 +673,7 @@ pub struct SearchSnapshot {
 }
 
 impl SearchSnapshot {
-    /// Two-pass in-memory full-text search:
+    /// Two-pass in-memory full-text search (page starting at `offset = 0`):
     /// - Pass 1 checks literal whitespace-AND terms against current metadata + pre-lowercased
     ///   body blobs, records exact `total`, and sorts newest-first.
     /// - Pass 2 extracts bounded snippets and Unicode highlight spans only for the top `top` hits.
@@ -682,6 +682,31 @@ impl SearchSnapshot {
         sessions: &[SnapshotSession],
         query: &str,
         runtime_filter: Option<&[String]>,
+        top: usize,
+        max_lines_per_session: usize,
+        titles_map: &HashMap<String, String>,
+    ) -> FulltextSearchOutcome {
+        self.search_page(
+            sessions,
+            query,
+            runtime_filter,
+            0,
+            top,
+            max_lines_per_session,
+            titles_map,
+        )
+    }
+
+    /// Paginated two-pass in-memory full-text search starting at `offset` (0-based).
+    /// Pass 1 computes exact `total` and sorts newest-first; Pass 2 extracts snippets
+    /// and highlight spans only for `matched[offset..offset+top]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_page(
+        &self,
+        sessions: &[SnapshotSession],
+        query: &str,
+        runtime_filter: Option<&[String]>,
+        offset: usize,
         top: usize,
         max_lines_per_session: usize,
         titles_map: &HashMap<String, String>,
@@ -737,20 +762,20 @@ impl SearchSnapshot {
         }
 
         let total = matched.len();
-        if total == 0 {
+        if total == 0 || offset >= total {
             return FulltextSearchOutcome {
-                total: 0,
+                total,
                 matches: Vec::new(),
             };
         }
 
         // Sort newest-first (exact product contract across Mac ⌘F, iPhone, and TUI Ctrl+F).
         matched.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-        matched.truncate(top);
+        let page: Vec<_> = matched.into_iter().skip(offset).take(top).collect();
 
-        // Pass 2: extract snippets and spans only for the displayed `top` sessions.
-        let mut out_matches = Vec::with_capacity(matched.len());
-        for (idx, mtime, key, title, title_matches) in matched {
+        // Pass 2: extract snippets and spans only for the requested page of sessions.
+        let mut out_matches = Vec::with_capacity(page.len());
+        for (idx, mtime, key, title, title_matches) in page {
             let session = &sessions[idx];
             let entry = self.entries.get(&key);
             let (mut total_hits, mut lines) = match entry {
@@ -1504,6 +1529,28 @@ impl SearchService {
         titles_map: &HashMap<String, String>,
         overlay_sessions: &[SnapshotSession],
     ) -> Result<FulltextSearchOutcome, SearchNotReady> {
+        self.query_fulltext_page(
+            query,
+            runtime_filter,
+            0,
+            top,
+            max_lines_per_session,
+            titles_map,
+            overlay_sessions,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_fulltext_page(
+        &self,
+        query: &str,
+        runtime_filter: Option<&[String]>,
+        offset: usize,
+        top: usize,
+        max_lines_per_session: usize,
+        titles_map: &HashMap<String, String>,
+        overlay_sessions: &[SnapshotSession],
+    ) -> Result<FulltextSearchOutcome, SearchNotReady> {
         let snap = if self.is_started() {
             if !self.is_ready() {
                 let deadline = Instant::now() + Duration::from_millis(1500);
@@ -1525,10 +1572,11 @@ impl SearchService {
         };
 
         let merged = merge_catalog_with_overlay(&snap.catalog, overlay_sessions);
-        Ok(snap.search(
+        Ok(snap.search_page(
             &merged,
             query,
             runtime_filter,
+            offset,
             top,
             max_lines_per_session,
             titles_map,
@@ -1778,6 +1826,33 @@ mod tests {
         // Total is 2 even when top is truncated to 1!
         assert_eq!(outcome2.total, 2);
         assert_eq!(outcome2.matches.len(), 1);
+
+        // Paginated search must return the second hit at offset=1 with no overlap,
+        // and empty matches (still preserving total=2) at offset>=total.
+        let page2 = snap_updated.search_page(
+            &snap_updated.catalog,
+            "第二行",
+            None,
+            1,
+            1,
+            5,
+            &HashMap::new(),
+        );
+        assert_eq!(page2.total, 2);
+        assert_eq!(page2.matches.len(), 1);
+        assert_ne!(outcome2.matches[0].1.key, page2.matches[0].1.key);
+
+        let page_past = snap_updated.search_page(
+            &snap_updated.catalog,
+            "第二行",
+            None,
+            2,
+            1,
+            5,
+            &HashMap::new(),
+        );
+        assert_eq!(page_past.total, 2);
+        assert!(page_past.matches.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

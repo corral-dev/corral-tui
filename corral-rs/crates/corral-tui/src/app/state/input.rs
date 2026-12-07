@@ -100,10 +100,10 @@ impl AppState {
             return;
         }
 
-        // Python Corral global shell keys (`priority=True` in MainScreen._main_bindings):
-        // Ctrl+N / Ctrl+F / Ctrl+P / Ctrl+T / Ctrl+X / F8 / F12 work BOTH in Sidebar AND
-        // inside a live hosted Agent pane. Ctrl+A, Ctrl+B, Ctrl+K, Ctrl+O, Ctrl+W are NOT
-        // hijacked here so they pass through cleanly to live terminals/agents.
+        // Global shell keys:
+        // Ctrl+N / Ctrl+F / Ctrl+P / Ctrl+T / F8 / F12 work BOTH in Sidebar AND
+        // inside a live hosted Agent pane. Ctrl+A, Ctrl+B, Ctrl+K, Ctrl+O, Ctrl+W, Ctrl+X
+        // are NOT hijacked here so they pass through cleanly to live terminals/agents.
         if ctrl && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')) {
             self.open_new_session_modal();
             return;
@@ -121,13 +121,6 @@ impl AppState {
             && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T'))
         {
             self.open_actions_modal();
-            return;
-        }
-        if self.base_focus != BaseFocus::FilterInput
-            && ctrl
-            && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
-        {
-            self.open_delete_modal();
             return;
         }
         if key.code == KeyCode::F(8) {
@@ -517,6 +510,8 @@ impl AppState {
                 query,
                 hits,
                 cursor,
+                searching_disk,
+                total_matched,
                 ..
             } => match key.code {
                 KeyCode::Up => *cursor = cursor.saturating_sub(1),
@@ -524,11 +519,33 @@ impl AppState {
                     if *cursor + 1 < hits.len() {
                         *cursor += 1;
                     }
+                    if !query.trim().is_empty()
+                        && !*searching_disk
+                        && hits.len() < *total_matched
+                        && *cursor + 10 >= hits.len()
+                    {
+                        *searching_disk = true;
+                        effects.push(Effect::LoadMoreFulltextSearch {
+                            query: query.trim().to_string(),
+                            offset: hits.len(),
+                        });
+                    }
                 }
                 KeyCode::PageUp => *cursor = cursor.saturating_sub(6),
                 KeyCode::PageDown => {
                     if !hits.is_empty() {
                         *cursor = (*cursor + 6).min(hits.len() - 1);
+                    }
+                    if !query.trim().is_empty()
+                        && !*searching_disk
+                        && hits.len() < *total_matched
+                        && *cursor + 10 >= hits.len()
+                    {
+                        *searching_disk = true;
+                        effects.push(Effect::LoadMoreFulltextSearch {
+                            query: query.trim().to_string(),
+                            offset: hits.len(),
+                        });
                     }
                 }
                 KeyCode::Enter => {
@@ -942,6 +959,9 @@ impl AppState {
                                         ActionChoice::RestartSession { .. } => {
                                             self.restart_session_effect(session, effects);
                                         }
+                                        ActionChoice::DeleteSession => {
+                                            self.open_delete_modal();
+                                        }
                                         ActionChoice::NewFromHistory { runtime, .. } => {
                                             self.handoff_session_effect(runtime, session, effects);
                                         }
@@ -1180,6 +1200,14 @@ impl AppState {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if !self.modals.is_empty() {
+                    for &(r, action) in &self.hits.footer_item_rects.clone() {
+                        if hit(r, x, y) {
+                            if let FooterAction::ModalKey(ev) = action {
+                                self.handle_modal_key(ev, effects);
+                            }
+                            return true;
+                        }
+                    }
                     if !hit(self.hits.modal_rect, x, y) {
                         self.pop_modal();
                         return true;
@@ -1356,6 +1384,19 @@ impl AppState {
                             });
                             return true;
                         }
+                    }
+                }
+                for &(r, action) in &self.hits.footer_item_rects.clone() {
+                    if hit(r, x, y) {
+                        self.status_toast = None;
+                        match action {
+                            FooterAction::NewSession => self.open_new_session_modal(),
+                            FooterAction::Search => self.open_search_modal(effects),
+                            FooterAction::Pin => self.trigger_toggle_pin(effects),
+                            FooterAction::Actions => self.open_actions_modal(),
+                            FooterAction::ModalKey(_) => {}
+                        }
+                        return true;
                     }
                 }
                 if hit(self.hits.footer_brand_rect, x, y) {

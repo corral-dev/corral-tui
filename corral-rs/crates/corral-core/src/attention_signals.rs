@@ -442,9 +442,14 @@ fn merge_pi_claim_phase(
             background_only: false,
         };
     }
-    if claim_phase == "idle" && history.phase == "idle" && claim_ts >= history.observed_at {
+    if claim_phase == "idle"
+        && ((history.phase == "idle" && claim_ts >= history.observed_at)
+            || (matches!(history.phase.as_str(), "working" | "unknown")
+                && claim_ts > history.observed_at))
+    {
         // Propagate `agent_settled` observer timestamp so a prior claim `working` row
-        // transitions cleanly back to `idle` even if no new JSONL stop message was written.
+        // (or an interrupted `toolUse` tail predating `agent_settled`) transitions
+        // cleanly back to `idle` even if no new JSONL stop message was written.
         return AttentionEvidence {
             phase: "idle".to_string(),
             activity_token: history.activity_token,
@@ -673,8 +678,12 @@ pub fn inspect_claude(session: &SnapshotSession) -> AttentionEvidence {
                 observed_at = advance_observed(observed_at, &[ts_val]);
             } else if has_agent_output {
                 // Claude Code 2.1+ omits `system/turn_duration` on many completed turns,
-                // ending cleanly on `stop_reason == "end_turn"` with no tool calls.
-                phase = if stop_reason == "end_turn" && !has_tool_use && pending_map.is_empty() {
+                // ending cleanly on terminal stop reasons with no tool calls.
+                let terminal_stop = matches!(
+                    stop_reason,
+                    "end_turn" | "max_tokens" | "stop_sequence" | "refusal"
+                );
+                phase = if terminal_stop && !has_tool_use && pending_map.is_empty() {
                     "idle"
                 } else {
                     "working"
@@ -1397,6 +1406,9 @@ fn inspect_codex_entries(
 }
 
 pub fn inspect_codex(session: &SnapshotSession) -> AttentionEvidence {
+    if session.path.trim().is_empty() {
+        return AttentionEvidence::unknown(stable_observed_at(session));
+    }
     let path = Path::new(&session.path);
     if !session.live {
         let entries = read_jsonl_tail(path);
@@ -1408,19 +1420,29 @@ pub fn inspect_codex(session: &SnapshotSession) -> AttentionEvidence {
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let key = session.path.clone();
     if !guard.1.contains_key(&key) {
+        // Keep `VecDeque` and `HashMap` strictly synchronized so evicted keys never
+        // collide with a newly inserted key.
+        guard.0.retain(|k| k != &key);
         guard.0.push_back(key.clone());
         guard.1.insert(key.clone(), CodexReaderState::default());
         while guard.0.len() > 32 {
             if let Some(old) = guard.0.pop_front() {
-                guard.1.remove(&old);
+                if old != key {
+                    guard.1.remove(&old);
+                }
             }
         }
     }
-    let state = guard.1.get_mut(&key).unwrap();
-    let Some(entries) = read_codex_attention_delta(path, state) else {
+    let entries = {
+        let state = guard.1.entry(key.clone()).or_default();
+        read_codex_attention_delta(path, state)
+    };
+    let Some(entries) = entries else {
         guard.1.remove(&key);
+        guard.0.retain(|k| k != &key);
         return AttentionEvidence::unknown(stable_observed_at(session));
     };
+    let state = guard.1.entry(key).or_default();
     inspect_codex_entries(session, &entries, state)
 }
 

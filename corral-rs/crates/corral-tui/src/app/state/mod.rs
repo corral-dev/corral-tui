@@ -134,6 +134,15 @@ pub struct SidebarSectionAnchor {
     pub first_row_idx: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FooterAction {
+    NewSession,
+    Search,
+    Pin,
+    Actions,
+    ModalKey(KeyEvent),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HitRegions {
     pub sidebar_rect: Rect,
@@ -165,6 +174,7 @@ pub struct HitRegions {
     pub ns_dir_tree_rects: Vec<(Rect, usize)>,
     pub update_toast_rect: Rect,
     pub update_toast_close_rect: Rect,
+    pub footer_item_rects: Vec<(Rect, FooterAction)>,
     pub footer_brand_rect: Rect,
 }
 
@@ -841,9 +851,17 @@ impl AppState {
             Action::FulltextResults {
                 query,
                 hits,
+                extra_sessions,
                 total_matched,
                 index_progress,
+                append,
             } => {
+                for s in extra_sessions {
+                    if !self.data.sessions.contains_key(&s.key) && !self.tombstones.contains(&s.key)
+                    {
+                        self.extra_search_sessions.insert(s.key.clone(), s);
+                    }
+                }
                 let valid_keys = &self.data.sessions;
                 let tombstones = &self.tombstones;
                 if let Some(Modal::Search {
@@ -856,57 +874,76 @@ impl AppState {
                 }) = self.modals.last_mut()
                 {
                     if cur_q.trim() == query.trim() {
-                        let mut merged: HashMap<String, SearchHit> = HashMap::new();
-                        for existing in slot.drain(..) {
-                            if valid_keys.contains_key(&existing.key)
-                                && !tombstones.contains(&existing.key)
-                            {
-                                merged.insert(existing.key.clone(), existing);
-                            }
-                        }
-                        for disk_hit in hits {
-                            if tombstones.contains(&disk_hit.key)
-                                || (!valid_keys.contains_key(&disk_hit.key)
-                                    && !self.extra_search_sessions.contains_key(&disk_hit.key))
-                            {
-                                continue;
-                            }
-                            if let Some(prev) = merged.get_mut(&disk_hit.key) {
-                                prev.score = prev.score.max(disk_hit.score);
-                                if !disk_hit.snippet.is_empty() {
-                                    prev.snippet = disk_hit.snippet;
+                        if append {
+                            let mut seen: HashSet<String> =
+                                slot.iter().map(|h| h.key.clone()).collect();
+                            for disk_hit in hits {
+                                if tombstones.contains(&disk_hit.key)
+                                    || (!valid_keys.contains_key(&disk_hit.key)
+                                        && !self.extra_search_sessions.contains_key(&disk_hit.key))
+                                {
+                                    continue;
                                 }
-                                if !disk_hit.lines.is_empty() {
-                                    prev.lines = disk_hit.lines;
+                                if seen.insert(disk_hit.key.clone()) {
+                                    slot.push(disk_hit);
                                 }
-                                prev.total_hits = disk_hit.total_hits;
-                            } else {
-                                merged.insert(disk_hit.key.clone(), disk_hit);
                             }
+                            *tm_slot = total_matched.max(slot.len());
+                            *prog_slot = index_progress;
+                            *searching_disk = false;
+                        } else {
+                            let mut merged: HashMap<String, SearchHit> = HashMap::new();
+                            for existing in slot.drain(..) {
+                                if (valid_keys.contains_key(&existing.key)
+                                    || self.extra_search_sessions.contains_key(&existing.key))
+                                    && !tombstones.contains(&existing.key)
+                                {
+                                    merged.insert(existing.key.clone(), existing);
+                                }
+                            }
+                            for disk_hit in hits {
+                                if tombstones.contains(&disk_hit.key)
+                                    || (!valid_keys.contains_key(&disk_hit.key)
+                                        && !self.extra_search_sessions.contains_key(&disk_hit.key))
+                                {
+                                    continue;
+                                }
+                                if let Some(prev) = merged.get_mut(&disk_hit.key) {
+                                    prev.score = prev.score.max(disk_hit.score);
+                                    if !disk_hit.snippet.is_empty() {
+                                        prev.snippet = disk_hit.snippet;
+                                    }
+                                    if !disk_hit.lines.is_empty() {
+                                        prev.lines = disk_hit.lines;
+                                    }
+                                    prev.total_hits = disk_hit.total_hits;
+                                } else {
+                                    merged.insert(disk_hit.key.clone(), disk_hit);
+                                }
+                            }
+                            let order_pos: HashMap<&str, usize> = self
+                                .data
+                                .order
+                                .iter()
+                                .enumerate()
+                                .map(|(i, k)| (k.as_str(), i))
+                                .collect();
+                            let mut out: Vec<SearchHit> = merged.into_values().collect();
+                            out.sort_by_key(|h| {
+                                (
+                                    std::cmp::Reverse(h.score),
+                                    order_pos.get(h.key.as_str()).copied().unwrap_or(usize::MAX),
+                                )
+                            });
+                            let total = total_matched.max(out.len());
+                            *slot = out;
+                            *tm_slot = total;
+                            *prog_slot = index_progress;
+                            if *cursor >= slot.len() {
+                                *cursor = 0;
+                            }
+                            *searching_disk = false;
                         }
-                        let order_pos: HashMap<&str, usize> = self
-                            .data
-                            .order
-                            .iter()
-                            .enumerate()
-                            .map(|(i, k)| (k.as_str(), i))
-                            .collect();
-                        let mut out: Vec<SearchHit> = merged.into_values().collect();
-                        out.sort_by_key(|h| {
-                            (
-                                std::cmp::Reverse(h.score),
-                                order_pos.get(h.key.as_str()).copied().unwrap_or(usize::MAX),
-                            )
-                        });
-                        let total = total_matched.max(out.len());
-                        out.truncate(60);
-                        *slot = out;
-                        *tm_slot = total;
-                        *prog_slot = index_progress;
-                        if *cursor >= slot.len() {
-                            *cursor = 0;
-                        }
-                        *searching_disk = false;
                     }
                 }
                 self.dirty = true;

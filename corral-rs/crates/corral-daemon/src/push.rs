@@ -491,7 +491,7 @@ impl PushEngine {
         let mut transitions: Vec<(&SnapshotSession, &'static str, String)> = Vec::new();
 
         {
-            let mut state = self.inner.lock().unwrap();
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !state.initialized {
                 for s in &all_sessions {
                     let key = s.key();
@@ -672,7 +672,7 @@ impl PushEngine {
         let throttle_key = format!("{session_key}:{kind}");
 
         {
-            let mut state = self.inner.lock().unwrap();
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((last_ts, last_round)) = state.throttle.get(&throttle_key) {
                 if (now - *last_ts) < THROTTLE_SECONDS && last_round == &round_key {
                     return 0;
@@ -688,7 +688,7 @@ impl PushEngine {
         for device in eligible {
             let device_id = device.device_key().to_string();
             {
-                let state = self.inner.lock().unwrap();
+                let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if Self::already_sent_locked(&state, &round_key, &device_id)
                     || Self::is_parked_locked(&state, &round_key, &device_id)
                     || Self::is_inflight_locked(&state, &round_key, &device_id, None, now)
@@ -754,7 +754,7 @@ impl PushEngine {
         };
         // Persist pending BEFORE invoking network send so a synchronous receipt never races.
         {
-            let mut state = self.inner.lock().unwrap();
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(old_id) = replace_push_id {
                 state.pending.remove(old_id);
             }
@@ -774,7 +774,7 @@ impl PushEngine {
         };
 
         if send_fn(frame).is_err() {
-            let mut state = self.inner.lock().unwrap();
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(kept) = state.pending.get_mut(&push_id) {
                 kept.ts = now;
                 kept.last_code = "local_send".to_string();
@@ -788,7 +788,7 @@ impl PushEngine {
     /// Handles an inbound `FRAME_PUSH_RECEIPT` (`0x09`) from `Corral/relay`.
     /// Only `ok == true` marks the `(round, device)` as sent in `push-sent.json`.
     pub fn on_push_receipt(&self, receipt: &PushReceipt, now: f64) {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = state.pending.get(&receipt.id).cloned() else {
             return;
         };
@@ -842,7 +842,7 @@ impl PushEngine {
         F: FnMut(PushFramePayload) -> Result<()>,
     {
         let due: Vec<(String, PendingPushEntry)> = {
-            let state = self.inner.lock().unwrap();
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             state
                 .pending
                 .iter()
@@ -859,20 +859,20 @@ impl PushEngine {
         let mut resent = 0usize;
         for (push_id, entry) in due {
             let Some(&session) = live_by_key.get(&entry.session) else {
-                let mut state = self.inner.lock().unwrap();
+                let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 state.pending.remove(&push_id);
                 self.persist_pending_locked(&mut state);
                 continue;
             };
             let current_cid = derive_completion_id(session);
             if current_cid != entry.completion {
-                let mut state = self.inner.lock().unwrap();
+                let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 state.pending.remove(&push_id);
                 self.persist_pending_locked(&mut state);
                 continue;
             }
             if entry.attempts >= MAX_ATTEMPTS {
-                let mut state = self.inner.lock().unwrap();
+                let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(parked) = state.pending.get_mut(&push_id) {
                     parked.parked = true;
                     self.persist_pending_locked(&mut state);
@@ -880,7 +880,7 @@ impl PushEngine {
                 continue;
             }
             {
-                let mut state = self.inner.lock().unwrap();
+                let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if Self::already_sent_locked(&state, &entry.round, &entry.device) {
                     state.pending.remove(&push_id);
                     self.persist_pending_locked(&mut state);
@@ -900,7 +900,7 @@ impl PushEngine {
                     .remove(&format!("{}:{}", entry.session, entry.kind));
             }
             let Some(device) = devices.iter().find(|d| d.device_key() == entry.device) else {
-                let mut state = self.inner.lock().unwrap();
+                let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 state.pending.remove(&push_id);
                 self.persist_pending_locked(&mut state);
                 continue;
@@ -923,7 +923,7 @@ impl PushEngine {
             if ok {
                 resent += 1;
             } else {
-                let mut state = self.inner.lock().unwrap();
+                let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(kept) = state.pending.get_mut(&push_id) {
                     kept.ts = now;
                     kept.attempts = entry.attempts + 1;
@@ -935,11 +935,19 @@ impl PushEngine {
     }
 
     pub fn pending_count(&self) -> usize {
-        self.inner.lock().unwrap().pending.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .len()
     }
 
     pub fn sent_count(&self) -> usize {
-        self.inner.lock().unwrap().sent.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sent
+            .len()
     }
 }
 

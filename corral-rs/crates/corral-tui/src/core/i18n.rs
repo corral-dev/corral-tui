@@ -228,14 +228,6 @@ impl UiLang {
         }
     }
 
-    pub fn footer_delete(self) -> &'static str {
-        if self.is_zh() {
-            "删除"
-        } else {
-            "Delete"
-        }
-    }
-
     pub fn loading_conversation(self) -> &'static str {
         if self.is_zh() {
             "正在加载对话…"

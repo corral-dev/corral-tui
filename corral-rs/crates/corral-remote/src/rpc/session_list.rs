@@ -148,7 +148,7 @@ pub(crate) fn session_wire_payload(
             &s.fallback_title,
         )
     };
-    let db_row = attention_map.get(&key);
+    let db_row = corral_core::attention::lookup_attention_row(attention_map, s);
     let active_run = active_runs
         .get(&key)
         .or_else(|| active_runs.get(&short_key));
@@ -426,7 +426,7 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
             let rt_cnt = per_rt_count.entry(s.source.as_str()).or_insert(0);
             let resolved_att = corral_core::attention::resolve_session_attention(
                 s,
-                attention_map.get(&key),
+                corral_core::attention::lookup_attention_row(&attention_map, s),
                 active_runs
                     .get(&key)
                     .or_else(|| active_runs.get(&short_key)),

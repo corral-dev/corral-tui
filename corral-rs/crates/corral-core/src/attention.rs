@@ -8,8 +8,32 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static DAEMON_WAKE_GEN: AtomicU64 = AtomicU64::new(0);
+static DAEMON_LAST_TICK_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// Wakes any sleeping `corral-daemon` scan loop immediately after an interactive RPC mutation.
+pub fn notify_daemon_wake() {
+    DAEMON_WAKE_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Returns the current wake counter observed by `corral-daemon` before sleeping.
+pub fn daemon_wake_generation() -> u64 {
+    DAEMON_WAKE_GEN.load(Ordering::Acquire)
+}
+
+/// Records the wall-clock unix seconds of the most recent completed daemon tick.
+pub fn record_daemon_tick(now_secs: u64) {
+    DAEMON_LAST_TICK_SECS.store(now_secs, Ordering::Release);
+}
+
+/// Returns the unix timestamp (seconds) of the last completed daemon tick, or `0` if none.
+pub fn last_daemon_tick_unix() -> u64 {
+    DAEMON_LAST_TICK_SECS.load(Ordering::Acquire)
+}
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
@@ -89,19 +113,27 @@ pub fn is_legacy_rust_colon_token(tok: &str) -> bool {
         && ts.bytes().all(|b| b.is_ascii_digit())
 }
 
+pub const SUBMIT_OBSERVER_GRACE_SECONDS: f64 = 15.0;
+
 fn source_rank(source: &str) -> u8 {
     match source {
-        "observer" | "corral-daemon-rs:a2a" => 2,
+        "observer" | "observer:submit" | "corral-daemon-rs:a2a" => 2,
         _ => 1,
     }
 }
 
 fn normalize_source(source: &str) -> &'static str {
-    if source == "observer" || source == "corral-daemon-rs:a2a" {
+    if source == "observer:submit" {
+        "observer:submit"
+    } else if source == "observer" || source == "corral-daemon-rs:a2a" {
         "observer"
     } else {
         "history"
     }
+}
+
+fn is_observer_source(source: &str) -> bool {
+    matches!(normalize_source(source), "observer" | "observer:submit")
 }
 
 fn normalize_phase(phase: &str) -> &'static str {
@@ -161,7 +193,7 @@ fn is_newer(ev: &AttentionEvidence, current: &StoredState) -> bool {
 }
 
 fn observer_event_name<'a>(source: &'a str, activity_token: Option<&'a str>) -> &'a str {
-    if normalize_source(source) != "observer" {
+    if !is_observer_source(source) {
         return "";
     }
     let Some(tok) = activity_token else {
@@ -175,6 +207,7 @@ fn apply_evidence(
     ev: &AttentionEvidence,
     baseline_new_activity: bool,
     now: f64,
+    suppress_synthetic_terminal: bool,
 ) -> StoredState {
     let mut activity_token = clean_token(ev.activity_token.as_deref());
     let mut question_token = clean_token(ev.question_token.as_deref());
@@ -196,7 +229,7 @@ fn apply_evidence(
         }
         if cur.phase == "waiting"
             && cur.question_token.is_some()
-            && normalize_source(&ev.source) == "observer"
+            && is_observer_source(&ev.source)
             && !matches!(
                 observer_event_name(&ev.source, ev.activity_token.as_deref()),
                 "beforeSubmitPrompt" | "sessionEnd" | ""
@@ -208,7 +241,7 @@ fn apply_evidence(
         if cur.phase == "working"
             && observer_event_name(&cur.source, cur.activity_token.as_deref())
                 == "beforeSubmitPrompt"
-            && normalize_source(&ev.source) == "history"
+            && !is_observer_source(&ev.source)
             && ev.phase == "idle"
         {
             // Intermediate assistant text must not extinguish a Cursor `beforeSubmitPrompt` turn.
@@ -255,7 +288,8 @@ fn apply_evidence(
     }
 
     if let Some(cur) = current {
-        if matches!(previous_phase, "working" | "waiting")
+        if !suppress_synthetic_terminal
+            && matches!(previous_phase, "working" | "waiting")
             && phase == "idle"
             && activity_token == cur.activity_token
         {
@@ -348,7 +382,10 @@ fn with_attention_conn<T>(db_path: &Path, f: impl FnOnce(&Connection) -> Result<
             conn: open_rw(db_path)?,
         });
     }
-    let res = f(&guard.as_ref().unwrap().conn);
+    let Some(cached) = guard.as_ref() else {
+        anyhow::bail!("attention connection missing");
+    };
+    let res = f(&cached.conn);
     if res.is_err() {
         *guard = None;
     }
@@ -416,6 +453,26 @@ fn load_all_stored_states(conn: &Connection) -> HashMap<String, StoredState> {
     map
 }
 
+fn inspect_session_safe(session: &SnapshotSession, pi_claims: &[PiClaim]) -> AttentionEvidence {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        inspect_session(session, pi_claims)
+    })) {
+        Ok(ev) => ev,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            eprintln!(
+                "[corral-attention] inspect_session panicked for {}: {msg}",
+                session.key()
+            );
+            AttentionEvidence::unknown(session.effective_mtime())
+        }
+    }
+}
+
 /// Reconciles structured per-runtime attention evidence into `session-attention.sqlite3`
 /// inside a single transaction while preserving `seen_token` and caching cold histories.
 pub fn sync_from_snapshot(
@@ -461,7 +518,7 @@ pub fn sync_from_snapshot_with_pi_claims(
                         if cached_sig == &sig {
                             cached_ev.clone()
                         } else {
-                            let fresh = inspect_session(s, pi_claims);
+                            let fresh = inspect_session_safe(s, pi_claims);
                             if fresh.is_meaningful() {
                                 cache_updates.push((
                                     s.source.clone(),
@@ -473,7 +530,7 @@ pub fn sync_from_snapshot_with_pi_claims(
                             fresh
                         }
                     } else {
-                        let fresh = inspect_session(s, pi_claims);
+                        let fresh = inspect_session_safe(s, pi_claims);
                         if fresh.is_meaningful() {
                             cache_updates.push((
                                 s.source.clone(),
@@ -485,10 +542,10 @@ pub fn sync_from_snapshot_with_pi_claims(
                         fresh
                     }
                 } else {
-                    inspect_session(s, pi_claims)
+                    inspect_session_safe(s, pi_claims)
                 }
             } else {
-                inspect_session(s, pi_claims)
+                inspect_session_safe(s, pi_claims)
             };
 
             // Overlay only genuinely executing A2A delegated runs on live sessions (never
@@ -563,6 +620,7 @@ pub fn sync_from_snapshot_with_pi_claims(
                 let current = existing.get(&key);
 
                 // Match Python `reconcile` liveness & waiting-recovery rules.
+                let mut suppress_synthetic_terminal = false;
                 if !s.live
                     && (matches!(ev.phase.as_str(), "working" | "waiting")
                         || current
@@ -589,9 +647,32 @@ pub fn sync_from_snapshot_with_pi_claims(
                     // the previous A2A observer timestamp.
                     ev.observed_at = current_fact_time(ev.observed_at, current, now);
                 } else if s.live
+                    && current
+                        .is_some_and(|c| c.phase == "working" && c.source == "observer:submit")
+                    && ev.source == "history"
+                {
+                    let cur_ts = current.map(|c| c.observed_at).unwrap_or(0.0);
+                    let raw_ev_ts = ev.observed_at;
+                    let history_predates_submit = raw_ev_ts < cur_ts - 1.0;
+                    let within_grace = (now - cur_ts) < SUBMIT_OBSERVER_GRACE_SECONDS;
+                    if history_predates_submit && within_grace {
+                        // Keep `working` during the post-`input.text` grace window while
+                        // waiting for the runtime to flush its new turn onto disk.
+                    } else if ev.phase == "idle" || (ev.phase == "unknown" && !within_grace) {
+                        ev.phase = "idle".to_string();
+                        ev.observed_at = current_fact_time(ev.observed_at, current, now);
+                        if history_predates_submit {
+                            suppress_synthetic_terminal = true;
+                        }
+                    } else if ev.phase == "working" {
+                        // History confirms an active working turn (e.g. tool loop):
+                        // let history/working supersede `observer:submit` cleanly.
+                        ev.observed_at = current_fact_time(ev.observed_at, current, now);
+                    }
+                } else if s.live
                     && current.is_some_and(|c| {
                         c.phase == "working"
-                            && c.source == "observer"
+                            && is_observer_source(&c.source)
                             && observer_event_name(&c.source, c.activity_token.as_deref())
                                 != "beforeSubmitPrompt"
                     })
@@ -600,10 +681,10 @@ pub fn sync_from_snapshot_with_pi_claims(
                         || (ev.phase == "unknown"
                             && matches!(s.status_tag.as_str(), "✅已完成" | "⚠️已中断")))
                 {
-                    // Prior A2A `working` / Pi claim / `input.text` observer state has no active
-                    // run or claim backing it anymore; let fresh history `idle` (or terminal
-                    // `status_tag` when history is unavailable) supersede its wall-clock
-                    // timestamp so the green dot never stays permanently stuck.
+                    // Prior A2A `working` / Pi claim observer state has no active run or claim
+                    // backing it anymore; let fresh history `idle` (or terminal `status_tag`
+                    // when history is unavailable) supersede its wall-clock timestamp so the
+                    // green dot never stays permanently stuck.
                     ev.phase = "idle".to_string();
                     ev.observed_at = current_fact_time(ev.observed_at, current, now);
                 } else if s.live
@@ -626,7 +707,8 @@ pub fn sync_from_snapshot_with_pi_claims(
                         || (ev.observed_at >= 1_000_000_000.0
                             && ev.observed_at <= store_created_at));
 
-                let next = apply_evidence(current, &ev, baseline_new, now);
+                let next =
+                    apply_evidence(current, &ev, baseline_new, now, suppress_synthetic_terminal);
                 let changed = match current {
                     None => true,
                     Some(cur) => {
@@ -790,10 +872,10 @@ pub fn mark_turn_submitted(
                 activity_token: None,
                 question_token: None,
                 observed_at: current_fact_time(now, current, now),
-                source: "observer".to_string(),
+                source: "observer:submit".to_string(),
                 background_only: false,
             };
-            let next = apply_evidence(current, &ev, false, now);
+            let next = apply_evidence(current, &ev, false, now, false);
             conn.prepare_cached(
                 "INSERT INTO session_attention(
                      runtime_id, session_id, phase, activity_token, question_token,
@@ -1123,6 +1205,28 @@ pub fn is_unread_row(row: &AttentionRow, mtime: f64, now: f64) -> bool {
             is_legacy_rust_colon_token(seen) == is_legacy_rust_colon_token(act) && seen != act
         }
     }
+}
+
+/// Looks up a session's `AttentionRow` by canonical key, falling back to its provisional
+/// hosted identity (`<runtime>:<ident>`) before daemon `migrate_session` catches up.
+pub fn lookup_attention_row<'a>(
+    map: &'a HashMap<String, AttentionRow>,
+    session: &SnapshotSession,
+) -> Option<&'a AttentionRow> {
+    if let Some(row) = map.get(&session.key()) {
+        return Some(row);
+    }
+    if let Some(ref kname) = session.keepalive_name {
+        if let Some((rt, ident)) = crate::scanner::parse_hosted_session_name(kname) {
+            if rt == session.source && ident != session.id {
+                let prov_key = format!("{}:{ident}", session.source);
+                if let Some(row) = map.get(&prov_key) {
+                    return Some(row);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Computes `attention`, `marker`, and `needs_attention` matching legacy

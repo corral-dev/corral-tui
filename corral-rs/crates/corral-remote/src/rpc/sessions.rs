@@ -167,7 +167,7 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
     let short_key = format!("{}:{}", snap_sess.source, snap_sess.short_id);
     let resolved = corral_core::attention::resolve_session_attention(
         &snap_sess,
-        attention_map.get(&skey),
+        corral_core::attention::lookup_attention_row(&attention_map, &snap_sess),
         active_runs
             .get(&skey)
             .or_else(|| active_runs.get(&short_key)),
@@ -531,6 +531,7 @@ pub fn handle_sessions_rpc(
             let att_db = corral_core::paths::attention_db_path();
             match corral_core::attention::mark_session_read(&att_db, rt, sid, now) {
                 Ok(()) => {
+                    corral_core::attention::notify_daemon_wake();
                     // Resolve the actual post-read attention (preserving `working`/`waiting`
                     // if the session is still actively running or waiting for input).
                     let attention_map = corral_core::attention::load_attention_map(&att_db);
@@ -549,7 +550,7 @@ pub fn handle_sessions_rpc(
                         let short_key = format!("{}:{}", s.source, s.short_id);
                         corral_core::attention::resolve_session_attention(
                             &s,
-                            attention_map.get(&key),
+                            corral_core::attention::lookup_attention_row(&attention_map, &s),
                             active_runs
                                 .get(&key)
                                 .or_else(|| active_runs.get(&short_key)),
@@ -748,7 +749,7 @@ pub fn handle_sessions_rpc(
             let short_key = format!("{}:{}", snap_sess.source, snap_sess.short_id);
             let resolved_att = corral_core::attention::resolve_session_attention(
                 &snap_sess,
-                attention_map.get(&skey),
+                corral_core::attention::lookup_attention_row(&attention_map, &snap_sess),
                 active_runs
                     .get(&skey)
                     .or_else(|| active_runs.get(&short_key)),

@@ -266,6 +266,14 @@ flowchart TD
 3. **下游消费统一**：`corral-tui` 统一调用 `corral_core::attention::resolve_session_attention`（`recent` 同 Apple 归入绿点并参与 Active 筛选），且打开任意非托管未读会话即清红点写已读；`corral-cli` `peers` 消费 `session-attention.sqlite3` 返回准确 `working`/`waiting`/`idle`（不再把空闲/死亡会话兜底为 `waiting`）；`corral-remote` 透传真实 `completion_id` / `terminal_error_*`，`session.markRead` 返回真实剩余关注态，`input.text` 落盘 `mark_turn_submitted`，并在 `session:<key>` 推送 `kind: "metadata"`、在 `sessions` 推送 `kind: "notification"`。
 4. **Apple 客户端（`Shared/`）**：`ConversationStore.applyAttention(from:)` 同步 `data["live"]` 更新 `isLive`；`SessionListStore.migrateSession` 迁移 `locallyReadMtime` 防红点复活；`SessionSummary.clearingUnread()` 保留 `corralID`。
 
+#### 2026-12-07 后台守护与状态机防冻死加固
+
+针对生产 `corral-rs serve` 后台线程因单次 panic/锁竞争静默退出导致 `session-attention.sqlite3` 长时间冻死、及 `input.text` / Pi / Claude / 占位迁移的边界竞态，补齐以下永久基线：
+
+1. **防 `inspect_codex` LRU 越界 panic**：`inspect_codex` 对空路径直接返回 `unknown`；`CODEX_ATTENTION_READERS` 严格保持 `VecDeque` 与 `HashMap` 同步（`read_codex_attention_delta` 返回 `None` 时同步清理双容器，弹出队首时不误删当前 `key`，零 `.unwrap()`）。
+2. **后台守护永不静默退出与主动唤醒**：`sync_from_snapshot_with_pi_claims` 对单会话 `inspect_session` 做 `catch_unwind` 隔离；`corral-daemon::run_loop_with_hook` 在短暂锁竞争时退避等待持锁，对每轮 `run_once_with_snapshot`、`on_snapshot`、`reclaim`、`titlegen` 均做 `catch_unwind` 隔离，存在 `working`/`waiting` 会话时保持基础轮询间隔（不退避至 15s），并经 `corral_core::attention::notify_daemon_wake()` 在 `input.text` / `session.{new,resume,stop,delete,markRead}` 后即时唤醒扫描同步。`corral-daemon::push` 全部互斥锁采用中毒恢复。
+3. **状态收敛与占位衔接**：`mark_turn_submitted` 写入 `source = "observer:submit"`，15 秒宽限窗（`SUBMIT_OBSERVER_GRACE_SECONDS`）内不被上一轮旧 `history/idle` 打灭绿点；宽限窗过期或无新历史落盘时回落 `idle` 且不伪造 `terminal:` 未读红点。`merge_pi_claim_phase` 允许更新时间戳的 Pi `agent_settled` 覆盖旧 `toolUse` 残留的 `working`。Claude 2.1+ 将 `max_tokens` / `stop_sequence` / `refusal`（无未结工具时）同等视为轮次收敛 `idle`。`lookup_attention_row` 在占位转正窗口内回退匹配 `<runtime>:<ident>` 关注行；独立运行 `corral-tui` 在非只读且无外部守护持锁时，随 `rescan_snapshot_and_load` 同步刷新 `session-attention.sqlite3`。
+
 ### 2.6.1 注意力证据迁移设计（W4，2026-09-30；仅设计，不搬代码）
 
 > 本节是 `attention_signals.py` / `cursor_observer.py` 未来迁移的依据，代码一律不动。

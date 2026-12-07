@@ -1089,11 +1089,12 @@ async fn run_event_loop(
                             } else {
                                 None
                             };
-                            let outcome = snap.search(
+                            let outcome = snap.search_page(
                                 &snap.catalog,
                                 &query,
                                 None,
-                                40,
+                                0,
+                                50,
                                 3,
                                 &titles_map,
                             );
@@ -1126,23 +1127,19 @@ async fn run_event_loop(
                                     total_hits: m.total_hits,
                                 });
                             }
-                            if !extra_sessions.is_empty() {
-                                let _ = tx_s.send(Action::SidebarCatalogResults {
-                                    query: query.clone(),
-                                    extra_sessions,
-                                });
-                            }
                             let _ = tx_s.send(Action::FulltextResults {
                                 query,
                                 hits,
+                                extra_sessions,
                                 total_matched: outcome.total,
                                 index_progress: progress,
+                                append: false,
                             });
                         } else {
                             let matches = corral_core::search::search_fulltext_candidates(
                                 &candidates,
                                 &query,
-                                40,
+                                50,
                                 3,
                                 &cancel,
                             );
@@ -1177,8 +1174,10 @@ async fn run_event_loop(
                             let _ = tx_s.send(Action::FulltextResults {
                                 query,
                                 hits,
+                                extra_sessions: Vec::new(),
                                 total_matched,
                                 index_progress: None,
+                                append: false,
                             });
                         }
                     });
@@ -1994,6 +1993,75 @@ fn execute_effects(
                 *ctx.search_debounce_deadline =
                     Some(tokio::time::Instant::now() + Duration::from_millis(120));
             }
+            Effect::LoadMoreFulltextSearch { query, offset } => {
+                let titles_map: HashMap<String, String> = app
+                    .data
+                    .sessions
+                    .iter()
+                    .map(|(k, s)| (k.clone(), s.title.clone()))
+                    .collect();
+                let existing_keys: HashSet<String> = app.data.sessions.keys().cloned().collect();
+                let tx_s = tx.clone();
+                let cancel = ctx.active_search_cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    let svc = corral_core::search_index::global_search_service();
+                    if !svc.is_ready() || cancel.load(Ordering::Relaxed) {
+                        let _ = tx_s.send(Action::FulltextResults {
+                            query,
+                            hits: Vec::new(),
+                            extra_sessions: Vec::new(),
+                            total_matched: offset,
+                            index_progress: None,
+                            append: true,
+                        });
+                        return;
+                    }
+                    let snap = svc.snapshot();
+                    let progress = if snap.entries.len() < snap.catalog.len() {
+                        Some((snap.entries.len(), snap.catalog.len()))
+                    } else {
+                        None
+                    };
+                    let outcome =
+                        snap.search_page(&snap.catalog, &query, None, offset, 50, 3, &titles_map);
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let mut extra_sessions = Vec::new();
+                    let mut hits = Vec::with_capacity(outcome.matches.len());
+                    for (snap_s, m) in outcome.matches {
+                        if !existing_keys.contains(&snap_s.key()) {
+                            extra_sessions.push(session_item_from_snapshot(&snap_s));
+                        }
+                        let snippet = m.lines.first().map(|l| l.text.clone()).unwrap_or_default();
+                        let lines = m
+                            .lines
+                            .into_iter()
+                            .map(|l| app::modal::SearchMatchLine {
+                                role: l.role,
+                                text: l.text,
+                                spans: l.spans,
+                            })
+                            .collect();
+                        hits.push(app::modal::SearchHit {
+                            key: m.key,
+                            score: m.score,
+                            title_indices: Vec::new(),
+                            snippet,
+                            lines,
+                            total_hits: m.total_hits,
+                        });
+                    }
+                    let _ = tx_s.send(Action::FulltextResults {
+                        query,
+                        hits,
+                        extra_sessions,
+                        total_matched: outcome.total,
+                        index_progress: progress,
+                        append: true,
+                    });
+                });
+            }
             Effect::RunSidebarCatalogSearch { query } => {
                 let tx_c = tx.clone();
                 let existing: HashSet<String> = app.data.sessions.keys().cloned().collect();
@@ -2713,6 +2781,11 @@ fn update_pointer_shape(app: &AppState, x: u16, y: u16, tracker: &mut PointerTra
         || hit(app.hits.focus_chip_rect, x, y)
         || hit(app.hits.sidebar_toggle_rect, x, y)
         || hit(app.hits.footer_brand_rect, x, y)
+        || app
+            .hits
+            .footer_item_rects
+            .iter()
+            .any(|(r, _)| hit(*r, x, y))
         || hit(app.hits.update_toast_rect, x, y)
         || app
             .hits
@@ -2790,7 +2863,7 @@ mod tests {
         assert!(full.contains("^f Search"));
         assert!(full.contains("^p Pin"));
         assert!(full.contains("^t Actions"));
-        assert!(full.contains("^x Delete"));
+        assert!(!full.contains("^x Delete"));
         assert!(!full.contains("^k Commands"));
         assert!(full.contains("▎"));
     }
@@ -2887,6 +2960,9 @@ mod tests {
                 crate::app::modal::ActionChoice::CopyCorralId { corral_id, available: true, .. }
                 if corral_id.starts_with("claude:") && corral_id.len() == "claude:".len() + 8
             )));
+            assert!(choices
+                .iter()
+                .any(|c| matches!(c, crate::app::modal::ActionChoice::DeleteSession)));
         }
         app.update(key(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.modals.is_empty());
@@ -2895,12 +2971,6 @@ mod tests {
         let eff_n = app.update(key(KeyCode::Char('n'), KeyModifiers::CONTROL));
         assert!(!eff_n.iter().any(|e| matches!(e, Effect::ForwardKey { .. })));
         assert!(matches!(app.top_modal(), Some(Modal::NewSession(_))));
-        app.update(key(KeyCode::Esc, KeyModifiers::NONE));
-
-        // Ctrl+X opens ConfirmDelete globally inside a live pane
-        let eff_x = app.update(key(KeyCode::Char('x'), KeyModifiers::CONTROL));
-        assert!(!eff_x.iter().any(|e| matches!(e, Effect::ForwardKey { .. })));
-        assert!(matches!(app.top_modal(), Some(Modal::ConfirmDelete { .. })));
         app.update(key(KeyCode::Esc, KeyModifiers::NONE));
 
         // F8 opens Plugins modal globally inside a live pane
@@ -2913,14 +2983,14 @@ mod tests {
         let eff_f12 = app.update(key(KeyCode::F(12), KeyModifiers::NONE));
         assert!(eff_f12.iter().any(|e| matches!(e, Effect::SaveScreenshot)));
 
-        // Terminal / readline keys (Ctrl+K, Ctrl+B, Ctrl+G, Ctrl+A, Ctrl+O, Ctrl+W) MUST pass through
-        for ch in ['k', 'b', 'g', 'a', 'o', 'w'] {
+        // Terminal / readline keys (Ctrl+K, Ctrl+B, Ctrl+G, Ctrl+A, Ctrl+O, Ctrl+W, Ctrl+X) MUST pass through
+        for ch in ['k', 'b', 'g', 'a', 'o', 'w', 'x'] {
             let eff = app.update(key(KeyCode::Char(ch), KeyModifiers::CONTROL));
             assert!(
                 eff.iter().any(|e| matches!(e, Effect::ForwardKey { .. })),
                 "Ctrl+{ch} must be forwarded to live pane"
             );
-            assert!(app.modals.is_empty());
+            assert!(app.modals.is_empty(), "Ctrl+{ch} must not open a TUI modal");
         }
     }
 
@@ -3043,12 +3113,167 @@ mod tests {
     #[test]
     fn delete_tombstone_prevents_resurrection() {
         let mut app = make_demo_app();
+        // Ctrl+X is no longer bound to Delete
         app.update(key(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.modals.is_empty());
+
+        // Delete is accessible from Actions (Ctrl+T)
+        app.update(key(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        if let Some(Modal::Actions { choices, cursor }) = app.modals.last_mut() {
+            let idx = choices
+                .iter()
+                .position(|c| matches!(c, crate::app::modal::ActionChoice::DeleteSession))
+                .expect("Actions modal must include DeleteSession");
+            *cursor = idx;
+        } else {
+            panic!("expected Actions modal");
+        }
+        app.update(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.top_modal(), Some(Modal::ConfirmDelete { .. })));
         app.update(key(KeyCode::Char('x'), KeyModifiers::NONE));
         assert!(app.modals.is_empty());
         assert!(app.tombstones.contains("claude:demo-login"));
         assert!(!app.data.sessions.contains_key("claude:demo-login"));
+    }
+
+    #[test]
+    fn new_session_click_hits_full_two_row_header() {
+        let mut app = make_demo_app();
+        let backend = TestBackend::new(120, 30);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        let rect = app.hits.new_session_rect;
+        assert_eq!(rect.height, 2);
+        assert_eq!(rect.width, app.hits.sidebar_rect.width);
+
+        // Click on the blank space to the right of "New session" on row 0
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + rect.width - 5,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.top_modal(), Some(Modal::NewSession(_))));
+        app.update(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modals.is_empty());
+
+        // Click on the owned blank row directly beneath "+ New session" (row 1)
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 1,
+            row: rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.top_modal(), Some(Modal::NewSession(_))));
+    }
+
+    #[test]
+    fn footer_shortcuts_are_clickable_in_main_and_modal_views() {
+        use crate::app::state::FooterAction;
+
+        let mut app = make_demo_app();
+        let backend = TestBackend::new(120, 30);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        assert_eq!(app.hits.footer_item_rects.len(), 4);
+
+        let click = |app: &mut AppState, rect: ratatui::layout::Rect| {
+            app.update(Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + rect.width / 2,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+
+        // 1. Click ^n New -> opens NewSession modal
+        let new_rect = app
+            .hits
+            .footer_item_rects
+            .iter()
+            .find(|(_, a)| *a == FooterAction::NewSession)
+            .expect("footer must expose NewSession")
+            .0;
+        click(&mut app, new_rect);
+        assert!(matches!(app.top_modal(), Some(Modal::NewSession(_))));
+
+        // Re-render with modal open and click modal footer Esc Close
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let esc_rect = app
+            .hits
+            .footer_item_rects
+            .iter()
+            .find(|(_, a)| {
+                matches!(
+                    a,
+                    FooterAction::ModalKey(ev) if ev.code == KeyCode::Esc
+                )
+            })
+            .expect("modal footer must expose Esc")
+            .0;
+        click(&mut app, esc_rect);
+        assert!(app.modals.is_empty());
+
+        // 2. Re-render main screen and click ^f Search
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let search_rect = app
+            .hits
+            .footer_item_rects
+            .iter()
+            .find(|(_, a)| *a == FooterAction::Search)
+            .expect("footer must expose Search")
+            .0;
+        click(&mut app, search_rect);
+        assert!(matches!(app.top_modal(), Some(Modal::Search { .. })));
+        app.update(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 3. Click ^p Pin toggles pin state
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let was_pinned = app.data.pinned_sessions.contains_key("claude:demo-login");
+        let pin_rect = app
+            .hits
+            .footer_item_rects
+            .iter()
+            .find(|(_, a)| *a == FooterAction::Pin)
+            .expect("footer must expose Pin")
+            .0;
+        click(&mut app, pin_rect);
+        assert_ne!(
+            app.data.pinned_sessions.contains_key("claude:demo-login"),
+            was_pinned
+        );
+
+        // 4. Click ^t Actions -> opens Actions modal
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let actions_rect = app
+            .hits
+            .footer_item_rects
+            .iter()
+            .find(|(_, a)| *a == FooterAction::Actions)
+            .expect("footer must expose Actions")
+            .0;
+        click(&mut app, actions_rect);
+        assert!(matches!(app.top_modal(), Some(Modal::Actions { .. })));
     }
 
     #[test]
@@ -3196,7 +3421,7 @@ mod tests {
     fn delete_failed_rolls_back_session_and_clears_tombstone() {
         let mut app = make_demo_app();
         let orig = app.data.sessions.get("claude:demo-login").unwrap().clone();
-        app.update(key(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        app.open_delete_modal();
         app.update(key(KeyCode::Char('x'), KeyModifiers::NONE));
         assert!(app.tombstones.contains("claude:demo-login"));
         assert!(!app.data.sessions.contains_key("claude:demo-login"));

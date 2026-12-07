@@ -10,11 +10,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use corral_core::a2a::build_a2a_ledger;
 use corral_core::attention::{
-    load_attention_map, load_views_map, mark_session_read, mark_turn_submitted, migrate_session,
-    resolve_session_attention, sync_from_snapshot, sync_from_snapshot_with_pi_claims,
+    load_attention_map, load_views_map, lookup_attention_row, mark_session_read,
+    mark_turn_submitted, migrate_session, resolve_session_attention, sync_from_snapshot,
+    sync_from_snapshot_with_pi_claims, AttentionRow,
 };
 use corral_core::attention_signals::{
-    antigravity_pending_async, evidence_cache_sig, inspect_session, parse_timestamp_value,
+    antigravity_pending_async, evidence_cache_sig, inspect_codex, inspect_session,
+    parse_timestamp_value,
 };
 use corral_core::control::{load_active_runs_from, DelegatedRunInfo};
 use corral_core::identity::PiClaim;
@@ -880,4 +882,254 @@ fn cursor_weak_done_never_shows_recent_and_non_live_never_shows_working_or_waiti
     );
 
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn codex_live_missing_or_empty_path_repeated_ticks_never_panics() {
+    let dir = temp_dir("codex-lru-no-panic");
+    let empty_sess = make_session(
+        "codex",
+        "cx-empty",
+        Path::new(""),
+        true,
+        "",
+        1_796_600_000.0,
+    );
+    let missing_path = dir.join("does-not-exist.jsonl");
+    let missing_sess = make_session(
+        "codex",
+        "cx-missing",
+        &missing_path,
+        true,
+        "",
+        1_796_600_000.0,
+    );
+
+    // Exceed LRU capacity (32) with repeated failures to verify VecDeque/HashMap stay in sync.
+    for _ in 0..50 {
+        assert_eq!(inspect_codex(&empty_sess).phase, "unknown");
+        assert_eq!(inspect_codex(&missing_sess).phase, "unknown");
+    }
+
+    let real_path = dir.join("real-codex.jsonl");
+    fs::write(
+        &real_path,
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-07T04:00:00Z\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t1\"}}\n",
+    )
+    .unwrap();
+    let real_sess = make_session("codex", "cx-real", &real_path, true, "", 1_796_600_010.0);
+    assert_eq!(inspect_codex(&real_sess).phase, "working");
+
+    fs::write(
+        &real_path,
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-07T04:00:00Z\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t1\"}}\n\
+         {\"type\":\"event_msg\",\"timestamp\":\"2026-12-07T04:00:05Z\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t1\"}}\n",
+    )
+    .unwrap();
+    assert_eq!(inspect_codex(&real_sess).phase, "idle");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn input_text_submit_grace_window_prevents_premature_idle_and_false_red_dot() {
+    let dir = temp_dir("submit-grace");
+    let db = dir.join("session-attention.sqlite3");
+    let pi_path = dir.join("submit-pi.jsonl");
+    let t0 = 1_796_600_000.0;
+
+    fs::write(
+        &pi_path,
+        "{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":1796600000000,\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"round 1\"}]}}\n",
+    )
+    .unwrap();
+    let s1 = make_session("pi", "sub1", &pi_path, true, "✅已完成", t0);
+    sync_from_snapshot(
+        &db,
+        &make_snapshot(vec![s1.clone()]),
+        &HashMap::new(),
+        t0 + 1.0,
+    )
+    .unwrap();
+    mark_session_read(&db, "pi", "sub1", t0 + 2.0).unwrap();
+
+    // User submits turn via `input.text` at t0 + 100.0; history still has old m1 (t0).
+    let submit_ts = t0 + 100.0;
+    mark_turn_submitted(&db, "pi", "sub1", submit_ts).unwrap();
+
+    // Sync at submit_ts + 2s (< 15s grace window): stale history must NOT extinguish working!
+    sync_from_snapshot(
+        &db,
+        &make_snapshot(vec![s1.clone()]),
+        &HashMap::new(),
+        submit_ts + 2.0,
+    )
+    .unwrap();
+    let att_mid = load_attention_map(&db);
+    assert_eq!(att_mid["pi:sub1"].phase, "working");
+    assert_eq!(
+        resolve_session_attention(&s1, att_mid.get("pi:sub1"), None, submit_ts + 2.0).attention,
+        "working"
+    );
+
+    // Sync at submit_ts + 20s (> 15s grace window) with NO new history: releases to idle WITHOUT false unread!
+    sync_from_snapshot(
+        &db,
+        &make_snapshot(vec![s1.clone()]),
+        &HashMap::new(),
+        submit_ts + 20.0,
+    )
+    .unwrap();
+    let att_expired = load_attention_map(&db);
+    assert_eq!(att_expired["pi:sub1"].phase, "idle");
+    assert_eq!(
+        resolve_session_attention(&s1, att_expired.get("pi:sub1"), None, submit_ts + 20.0)
+            .attention,
+        "none",
+        "expired submit grace with no new history must not flash a synthetic unread red dot"
+    );
+
+    // Second submission where agent DOES produce a new reply at submit2 + 3s -> immediate unread red dot!
+    let submit2_ts = submit_ts + 30.0;
+    mark_turn_submitted(&db, "pi", "sub1", submit2_ts).unwrap();
+    let reply2_ms = ((submit2_ts + 3.0) * 1000.0) as u64;
+    fs::write(
+        &pi_path,
+        format!(
+            "{{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":1796600000000,\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{{\"type\":\"text\",\"text\":\"round 1\"}}]}}}}\n\
+             {{\"type\":\"message\",\"id\":\"m2\",\"timestamp\":{reply2_ms},\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{{\"type\":\"text\",\"text\":\"round 2\"}}]}}}}\n"
+        ),
+    )
+    .unwrap();
+    let s2 = make_session("pi", "sub1", &pi_path, true, "✅已完成", submit2_ts + 3.0);
+    sync_from_snapshot(
+        &db,
+        &make_snapshot(vec![s2.clone()]),
+        &HashMap::new(),
+        submit2_ts + 4.0,
+    )
+    .unwrap();
+    let att_done2 = load_attention_map(&db);
+    assert_eq!(att_done2["pi:sub1"].phase, "idle");
+    assert_eq!(
+        resolve_session_attention(&s2, att_done2.get("pi:sub1"), None, submit2_ts + 4.0).attention,
+        "unread"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn pi_agent_settled_overrides_interrupted_tool_use_working_tail() {
+    let dir = temp_dir("pi-settled-tooluse");
+    let db = dir.join("session-attention.sqlite3");
+    let pi_path = dir.join("pi-int.jsonl");
+    let t0 = 1_796_600_000.0;
+    let t0_ms = (t0 * 1000.0) as u64;
+
+    fs::write(
+        &pi_path,
+        format!(
+            "{{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":{t0_ms},\"message\":{{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{{\"type\":\"toolCall\",\"id\":\"tc1\",\"name\":\"bash\"}}]}}}}\n"
+        ),
+    )
+    .unwrap();
+    let sess = make_session("pi", "pi-int", &pi_path, true, "", t0);
+
+    let settled_claim = PiClaim {
+        instance_id: "inst-int".into(),
+        session_id: "pi-int".into(),
+        session_file: pi_path.display().to_string(),
+        cwd: "/tmp".into(),
+        state: Some("active".into()),
+        agent_phase: Some("idle".into()),
+        agent_phase_event: Some("agent_settled".into()),
+        agent_phase_at: Some(serde_json::json!(t0 + 5.0)),
+        updated_at: Some(serde_json::json!(t0 + 5.0)),
+        pid: Some(std::process::id()),
+    };
+
+    let ev = inspect_session(&sess, std::slice::from_ref(&settled_claim));
+    assert_eq!(ev.phase, "idle");
+
+    sync_from_snapshot_with_pi_claims(
+        &db,
+        &make_snapshot(vec![sess.clone()]),
+        &HashMap::new(),
+        &[settled_claim],
+        t0 + 6.0,
+    )
+    .unwrap();
+    let att = load_attention_map(&db);
+    assert_eq!(att["pi:pi-int"].phase, "idle");
+    assert_ne!(
+        resolve_session_attention(&sess, att.get("pi:pi-int"), None, t0 + 6.0).attention,
+        "working"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn claude_max_tokens_and_refusal_settle_idle_without_turn_duration() {
+    let dir = temp_dir("claude-stop-reasons");
+    for reason in ["max_tokens", "stop_sequence", "refusal"] {
+        let p = dir.join(format!("claude-{reason}.jsonl"));
+        fs::write(
+            &p,
+            format!(
+                "{{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-12-07T04:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n\
+                 {{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-12-07T04:00:05Z\",\"message\":{{\"role\":\"assistant\",\"stop_reason\":\"{reason}\",\"content\":[{{\"type\":\"text\",\"text\":\"done\"}}]}}}}\n"
+            ),
+        )
+        .unwrap();
+        let sess = make_session(
+            "claude",
+            &format!("cl-{reason}"),
+            &p,
+            true,
+            "",
+            1_796_600_005.0,
+        );
+        let ev = inspect_session(&sess, &[]);
+        assert_eq!(
+            ev.phase, "idle",
+            "Claude stop_reason={reason} without turn_duration must settle idle"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn provisional_alias_lookup_preserves_working_before_migration() {
+    let mut sess = make_session(
+        "antigravity",
+        "0d115df1-724a-4d49-85b3-735cabf8d79a",
+        Path::new("/tmp/missing-agy.jsonl"),
+        true,
+        "",
+        1_796_600_000.0,
+    );
+    sess.keepalive_name = Some("corral-antigravity-a2e02f55".into());
+
+    let mut map = HashMap::new();
+    map.insert(
+        "antigravity:a2e02f55".to_string(),
+        AttentionRow {
+            phase: "working".into(),
+            activity_token: None,
+            question_token: None,
+            seen_token: None,
+            observed_at: 1_796_600_000.0,
+            updated_at: 1_796_600_000.0,
+        },
+    );
+
+    let row =
+        lookup_attention_row(&map, &sess).expect("must resolve provisional row via keepalive_name");
+    assert_eq!(row.phase, "working");
+    assert_eq!(
+        resolve_session_attention(&sess, Some(row), None, 1_796_600_005.0).attention,
+        "working"
+    );
 }

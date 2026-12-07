@@ -1,10 +1,11 @@
 //! Top adaptive runtime bar & Python-compatible global shortcut footer.
 //! Rendered directly into Ratatui's cell `Buffer` with zero `Paragraph`/`Graphemes` overhead.
 
-use crate::app::state::AppState;
+use crate::app::state::{AppState, FooterAction};
 use crate::core::theme::runtime_display_name;
 use crate::infra::data::ACTIVE_RUNTIMES;
 use crate::ui::{draw_str, fill_row, truncate_ellipsis, CellStyle};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
@@ -132,8 +133,8 @@ pub fn render_top_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     }
 }
 
-/// Bottom bar matching Python Corral's exact shortcut order:
-/// `^n New  ^f Search  ^p Pin  ^t Actions  ^x Delete`
+/// Bottom bar with clickable global shortcut hints:
+/// `^n New  ^f Search  ^p Pin  ^t Actions`
 pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -146,24 +147,34 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
     fill_row(buf, area.x, y, area.width, pal.foreground, pal.footer_bg);
 
     let lang = app.lang;
-    let main_items: [(&str, &str); 5] = [
-        ("^n", lang.footer_new()),
-        ("^f", lang.footer_search()),
-        ("^p", lang.footer_pin()),
-        ("^t", lang.footer_actions()),
-        ("^x", lang.footer_delete()),
+    let main_items: [(&str, &str, FooterAction); 4] = [
+        ("^n", lang.footer_new(), FooterAction::NewSession),
+        ("^f", lang.footer_search(), FooterAction::Search),
+        ("^p", lang.footer_pin(), FooterAction::Pin),
+        ("^t", lang.footer_actions(), FooterAction::Actions),
     ];
-    let items: &[(&str, &str)] = if let Some(modal) = app.top_modal() {
+    let modal_key = |code: KeyCode| FooterAction::ModalKey(KeyEvent::new(code, KeyModifiers::NONE));
+    let delete_items = [
+        ("x", "Confirm delete", modal_key(KeyCode::Char('x'))),
+        ("Esc", "Cancel", modal_key(KeyCode::Esc)),
+    ];
+    let plugins_items = [
+        ("Space", "Toggle", modal_key(KeyCode::Char(' '))),
+        ("x", "Remove", modal_key(KeyCode::Char('x'))),
+        ("d", "Doctor", modal_key(KeyCode::Char('d'))),
+        ("r", "Refresh", modal_key(KeyCode::Char('r'))),
+        ("Esc", "Close", modal_key(KeyCode::Esc)),
+    ];
+    let default_modal_items = [
+        ("↑/↓", "Select", modal_key(KeyCode::Down)),
+        ("Enter", "Open", modal_key(KeyCode::Enter)),
+        ("Esc", "Close", modal_key(KeyCode::Esc)),
+    ];
+    let items: &[(&str, &str, FooterAction)] = if let Some(modal) = app.top_modal() {
         match modal.name() {
-            "Delete" => &[("x", "Confirm delete"), ("Esc", "Cancel")],
-            "Plugins" => &[
-                ("Space", "Toggle"),
-                ("x", "Remove"),
-                ("d", "Doctor"),
-                ("r", "Refresh"),
-                ("Esc", "Close"),
-            ],
-            _ => &[("↑/↓", "Select"), ("Enter", "Open"), ("Esc", "Close")],
+            "Delete" => &delete_items,
+            "Plugins" => &plugins_items,
+            _ => &default_modal_items,
         }
     } else {
         &main_items
@@ -176,16 +187,22 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let mut cx = area.x.saturating_add(1);
     let mut left_w = 1usize;
 
-    for &(k, desc) in items {
+    for &(k, desc, action) in items {
         let piece_w = k.width() + desc.width() + 3;
         if left_w + piece_w + right_reserve > area.width as usize {
             break;
         }
+        let item_x0 = cx;
         let key_st = CellStyle::bold(pal.primary, pal.footer_bg);
         let desc_st = CellStyle::plain(pal.foreground, pal.footer_bg);
         cx = draw_str(buf, cx, y, right_edge, k, key_st);
         cx = draw_str(buf, cx, y, right_edge, " ", desc_st);
         cx = draw_str(buf, cx, y, right_edge, desc, desc_st);
+        if cx > item_x0 {
+            app.hits
+                .footer_item_rects
+                .push((Rect::new(item_x0, y, cx - item_x0, 1), action));
+        }
         cx = cx.saturating_add(2);
         left_w += piece_w;
     }

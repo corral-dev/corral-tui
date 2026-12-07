@@ -444,7 +444,6 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
                     hosted_match.map(|h| h.activity_ts).unwrap_or(0.0)
                 };
 
-                let att = attention.get(&key);
                 let viewed_at = views.get(&key).copied().filter(|&v| v > 0.0);
                 let raw_run = if active_runs.is_empty() {
                     None
@@ -489,6 +488,7 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
                     loop_count: raw.loop_count,
                     viewed_at,
                 };
+                let att = corral_core::attention::lookup_attention_row(&attention, &snap_for_att);
                 let (dot, needs_attention) =
                     resolve_tui_attention(&snap_for_att, att, raw_run.as_ref(), now);
                 let delegated_run = raw_run.filter(|r| r.is_actively_executing());
@@ -681,11 +681,43 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
 /// Runs a full in-process `scan_sidebar_snapshot`, persists `sidebar-snapshot.json`
 /// when writable, and returns a freshly joined `WorkspaceData`.
 pub fn rescan_snapshot_and_load(tombstones: &HashSet<String>) -> WorkspaceData {
-    let snap =
-        corral_core::scanner::scan_sidebar_snapshot(&corral_core::scanner::ScanConfig::default());
+    let cfg = corral_core::scanner::ScanConfig::default();
+    let (snap, hosted) = corral_core::scanner::scan_sidebar_snapshot_with_hosted(&cfg);
     if !READ_ONLY.load(Ordering::SeqCst) {
-        let snap_path = cache_dir().join("sidebar-snapshot.json");
-        let _ = snap.write_atomic(&snap_path);
+        // Only write snapshot/attention when no external corral-daemon holds the writer lock.
+        let lock_path = cache_dir().join("corral-daemon-rs.lock");
+        if let Ok(lock_file) = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+        {
+            if lock_file.try_lock().is_ok() {
+                let att_db = corral_core::paths::attention_db_path();
+                let aliases = corral_core::scanner::resolve_hosted_aliases_with(&snap, &hosted);
+                for (old_key, new_key) in &aliases {
+                    if let (Some((old_rt, old_id)), Some((new_rt, new_id))) =
+                        (old_key.split_once(':'), new_key.split_once(':'))
+                    {
+                        if old_rt == new_rt {
+                            let _ = corral_core::attention::migrate_session(
+                                &att_db, old_rt, old_id, new_id,
+                            );
+                        }
+                    }
+                }
+                let active_runs = corral_core::control::load_active_runs();
+                let _ = corral_core::attention::sync_from_snapshot(
+                    &att_db,
+                    &snap,
+                    &active_runs,
+                    now_epoch(),
+                );
+                let snap_path = cache_dir().join("sidebar-snapshot.json");
+                let _ = snap.write_atomic(&snap_path);
+            }
+        }
     }
     load_real_workspace(tombstones)
 }

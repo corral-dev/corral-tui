@@ -656,6 +656,7 @@ pub fn handles_session_action_method(method: &str) -> bool {
 }
 
 fn notify_hosted_sessions_mutated(ctx: Option<&RpcContext>) {
+    corral_core::attention::notify_daemon_wake();
     crate::rpc::invalidate_hosted_sessions_cache();
     if let Some(c) = ctx {
         let payload = crate::rpc::session_list::build_sessions_list_payload(&json!({}));
@@ -718,6 +719,7 @@ pub fn handle_session_action_rpc(
                                 sid,
                                 now,
                             );
+                            corral_core::attention::notify_daemon_wake();
                         }
                         if let Some(c) = ctx {
                             let cmd_id = params.get("command_id").and_then(Value::as_str);

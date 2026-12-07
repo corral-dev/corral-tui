@@ -94,8 +94,10 @@ pub enum Action {
     FulltextResults {
         query: String,
         hits: Vec<SearchHit>,
+        extra_sessions: Vec<SessionItem>,
         total_matched: usize,
         index_progress: Option<(usize, usize)>,
+        append: bool,
     },
     SidebarCatalogResults {
         query: String,
@@ -232,6 +234,10 @@ pub enum Effect {
     },
     RunFulltextSearch {
         query: String,
+    },
+    LoadMoreFulltextSearch {
+        query: String,
+        offset: usize,
     },
     RunSidebarCatalogSearch {
         query: String,
