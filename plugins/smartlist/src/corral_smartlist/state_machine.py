@@ -393,12 +393,22 @@ def project_snapshot(
     redirects = state.get("group_redirects") or {}
     assignments = state.get("assignments") or {}
 
+    unassigned_since = state.get("unassigned_since") or {}
+    has_any_groups = any(
+        isinstance(g, dict) and g.get("status") in {"active", "dormant"} and not g.get("split_children")
+        for g in groups_map.values()
+    )
+
     grouped_members: dict[str, list[dict[str, Any]]] = {}
+    staging_new: list[dict[str, Any]] = []
     fallback_recent: list[dict[str, Any]] = []
 
     for sess in active_sessions:
         eff = float(sess.get("effective_active_at", sess.get("mtime", 0.0)))
         if (ts - eff) > session_ttl:
+            continue
+        if sess.get("is_staging_new"):
+            staging_new.append(sess)
             continue
         skey = sess["key"]
         asn = assignments.get(skey)
@@ -408,6 +418,8 @@ def project_snapshot(
         grp = groups_map.get(gid) if gid else None
         if isinstance(grp, dict) and grp.get("status") in {"active", "dormant"} and not grp.get("split_children"):
             grouped_members.setdefault(gid, []).append(sess)
+        elif has_any_groups and not (state.get("failure_state") or {}).get("reason") and skey not in unassigned_since and sess.get("live"):
+            staging_new.append(sess)
         else:
             fallback_recent.append(sess)
 
@@ -415,7 +427,12 @@ def project_snapshot(
     for gid, members in grouped_members.items():
         grp = groups_map[gid]
         members_sorted = sorted(
-            members, key=lambda item: (-float(item.get("effective_active_at", item.get("mtime", 0.0))), item["key"])
+            members,
+            key=lambda item: (
+                0 if (item.get("live") or (item.get("attention_kind") or "none") != "none") else 1,
+                -float(item.get("effective_active_at", item.get("mtime", 0.0))),
+                item["key"],
+            ),
         )
         last_active_at = max(float(item.get("effective_active_at", item.get("mtime", 0.0))) for item in members_sorted)
         projected_groups.append(
@@ -433,6 +450,7 @@ def project_snapshot(
         )
 
     projected_groups.sort(key=lambda item: (-item["last_active_at"], item["id"]))
+    staging_sorted = sorted(staging_new, key=lambda item: (-item["effective_active_at"], item["key"]))
     fallback_sorted = sorted(fallback_recent, key=lambda item: (-item["effective_active_at"], item["key"]))
     pinned_sorted = sorted(pinned_active, key=lambda item: (-item["effective_active_at"], item["key"]))
 
@@ -441,6 +459,7 @@ def project_snapshot(
         "revision": int(state.get("revision") or 0),
         "generated_at": ts,
         "session_ttl_seconds": float(session_ttl),
+        "staging_new": [compact_member_summary(item) for item in staging_sorted],
         "groups": projected_groups,
         "fallback_recent": [compact_member_summary(item) for item in fallback_sorted],
         "pinned_active": [compact_member_summary(item) for item in pinned_sorted],

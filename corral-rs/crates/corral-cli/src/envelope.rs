@@ -1,6 +1,7 @@
 //! Shared Corral CLI contract: JSON envelope (`ok`, `data`, `error`, `meta`),
 //! exit codes (`0`, `2`, `3`, `5`, `6`), TSV formatting, and time/project helpers.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -361,7 +362,51 @@ pub fn default_meta(extra: Option<Map<String, Value>>) -> Value {
     Value::Object(meta)
 }
 
-pub fn ok_envelope(data: Value, extra_meta: Option<Map<String, Value>>) -> Value {
+/// Structural collection keys preserved even when empty so callers iterating
+/// primary payload arrays never hit missing-key errors.
+const PRESERVED_EMPTY_ARRAY_KEYS: &[&str] = &[
+    "sessions",
+    "peers",
+    "runs",
+    "events",
+    "messages",
+    "devices",
+    "device_list",
+    "results",
+    "items",
+    "candidates",
+    "errors",
+];
+
+/// Recursively strip `null`, empty strings, and non-primary empty arrays from
+/// `data` payloads to keep agent context lean and free of empty-field noise.
+pub fn strip_empty_values(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.retain(|k, v| {
+                strip_empty_values(v);
+                match v {
+                    Value::Null => false,
+                    Value::String(s) => !s.is_empty(),
+                    Value::Array(arr) => {
+                        !arr.is_empty() || PRESERVED_EMPTY_ARRAY_KEYS.contains(&k.as_str())
+                    }
+                    Value::Object(obj) => !obj.is_empty(),
+                    _ => true,
+                }
+            });
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                strip_empty_values(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn ok_envelope(mut data: Value, extra_meta: Option<Map<String, Value>>) -> Value {
+    strip_empty_values(&mut data);
     json!({
         "ok": true,
         "data": data,
@@ -371,7 +416,10 @@ pub fn ok_envelope(data: Value, extra_meta: Option<Map<String, Value>>) -> Value
 }
 
 pub fn print_json(val: &Value, compact: bool) {
-    if compact {
+    // Use compact single-line JSON whenever `--compact` is set OR stdout is
+    // non-TTY (agents/pipes), avoiding ~20% pretty-print whitespace bloat.
+    let use_compact = compact || !std::io::stdout().is_terminal();
+    if use_compact {
         if let Ok(s) = serde_json::to_string(val) {
             println!("{s}");
         }
@@ -465,25 +513,34 @@ pub fn parse_fields_arg(raw: Option<&str>) -> Option<Vec<String>> {
     }
 }
 
-/// Default `--compact` projection for session objects. Search-only ranking
-/// fields are kept when present so `search --compact` stays explainable.
+/// Default `--compact` projection for session objects: decision-necessary
+/// fields only (callers needing `id`, `resume_command`, `history_path`, etc.
+/// can request them explicitly via `--fields`).
 pub const COMPACT_FIELDS: &[&str] = &[
     "ref",
-    "corral_id",
-    "id",
+    "title",
+    "status",
+    "attention",
+    "live",
+    "display_time",
+    "cwd_display",
+    "matched_fields",
+    "matched_via",
+    "snippet",
+];
+
+/// Default lean projection for `list` / `search` JSON items when `--fields`
+/// is not specified.
+pub const DEFAULT_LIST_FIELDS: &[&str] = &[
+    "ref",
     "runtime",
     "title",
     "status",
     "attention",
     "live",
-    "keepalive",
-    "mtime",
+    "display_time",
     "cwd_display",
-    "resumable",
-    "resume_command",
     "last_user",
-    "last_agent",
-    "score",
     "matched_fields",
     "matched_via",
     "snippet",

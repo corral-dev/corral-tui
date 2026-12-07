@@ -741,6 +741,7 @@ mod tests {
             status_tag: "✅已完成".into(),
             live: false,
             pid: None,
+            pid_started_at: None,
             first_user_msg: "hi".into(),
             last_user_msg: "hi".into(),
             last_agent_msg: "ok".into(),

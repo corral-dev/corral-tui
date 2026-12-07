@@ -14,8 +14,13 @@ from typing import Any
 from corral_smartlist.errors import EXIT_ERROR, SmartlistError
 from corral_smartlist.storage import cache_dir
 
-DEFAULT_SESSION_TTL_SECONDS = 72 * 3600.0
+DEFAULT_SESSION_TTL_SECONDS = 36 * 3600.0
+DEFAULT_MAX_ACTIVE_SESSIONS = 24
 DEFAULT_FETCH_LIMIT = 200
+DEFAULT_FETCH_FIELDS = (
+    "ref,key,id,runtime,title,status,attention,live,keepalive_name,"
+    "mtime,file_mtime,cwd,cwd_display,last_user,initiated_by"
+)
 
 _AUTOMATION_EVIDENCE_MARKERS = (
     "codex.thread_source=subagent",
@@ -25,6 +30,10 @@ _AUTOMATION_EVIDENCE_MARKERS = (
 )
 _HANDOFF_PREFIX = "corral.handoff_wrapper"
 _BARE_COMMAND_RE = re.compile(r"^[/!]?[a-z0-9._-]{1,24}$", re.IGNORECASE)
+_PLACEHOLDER_TITLE_RE = re.compile(
+    r"^(?:[a-z0-9_\s-]{1,24}\s*[·•:\-]\s*)?(?:新会话|new\s+session|untitled(?:\s+session)?|empty\s+session)$",
+    re.IGNORECASE,
+)
 _HIDDEN_PROMPT_PREFIXES = ("[corral-smartlist:", "[corral-wf:")
 
 
@@ -71,11 +80,12 @@ def fetch_corral_sessions(
     *,
     corral_bin: str | None = None,
     limit: int = DEFAULT_FETCH_LIMIT,
-    timeout: float = 20.0,
+    timeout: float = 30.0,
 ) -> list[dict[str, Any]]:
     """Pull authoritative live session metadata via ``$CORRAL_BIN list --json --limit 200``."""
     binary = (corral_bin or os.environ.get("CORRAL_BIN") or "corral").strip()
-    cmd = [binary, "list", "--json", "--limit", str(max(200, int(limit)))]
+    base_cmd = [binary, "list", "--json", "--limit", str(max(200, int(limit)))]
+    cmd = [*base_cmd, "--fields", DEFAULT_FETCH_FIELDS]
     try:
         proc = subprocess.run(
             cmd,
@@ -84,6 +94,14 @@ def fetch_corral_sessions(
             encoding="utf-8",
             timeout=timeout,
         )
+        if proc.returncode != 0 and "--fields" in (proc.stderr or proc.stdout or ""):
+            proc = subprocess.run(
+                base_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=timeout,
+            )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SmartlistError(
             "core_ingest_failed",
@@ -185,7 +203,13 @@ def _is_low_intent(raw: dict[str, Any], title: str, user_intent: str, title_stat
         return True
     if not title.strip() and _BARE_COMMAND_RE.match(combined):
         return True
+    if not user_intent.strip() and _PLACEHOLDER_TITLE_RE.match(title.strip()):
+        return not bool(raw.get("live"))
     return False
+
+
+def _is_staging_new_placeholder(raw: dict[str, Any], title: str, user_intent: str) -> bool:
+    return bool(raw.get("live")) and not user_intent.strip() and bool(_PLACEHOLDER_TITLE_RE.match(title.strip()))
 
 
 def _effective_active_at(raw: dict[str, Any]) -> float:
@@ -226,6 +250,7 @@ def normalize_and_filter_sessions(
     *,
     now: float | None = None,
     session_ttl: float = DEFAULT_SESSION_TTL_SECONDS,
+    max_active_sessions: int | None = DEFAULT_MAX_ACTIVE_SESSIONS,
     title_cache: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Apply Layer 1 eligibility filtering and split into ``(active_sessions, pinned_active)``.
@@ -297,6 +322,7 @@ def normalize_and_filter_sessions(
             "live": live,
             "attention_kind": attention,
             "keepalive_name": str(raw.get("keepalive_name") or "") or None,
+            "is_staging_new": _is_staging_new_placeholder(raw, title, user_intent),
             "input_fp": compute_input_fingerprint(title, user_intent, project, title_state),
         }
 
@@ -306,6 +332,13 @@ def normalize_and_filter_sessions(
             pinned_active.append(record)
 
     active.sort(key=lambda item: (-item["effective_active_at"], item["key"]))
+    if max_active_sessions is not None and len(active) > max_active_sessions:
+        priority = [s for s in active if s["live"] or s["attention_kind"] != "none" or s.get("is_staging_new")]
+        priority_keys = {s["key"] for s in priority}
+        rest = [s for s in active if s["key"] not in priority_keys]
+        remaining_slots = max(0, max_active_sessions - len(priority))
+        active = priority + rest[:remaining_slots]
+        active.sort(key=lambda item: (-item["effective_active_at"], item["key"]))
     pinned_active.sort(key=lambda item: (-item["effective_active_at"], item["key"]))
     return active, pinned_active
 

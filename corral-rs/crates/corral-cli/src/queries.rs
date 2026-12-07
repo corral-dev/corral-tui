@@ -38,8 +38,21 @@ use crate::describe_catalog::builtin_command_specs;
 use crate::envelope::{
     check_fields, matches_project, now_unix, ok_envelope, parse_bound, parse_fields_arg,
     print_json, project_fields, resolve_format, resolve_out_path, truncate_chars, tsv_cell,
-    CliError, OutFmt, SEARCH_EXTRA_FIELDS, SESSION_FIELD_NAMES, SHOW_EXTRA_FIELDS,
+    CliError, OutFmt, DEFAULT_LIST_FIELDS, SEARCH_EXTRA_FIELDS, SESSION_FIELD_NAMES,
+    SHOW_EXTRA_FIELDS,
 };
+
+const COMPACT_SHOW_MSG_MAX_CHARS: usize = 1500;
+const COMPACT_SHARE_EVENT_MAX_CHARS: usize = 500;
+
+fn preferred_session_ref(source: &str, id: &str, key: &str) -> String {
+    let cid = derive_corral_id(source, id);
+    if cid.is_empty() {
+        key.to_string()
+    } else {
+        cid
+    }
+}
 
 const SHARE_SCHEMA_ID: &str = "seshkit.transcript/v1";
 const SHARE_EVENT_TYPES: &[&str] = &[
@@ -201,29 +214,41 @@ pub(crate) fn resolve_session_ref(
     let runtime_hint = trimmed
         .split_once(':')
         .map(|(rt, _)| rt.trim().to_ascii_lowercase());
-    for parser in seshkit_core::parsers::registered_parsers() {
-        let rt_id = parser.id();
-        if !ACTIVE_RUNTIMES.contains(&rt_id) {
-            continue;
-        }
-        if runtime_hint
-            .as_deref()
-            .is_some_and(|h| !h.is_empty() && h != rt_id)
-        {
-            continue;
-        }
-        if let Ok(items) = parser.scan_projected(opts, false) {
-            for info in items {
-                let cid = derive_corral_id(&info.source, &info.id);
-                let suffix = cid.split(':').nth(1).unwrap_or("");
-                let hit = cid.eq_ignore_ascii_case(trimmed)
-                    || (!norm_cid.is_empty() && cid.eq_ignore_ascii_case(&norm_cid))
-                    || (!suffix.is_empty() && suffix.eq_ignore_ascii_case(trimmed))
-                    || equivalent_session_refs(trimmed, &info.key());
-                if hit {
-                    matches.push(info);
+    let scan_limits: &[usize] = if opts.limit < 5000 {
+        &[opts.limit, 5000]
+    } else {
+        &[opts.limit]
+    };
+    for &scan_limit in scan_limits {
+        let mut scan_opts = opts.clone();
+        scan_opts.limit = scan_limit;
+        for parser in seshkit_core::parsers::registered_parsers() {
+            let rt_id = parser.id();
+            if !ACTIVE_RUNTIMES.contains(&rt_id) {
+                continue;
+            }
+            if runtime_hint
+                .as_deref()
+                .is_some_and(|h| !h.is_empty() && h != rt_id)
+            {
+                continue;
+            }
+            if let Ok(items) = parser.scan_projected(&scan_opts, false) {
+                for info in items {
+                    let cid = derive_corral_id(&info.source, &info.id);
+                    let suffix = cid.split(':').nth(1).unwrap_or("");
+                    let hit = cid.eq_ignore_ascii_case(trimmed)
+                        || (!norm_cid.is_empty() && cid.eq_ignore_ascii_case(&norm_cid))
+                        || (!suffix.is_empty() && suffix.eq_ignore_ascii_case(trimmed))
+                        || equivalent_session_refs(trimmed, &info.key());
+                    if hit {
+                        matches.push(info);
+                    }
                 }
             }
+        }
+        if !matches.is_empty() {
+            break;
         }
     }
     if matches.len() == 1 {
@@ -447,6 +472,7 @@ fn to_session_info(s: &SnapshotSession) -> SessionInfo {
         superseded_by: s.superseded_by.clone(),
         live: s.live,
         pid: s.pid,
+        pid_started_at: s.pid_started_at,
         first_user_msg: s.first_user_msg.clone(),
         last_user_msg: s.last_user_msg.clone(),
         last_agent_msg: s.last_agent_msg.clone(),
@@ -597,12 +623,15 @@ pub fn cmd_peers(
                 }
             }
             let short_key = format!("{}:{}", s.source, s.short_id);
-            let has_active_run = active_runs
+            let run = active_runs
                 .get(&key)
-                .or_else(|| active_runs.get(&short_key))
-                .is_some_and(|r| r.is_actively_executing());
+                .or_else(|| active_runs.get(&short_key));
+            let has_active_run = run.is_some_and(|r| r.is_actively_executing());
             if active {
-                s.live || s.keepalive_name.is_some() || has_active_run
+                // `--active` means genuinely working or waiting (not merely idle hosted panes).
+                let att_row = lookup_attention_row(&attention_map, s);
+                let state = peer_state(s, att_row, run, now);
+                state != "idle" || has_active_run
             } else if let Some(cut) = cutoff {
                 s.live || s.keepalive_name.is_some() || has_active_run || s.effective_mtime() >= cut
             } else {
@@ -632,56 +661,37 @@ pub fn cmd_peers(
     let mut peers = Vec::with_capacity(rows.len());
     for s in rows {
         let key = s.key();
-        let cid = derive_corral_id(&s.source, &s.id);
-        let preferred_ref = if cid.is_empty() {
-            key.clone()
-        } else {
-            cid.clone()
-        };
+        let preferred_ref = preferred_session_ref(&s.source, &s.id, &key);
         let short_key = format!("{}:{}", s.source, s.short_id);
         let run = active_runs
             .get(&key)
             .or_else(|| active_runs.get(&short_key));
         let att_row = lookup_attention_row(&attention_map, s);
-        let resolved = resolve_session_attention(s, att_row, run, now);
         let state = peer_state(s, att_row, run, now);
         let control = session_control_mode(s);
         let reachable = control != "external";
-        let touched_files = if files_all || state != "idle" || s.live || s.keepalive_name.is_some()
-        {
+        let files = if files_all || state != "idle" || s.live || s.keepalive_name.is_some() {
             recent_edited_files_for_session(s)
         } else {
             Vec::new()
         };
         peers.push(json!({
             "ref": preferred_ref,
-            "key": key,
-            "corral_id": cid,
-            "runtime": s.source,
             "state": state,
-            "attention": resolved.attention,
-            "marker": resolved.marker,
             "reachable": reachable,
             "control": control,
             "same_project": same_project_dir(&s.cwd, &here),
-            "live": s.live,
-            "keepalive": s.keepalive_name.is_some(),
-            "keepalive_name": s.keepalive_name,
             "project": s.cwd_display,
-            "cwd": s.cwd,
             "title": s.display_title(),
-            "mtime": s.effective_mtime(),
-            "last_user": truncate_chars(&s.last_user_msg, 120),
-            "last_agent": truncate_chars(&s.last_agent_msg, 120),
-            "touched_files": touched_files,
-            "files": touched_files,
+            "updated": s.display_time,
+            "files": files,
             "delegated_run": run.filter(|r| r.is_actively_executing()),
         }));
     }
 
     let next_commands = vec![
-        "corral show <ref> --messages 6".to_string(),
-        "corral send <ref> \"<message>\"".to_string(),
+        "corral show <ref> -n 12 --compact".to_string(),
+        "corral send <ref> --prompt-file <file> --on-busy queue".to_string(),
     ];
 
     match fmt {
@@ -700,26 +710,26 @@ pub fn cmd_peers(
             print_json(&env, compact);
         }
         OutFmt::Tsv => {
-            println!("ref\truntime\tstate\treachable\tproject\ttitle\tfiles");
+            println!("ref\tstate\tsame_project\tproject\ttitle\tfiles");
             for p in &peers {
-                let files = p["touched_files"]
+                let files = p["files"]
                     .as_array()
                     .map(|arr| {
                         arr.iter()
                             .filter_map(|v| v.as_str())
+                            .take(5)
                             .collect::<Vec<_>>()
                             .join(",")
                     })
                     .unwrap_or_default();
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     tsv_cell(p["ref"].as_str().unwrap_or("")),
-                    tsv_cell(p["runtime"].as_str().unwrap_or("")),
                     tsv_cell(p["state"].as_str().unwrap_or("")),
-                    p["reachable"].as_bool().unwrap_or(false),
+                    p["same_project"].as_bool().unwrap_or(false),
                     tsv_cell(p["project"].as_str().unwrap_or("")),
                     truncate_chars(p["title"].as_str().unwrap_or(""), 72),
-                    tsv_cell(&files),
+                    truncate_chars(&files, 100),
                 );
             }
             println!("# returned={} potentially_limited=false", peers.len());
@@ -734,11 +744,12 @@ pub fn cmd_peers(
                     } else {
                         "external"
                     };
-                    let files = p["touched_files"]
+                    let files = p["files"]
                         .as_array()
                         .map(|arr| {
                             arr.iter()
                                 .filter_map(|v| v.as_str())
+                                .take(5)
                                 .collect::<Vec<_>>()
                                 .join(",")
                         })
@@ -878,6 +889,10 @@ pub fn cmd_list(
     let potentially_limited = !truncated_runtimes.is_empty() || matched > max_out;
     rows.truncate(max_out);
 
+    let default_list_fields: Vec<String> = DEFAULT_LIST_FIELDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     let items: Vec<Value> = rows
         .iter()
         .map(|s| {
@@ -887,7 +902,11 @@ pub fn cmd_list(
                 .get(&key)
                 .or_else(|| active_runs.get(&short_key));
             let obj = session_to_json(s, lookup_attention_row(&attention_map, s), run, now);
-            project_fields(obj, field_list.as_deref(), compact)
+            if field_list.is_some() || compact {
+                project_fields(obj, field_list.as_deref(), compact)
+            } else {
+                project_fields(obj, Some(&default_list_fields), false)
+            }
         })
         .collect();
 
@@ -900,7 +919,6 @@ pub fn cmd_list(
         "matched": matched,
         "returned": items.len(),
         "hidden_sessions": hidden_count,
-        "hidden_workflow_sessions": hidden_count,
         "potentially_limited": potentially_limited,
         "truncated_runtimes": truncated_runtimes,
     });
@@ -936,12 +954,12 @@ pub fn cmd_list(
             print_json(&ok_envelope(data, None), compact);
         }
         OutFmt::Tsv => {
-            println!("ref\truntime\tlive\tupdated\tproject\ttitle");
+            println!("ref\tlive\tupdated\tproject\ttitle");
             for s in &rows {
+                let r = preferred_session_ref(&s.source, &s.id, &s.key());
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}",
-                    tsv_cell(&s.key()),
-                    tsv_cell(&s.source),
+                    "{}\t{}\t{}\t{}\t{}",
+                    tsv_cell(&r),
                     s.live,
                     tsv_cell(&s.display_time),
                     tsv_cell(&s.cwd_display),
@@ -1286,6 +1304,10 @@ pub fn cmd_search(
         !truncated_runtimes.is_empty() || matched > max_out || !history_read_failures.is_empty();
     hits.truncate(max_out);
 
+    let default_list_fields: Vec<String> = DEFAULT_LIST_FIELDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     let items: Vec<Value> = hits
         .iter()
         .map(|h| {
@@ -1304,7 +1326,11 @@ pub fn cmd_search(
                     m.insert("snippet".into(), json!(snip));
                 }
             }
-            project_fields(obj, field_list.as_deref(), compact)
+            if field_list.is_some() || compact {
+                project_fields(obj, field_list.as_deref(), compact)
+            } else {
+                project_fields(obj, Some(&default_list_fields), false)
+            }
         })
         .collect();
 
@@ -1334,7 +1360,6 @@ pub fn cmd_search(
     data_map.insert("scope".into(), json!(scope_mode));
     data_map.insert("project".into(), json!(project));
     data_map.insert("sessions".into(), json!(items));
-    data_map.insert("hits".into(), json!(items));
     data_map.insert("count".into(), json!(items.len()));
     data_map.insert("scan_limit".into(), json!(limit));
     data_map.insert("top".into(), json!(top));
@@ -1342,7 +1367,6 @@ pub fn cmd_search(
     data_map.insert("matched".into(), json!(matched));
     data_map.insert("returned".into(), json!(items.len()));
     data_map.insert("hidden_sessions".into(), json!(hidden_count));
-    data_map.insert("hidden_workflow_sessions".into(), json!(hidden_count));
     data_map.insert("potentially_limited".into(), json!(potentially_limited));
     data_map.insert("truncated_runtimes".into(), json!(truncated_runtimes));
     data_map.insert("history_read_failures".into(), json!(history_read_failures));
@@ -1379,13 +1403,13 @@ pub fn cmd_search(
             print_json(&ok_envelope(data, None), compact);
         }
         OutFmt::Tsv => {
-            println!("ref\truntime\tscore\tmatched_fields\tproject\ttitle");
+            println!("ref\tupdated\tmatched_fields\tproject\ttitle");
             for h in &hits {
+                let r = preferred_session_ref(&h.session.source, &h.session.id, &h.session.key());
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}",
-                    tsv_cell(&h.session.key()),
-                    tsv_cell(&h.session.source),
-                    h.score,
+                    "{}\t{}\t{}\t{}\t{}",
+                    tsv_cell(&r),
+                    tsv_cell(&h.session.display_time),
                     tsv_cell(&h.matched_fields.join(",")),
                     tsv_cell(&h.session.cwd_display),
                     truncate_chars(&h.session.display_title(), 90),
@@ -1496,13 +1520,23 @@ pub fn cmd_show(
         .iter()
         .map(|m| {
             let origin = classify_message_origin(m.role, &m.text);
-            json!({
+            let text = if compact && !full && m.text.chars().count() > COMPACT_SHOW_MSG_MAX_CHARS {
+                let cut: String = m.text.chars().take(COMPACT_SHOW_MSG_MAX_CHARS).collect();
+                format!("{cut}… [truncated, use --full]")
+            } else {
+                m.text.clone()
+            };
+            let mut msg = json!({
                 "role": m.role,
-                "text": m.text,
+                "text": text,
                 "time": format_msg_time(m.timestamp),
-                "mtime": m.timestamp,
-                "origin": origin,
-            })
+            });
+            if !compact || origin != "human" {
+                if let Some(map) = msg.as_object_mut() {
+                    map.insert("origin".into(), json!(origin));
+                }
+            }
+            msg
         })
         .collect();
 
@@ -1581,19 +1615,19 @@ pub fn cmd_show(
     let projected = if field_list.is_some() {
         project_fields(base_obj, field_list.as_deref(), false)
     } else if compact {
-        let mut compact_fields: Vec<String> = crate::envelope::COMPACT_FIELDS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        for f in [
-            "messages",
+        let compact_fields: Vec<String> = [
+            "ref",
+            "title",
+            "cwd_display",
+            "status",
+            "display_time",
             "message_count_shown",
             "message_count_total",
-            "control",
-            "session_origin",
-        ] {
-            compact_fields.push(f.to_string());
-        }
+            "messages",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
         project_fields(base_obj, Some(&compact_fields), false)
     } else {
         base_obj
@@ -1765,6 +1799,11 @@ pub fn cmd_share(
         filtered = filtered.split_off(start);
     }
 
+    let effective_max_chars = max_chars.or(if compact {
+        Some(COMPACT_SHARE_EVENT_MAX_CHARS)
+    } else {
+        None
+    });
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let event_json: Vec<Value> = filtered
         .iter()
@@ -1772,21 +1811,21 @@ pub fn cmd_share(
         .map(|(idx, ev)| {
             *counts.entry(ev.event_type.to_string()).or_insert(0) += 1;
             let text_val = ev.text.as_deref().map(|t| {
-                if let Some(mc) = max_chars {
+                if let Some(mc) = effective_max_chars {
                     truncate_chars(t, mc)
                 } else {
                     t.to_string()
                 }
             });
             let input_val = ev.input.as_ref().map(|v| {
-                if let Some(mc) = max_chars {
+                if let Some(mc) = effective_max_chars {
                     truncate_json_value(v, mc)
                 } else {
                     v.clone()
                 }
             });
             let output_val = ev.output.as_ref().map(|v| {
-                if let Some(mc) = max_chars {
+                if let Some(mc) = effective_max_chars {
                     truncate_json_value(v, mc)
                 } else {
                     v.clone()
@@ -1794,7 +1833,6 @@ pub fn cmd_share(
             });
             json!({
                 "id": ev.id.clone().unwrap_or_else(|| format!("ev_{idx}")),
-                "kind": ev.event_type,
                 "type": ev.event_type,
                 "name": ev.name,
                 "input": input_val,
@@ -1807,14 +1845,18 @@ pub fn cmd_share(
         })
         .collect();
 
-    let mut payload = session_to_json(&snap_sess, None, None, now_unix());
-    if let Some(m) = payload.as_object_mut() {
-        m.insert("schema".into(), json!(SHARE_SCHEMA_ID));
-        m.insert("events".into(), json!(event_json));
-        m.insert("event_count".into(), json!(event_json.len()));
-        m.insert("event_count_total".into(), json!(total_events_raw));
-        m.insert("counts".into(), json!(counts));
-    }
+    let preferred_ref = preferred_session_ref(&snap_sess.source, &snap_sess.id, &key);
+    let payload = json!({
+        "ref": preferred_ref,
+        "title": snap_sess.display_title(),
+        "project": snap_sess.cwd_display,
+        "updated": snap_sess.display_time,
+        "schema": SHARE_SCHEMA_ID,
+        "events": event_json,
+        "event_count": event_json.len(),
+        "event_count_total": total_events_raw,
+        "counts": counts,
+    });
 
     if let Some(ref out_raw) = out {
         let out_path = resolve_out_path(out_raw)?;
@@ -1852,17 +1894,19 @@ pub fn cmd_share(
             }
         }
         let out_bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-        let mut summary = session_to_json(&snap_sess, None, None, now_unix());
-        if let Some(m) = summary.as_object_mut() {
-            m.insert("schema".into(), json!(SHARE_SCHEMA_ID));
-            m.insert("output_path".into(), json!(out_path));
-            m.insert("output_bytes".into(), json!(out_bytes));
-            m.insert("format".into(), json!(file_fmt));
-            m.insert("event_count".into(), json!(event_json.len()));
-            m.insert("event_count_total".into(), json!(total_events_raw));
-            m.insert("counts".into(), json!(counts));
-            m.insert("events_omitted".into(), json!(true));
-        }
+        let summary = json!({
+            "ref": preferred_ref,
+            "title": snap_sess.display_title(),
+            "project": snap_sess.cwd_display,
+            "schema": SHARE_SCHEMA_ID,
+            "output_path": out_path,
+            "output_bytes": out_bytes,
+            "format": file_fmt,
+            "event_count": event_json.len(),
+            "event_count_total": total_events_raw,
+            "counts": counts,
+            "events_omitted": true,
+        });
         print_json(&ok_envelope(summary, None), compact);
         return Ok(());
     }
@@ -2450,6 +2494,7 @@ mod tests {
             superseded_by: None,
             live,
             pid: live.then_some(42),
+            pid_started_at: None,
             first_user_msg: "hi".into(),
             last_user_msg: "hi".into(),
             last_agent_msg: "done".into(),

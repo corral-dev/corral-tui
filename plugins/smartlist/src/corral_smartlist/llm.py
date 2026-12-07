@@ -20,7 +20,7 @@ from corral_smartlist.storage import config_dir
 
 PROMPT_MARKER = "[corral-smartlist:"
 PREFERRED_MODEL_ALIAS = "budget-chat"
-GATEWAY_MAX_TOKENS = 4096
+GATEWAY_MAX_TOKENS = 8192
 _MODEL_CATALOG_TTL_SECONDS = 60.0
 _FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
 
@@ -30,6 +30,18 @@ _model_cache: tuple[float, str] | None = None
 def clear_model_cache() -> None:
     global _model_cache
     _model_cache = None
+
+
+def _gateway_max_tokens() -> int:
+    raw = os.environ.get("CORRAL_SMARTLIST_MAX_TOKENS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 512:
+                return val
+        except ValueError:
+            pass
+    return GATEWAY_MAX_TOKENS
 
 
 def _gateway_config_path() -> Path:
@@ -136,7 +148,7 @@ class LlmTransport(Protocol):
 
     def is_available(self) -> bool: ...
 
-    def complete(self, prompt: str, *, track: str, timeout: int = 45) -> LlmCallResult: ...
+    def complete(self, prompt: str, *, track: str, timeout: int = 75) -> LlmCallResult: ...
 
 
 def strip_markdown_fences(text: str) -> str:
@@ -203,7 +215,7 @@ class GatewayLlmTransport:
     def is_available(self) -> bool:
         return bool(gateway_url()) and gateway_key() is not None
 
-    def complete(self, prompt: str, *, track: str, timeout: int = 45) -> LlmCallResult:
+    def complete(self, prompt: str, *, track: str, timeout: int = 75) -> LlmCallResult:
         t0 = time.monotonic()
         url = gateway_url()
         key = gateway_key()
@@ -218,7 +230,7 @@ class GatewayLlmTransport:
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0,
-                "max_tokens": GATEWAY_MAX_TOKENS,
+                "max_tokens": _gateway_max_tokens(),
                 "stream": False,
             },
             ensure_ascii=False,
@@ -425,7 +437,7 @@ class LocalCliLlmTransport:
         )
         return [executable, "run", "--standalone", "--auto", "--format", "json"]
 
-    def complete(self, prompt: str, *, track: str, timeout: int = 45) -> LlmCallResult:
+    def complete(self, prompt: str, *, track: str, timeout: int = 75) -> LlmCallResult:
         t0 = time.monotonic()
         picked = self._pick_runtime()
         if picked is None:
@@ -557,12 +569,12 @@ def build_fast_track_prompt(
         f"{PROMPT_MARKER}fast]\n"
         "You classify coding sessions into existing active work-domain groups.\n"
         "Rules:\n"
-        "1. Group strictly by work goal and user intent, NOT merely by repository or directory.\n"
-        "2. Return ONLY valid JSON with key 'decisions' mapping each sid to:\n"
+        "1. Group strictly by work goal/product/topic, NOT by generic parent folders (e.g. Codes, ~, tmp, proj).\n"
+        "2. Use \"unassigned\" for one-off unrelated chores, generic/unclear intents, or when no group genuinely fits.\n"
+        "3. Use ONLY the provided sid and gid identifiers. Do not invent new groups.\n"
+        "4. Output ONLY compact raw JSON (no markdown fences, no commentary) with key 'decisions' mapping each sid to:\n"
         "   {\"action\": \"assign_active\", \"gid\": \"gX\", \"fit\": \"fit\"}\n"
-        "   or {\"action\": \"unassigned\", \"fit\": \"no_fit\"}.\n"
-        "3. Use \"unassigned\" when no existing group genuinely fits or the session intent is generic/unclear.\n"
-        "4. Use ONLY the provided sid and gid identifiers. Do not invent new groups.\n\n"
+        "   or {\"action\": \"unassigned\", \"fit\": \"no_fit\"}.\n\n"
         f"Active groups:\n{json.dumps(g_rows, ensure_ascii=False)}\n\n"
         f"Pending sessions:\n{json.dumps(s_rows, ensure_ascii=False)}\n"
     )
@@ -612,10 +624,11 @@ def build_flush_prompt(
         "You organize unassigned sessions into dormant or new work-domain groups.\n"
         "Rules:\n"
         "1. Prefer reactivating a matching dormant group before creating a new domain.\n"
-        "2. Create a new group ONLY for >= 2 related sessions OR 1 session with a strong distinct project/workstream.\n"
-        "3. Domain names and descriptions MUST match the dominant language of the sessions.\n"
-        "4. Avoid duplicating any existing active domain name.\n"
-        "5. Return ONLY valid JSON:\n"
+        "2. Group strictly by shared work goal/product/topic, NOT by generic parent folders (e.g. Codes, ~, tmp, proj).\n"
+        "3. Create a new group ONLY for >= 2 genuinely related sessions (or 1 session only if it is a clear standalone product/workstream). Put isolated one-off chores into keep_unassigned.\n"
+        "4. Domain names MUST be natural, grammatical, and sidebar-friendly (concise 1-4 word phrase or equivalent length in the sessions' dominant language). Connect multi-facet topics with a natural conjunction rather than stacking bare nouns; keep desc to one short phrase.\n"
+        "5. Avoid duplicating any existing active domain name.\n"
+        "6. Output ONLY compact raw JSON (no markdown fences, no commentary):\n"
         "   {\"reactivate\": [{\"gid\": \"g1\", \"sids\": [\"s1\"]}],\n"
         "    \"create\": [{\"name\": \"...\", \"desc\": \"...\", \"sids\": [\"s2\", \"s3\"]}],\n"
         "    \"keep_unassigned\": [\"s4\"]}\n\n"
@@ -691,8 +704,8 @@ def build_split_prompt(
         "Decide whether to split it into 2 to 4 cohesive sub-groups (each with >= 2 sessions) or keep_unified.\n"
         "Rules:\n"
         "1. Every provided sid must appear in exactly one sub-group if splitting.\n"
-        "2. Sub-group names should be concise subtopics in the dominant language of the sessions.\n"
-        "3. Return ONLY valid JSON:\n"
+        "2. Subtopic names MUST be natural, grammatical, and self-explanatory (concise 2-4 word phrase or equivalent length in the sessions' dominant language, without repeating the parent domain name). When covering multiple facets, join them with a natural conjunction in that language rather than stacking bare nouns together.\n"
+        "3. Output ONLY compact raw JSON (no markdown fences, no commentary):\n"
         "   {\"action\": \"split\", \"sub_groups\": ["
         "{\"subtopic\": \"...\", \"desc\": \"...\", \"sids\": [\"s1\", \"s2\"]}]}\n"
         "   or {\"action\": \"keep_unified\"}.\n\n"
@@ -762,7 +775,7 @@ def build_consolidate_prompt(
         "Rules:\n"
         "1. Merge ONLY semantically overlapping root groups (is_root=true). Never merge child sub-groups.\n"
         "2. Keep high name inertia; NEVER rename groups with locked_name=true.\n"
-        "3. Return ONLY valid JSON:\n"
+        "3. Output ONLY compact raw JSON (no markdown fences, no commentary):\n"
         "   {\"merges\": [{\"target_gid\": \"g1\", \"source_gids\": [\"g2\"]}],\n"
         "    \"desc_updates\": {\"g1\": \"updated 1-line description\"}}\n\n"
         f"Groups:\n{json.dumps(g_rows, ensure_ascii=False)}\n"
@@ -827,10 +840,11 @@ def build_bootstrap_prompt(
         f"{PROMPT_MARKER}bootstrap]\n"
         "Seed coarse active work-domain groups from these recent coding sessions.\n"
         "Rules:\n"
-        "1. Group by shared work goal/product/topic across repositories.\n"
-        "2. Reuse an existing domain name when sessions belong to it.\n"
-        "3. Names and descriptions MUST match the dominant language of the sessions.\n"
-        "4. Return ONLY valid JSON:\n"
+        "1. Group strictly by shared work goal/product/topic across repositories, NOT by generic parent folders (e.g. Codes, ~, tmp, proj).\n"
+        "2. Put isolated one-off chores (e.g. uninstalling an app, checking an email, random lookup) into unassigned rather than forcing them into a catch-all group.\n"
+        "3. Reuse an existing domain name when sessions belong to it.\n"
+        "4. Domain names MUST be natural, grammatical, and sidebar-friendly (concise 1-4 word phrase or equivalent length in the sessions' dominant language). Connect multi-facet topics with a natural conjunction rather than stacking bare nouns; keep desc to one short phrase.\n"
+        "5. Output ONLY compact raw JSON (no markdown fences, no commentary):\n"
         "   {\"groups\": [{\"name\": \"...\", \"desc\": \"...\", \"sids\": [\"s1\", \"s2\"]}],\n"
         "    \"unassigned\": [\"s3\"]}\n\n"
         f"Already seeded domain names:\n{json.dumps(existing_domain_names, ensure_ascii=False)}\n\n"

@@ -26,6 +26,9 @@ const LAUNCHD_LABEL: &str = "com.x0c.corral.remote";
 pub enum RemoteCommands {
     /// Inspect pure-Rust remote service status, identity & paired devices (read-only)
     Status {
+        /// Include the full paired `device_list` array in JSON output
+        #[arg(long)]
+        devices: bool,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -179,7 +182,15 @@ pub enum RemoteCommands {
 
 pub fn dispatch_remote(sub: RemoteCommands) -> (Result<(), CliError>, bool, bool) {
     match sub {
-        RemoteCommands::Status { json, compact } => (cmd_status(json, compact), json, compact),
+        RemoteCommands::Status {
+            devices,
+            json,
+            compact,
+        } => (
+            cmd_status_with_devices(devices, json, compact),
+            json,
+            compact,
+        ),
         RemoteCommands::Pair {
             readonly,
             mode,
@@ -547,6 +558,14 @@ fn ensure_service_running(dir: &Path, force: bool) -> Result<(Option<u32>, bool)
 }
 
 pub fn cmd_status(as_json: bool, compact: bool) -> Result<(), CliError> {
+    cmd_status_with_devices(false, as_json, compact)
+}
+
+pub fn cmd_status_with_devices(
+    include_devices: bool,
+    as_json: bool,
+    compact: bool,
+) -> Result<(), CliError> {
     let dir = remote_dir();
     let state = load_state_from(&dir);
     let pid = read_live_pid_in(&dir);
@@ -621,7 +640,7 @@ pub fn cmd_status(as_json: bool, compact: bool) -> Result<(), CliError> {
             })
         })
         .collect();
-    let payload = json!({
+    let mut payload = json!({
         "running": running,
         "enabled": running,
         "wanted": state.wanted,
@@ -638,14 +657,17 @@ pub fn cmd_status(as_json: bool, compact: bool) -> Result<(), CliError> {
         "local_port": effective_port,
         "local_hints": local_hints,
         "paired_devices": state.devices.len(),
-        "devices": state.devices.len(),
-        "device_list": device_list,
         "online": online,
         "recent": recent,
         "pairing_open": pairing_open,
         "pairing_mode": pairing_mode,
         "dependencies_ok": true,
     });
+    if include_devices {
+        if let Some(m) = payload.as_object_mut() {
+            m.insert("device_list".into(), json!(device_list));
+        }
+    }
     if as_json || compact {
         print_json(&ok_envelope(payload, None), compact);
     } else {

@@ -33,6 +33,7 @@ fn stub_snapshot_session(source: &str, id: &str, live: bool, status_tag: &str) -
         superseded_by: None,
         live,
         pid: live.then_some(12345),
+        pid_started_at: None,
         first_user_msg: "hello".into(),
         last_user_msg: "hello".into(),
         last_agent_msg: "all done".into(),

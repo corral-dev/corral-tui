@@ -65,6 +65,7 @@ fn make_session(
         superseded_by: None,
         live,
         pid: live.then_some(std::process::id()),
+        pid_started_at: None,
         first_user_msg: "start".into(),
         last_user_msg: "start".into(),
         last_agent_msg: "reply".into(),
@@ -1132,4 +1133,237 @@ fn provisional_alias_lookup_preserves_working_before_migration() {
         resolve_session_attention(&sess, Some(row), None, 1_796_600_005.0).attention,
         "working"
     );
+}
+
+#[test]
+fn antigravity_orphaned_pre_restart_bg_task_never_sticks_working_after_restart() {
+    let dir = temp_dir("ag-pre-birth-async");
+    let cid = "1da3b92d-7903-4994-abce-2665a85a6211";
+    let logs = dir.join("brain").join(cid).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let tf = logs.join("transcript_full.jsonl");
+
+    let jsonl = concat!(
+        r#"{"step_index":155,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-07T09:59:32Z","content":"Created At: 2026-12-07T17:59:32+08:00\nTool is running as a background task with task id: 1da3b92d-7903-4994-abce-2665a85a6211/task-155"}"#,
+        "\n",
+        r#"{"step_index":157,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-07T11:19:22Z","content":"<USER_REQUEST>status?</USER_REQUEST>"}"#,
+        "\n",
+        r#"{"step_index":180,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T11:27:38Z","content":"All done.","tool_calls":[]}"#,
+        "\n"
+    );
+    fs::write(&tf, jsonl).unwrap();
+
+    let sum_db = dir.join("conversation_summaries.db");
+    let conn = Connection::open(&sum_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            status TEXT,
+            not_fully_idle INTEGER,
+            killed INTEGER,
+            last_modified_time TEXT
+        );
+        INSERT INTO conversation_summaries VALUES(
+            '1da3b92d-7903-4994-abce-2665a85a6211',
+            'CASCADE_RUN_STATUS_IDLE',
+            0,
+            0,
+            '2026-12-07 11:21:45.190201+00:00'
+        );",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Live restarted process born at 2026-12-07T11:19:03Z (1796642343).
+    let mut s = make_session("antigravity", cid, &tf, true, "⏳待回复", 1_796_642_866.0);
+    s.pid = Some(6317);
+    s.pid_started_at = Some(1_796_642_343);
+
+    assert!(
+        antigravity_pending_async(&s).is_empty(),
+        "pre-restart orphaned task-155 must be pruned from antigravity_pending_async"
+    );
+    let ev = inspect_session(&s, &[]);
+    assert_eq!(
+        ev.phase, "idle",
+        "restarted session with only pre-restart orphaned bg task must be idle"
+    );
+    assert!(!ev.background_only);
+
+    // By contrast, if the process was born BEFORE task-155 (09:50:00Z = 1796637000),
+    // the background task could still be running and must remain working.
+    let mut s_same_proc = s.clone();
+    s_same_proc.pid_started_at = Some(1_796_637_000);
+    assert!(antigravity_pending_async(&s_same_proc)
+        .contains("1da3b92d-7903-4994-abce-2665a85a6211/task-155"));
+    let ev_same = inspect_session(&s_same_proc, &[]);
+    assert_eq!(ev_same.phase, "working");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn resumed_process_born_after_unclosed_turn_never_shows_phantom_working_or_unread() {
+    let dir = temp_dir("pre-birth-generic");
+    let claude_path = dir.join("claude-resumed.jsonl");
+    fs::write(
+        &claude_path,
+        concat!(
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-06T07:32:40Z","message":{"role":"user","content":"fix it"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-06T07:32:45Z","message":{"id":"msg_t1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    // Resumed 33 hours later as a brand-new idle process born at 1796660614.
+    let mut s = make_session(
+        "claude",
+        "c-resumed",
+        &claude_path,
+        true,
+        "⏳待回复",
+        1_796_542_365.0,
+    );
+    s.pid = Some(75654);
+    s.pid_started_at = Some(1_796_660_614);
+
+    let ev = inspect_session(&s, &[]);
+    assert_eq!(ev.phase, "idle");
+    assert!(ev.stale_pre_birth);
+
+    // If the process was born BEFORE the user prompt (1796542000), it is genuinely working.
+    let mut s_active = s.clone();
+    s_active.pid_started_at = Some(1_796_542_000);
+    let ev_active = inspect_session(&s_active, &[]);
+    assert_eq!(ev_active.phase, "working");
+    assert!(!ev_active.stale_pre_birth);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn fresh_history_idle_clears_stale_history_working_even_when_step_ts_precedes_file_mtime() {
+    let dir = temp_dir("stale-history-working-ts");
+    let db = dir.join("session-attention.sqlite3");
+    let cid = "fd249faa-4c86-43d5-8f16-940fb1224578";
+    let logs = dir.join("brain").join(cid).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let tf = logs.join("transcript_full.jsonl");
+
+    // Step 370 launched a bg task 33h ago; step 371 ended at 07:32:56Z (1796542376).
+    let jsonl = concat!(
+        r#"{"step_index":370,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-06T07:32:45Z","content":"Tool is running as a background task with task id: fd249faa-4c86-43d5-8f16-940fb1224578/task-370"}"#,
+        "\n",
+        r#"{"step_index":371,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-06T07:32:56Z","content":"Done.","tool_calls":[]}"#,
+        "\n"
+    );
+    fs::write(&tf, jsonl).unwrap();
+
+    // Seed session_attention with a stale `history` `working` row whose observed_at was file_mtime
+    // (1796542386.368 > step 371 created_at 1796542376.0).
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS attention_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT OR REPLACE INTO attention_meta VALUES('baseline_complete', '1');
+         INSERT OR REPLACE INTO attention_meta VALUES('created_at', '1796000000.0');
+         CREATE TABLE IF NOT EXISTS session_attention (
+             runtime_id TEXT NOT NULL, session_id TEXT NOT NULL, phase TEXT NOT NULL,
+             activity_token TEXT, question_token TEXT, seen_token TEXT,
+             observed_at REAL NOT NULL, source TEXT NOT NULL, updated_at REAL NOT NULL,
+             PRIMARY KEY(runtime_id, session_id)
+         );
+         INSERT INTO session_attention VALUES(
+             'antigravity', 'fd249faa-4c86-43d5-8f16-940fb1224578', 'working',
+             'tok-old', NULL, 'tok-old', 1796542386.368455, 'history', 1796661459.0
+         );",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Resumed live process born 33h later at 1796660614.
+    let mut s = make_session("antigravity", cid, &tf, true, "⏳待回复", 1_796_542_386.466);
+    s.pid = Some(75654);
+    s.pid_started_at = Some(1_796_660_614);
+
+    let snap = make_snapshot(vec![s.clone()]);
+    sync_from_snapshot_with_pi_claims(&db, &snap, &HashMap::new(), &[], 1_796_662_000.0).unwrap();
+
+    let rows = load_attention_map(&db);
+    let row = rows.get(&s.key()).expect("row must exist");
+    assert_eq!(
+        row.phase, "idle",
+        "fresh history/idle must clear stale history/working even when step created_at < stored file_mtime"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn explicitly_idle_hosted_session_never_flashes_recent_green_dot() {
+    let now = 1_796_662_000.0;
+    let mut s = make_session(
+        "antigravity",
+        "idle-recent-check",
+        Path::new("/tmp/missing.jsonl"),
+        true,
+        "⏳待回复",
+        now - 10.0,
+    );
+    s.keepalive_name = Some("corral-antigravity-idle-rec".into());
+
+    // Without an attention row (brand new session with no history yet), `recent` still applies.
+    let res_no_row = resolve_session_attention(&s, None, None, now);
+    assert_eq!(res_no_row.marker, "recent");
+
+    // Once attention explicitly observes `idle` (and it's read), never show a fake `recent` green dot.
+    let idle_row = corral_core::attention::AttentionRow {
+        phase: "idle".into(),
+        activity_token: Some("tok1".into()),
+        question_token: None,
+        seen_token: Some("tok1".into()),
+        observed_at: now - 10.0,
+        updated_at: now - 5.0,
+    };
+    let res_idle = resolve_session_attention(&s, Some(&idle_row), None, now);
+    assert_eq!(res_idle.attention, "none");
+    assert_eq!(
+        res_idle.marker, "",
+        "explicitly idle hosted session must not show a 3-minute recent green dot"
+    );
+}
+
+#[test]
+fn opencode_v1_orphaned_running_tool_in_older_message_never_marks_newer_user_turn_working() {
+    let dir = temp_dir("oc-v1-old-tool");
+    let db_path = dir.join("opencode.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session (id TEXT PRIMARY KEY);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created REAL, time_updated REAL, data TEXT);
+         CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created REAL, time_updated REAL, data TEXT);
+         INSERT INTO session VALUES ('oc1');
+         INSERT INTO message VALUES ('m1', 'oc1', 1796500000, 1796500005, '{\"role\":\"assistant\"}');
+         INSERT INTO part VALUES ('p1', 'm1', 'oc1', 1796500001, 1796500002, '{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"c1\",\"state\":{\"status\":\"running\"}}');
+         INSERT INTO message VALUES ('m2', 'oc1', 1796500100, 1796500100, '{\"role\":\"user\"}');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let s = make_session(
+        "opencode",
+        "oc1",
+        &db_path,
+        true,
+        "⏳待回复",
+        1_796_500_100.0,
+    );
+    let ev = inspect_session(&s, &[]);
+    assert_eq!(
+        ev.phase, "idle",
+        "orphaned running tool in older message m1 must not mark newer user message m2 working"
+    );
+
+    let _ = fs::remove_dir_all(dir);
 }

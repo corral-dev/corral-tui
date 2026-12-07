@@ -331,6 +331,7 @@ mod tests {
             superseded_by: None,
             live: false,
             pid: None,
+            pid_started_at: None,
             first_user_msg: String::new(),
             last_user_msg: String::new(),
             last_agent_msg: String::new(),

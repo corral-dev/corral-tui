@@ -994,6 +994,7 @@ mod tests {
             superseded_by: None,
             live: true,
             pid: None,
+            pid_started_at: None,
             first_user_msg: "fix".into(),
             last_user_msg: "fix".into(),
             last_agent_msg: last_agent.into(),
