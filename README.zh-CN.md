@@ -155,80 +155,16 @@
   <img src="docs/screenshots/a2a.png" alt="Corral A2A 协同演示：展示同行探测、带 --ask 自动回传的 corral send、状态流控开关与 24 小时往来账本" width="100%">
 </td>
 </tr>
-<tr>
-<td width="46%" valign="middle">
-
-### 后台工作流编排与限流自动降级
-
-使用 `corral workflow` 运行多阶段 Python DAG 编排任务，支持按能力路由、触发限流后自动跨助手降级切换（如 `claude` → `codex`）及检查点续跑；编排过程与主会话列表干净隔离，并可在 Mac 上直观查看执行拓扑图。
-
-</td>
-<td width="54%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mac-workflows-dark.png">
-    <img src="docs/screenshots/mac-workflows-light.png" alt="Mac 端 24 节点并行工作流 DAG 拓扑图：展示限流自动切换路由、JSON 步骤输出详情与断点续跑" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="46%" valign="middle">
-
-### 多助手配额余量实时查询
-
-通过官方 `subswap` 插件与 `corral quotas`，无需切窗口即可实时掌握 Claude Code、Codex、Antigravity、OpenCode 与 Pi 等账号的 5 小时/7 天剩余配额百分比与重置倒计时，并在 Mac 与 iPhone 面板同步呈现只读环形仪表盘。
-
-</td>
-<td width="54%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mac-quotas-dark.png">
-    <img src="docs/screenshots/mac-quotas-light.png" alt="多助手配额余量查询面板：展示 Claude、Codex 与 Antigravity 账号的 5 小时及 7 天剩余环形配额" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="46%" valign="middle">
-
-### Mac 端精排 Chat 与 Metal 实时终端互切
-
-宿主运行 `corral remote pair` 配对后，即可在原生 Mac 应用（[corral-apple](https://github.com/corral-dev/corral-apple)）内随意切换窗格形态：左栏看可划选的高亮代码块与 `:line` Finder 跳转，右栏直接操控原生 Metal 渲染的实时 Agent TUI。
-
-[corral-apple →](https://github.com/corral-dev/corral-apple) · [远程协议文档 →](docs/REMOTE_KNOWLEDGE_BASE.md)
-
-</td>
-<td width="54%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mac-terminal-dark.png">
-    <img src="docs/screenshots/mac-terminal-light.png" alt="Corral Mac 客户端左右并排：左侧为精排代码对话流，右侧为原生 Metal 实时 Agent TUI 终端" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="46%" valign="middle">
-
-### 出门在外用 iPhone 随时推进
-
-离开开发机后，通过局域网或自建端到端加密的 [corral-relay](https://github.com/corral-dev/corral-relay) 在 iPhone 上优先处理等待回答（`?`）与未读结果（`●`），查看代码卡片、追加后续指令排队，并接收 APNs 通知直达会话。（iPhone 端目前需用 Xcode 从源码自编译，暂无 App Store 或 TestFlight 公开下载。）
-
-</td>
-<td width="54%" align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/iphone-sessions-dark.png">
-    <img src="docs/screenshots/iphone-sessions-light.png" alt="Corral iPhone 会话列表：清晰展示各助手等待与未读角标" width="48%">
-  </picture>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/iphone-chat-dark.png">
-    <img src="docs/screenshots/iphone-chat-light.png" alt="Corral iPhone 对话页：清晰代码块与工具调用反馈" width="48%">
-  </picture>
-</td>
-</tr>
 </table>
 
 **更多内建能力：**
 
+- **后台工作流编排（`corral workflow`）：** 运行多阶段 Python DAG 编排任务，支持能力路由、触发限流后自动跨助手降级切换（如 `claude` → `codex`）及检查点续跑，与主会话列表干净隔离。
+- **多助手配额查询（`corral quotas`）：** 通过官方 [subswap](https://github.com/x0c/subswap) 插件在终端里实时查询 Claude Code、Codex、Antigravity、OpenCode 与 Pi 的 5 小时/7 天剩余额度。
 - **每周工作战报（`corral flex`）：** 本地汇总六大助手 Token 用量、峰值并发与活跃时段热力图并保存 1200×630 PNG 分享卡（由 [agentflex](https://github.com/corral-dev/agentflex) 驱动）。
 - **面向脚本与智能体的只读/执行契约：** `corral list --compact`、`corral search "…" --deep` 与 `corral show <id>` 提供稳定 JSON/TSV/JSONL 输出。
 - **官方插件生态（`corral plugin`）：** 内置 `workflow`、`a2a`、`subswap` 三大官方插件并支持自动依赖校验修复。
-- **智能摘要标题：** 可调用本机网关或安装助手为无标题长会话生成简明标题。
+- **原生 Apple 伴侣与自建中继：** 执行 `corral remote pair` 即可通过局域网或自建端到端加密的 [corral-relay](https://github.com/corral-dev/corral-relay) 在原生 Mac / iPhone 客户端（[corral-apple](https://github.com/corral-dev/corral-apple)）上继续推进会话。
 
 ---
 
