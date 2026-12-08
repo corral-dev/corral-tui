@@ -264,9 +264,9 @@ impl UiLang {
 
     pub fn hud_collapse_hint(self) -> &'static str {
         if self.is_zh() {
-            "点标题或 ^G 收起"
+            "点标题收起"
         } else {
-            "Click header or ^G to collapse"
+            "Click header to collapse"
         }
     }
 
@@ -527,6 +527,46 @@ impl UiLang {
             format!("正在启动 {runtime}…")
         } else {
             format!("Starting {runtime}…")
+        }
+    }
+
+    pub fn footer_settings(self) -> &'static str {
+        if self.is_zh() {
+            "设置"
+        } else {
+            "Settings"
+        }
+    }
+
+    pub fn footer_quit(self) -> &'static str {
+        if self.is_zh() {
+            "退出"
+        } else {
+            "Quit"
+        }
+    }
+
+    pub fn settings_title(self) -> &'static str {
+        if self.is_zh() {
+            "设置"
+        } else {
+            "Settings"
+        }
+    }
+
+    pub fn settings_theme_label(self) -> &'static str {
+        if self.is_zh() {
+            "外观主题"
+        } else {
+            "Appearance"
+        }
+    }
+
+    pub fn settings_plugins_label(self) -> &'static str {
+        if self.is_zh() {
+            "插件管理"
+        } else {
+            "Plugins"
         }
     }
 }

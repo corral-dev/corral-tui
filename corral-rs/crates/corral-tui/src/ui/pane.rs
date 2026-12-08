@@ -365,7 +365,7 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
         " Restarting… "
     } else if is_live {
         if pane_has_kbd {
-            " ^\\ list "
+            ""
         } else {
             " Enter / click to type "
         }

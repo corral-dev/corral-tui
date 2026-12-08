@@ -6,6 +6,20 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.28
+
+### English
+
+- Added the `^s` Settings modal in `corral-tui` and removed hidden shortcuts for cleaner discoverability.
+- Restored automatic external dependency recovery for plugins in `corral-rs`.
+- Improved `launchd`/daemon sync, embedded terminal/VT handling, and TUI end-to-end verification checks.
+
+### 简体中文
+
+- 为 `corral-tui` 新增 `^s` 设置弹窗并清理隐藏快捷键，操作入口更直观。
+- 恢复 `corral-rs` 中插件外部依赖的自动修复与恢复能力。
+- 优化 `launchd`/守护进程同步、内嵌终端 VT 处理与 TUI 端到端校验。
+
 ## 1.0.27
 
 ### English

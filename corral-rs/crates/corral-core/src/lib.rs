@@ -28,6 +28,7 @@ pub mod control;
 pub mod corral_id;
 pub mod delete;
 pub mod direct_launch;
+pub mod external_deps;
 pub mod handoff;
 pub mod host_viewers;
 pub mod identity;

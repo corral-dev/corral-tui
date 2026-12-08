@@ -591,7 +591,15 @@ pub fn doctor_plugins_in(plugins_root: &Path) -> Vec<PluginDoctorEntry> {
             .is_some_and(|p| Path::new(p).is_file());
         let mut missing_deps = Vec::new();
         for dep in &entry.external_dependencies {
-            if !find_in_path(&dep.name) {
+            if crate::external_deps::is_supported_dependency(&dep.name) {
+                let check = crate::external_deps::check_dependency(
+                    &dep.name,
+                    dep.minimum_version.as_deref(),
+                );
+                if !check.ok {
+                    missing_deps.push(check.issue.unwrap_or_else(|| dep.name.clone()));
+                }
+            } else if !find_in_path(&dep.name) {
                 missing_deps.push(dep.name.clone());
             } else if let Some(ref min_ver) = dep.minimum_version {
                 if let Some(mismatch) = check_dep_minimum_version(&dep.name, min_ver) {
@@ -656,6 +664,7 @@ pub fn repair_plugins_in(
     if rebuild_plugin_index_in(plugins_root).is_ok() {
         repaired.push("index.json".to_string());
     }
+    let idx = load_plugin_index_from(plugins_root);
     let initial = doctor_plugins_in(plugins_root);
     for doc in initial {
         if doc.ok {
@@ -668,6 +677,21 @@ pub fn repair_plugins_in(
             if std::fs::set_permissions(ep, std::fs::Permissions::from_mode(0o755)).is_ok() {
                 repaired.push(format!("{}:chmod", doc.name));
                 continue;
+            }
+        }
+        if !doc.missing_dependencies.is_empty() {
+            if let Some(entry) = idx.plugins.get(&doc.name) {
+                for dep in &entry.external_dependencies {
+                    if crate::external_deps::is_supported_dependency(&dep.name) {
+                        let res = crate::external_deps::ensure_dependency_force(
+                            &dep.name,
+                            dep.minimum_version.as_deref(),
+                        );
+                        if res.repaired {
+                            repaired.push(format!("{}:dep:{}", doc.name, dep.name));
+                        }
+                    }
+                }
             }
         }
         if (!doc.entrypoint_exists || doc.missing_dependencies.is_empty())
@@ -685,6 +709,41 @@ pub fn repair_plugins_in(
     (checks, repaired, issues)
 }
 
+/// Ensures allowlisted external dependencies for all enabled plugins (respecting backoff).
+/// Returns the names of dependencies that were installed or upgraded.
+pub fn ensure_enabled_plugin_dependencies_in(plugins_root: &Path) -> Vec<String> {
+    let idx = load_plugin_index_from(plugins_root);
+    let mut repaired = Vec::new();
+    for entry in idx.plugins.values() {
+        if !entry.enabled {
+            continue;
+        }
+        for dep in &entry.external_dependencies {
+            if crate::external_deps::is_supported_dependency(&dep.name) {
+                let res = crate::external_deps::ensure_dependency(
+                    &dep.name,
+                    dep.minimum_version.as_deref(),
+                );
+                if res.repaired {
+                    repaired.push(dep.name.clone());
+                }
+            }
+        }
+    }
+    repaired
+}
+
+/// Spawns a non-blocking background thread to heal enabled plugins' external dependencies
+/// without delaying `corral serve` startup.
+pub fn spawn_enabled_plugin_dependency_recovery() {
+    let _ = std::thread::Builder::new()
+        .name("corral-plugin-deps".to_string())
+        .spawn(|| {
+            let root = crate::paths::plugins_dir();
+            let _ = ensure_enabled_plugin_dependencies_in(&root);
+        });
+}
+
 /// Dispatches a top-level CLI invocation to a plugin executable.
 pub fn dispatch_plugin_cli(entry: &PluginIndexEntry, args: &[String]) -> Result<i32> {
     let ep = Path::new(&entry.entrypoint);
@@ -694,6 +753,9 @@ pub fn dispatch_plugin_cli(entry: &PluginIndexEntry, args: &[String]) -> Result<
     let mut cmd = Command::new(ep);
     cmd.args(args);
     crate::shell_env::apply_to_command(&mut cmd);
+    for (k, v) in crate::external_deps::dependency_env_vars(&entry.external_dependencies, true) {
+        cmd.env(k, v);
+    }
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("CORRAL_BIN", exe);
     }
