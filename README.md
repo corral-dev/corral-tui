@@ -24,11 +24,11 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif">
-    <img src="docs/screenshots/demo-light.gif" alt="Corral full terminal workflow: Ctrl+N new session, live embedded agent TUI, / sidebar filter, Focus & Agent filters, Ctrl+G Your prompts jump, Space+Enter live split panes, Ctrl+T session actions & handoff, Ctrl+F full-text search, and F2 live theme switch" width="100%">
+    <img src="docs/screenshots/demo-light.gif" alt="Corral daily terminal workflow: live six-assistant workspace, Ctrl+N new session, and Space+Enter side-by-side live agent split panes with + New pane" width="100%">
   </picture>
 </p>
 <p align="center">
-  <sub>Real terminal workflow: live workspace → <code>Space + ↵</code> side-by-side live agents &amp; <code>+ New pane</code> → <code>⌃G</code> prompt jump → <code>⌃T</code> cross-agent handoff → <code>Focus</code> &amp; <code>/</code> quick filter → <code>⌃F</code> full-text search → <code>⌃N</code> new session.</sub>
+  <sub>Core daily journey: live terminal workspace → <code>⌃N</code> launch any of 6 agents → <code>Space + ↵</code> side-by-side live split panes &amp; <code>+ New pane</code>.</sub>
 </p>
 
 ---
@@ -88,109 +88,49 @@ Open any terminal, type `corral` (or `corral claude`, `corral codex`, `corral pi
 <tr>
 <td width="44%" valign="middle">
 
-### Launch & Run Live Agent TUIs Directly
+### Launch & Run Live Agent TUIs Side by Side
 
-Run real **Claude Code, Codex, OpenCode, Cursor, Pi, and Antigravity** interactive terminals right inside Corral—no wrapper chat box, no static preview fallback. Sessions stay hosted in isolated `tmux` / `psmux` panes so you can close the window, reconnect over SSH, and press `Enter` to reattach anytime.
+Run real **Claude Code, Codex, OpenCode, Cursor, Pi, and Antigravity** interactive terminals right inside Corral—no wrapper chat box, no static preview fallback. Select 2–4 sessions in the same repository (`Space`, then `Enter`) to supervise multiple live agent TUIs side by side, or click **`+ New pane`** to add a Terminal or assistant anytime. Sessions stay alive in isolated `tmux` / `psmux` panes even if you close the window or drop SSH.
 
 [Terminal guide →](docs/TERMINAL_UI_KNOWLEDGE_BASE.md)
 
 </td>
 <td width="56%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/live-tui-dark.png">
-    <img src="docs/screenshots/live-tui-light.png" alt="Corral running a live coding-agent TUI directly inside the terminal beside a 1,009-session six-assistant sidebar" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/split-panes-dark.png">
+    <img src="docs/screenshots/split-panes-light.png" alt="Corral running two live coding-agent TUIs side by side inside one terminal beside a 1,009-session six-assistant sidebar" width="100%">
   </picture>
 </td>
 </tr>
 <tr>
 <td width="44%" valign="middle">
 
-### Side-by-Side Live Multi-Agent Splits & `+ New pane`
+### Tame 1,000+ Sessions: Focus, Quick Filter & Full-Text Search
 
-Mark 2–4 sessions in the same repository (`Space`, then `Enter`) to supervise multiple live agent TUIs side by side in one terminal—or click **`+ New pane`** in the top bar to open a fresh Terminal or assistant pane right alongside your active session (`Ctrl+\` returns focus to the sidebar anytime).
+Stay on top of parallel work without touching a mouse: toggle **Focus** to surface only waiting and active sessions, press `/` to filter titles and projects as you type, or hit `Ctrl+F` for millisecond full-text search across every coding CLI and repository—powered by an in-process Rust index without disturbing running panes.
 
 </td>
 <td width="56%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/split-demo-dark.gif">
-    <img src="docs/screenshots/split-demo-light.gif" alt="Animated demo selecting two sessions with Space and Enter to open side-by-side live agent split panes and opening the + New pane bar" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/triage-dark.gif">
+    <img src="docs/screenshots/triage-light.gif" alt="Animated demo of Focus mode, / quick filter typing nexus, and Ctrl+F full-text search typing refresh across 1,009 sessions" width="100%">
   </picture>
 </td>
 </tr>
 <tr>
 <td width="44%" valign="middle">
 
-### Quick Filter, Focus Mode, Pinning & Sidebar Toggle
+### Floating "Your Prompts" Jump & Cross-Agent Handoff
 
-Tame 1,000+ sessions without leaving the keyboard: press `/` to filter titles and projects as you type, cycle **Focus / Active / All**, filter by assistant with one-click `×` reset, pin key sessions (`Ctrl+P`), expand `Older` history buckets, or collapse the sidebar (`◀`) for full-width focus.
-
-</td>
-<td width="56%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/filter-dark.gif">
-    <img src="docs/screenshots/filter-light.gif" alt="Animated demo of / live typing filter, Focus and Active filter cycling, Agent dropdown chip with click-to-clear, Ctrl+P pinning, and sidebar collapse/expand" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="44%" valign="middle">
-
-### Floating "Your Prompts" Outline & Instant Jump
-
-Never lose your place in long agent runs: press `Ctrl+G` to expand the floating **Your prompts** card directly over a live agent TUI, jump straight to any previous prompt in scrollback, and snap back with **`Back to latest`**.
-
-</td>
-<td width="56%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/prompts-dark.gif">
-    <img src="docs/screenshots/prompts-light.gif" alt="Animated demo expanding Your prompts (4) over a live coding-agent TUI, jumping to a previous prompt, and returning with Back to latest" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="44%" valign="middle">
-
-### Session Actions & Cross-Agent Context Handoff
-
-Want Codex to review what Pi or Claude built, or hit a rate limit mid-task? Press `Ctrl+T` to open **Session actions**—export transcripts, fork with the same assistant, restart in place, copy canonical IDs, or pick **New session from this history** to transfer context and working directory cleanly across all six assistants.
+Never lose your place in long agent runs: click **Your prompts** right over a live agent TUI to jump straight to any previous prompt, and snap back with **`Back to latest`**. Ready for another assistant to review or take over? Press `Ctrl+T` for **Session actions**—export, fork, restart, or hand off full context and working directory cleanly across all six assistants.
 
 [CLI & handoff guide →](docs/SKILL.md)
 
 </td>
 <td width="56%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/actions-dark.gif">
-    <img src="docs/screenshots/actions-light.gif" alt="Animated demo of Corral Ctrl+T Session actions stepping through Export, Copy, Restart, Copy Corral ID, and Cross-Agent Handoff across all six installed assistants" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="44%" valign="middle">
-
-### Instant Full-Text Search Across 1,000+ Sessions
-
-Press `Ctrl+F` to search across user prompts and assistant replies from every coding CLI and repository in milliseconds—powered by an in-process Rust index with live match counts, highlighted excerpts, and direct jump without disturbing running panes.
-
-</td>
-<td width="56%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/search-dark.gif">
-    <img src="docs/screenshots/search-light.gif" alt="Animated demo of Ctrl+F full-text search typing refresh live with instant match counts and highlighted excerpts across Pi, Codex, OpenCode, Cursor, and Antigravity" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="44%" valign="middle">
-
-### Quick Start, Direct CLI & Shell Shims
-
-Press `Ctrl+N` to cycle recent **Assistant × Project** Quick Start combos, browse repositories, or pick any folder (`Ctrl+O`) and launch any of the six assistants. Prefer the shell? Run `corral claude`, `corral codex`, `corral pi`, or `corral antigravity` directly—or enable shell shims so standalone runs stay tracked automatically.
-
-</td>
-<td width="56%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/new-session-dark.gif">
-    <img src="docs/screenshots/new-session-light.gif" alt="Animated demo of Ctrl+N New session modal cycling Quick Start presets, browsing ~/workspace repositories, and selecting across all six assistants" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/handoff-flow-dark.gif">
+    <img src="docs/screenshots/handoff-flow-light.gif" alt="Animated demo clicking Your prompts to jump with Back to latest followed by Ctrl+T Session actions and cross-agent handoff" width="100%">
   </picture>
 </td>
 </tr>
@@ -239,17 +179,14 @@ Bring your own local CLI installations and subscriptions—no proxy billing, no 
 
 | Key | Action |
 | --- | --- |
-| `/` | Filter project names and session titles |
-| `Ctrl+F` | Full-text search across conversation history |
-| `Enter` | Attach to live Agent TUI or resume ended session |
-| `Ctrl+G` | Expand / collapse floating **Your prompts** outline |
 | `Ctrl+N` | Start new session (`Quick Start` combos & folder picker) |
+| `Ctrl+F` | Full-text search across conversation history |
 | `Ctrl+P` | Pin or unpin session |
+| `Ctrl+T` | Session actions: export, fork, restart, delete, or cross-agent handoff |
+| `Ctrl+S` | Open **Settings** (Light / Dark appearance & Plugins manager) |
+| `Ctrl+Q` | Quit Corral (hosted `tmux` / `psmux` agents keep running) |
+| `/` | Filter project names and session titles |
 | `Space`, then `Enter` | Open 2–4 same-project sessions in split view |
-| `Ctrl+T` | Session actions: export, fork, restart, or cross-agent handoff |
-| `Ctrl+\` | Return focus to the sidebar |
-| `F2` | Toggle Light / Dark theme live (auto-matches your terminal theme) |
-| `Esc` | Dismiss modal or quit (hosted `tmux` / `psmux` agents keep running) |
 
 ```bash
 corral claude                      # direct launch (codex / opencode / cursor / pi / antigravity)

@@ -24,11 +24,11 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif">
-    <img src="docs/screenshots/demo-light.gif" alt="Corral 终端全流程演示：Ctrl+N 新建会话、实时内嵌 Agent TUI、/ 与 Focus 侧栏快筛、Ctrl+G 提问大纲跳转、Space+Enter 双栏实时分屏、Ctrl+T 会话 Actions 与跨助手接力、Ctrl+F 全文检索、F2 实时切换深浅主题" width="100%">
+    <img src="docs/screenshots/demo-light.gif" alt="Corral 终端日常主力工作流：六大助手实时工作台、Ctrl+N 一键新建会话，以及 Space+Enter 双栏实时 Agent 分屏与 + New pane" width="100%">
   </picture>
 </p>
 <p align="center">
-  <sub>真实终端工作流：实时工作台 → <code>Space + ↵</code> 双栏实时分屏与 <code>+ New pane</code> → <code>⌃G</code> 提问跳转 → <code>⌃T</code> 跨助手接力 → <code>Focus</code> 与 <code>/</code> 快筛 → <code>⌃F</code> 全文检索 → <code>⌃N</code> 新建会话。</sub>
+  <sub>日常主力旅程：实时终端工作台 → <code>⌃N</code> 拉起六大助手 → <code>Space + ↵</code> 双栏实时分屏与 <code>+ New pane</code>。</sub>
 </p>
 
 ---
@@ -88,109 +88,49 @@ corral
 <tr>
 <td width="44%" valign="middle">
 
-### 终端内直接启动与交互实时 Agent TUI
+### 终端内直接运行实时 Agent TUI 与多路并排分屏
 
-无需切窗口或退回静态聊天预览，直接在 Corral 右栏里实时操控 **Claude Code、Codex、OpenCode、Cursor、Pi 与 Antigravity** 的原生终端界面。所有会话在隔离的 `tmux` / `psmux` 中持续保活，关闭终端或 SSH 重连后按 `Enter` 立即无缝接回。
+无需切窗口或退回静态聊天预览，直接在 Corral 右栏里实时操控 **Claude Code、Codex、OpenCode、Cursor、Pi 与 Antigravity** 原生终端。在侧栏用 `Space` 勾选同仓库 2～4 个会话按 `Enter` 即可**并排同屏监督多路实时 Agent**，或随时点顶栏 **`+ New pane`** 追加终端与助手窗格；所有会话托管在隔离的 `tmux` / `psmux` 中持续保活。
 
 [终端交互指南 →](docs/TERMINAL_UI_KNOWLEDGE_BASE.md)
 
 </td>
 <td width="56%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/live-tui-dark.png">
-    <img src="docs/screenshots/live-tui-light.png" alt="Corral 在终端右栏直接运行实时编程助手 TUI，左侧统一管理 1,009 个六大助手会话" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/split-panes-dark.png">
+    <img src="docs/screenshots/split-panes-light.png" alt="Corral 在一个终端内并排运行两路实时编程助手 TUI，左侧统一管理 1,009 个六大助手会话" width="100%">
   </picture>
 </td>
 </tr>
 <tr>
 <td width="44%" valign="middle">
 
-### 多路实时 Agent TUI 并排分屏与 `+ New pane`
+### 千级会话秒级掌控：Focus 聚焦、实时快筛与全文检索
 
-在侧栏用 `Space` 勾选同仓库下 2～4 个会话后按 `Enter`，即可在同一终端内**并排同屏运行多路实时 Agent TUI**；也可随时点击顶栏 **`+ New pane`** 直接在旁边追加新终端或助手窗格，按 `Ctrl+\` 一键收回焦点至侧栏。
+全键盘管理 1,000+ 历史会话：点击 **Focus** 只看待回复与运行中的任务，按 `/` 键入即刻过滤项目名与标题，或按 `Ctrl+F` 基于进程内 Rust 索引毫秒级穿透全部助手正文并高亮定位，不打扰运行中的实时窗格。
 
 </td>
 <td width="56%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/split-demo-dark.gif">
-    <img src="docs/screenshots/split-demo-light.gif" alt="动图演示：用 Space 勾选两个会话按 Enter 打开双栏实时 Agent 分屏，并展开顶栏 + New pane 菜单" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/triage-dark.gif">
+    <img src="docs/screenshots/triage-light.gif" alt="动图演示：点击 Focus 聚焦模式、/ 实时键入 nexus 筛选、以及 Ctrl+F 毫秒级全文搜索 refresh" width="100%">
   </picture>
 </td>
 </tr>
 <tr>
 <td width="44%" valign="middle">
 
-### 侧栏毫秒级快筛、聚焦模式、置顶与折叠
+### 悬浮「Your prompts」秒跳与跨助手上下文接力
 
-千级会话全键盘掌控：按 `/` 键入即刻过滤项目与标题，循环切换 **Focus / Active / All**，按助手下拉筛选并点 `×` 一键清空；按 `Ctrl+P` 置顶关键会话，展开 `Older` 历史分组，或点 `◀` 收起侧栏专注全屏终端。
-
-</td>
-<td width="56%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/filter-dark.gif">
-    <img src="docs/screenshots/filter-light.gif" alt="动图演示：/ 实时输入筛选、Focus 与 Active 三态切换、Agent 下拉筛选与 × 一键清除、Ctrl+P 置顶与侧栏收起展开" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="44%" valign="middle">
-
-### 实时终端上方悬浮「Your prompts」提问跳转
-
-长会话不再迷路：按 `Ctrl+G` 直接在**实时 Agent TUI 上方**展开右上角 **Your prompts** 大纲，点选任意历史提问即刻定位回看，点 **`Back to latest`** 一键回到最新输出。
-
-</td>
-<td width="56%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/prompts-dark.gif">
-    <img src="docs/screenshots/prompts-light.gif" alt="动图演示：在实时 Agent TUI 上方展开 Your prompts (4) 大纲、点击历史提问跳转并回到最新输出" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="44%" valign="middle">
-
-### 会话 Actions 与跨助手无缝上下文接力
-
-写到一半想让 Codex 审查，或中途触发限流？按 `Ctrl+T` 打开 **Session actions** 菜单：一键导出全文、同助手分叉、原地重启、复制规范 ID，或选中「**New session from this history**」将完整上下文连同工作目录无损转交给六大助手中的任意一位。
+长会话不再迷路：直接点击实时 Agent TUI 右上角的 **Your prompts** 大纲，点选任意历史提问秒跳回看，点 **`Back to latest`** 即回最新输出。写完想让另一位助手审查或接力？按 `Ctrl+T` 打开 **Session actions**，一键导出、分叉、重启或将完整上下文与工作目录无损交给六大助手中的任意一位。
 
 [命令与接力参考 →](docs/SKILL.md)
 
 </td>
 <td width="56%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/actions-dark.gif">
-    <img src="docs/screenshots/actions-light.gif" alt="动图演示：Ctrl+T 打开 Session actions 菜单，依次浏览导出、分叉、重启、复制 ID 与六大助手上下文接力" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="44%" valign="middle">
-
-### 毫秒级跨千级会话全文搜索
-
-按 `Ctrl+F` 直接穿透本机 1,000+ 历史会话的提问与回复正文——进程内 Rust 索引实时统计命中数、高亮上下文摘录并回车直达原会话，不打扰当前正在运行的实时窗格。
-
-</td>
-<td width="56%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/search-dark.gif">
-    <img src="docs/screenshots/search-light.gif" alt="动图演示：Ctrl+F 逐字键入 refresh 实时刷新命中条数并高亮展示跨 Pi、Codex、OpenCode、Cursor 与 Antigravity 的摘录" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="44%" valign="middle">
-
-### Quick Start 快捷启动与 Shell 直启 / Shim
-
-按 `Ctrl+N` 切换最近常用的「**助手 × 项目**」快捷组合、浏览仓库列表或按 `Ctrl+O` 挑选任意目录启动六大助手；也可以在命令行直接敲 `corral claude`、`corral codex`、`corral pi`、`corral antigravity`，或开启 Shell Shim 自动纳管普通终端里拉起的助手。
-
-</td>
-<td width="56%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/new-session-dark.gif">
-    <img src="docs/screenshots/new-session-light.gif" alt="动图演示：Ctrl+N 新建会话弹窗切换 Quick Start 快捷组合、浏览 ~/workspace 仓库列表并在六大助手间切换" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/handoff-flow-dark.gif">
+    <img src="docs/screenshots/handoff-flow-light.gif" alt="动图演示：点击展开 Your prompts 跳转与 Back to latest，随后 Ctrl+T 打开 Session actions 并跨助手接力" width="100%">
   </picture>
 </td>
 </tr>
@@ -239,17 +179,14 @@ corral
 
 | 快捷键 | 操作 |
 | --- | --- |
-| `/` | 按项目名或标题即时筛选列表 |
-| `Ctrl+F` | 跨助手全文搜索历史内容 |
-| `Enter` | 接入活跃托管 Agent TUI 或恢复已结束会话 |
-| `Ctrl+G` | 展开 / 收起 **Your prompts** 提问跳转浮窗 |
 | `Ctrl+N` | 新建会话（Quick Start 快捷组合 / 挑目录） |
+| `Ctrl+F` | 跨助手全文搜索历史内容 |
 | `Ctrl+P` | 置顶或取消置顶会话 |
+| `Ctrl+T` | 会话菜单：导出、分叉、重启、删除或跨助手上下文接力 |
+| `Ctrl+S` | 打开 **设置**（浅色/深色主题切换与插件管理） |
+| `Ctrl+Q` | 退出 Corral（托管中的 `tmux` / `psmux` 会话持续运行） |
+| `/` | 按项目名或标题即时筛选列表 |
 | `Space` 后按 `Enter` | 同仓库 2～4 个会话并排分屏（支持多路实时 TUI） |
-| `Ctrl+T` | 会话菜单：导出、分叉、重启或跨助手上下文接力 |
-| `Ctrl+\` | 焦点一键切回侧边栏 |
-| `F2` | 实时切换浅色 / 深色主题（默认自动跟随终端配色） |
-| `Esc` | 关闭当前弹窗或退出（托管中的 `tmux` / `psmux` 会话持续运行） |
 
 ```bash
 corral claude                      # 直启新会话（支持 codex / opencode / cursor / pi / antigravity）
