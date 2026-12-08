@@ -16,6 +16,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = Path(__file__).resolve().parent
 EXPECTED_ASSETS = (
+    "demo-dark.gif",
+    "demo-light.gif",
+    "filter-dark.gif",
+    "filter-light.gif",
+    "actions-dark.gif",
+    "actions-light.gif",
     "live-tui-dark.png",
     "live-tui-light.png",
     "split-panes-dark.png",

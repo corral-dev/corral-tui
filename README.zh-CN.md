@@ -23,9 +23,12 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/split-panes-dark.png">
-    <img src="docs/screenshots/split-panes-light.png" alt="Corral 在一个终端内并排运行两路实时编程助手 TUI，左侧统一管理 1,009 个六大助手会话" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif">
+    <img src="docs/screenshots/demo-light.gif" alt="Corral 终端完整用户旅程演示：Ctrl+N 新建会话、实时内嵌 Agent TUI、/ 侧栏快筛、Ctrl+G 悬浮提问大纲、双栏实时分屏、Ctrl+T 会话 Actions 与跨助手接力、Ctrl+F 跨千级会话全文检索" width="100%">
   </picture>
+</p>
+<p align="center">
+  <sub>终端完整工作流：<code>Ctrl+N</code> 新建会话 → 实时 Agent TUI → <code>/</code> 侧栏快筛 → <code>Ctrl+G</code> 提问大纲 → 双栏实时分屏 → <code>Ctrl+T</code> 会话操作与接力 → <code>Ctrl+F</code> 全文检索。</sub>
 </p>
 
 ## 终端即刻开跑，纯 Rust 高性能
@@ -81,32 +84,32 @@
 <tr>
 <td width="46%" valign="middle">
 
-### 实时终端上方悬浮「Your prompts」提问跳转
+### 侧栏毫秒级快筛与悬浮「Your prompts」大纲
 
-长会话不再迷路：按 `Ctrl+G` 直接在**实时 Agent TUI 上方**展开右上角 **Your prompts** 大纲，点选任意历史提问即刻定位回看，点「Back to latest」一键回到最新输出。侧栏支持按 **Focus / Active / All**、助手或项目毫秒级筛选千级会话。
+千级会话也能一手掌控：按 `/` 键入即刻过滤项目名与标题，切换 **Focus / Active / All** 或按助手筛选；按 `Ctrl+G` 直接在**实时 Agent TUI 上方**展开 **Your prompts** 历史提问大纲，一键定位跳转并可随时点「Back to latest」回到最新输出。
 
 </td>
 <td width="54%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/prompts-jump-dark.png">
-    <img src="docs/screenshots/prompts-jump-light.png" alt="直接悬浮在实时编程助手 TUI 上方的 Your prompts (4) 提问跳转大纲" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/filter-dark.gif">
+    <img src="docs/screenshots/filter-light.gif" alt="Corral 侧栏实时快筛键入 nexus 与在实时 Agent TUI 上方展开 Your prompts (4) 大纲动图演示" width="100%">
   </picture>
 </td>
 </tr>
 <tr>
 <td width="46%" valign="middle">
 
-### 跨助手无缝上下文接力
+### 会话 Actions 与跨助手无缝上下文接力
 
-写了半截想让 Codex 审查，或中途触发限流？按 `Ctrl+T` 选择「**New session from this history**」，立即把完整上下文连同工作目录转交给六大助手中的任意一位；同一菜单还可导出全文、同助手分叉、原地重启与复制会话 ID。
+写到一半想让 Codex 审查，或中途触发限流？按 `Ctrl+T` 打开 **Session actions** 菜单：一键导出全文、同助手分叉、原地重启、复制规范 ID，或选中「**New session from this history**」将完整上下文连同工作目录无损转交给六大助手中的任意一位。
 
 [命令与接力参考 →](docs/SKILL.md)
 
 </td>
 <td width="54%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/handoff-dark.png">
-    <img src="docs/screenshots/handoff-light.png" alt="Corral Ctrl+T 会话动作与跨助手上下文接力弹窗：覆盖 Claude、Codex、OpenCode、Cursor、Pi 与 Antigravity" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/actions-dark.gif">
+    <img src="docs/screenshots/actions-light.gif" alt="Corral Ctrl+T 会话 Actions 与跨助手接力动图演示：依次展示导出、分叉、重启与六大助手接力选择" width="100%">
   </picture>
 </td>
 </tr>
