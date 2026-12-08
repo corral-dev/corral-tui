@@ -2995,18 +2995,27 @@ mod tests {
         assert!(matches!(app.top_modal(), Some(Modal::NewSession(_))));
         app.update(key(KeyCode::Esc, KeyModifiers::NONE));
 
-        // F8 opens Plugins modal globally inside a live pane
-        let eff_f8 = app.update(key(KeyCode::F(8), KeyModifiers::NONE));
-        assert!(eff_f8.iter().any(|e| matches!(e, Effect::LoadPlugins)));
+        // Ctrl+S opens Settings modal globally inside a live pane; Plugins is row 1 inside Settings
+        let eff_s = app.update(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(!eff_s.iter().any(|e| matches!(e, Effect::ForwardKey { .. })));
+        assert!(matches!(app.top_modal(), Some(Modal::Settings { .. })));
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        let eff_plugins = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(eff_plugins.iter().any(|e| matches!(e, Effect::LoadPlugins)));
         assert!(matches!(app.top_modal(), Some(Modal::Plugins { .. })));
         app.update(key(KeyCode::Esc, KeyModifiers::NONE));
 
-        // F12 triggers SaveScreenshot globally inside a live pane
-        let eff_f12 = app.update(key(KeyCode::F(12), KeyModifiers::NONE));
-        assert!(eff_f12.iter().any(|e| matches!(e, Effect::SaveScreenshot)));
+        // Removed shortcuts (F2, F8, F12) must NOT open modals or trigger screenshots
+        for fkey in [KeyCode::F(2), KeyCode::F(8), KeyCode::F(12)] {
+            let eff = app.update(key(fkey, KeyModifiers::NONE));
+            assert!(!eff
+                .iter()
+                .any(|e| matches!(e, Effect::LoadPlugins | Effect::SaveScreenshot)));
+            assert!(app.modals.is_empty());
+        }
 
-        // Terminal / readline keys (Ctrl+K, Ctrl+B, Ctrl+G, Ctrl+A, Ctrl+O, Ctrl+W, Ctrl+X) MUST pass through
-        for ch in ['k', 'b', 'g', 'a', 'o', 'w', 'x'] {
+        // Terminal / readline keys (Ctrl+K, Ctrl+B, Ctrl+G, Ctrl+A, Ctrl+O, Ctrl+W, Ctrl+X, Ctrl+\) MUST pass through
+        for ch in ['k', 'b', 'g', 'a', 'o', 'w', 'x', '\\'] {
             let eff = app.update(key(KeyCode::Char(ch), KeyModifiers::CONTROL));
             assert!(
                 eff.iter().any(|e| matches!(e, Effect::ForwardKey { .. })),
@@ -3045,10 +3054,19 @@ mod tests {
     }
 
     #[test]
-    fn f2_toggles_theme_outside_live_pane() {
+    fn settings_modal_toggles_theme_and_f2_is_removed() {
         let mut app = make_demo_app();
         assert!(app.palette.is_dark);
+        // F2 no longer toggles theme directly
         app.update(key(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(app.palette.is_dark);
+        // Ctrl+S opens Settings, Enter on row 0 toggles theme live
+        app.update(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::Settings { cursor: 0 })
+        ));
+        app.update(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.palette.is_dark);
     }
 
@@ -3205,7 +3223,7 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(app.hits.footer_item_rects.len(), 4);
+        assert_eq!(app.hits.footer_item_rects.len(), 6);
 
         let click = |app: &mut AppState, rect: ratatui::layout::Rect| {
             app.update(Action::Mouse(MouseEvent {
@@ -3590,21 +3608,14 @@ mod tests {
     }
 
     #[test]
-    fn ux_p0_ctrl_backslash_legacy_vt_encodings_exit_live_pane() {
+    fn ux_p0_ctrl_backslash_is_removed_and_passes_through_to_live_pane() {
         let mut app = make_demo_app();
         app.panes[0].tmux_name = Some("corral-claude-live".into());
-
-        // Real terminals encode Ctrl+\ (ASCII FS, 0x1c) as Ctrl+4 in crossterm legacy VT mode
         app.base_focus = crate::app::state::BaseFocus::Pane(0);
-        let eff1 = app.update(key(KeyCode::Char('4'), KeyModifiers::CONTROL));
-        assert_eq!(app.base_focus, crate::app::state::BaseFocus::Sidebar);
-        assert!(eff1.is_empty());
 
-        // Raw 0x1c FS byte also exits cleanly
-        app.base_focus = crate::app::state::BaseFocus::Pane(0);
-        let eff2 = app.update(key(KeyCode::Char('\x1c'), KeyModifiers::NONE));
-        assert_eq!(app.base_focus, crate::app::state::BaseFocus::Sidebar);
-        assert!(eff2.is_empty());
+        let eff = app.update(key(KeyCode::Char('\\'), KeyModifiers::CONTROL));
+        assert_eq!(app.base_focus, crate::app::state::BaseFocus::Pane(0));
+        assert!(eff.iter().any(|e| matches!(e, Effect::ForwardKey { .. })));
     }
 
     #[test]
@@ -4411,14 +4422,43 @@ mod tests {
             false,
         );
         app.panes[0].hud_expanded = false;
-        let eff = app.update(Action::Key(KeyEvent::new(
+        // Ctrl+G is permanently removed (owner ruling 2026-12-08)
+        let eff_g = app.update(Action::Key(KeyEvent::new(
             KeyCode::Char('g'),
             KeyModifiers::CONTROL,
         )));
+        assert!(!app.panes[0].hud_expanded, "Ctrl+G must not expand HUD");
+        assert!(
+            !eff_g
+                .iter()
+                .any(|e| matches!(e, Effect::CheckConversationFreshness)),
+            "Ctrl+G must not trigger HUD freshness check"
+        );
+
+        // Clicking the HUD header expands HUD and checks backing-file freshness immediately
+        let backend = TestBackend::new(120, 30);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let hdr = app
+            .hits
+            .hud_rects
+            .first()
+            .expect("HUD header rect should be rendered")
+            .0;
+        let eff = app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hdr.x + 1,
+            row: hdr.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.panes[0].hud_expanded);
         assert!(
             eff.iter()
                 .any(|e| matches!(e, Effect::CheckConversationFreshness)),
-            "Ctrl+G expanding HUD should check backing-file freshness immediately"
+            "Clicking HUD header to expand should check backing-file freshness immediately"
         );
     }
 

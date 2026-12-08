@@ -72,25 +72,11 @@ pub fn extract_token_at_col(line: &str, click_col: usize) -> Option<String> {
 impl AppState {
     pub(super) fn handle_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         self.status_toast = None;
 
-        // Always-available exit & focus-return keys
+        // Always-available exit key
         if ctrl && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')) {
             effects.push(Effect::Quit);
-            return;
-        }
-        // Real terminals encode Ctrl+\ (ASCII FS, 0x1c) as `KeyCode::Char('4')` + CONTROL
-        // in crossterm legacy VT mode, while Kitty/synthetic events deliver `Char('\\')`.
-        if (ctrl
-            && matches!(
-                key.code,
-                KeyCode::Char('\\') | KeyCode::Char('4') | KeyCode::Char('\x1c')
-            ))
-            || key.code == KeyCode::Char('\x1c')
-        {
-            self.modals.clear();
-            self.base_focus = BaseFocus::Sidebar;
             return;
         }
 
@@ -100,10 +86,10 @@ impl AppState {
             return;
         }
 
-        // Global shell keys:
-        // Ctrl+N / Ctrl+F / Ctrl+P / Ctrl+T / F8 / F12 work BOTH in Sidebar AND
-        // inside a live hosted Agent pane. Ctrl+A, Ctrl+B, Ctrl+K, Ctrl+O, Ctrl+W, Ctrl+X
-        // are NOT hijacked here so they pass through cleanly to live terminals/agents.
+        // Global shell keys (owner ruling 2026-12-08: EVERY active global shortcut must be
+        // visibly listed in the bottom-left footer: ^n ^f ^p ^t ^s ^q; no hidden shortcuts).
+        // Ctrl+N / Ctrl+F / Ctrl+P / Ctrl+T / Ctrl+S (or Ctrl+,) / Ctrl+Q work BOTH in
+        // Sidebar AND inside a live hosted Agent pane.
         if ctrl && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')) {
             self.open_new_session_modal();
             return;
@@ -123,33 +109,14 @@ impl AppState {
             self.open_actions_modal();
             return;
         }
-        if key.code == KeyCode::F(8) {
-            self.open_plugins_modal(effects);
+        if ctrl
+            && matches!(
+                key.code,
+                KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char(',')
+            )
+        {
+            self.open_settings_modal();
             return;
-        }
-        if key.code == KeyCode::F(12) {
-            effects.push(Effect::SaveScreenshot);
-            return;
-        }
-
-        if alt && self.panes.len() > 1 {
-            match key.code {
-                KeyCode::Left => {
-                    self.active_pane_idx = if self.active_pane_idx == 0 {
-                        self.panes.len() - 1
-                    } else {
-                        self.active_pane_idx - 1
-                    };
-                    self.base_focus = BaseFocus::Pane(self.active_pane_idx);
-                    return;
-                }
-                KeyCode::Right => {
-                    self.active_pane_idx = (self.active_pane_idx + 1) % self.panes.len();
-                    self.base_focus = BaseFocus::Pane(self.active_pane_idx);
-                    return;
-                }
-                _ => {}
-            }
         }
 
         let in_live_pane = matches!(
@@ -157,44 +124,9 @@ impl AppState {
             BaseFocus::Pane(idx) if self.panes.get(idx).and_then(|p| p.tmux_name.as_deref()).is_some_and(|t| t != "__demo_live__")
         );
 
-        // Non-live-pane shortcuts (Python `_LIST_ONLY_ACTIONS`: never hijack from live agent TUIs)
+        // Non-live-pane static preview scroll keys (owner ruling 2026-12-08: Ctrl+G, F2, F8,
+        // F12, Alt+Left/Right, and Ctrl+\ are removed; theme & plugins live inside Settings).
         if !in_live_pane {
-            if ctrl && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G')) {
-                self.hud_overrides.clear();
-                let next_expanded = !self.panes.iter().any(|p| p.hud_expanded);
-                for p in &mut self.panes {
-                    p.hud_expanded = next_expanded;
-                }
-                if next_expanded && !self.is_demo {
-                    effects.push(Effect::CheckConversationFreshness);
-                }
-                return;
-            }
-            if key.code == KeyCode::F(2) {
-                self.palette = if self.palette.is_dark {
-                    Palette::light()
-                } else {
-                    Palette::dark()
-                };
-                let tmux_names: Vec<String> = self
-                    .panes
-                    .iter()
-                    .filter_map(|p| p.tmux_name.clone())
-                    .filter(|t| t != "__demo_live__")
-                    .collect();
-                if !tmux_names.is_empty() {
-                    effects.push(Effect::InjectAllPaneThemes {
-                        is_dark: self.palette.is_dark,
-                        tmux_names,
-                    });
-                }
-                self.status_toast = Some(if self.palette.is_dark {
-                    "Dark theme".into()
-                } else {
-                    "Light theme".into()
-                });
-                return;
-            }
             // Static preview scroll keys (`priority=True` in Python MainScreen when sidebar/preview focused)
             if self.base_focus != BaseFocus::FilterInput {
                 if let Some(pane) = self.panes.get_mut(self.active_pane_idx) {
@@ -355,8 +287,8 @@ impl AppState {
                 _ => {}
             },
             BaseFocus::Sidebar => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-                KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+                KeyCode::Up => self.move_selection(-1),
+                KeyCode::Down => self.move_selection(1),
                 KeyCode::Char('/') => self.base_focus = BaseFocus::FilterInput,
                 KeyCode::Esc => {
                     if !self.multi_selected.is_empty() {
@@ -453,15 +385,6 @@ impl AppState {
                         }
                         _ => {}
                     }
-                }
-                KeyCode::Char('+') => {
-                    if let Some(key) = self.selected_session_key() {
-                        self.add_split_pane(&key);
-                    }
-                }
-                KeyCode::Char('p') => self.trigger_toggle_pin(effects),
-                KeyCode::Tab if !self.panes.is_empty() => {
-                    self.base_focus = BaseFocus::Pane(self.active_pane_idx);
                 }
                 _ => {}
             },
@@ -1183,11 +1106,61 @@ impl AppState {
                     _ => {}
                 }
             }
+            Modal::Settings { ref mut cursor } => {
+                const SETTINGS_COUNT: usize = 2;
+                match key.code {
+                    KeyCode::Up => *cursor = cursor.saturating_sub(1),
+                    KeyCode::Down => {
+                        if *cursor + 1 < SETTINGS_COUNT {
+                            *cursor += 1;
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => match *cursor {
+                        0 => self.toggle_theme(effects),
+                        1 => {
+                            keep_modal = false;
+                            self.open_plugins_modal(effects);
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
         }
 
         if keep_modal {
             self.modals.push(modal);
         }
+    }
+
+    pub(crate) fn open_settings_modal(&mut self) {
+        self.modals.clear();
+        self.modals.push(Modal::Settings { cursor: 0 });
+    }
+
+    pub(crate) fn toggle_theme(&mut self, effects: &mut Vec<Effect>) {
+        self.palette = if self.palette.is_dark {
+            Palette::light()
+        } else {
+            Palette::dark()
+        };
+        let tmux_names: Vec<String> = self
+            .panes
+            .iter()
+            .filter_map(|p| p.tmux_name.clone())
+            .filter(|t| t != "__demo_live__")
+            .collect();
+        if !tmux_names.is_empty() {
+            effects.push(Effect::InjectAllPaneThemes {
+                is_dark: self.palette.is_dark,
+                tmux_names,
+            });
+        }
+        self.status_toast = Some(if self.palette.is_dark {
+            "Dark theme".into()
+        } else {
+            "Light theme".into()
+        });
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>) -> bool {
@@ -1355,7 +1328,8 @@ impl AppState {
                                 | Modal::Plugins { cursor, .. }
                                 | Modal::AgentPicker { cursor }
                                 | Modal::ProjectPicker { cursor, .. }
-                                | Modal::NewPaneMenu { cursor },
+                                | Modal::NewPaneMenu { cursor }
+                                | Modal::Settings { cursor },
                             ) = self.modals.last_mut()
                             {
                                 *cursor = item_idx;
@@ -1394,6 +1368,8 @@ impl AppState {
                             FooterAction::Search => self.open_search_modal(effects),
                             FooterAction::Pin => self.trigger_toggle_pin(effects),
                             FooterAction::Actions => self.open_actions_modal(),
+                            FooterAction::Settings => self.open_settings_modal(),
+                            FooterAction::Quit => effects.push(Effect::Quit),
                             FooterAction::ModalKey(_) => {}
                         }
                         return true;

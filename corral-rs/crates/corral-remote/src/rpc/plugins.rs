@@ -290,7 +290,10 @@ pub fn handle_plugin_management_rpc(
             let name_override = params.get("name").and_then(Value::as_str);
             let root = plugins_dir();
             match install_plugin_spec(spec, &root, name_override) {
-                Ok((name, _entry)) => {
+                Ok((name, entry)) => {
+                    if !entry.external_dependencies.is_empty() {
+                        corral_core::plugins::spawn_enabled_plugin_dependency_recovery();
+                    }
                     let op_id = format!("install-{name}-{}", now_unix_f64() as u64);
                     broadcast_plugin_state_change(ctx);
                     Some(ok_response(
@@ -549,6 +552,16 @@ pub fn fetch_quotas_snapshot(refresh: bool) -> Value {
     cmd.arg("quotas").arg("--json");
     if refresh {
         cmd.arg("--refresh");
+    }
+    corral_core::shell_env::apply_to_command(&mut cmd);
+    let dep_vars =
+        corral_core::external_deps::dependency_env_vars(&entry.external_dependencies, refresh);
+    let dep_unhealthy = dep_vars.iter().any(|(k, _)| k.ends_with("_ERROR"));
+    if dep_unhealthy && !refresh {
+        corral_core::plugins::spawn_enabled_plugin_dependency_recovery();
+    }
+    for (k, v) in dep_vars {
+        cmd.env(k, v);
     }
 
     let out = match cmd.output() {

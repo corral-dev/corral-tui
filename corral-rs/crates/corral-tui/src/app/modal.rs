@@ -249,6 +249,9 @@ pub enum Modal {
     NewPaneMenu {
         cursor: usize,
     },
+    Settings {
+        cursor: usize,
+    },
 }
 
 impl Modal {
@@ -262,6 +265,7 @@ impl Modal {
             Self::AgentPicker { .. } => "Agent filter",
             Self::ProjectPicker { .. } => "Project filter",
             Self::NewPaneMenu { .. } => "New pane",
+            Self::Settings { .. } => "Settings",
         }
     }
 }

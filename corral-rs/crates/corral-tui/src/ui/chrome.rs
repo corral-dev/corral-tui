@@ -133,8 +133,9 @@ pub fn render_top_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     }
 }
 
-/// Bottom bar with clickable global shortcut hints:
-/// `^n New  ^f Search  ^p Pin  ^t Actions`
+/// Bottom bar with clickable global shortcut hints (owner ruling 2026-12-08:
+/// every active global shortcut must be visibly listed in the bottom-left footer):
+/// `^n New  ^f Search  ^p Pin  ^t Actions  ^s Settings  ^q Quit`
 pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -147,11 +148,13 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
     fill_row(buf, area.x, y, area.width, pal.foreground, pal.footer_bg);
 
     let lang = app.lang;
-    let main_items: [(&str, &str, FooterAction); 4] = [
+    let main_items: [(&str, &str, FooterAction); 6] = [
         ("^n", lang.footer_new(), FooterAction::NewSession),
         ("^f", lang.footer_search(), FooterAction::Search),
         ("^p", lang.footer_pin(), FooterAction::Pin),
         ("^t", lang.footer_actions(), FooterAction::Actions),
+        ("^s", lang.footer_settings(), FooterAction::Settings),
+        ("^q", lang.footer_quit(), FooterAction::Quit),
     ];
     let modal_key = |code: KeyCode| FooterAction::ModalKey(KeyEvent::new(code, KeyModifiers::NONE));
     let delete_items = [

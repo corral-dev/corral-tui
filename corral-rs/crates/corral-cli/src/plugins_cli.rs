@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use clap::Subcommand;
 use corral_core::paths::{
@@ -12,7 +11,7 @@ use corral_core::paths::{
 };
 use corral_core::plugins::{
     bootstrap_plugins_in, doctor_plugins_in, init_plugin_in, install_plugin_spec,
-    load_plugin_index_from, rebuild_plugin_index_in, remove_plugin_in, toggle_plugin_enabled_in,
+    load_plugin_index_from, remove_plugin_in, repair_plugins_in, toggle_plugin_enabled_in,
     upgrade_plugin_in, PluginIndexEntry,
 };
 use corral_core::skill_sync::{sync_plugin_skills, unsync_plugin_skills};
@@ -493,37 +492,6 @@ pub fn cmd_plugin_list(
     Ok(())
 }
 
-fn parse_ver_tuple(raw: &str) -> Option<Vec<u32>> {
-    let mut nums = Vec::new();
-    for part in raw.split('.') {
-        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            break;
-        }
-        nums.push(digits.parse::<u32>().ok()?);
-    }
-    (!nums.is_empty()).then_some(nums)
-}
-
-fn check_dep_minimum_version(name: &str, minimum: &str) -> Option<String> {
-    let out = Command::new(name).arg("--version").output().ok()?;
-    let text = format!(
-        "{} {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let found_tok = text
-        .split_whitespace()
-        .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
-    let found = parse_ver_tuple(found_tok)?;
-    let req = parse_ver_tuple(minimum)?;
-    if found < req {
-        Some(format!("{name}>={minimum} (found {found_tok})"))
-    } else {
-        None
-    }
-}
-
 pub fn cmd_plugin_doctor(
     fix: bool,
     format: Option<String>,
@@ -532,35 +500,20 @@ pub fn cmd_plugin_doctor(
 ) -> Result<(), CliError> {
     let fmt = resolve_format(format.as_deref(), as_json, compact, &["text"])?;
     let pdir = plugins_dir();
-    if fix {
-        let _ = rebuild_plugin_index_in(&pdir);
-        let idx = load_plugin_index_from(&pdir);
-        #[cfg(unix)]
-        for entry in idx.plugins.values() {
-            use std::os::unix::fs::PermissionsExt;
-            let ep = Path::new(&entry.entrypoint);
-            if ep.is_file() {
-                let _ = fs::set_permissions(ep, fs::Permissions::from_mode(0o755));
-            }
-        }
-    }
-    let idx = load_plugin_index_from(&pdir);
-    let mut entries = doctor_plugins_in(&pdir);
-    for doc in &mut entries {
-        if let Some(entry) = idx.plugins.get(&doc.name) {
-            for dep in &entry.external_dependencies {
-                if let Some(min) = dep.minimum_version.as_deref().filter(|s| !s.is_empty()) {
-                    if let Some(issue) = check_dep_minimum_version(&dep.name, min) {
-                        if !doc.missing_dependencies.contains(&issue) {
-                            doc.missing_dependencies.push(issue);
-                            doc.ok = false;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let all_ok = entries.iter().all(|e| e.ok);
+    let (entries, repaired, issues) = if fix {
+        repair_plugins_in(&pdir)
+    } else {
+        let entries = doctor_plugins_in(&pdir);
+        let issues = entries
+            .iter()
+            .filter(|c| c.enabled && !c.ok)
+            .filter_map(|c| {
+                corral_core::plugins::format_doctor_issue(c).map(|msg| format!("{}: {msg}", c.name))
+            })
+            .collect();
+        (entries, Vec::new(), issues)
+    };
+    let all_ok = entries.iter().all(|e| !e.enabled || e.ok);
     if fmt.is_json() {
         print_json(
             &ok_envelope(
@@ -568,6 +521,8 @@ pub fn cmd_plugin_doctor(
                     "ok": all_ok,
                     "healthy": all_ok,
                     "fixed": fix,
+                    "repaired": repaired,
+                    "issues": issues,
                     "plugins": entries,
                 }),
                 None,

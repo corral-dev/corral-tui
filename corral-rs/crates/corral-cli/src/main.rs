@@ -2273,6 +2273,10 @@ fn dispatch_command(command: Commands) -> Result<()> {
                 corral_core::search_index::global_search_service()
                     .start_background(stop_flag.clone());
 
+                // Heal enabled plugins' external dependencies (e.g. stale `subswap`) in the
+                // background without delaying server readiness.
+                corral_core::plugins::spawn_enabled_plugin_dependency_recovery();
+
                 let push_engine = Arc::new(PushEngine::open(dir.clone()));
                 let (push_tx, push_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                 let (receipt_tx, mut receipt_rx) =

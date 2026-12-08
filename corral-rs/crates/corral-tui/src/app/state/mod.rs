@@ -140,6 +140,8 @@ pub enum FooterAction {
     Search,
     Pin,
     Actions,
+    Settings,
+    Quit,
     ModalKey(KeyEvent),
 }
 

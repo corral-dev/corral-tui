@@ -75,6 +75,7 @@ pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState, modal: &M
             render_project_picker(frame, area, app, query, *cursor);
         }
         Modal::NewPaneMenu { cursor } => render_new_pane_menu(frame, area, app, *cursor),
+        Modal::Settings { cursor } => render_settings_modal(frame, area, app, *cursor),
     }
 }
 
@@ -1497,6 +1498,104 @@ fn render_new_pane_menu(frame: &mut Frame, area: Rect, app: &mut AppState, curso
     }
     lines.push(Line::from(Span::styled(
         fit_cell(" Enter open · Esc close", iw),
+        Style::default().fg(pal.muted).bg(pal.surface),
+    )));
+
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::default().bg(pal.panel)),
+        rect,
+    );
+}
+
+fn render_settings_modal(frame: &mut Frame, area: Rect, app: &mut AppState, cursor: usize) {
+    let pal = app.palette;
+    let lang = app.lang;
+    let w = 52u16.min(area.width.saturating_sub(4));
+    let h = 7u16.min(area.height.saturating_sub(2));
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
+    app.hits.modal_rect = rect;
+
+    let block = modal_block(pal.muted, pal.panel);
+    let inner = block.inner(rect);
+    let iw = inner.width as usize;
+
+    let theme_val = if pal.is_dark {
+        if lang.is_zh() {
+            "深色 · 回车切换"
+        } else {
+            "Dark · Enter to toggle"
+        }
+    } else if lang.is_zh() {
+        "浅色 · 回车切换"
+    } else {
+        "Light · Enter to toggle"
+    };
+    let plugins_val = if lang.is_zh() {
+        "管理官方与本地插件"
+    } else {
+        "Manage official & local plugins"
+    };
+    let rows = [
+        (lang.settings_theme_label(), theme_val),
+        (lang.settings_plugins_label(), plugins_val),
+    ];
+
+    let mut lines = Vec::with_capacity(rows.len() + 3);
+    lines.push(Line::from(Span::styled(
+        fit_cell(&format!(" {}", lang.settings_title()), iw),
+        Style::default()
+            .fg(pal.foreground)
+            .bg(pal.surface)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(iw),
+        Style::default().fg(pal.muted).bg(pal.panel),
+    )));
+
+    for (i, &(label, desc)) in rows.iter().enumerate() {
+        let focused = i == cursor;
+        let bg = if focused { pal.selection_bg } else { pal.panel };
+        let rail = if focused { "▎" } else { " " };
+        let row_y = inner.y + 2 + i as u16;
+        app.hits
+            .modal_item_rects
+            .push((Rect::new(inner.x, row_y, inner.width, 1), i));
+
+        let left = format!(" {label}");
+        let right = format!("{desc} ");
+        let left_w = left.width();
+        let right_w = right.width();
+        let gap = iw.saturating_sub(1 + left_w + right_w).max(1);
+        lines.push(Line::from(vec![
+            Span::styled(rail, Style::default().fg(pal.primary).bg(bg)),
+            Span::styled(
+                left,
+                Style::default()
+                    .fg(pal.foreground)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ".repeat(gap), Style::default().bg(bg)),
+            Span::styled(right, Style::default().fg(pal.muted).bg(bg)),
+        ]));
+    }
+
+    let hint = if lang.is_zh() {
+        " ↑/↓ 选择 · Enter 确认 · Esc 关闭"
+    } else {
+        " ↑/↓ Select · Enter Confirm · Esc Close"
+    };
+    lines.push(Line::from(Span::styled(
+        fit_cell(hint, iw),
         Style::default().fg(pal.muted).bg(pal.surface),
     )));
 

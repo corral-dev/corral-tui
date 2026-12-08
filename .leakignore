@@ -40,3 +40,7 @@ fp:de36bc667d407a58
 # remote_cli.rs (commit 2ce5b6cb): synthetic unit test home fixture, replaced with /tmp/corral-test-home
 fp:93c92978a726dd70
 fp:6410d6cc9fea7b0e
+
+# external_deps.rs: standard upstream Linuxbrew system bin path, not a personal username
+fp:b6023662914d49b8
+fp:9f9340284d6fa437

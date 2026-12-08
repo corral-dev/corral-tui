@@ -32,7 +32,9 @@ read only this page. Open another guide only when a phase failure names it.
   exist. Write notes that state behavior is unchanged from the current version, commit only the
   changelogs, then `start --components <list> --bump major`.
 - Per-release evidence (logs, receipts, checksums, screenshots) stays in the release workspace.
-  Guides record only durable findings.
+  Guides record only durable findings. Cross-project release speed patterns (persistent caches,
+  16 GB Mac heavy-build locking, overlapped notarization, server-digest verification and
+  `.leakignore` comment hygiene) live in [OPEN_SOURCE_GITHUB_GUIDE.md](~/.config/agentsync/docs/OPEN_SOURCE_GITHUB_GUIDE.md#63-发布收尾不能强依赖-ci本机一条命令跑完) and [macos-signing-notarization-distribution.md](~/Codes/_standards/workspace-docs/swift-docs/macos-signing-notarization-distribution.md#七发版脚本骨架与本机优先原则).
 - iPhone delivery succeeds once the AppShelf upload is verified. If direct installation fails,
   report it together with the Safari installation steps. Diagnosing MDM or AppShelf is a
   separate task. Report `verified_mdm` as an installation confirmed on enrolled devices,
