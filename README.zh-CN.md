@@ -4,10 +4,10 @@
   <img src="docs/screenshots/corral-icon.png" alt="Corral" width="112" height="112">
 </p>
 <h1 align="center">Corral</h1>
-<p align="center"><strong>在一个终端里直接启动并运行所有编程助手——纯 Rust 高性能引擎，随时在 Mac 与 iPhone 接手。</strong></p>
+<p align="center"><strong>在一个终端里直接启动并运行所有编程助手——纯 Rust 高性能引擎。</strong></p>
 <p align="center">
-  在原生终端里同屏运行 <strong>Claude Code、Codex、OpenCode、Cursor、Pi 与 Antigravity</strong> 实时 TUI。<br>
-  零 Electron、零浏览器、零 Python 依赖——千级会话 9 ms 冷启动、亚毫秒级帧渲染，并可联动原生 Mac 与 iPhone 客户端。
+  在原生终端内启动、分屏、快筛、检索并跨助手接力 <strong>Claude Code、Codex、OpenCode、Cursor、Pi 与 Antigravity</strong> 实时 TUI。<br>
+  单一原生 Rust 二进制 · 千级会话 ~9 ms 冷启动 · 空载 0% CPU · 支持 macOS、Linux 与原生 Windows。
 </p>
 
 <p align="center">
@@ -19,29 +19,65 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT 许可"></a>
 </p>
 
-<h4 align="center"><a href="#安装">安装 CLI</a> &nbsp;·&nbsp; <a href="#纯-rust-高性能表现">性能实测</a> &nbsp;·&nbsp; <a href="https://github.com/corral-dev/corral-apple/releases/latest">下载 Mac 应用</a> &nbsp;·&nbsp; <a href="https://github.com/corral-dev/corral-apple/blob/main/README.zh-CN.md#iphone">iPhone 编译指南</a></h4>
+<h4 align="center"><a href="#安装">快速安装</a> &nbsp;·&nbsp; <a href="#纯-rust-高性能表现">性能实测</a> &nbsp;·&nbsp; <a href="#核心能力">核心能力</a> &nbsp;·&nbsp; <a href="#常用快捷键与-cli-命令">快捷键与 CLI</a></h4>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif">
-    <img src="docs/screenshots/demo-light.gif" alt="Corral 终端完整用户旅程演示：Ctrl+N 新建会话、实时内嵌 Agent TUI、/ 侧栏快筛、Ctrl+G 悬浮提问大纲、双栏实时分屏、Ctrl+T 会话 Actions 与跨助手接力、Ctrl+F 跨千级会话全文检索" width="100%">
+    <img src="docs/screenshots/demo-light.gif" alt="Corral 终端全流程演示：Ctrl+N 新建会话、实时内嵌 Agent TUI、/ 与 Focus 侧栏快筛、Ctrl+G 提问大纲跳转、Space+Enter 双栏实时分屏、Ctrl+T 会话 Actions 与跨助手接力、Ctrl+F 全文检索、F2 实时切换深浅主题" width="100%">
   </picture>
 </p>
 <p align="center">
-  <sub>终端完整工作流：<code>Ctrl+N</code> 新建会话 → 实时 Agent TUI → <code>/</code> 侧栏快筛 → <code>Ctrl+G</code> 提问大纲 → 双栏实时分屏 → <code>Ctrl+T</code> 会话操作与接力 → <code>Ctrl+F</code> 全文检索。</sub>
+  <sub>终端完整工作流：<code>Ctrl+N</code> 新建会话 → 实时 Agent TUI → <code>/</code> 与 <code>Focus</code> 快筛 → <code>Ctrl+G</code> 提问跳转 → 双栏实时分屏 → <code>Ctrl+T</code> 会话操作与接力 → <code>Ctrl+F</code> 全文检索 → <code>F2</code> 深浅主题切换。</sub>
 </p>
 
-## 终端即刻开跑，纯 Rust 高性能
+---
 
-打开任意终端，敲下 `corral`（或直接 `corral claude`、`corral codex`、`corral pi`），立即在终端里启动并操作真实的编程助手 TUI。所有会话托管在独立隔离的 `tmux`（macOS / Linux）或 `psmux`（原生 Windows）保活窗格中，关掉窗口或 SSH 断线都不会中断运行中的任务。
+## 安装
 
-### 纯 Rust 高性能表现
+**macOS 或 Linux（Homebrew）：**
+
+```bash
+brew install x0c/tap/corral
+corral
+```
+
+请使用完整 tap 名称（`x0c/tap/corral`），直接执行 `brew install corral` 会安装另一个同名工具。Homebrew 会自动安装 `tmux`。
+
+**Windows（原生 ConPTY 支持，无需 WSL）PowerShell：**
+
+```powershell
+irm https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.ps1 | iex
+corral
+```
+
+自动将原生 `corral-tui-rs.exe` 与 `psmux.exe` 安装至 `%LOCALAPPDATA%\Corral\bin` 并写入用户 `PATH`。
+
+<details>
+<summary>不使用 Homebrew（macOS / Linux 安装脚本）与升级方式</summary>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.sh | bash
+corral
+```
+
+仅依赖 **tmux 3.2+**（macOS 未安装时脚本会自动补全）。日常更新可执行 `brew update && brew upgrade x0c/tap/corral` 或 `corral update`。从源码编译需要 Rust（`cargo`）。
+
+</details>
+
+请单独安装并登录至少一个支持的编程助手 CLI（`Claude Code`、`Codex`、`OpenCode`、`Cursor`、`Pi` 或 `Antigravity`）。Corral 在允许的范围内默认携带自动授权参数，让后台任务顺畅运行不卡住。
+
+---
+
+## 纯 Rust 高性能表现
+
+打开任意终端，敲下 `corral`（或直接 `corral claude`、`corral codex`、`corral pi`）即可开跑。所有会话托管在独立隔离的 `tmux`（macOS / Linux）或 `psmux`（原生 Windows）保活窗格中，关闭终端或 SSH 断线都不会中断运行中的任务。
 
 | 指标 | 实测数据（`corral-tui-rs --bench`） |
 | --- | --- |
 | **冷启动耗时（1,009 个会话）** | **8.9 ms**（常规工作区约 3.2 ms） |
 | **单帧渲染耗时（连续 200 帧）** | 中位 **0.09 ms** · P95 0.10 ms |
-| **空载开销与画面撕裂** | **0% 空载 CPU** · 脏标记按需重绘 + DEC 2026 同步帧输出 |
+| **空载开销与流畅度** | **0% 空载 CPU** · 缩放窗口与高频流式输出零闪烁 |
 | **运行依赖** | 单一原生 Rust 二进制 · 无需 Python、Node 或 Electron |
 
 ---
@@ -50,7 +86,7 @@
 
 <table>
 <tr>
-<td width="46%" valign="middle">
+<td width="44%" valign="middle">
 
 ### 终端内直接启动与交互实时 Agent TUI
 
@@ -59,7 +95,7 @@
 [终端交互指南 →](docs/TERMINAL_UI_KNOWLEDGE_BASE.md)
 
 </td>
-<td width="54%">
+<td width="56%">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/live-tui-dark.png">
     <img src="docs/screenshots/live-tui-light.png" alt="Corral 在终端右栏直接运行实时编程助手 TUI，左侧统一管理 1,009 个六大助手会话" width="100%">
@@ -67,37 +103,52 @@
 </td>
 </tr>
 <tr>
-<td width="46%" valign="middle">
+<td width="44%" valign="middle">
 
-### 多路实时 Agent TUI 并排分屏
+### 多路实时 Agent TUI 并排分屏与 `+ New pane`
 
-在侧栏用 `Space` 勾选同仓库下 2～4 个会话后按 `Enter`，即可在同一终端内**并排同屏运行多路实时 Agent TUI**——一边跑测试验证，一边同步做并发代码审查，按 `Ctrl+\` 随时收回焦点至侧栏。
+在侧栏用 `Space` 勾选同仓库下 2～4 个会话后按 `Enter`，即可在同一终端内**并排同屏运行多路实时 Agent TUI**；也可随时点击顶栏 **`+ New pane`** 直接在旁边追加新终端或助手窗格，按 `Ctrl+\` 一键收回焦点至侧栏。
 
 </td>
-<td width="54%">
+<td width="56%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/split-panes-dark.png">
-    <img src="docs/screenshots/split-panes-light.png" alt="Corral 双栏并排分屏：同一终端内左右同时运行两路实时编程助手 TUI" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/split-demo-dark.gif">
+    <img src="docs/screenshots/split-demo-light.gif" alt="动图演示：用 Space 勾选两个会话按 Enter 打开双栏实时 Agent 分屏，并展开顶栏 + New pane 菜单" width="100%">
   </picture>
 </td>
 </tr>
 <tr>
-<td width="46%" valign="middle">
+<td width="44%" valign="middle">
 
-### 侧栏毫秒级快筛与悬浮「Your prompts」大纲
+### 侧栏毫秒级快筛、聚焦模式、置顶与折叠
 
-千级会话也能一手掌控：按 `/` 键入即刻过滤项目名与标题，切换 **Focus / Active / All** 或按助手筛选；按 `Ctrl+G` 直接在**实时 Agent TUI 上方**展开 **Your prompts** 历史提问大纲，一键定位跳转并可随时点「Back to latest」回到最新输出。
+千级会话全键盘掌控：按 `/` 键入即刻过滤项目与标题，循环切换 **Focus / Active / All**，按助手下拉筛选并点 `×` 一键清空；按 `Ctrl+P` 置顶关键会话，展开 `Older` 历史分组，或点 `◀` 收起侧栏专注全屏终端。
 
 </td>
-<td width="54%">
+<td width="56%">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/filter-dark.gif">
-    <img src="docs/screenshots/filter-light.gif" alt="Corral 侧栏实时快筛键入 nexus 与在实时 Agent TUI 上方展开 Your prompts (4) 大纲动图演示" width="100%">
+    <img src="docs/screenshots/filter-light.gif" alt="动图演示：/ 实时输入筛选、Focus 与 Active 三态切换、Agent 下拉筛选与 × 一键清除、Ctrl+P 置顶与侧栏收起展开" width="100%">
   </picture>
 </td>
 </tr>
 <tr>
-<td width="46%" valign="middle">
+<td width="44%" valign="middle">
+
+### 实时终端上方悬浮「Your prompts」提问跳转
+
+长会话不再迷路：按 `Ctrl+G` 直接在**实时 Agent TUI 上方**展开右上角 **Your prompts** 大纲，点选任意历史提问即刻定位回看，点 **`Back to latest`** 一键回到最新输出。
+
+</td>
+<td width="56%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/prompts-dark.gif">
+    <img src="docs/screenshots/prompts-light.gif" alt="动图演示：在实时 Agent TUI 上方展开 Your prompts (4) 大纲、点击历史提问跳转并回到最新输出" width="100%">
+  </picture>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
 
 ### 会话 Actions 与跨助手无缝上下文接力
 
@@ -106,65 +157,66 @@
 [命令与接力参考 →](docs/SKILL.md)
 
 </td>
-<td width="54%">
+<td width="56%">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/actions-dark.gif">
-    <img src="docs/screenshots/actions-light.gif" alt="Corral Ctrl+T 会话 Actions 与跨助手接力动图演示：依次展示导出、分叉、重启与六大助手接力选择" width="100%">
+    <img src="docs/screenshots/actions-light.gif" alt="动图演示：Ctrl+T 打开 Session actions 菜单，依次浏览导出、分叉、重启、复制 ID 与六大助手上下文接力" width="100%">
   </picture>
 </td>
 </tr>
 <tr>
-<td width="46%" valign="middle">
+<td width="44%" valign="middle">
 
-### 毫秒级跨助手全文搜索
+### 毫秒级跨千级会话全文搜索
 
-按 `Ctrl+F` 直接穿透本机 1,000+ 历史会话的提问与回复正文——基于进程内 Rust 索引毫秒级高亮命中摘录并回车直达原会话，不打扰当前正在运行的实时窗格。
+按 `Ctrl+F` 直接穿透本机 1,000+ 历史会话的提问与回复正文——进程内 Rust 索引实时统计命中数、高亮上下文摘录并回车直达原会话，不打扰当前正在运行的实时窗格。
 
 </td>
-<td width="54%">
+<td width="56%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/search-dark.png">
-    <img src="docs/screenshots/search-light.png" alt="Corral Ctrl+F 全文搜索弹窗：跨 Pi、Codex、OpenCode、Cursor 与 Antigravity 高亮命中摘要" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/search-dark.gif">
+    <img src="docs/screenshots/search-light.gif" alt="动图演示：Ctrl+F 逐字键入 refresh 实时刷新命中条数并高亮展示跨 Pi、Codex、OpenCode、Cursor 与 Antigravity 的摘录" width="100%">
   </picture>
 </td>
 </tr>
 <tr>
-<td width="46%" valign="middle">
+<td width="44%" valign="middle">
 
 ### Quick Start 快捷启动与 Shell 直启 / Shim
 
-按 `Ctrl+N` 从最近常用的「**助手 × 项目**」一键启动新会话，或按 `Ctrl+O` 选择任意目录；也可以在命令行直接敲 `corral claude`、`corral codex`、`corral pi`、`corral antigravity`，或开启 Shell Shim 自动纳管普通终端里拉起的助手。
+按 `Ctrl+N` 切换最近常用的「**助手 × 项目**」快捷组合、浏览仓库列表或按 `Ctrl+O` 挑选任意目录启动六大助手；也可以在命令行直接敲 `corral claude`、`corral codex`、`corral pi`、`corral antigravity`，或开启 Shell Shim 自动纳管普通终端里拉起的助手。
 
 </td>
-<td width="54%">
+<td width="56%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/new-session-dark.png">
-    <img src="docs/screenshots/new-session-light.png" alt="Corral Ctrl+N 新建会话弹窗：Quick Start 快捷组合、项目检索与六大编程助手选择" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/new-session-dark.gif">
+    <img src="docs/screenshots/new-session-light.gif" alt="动图演示：Ctrl+N 新建会话弹窗切换 Quick Start 快捷组合、浏览 ~/workspace 仓库列表并在六大助手间切换" width="100%">
   </picture>
 </td>
 </tr>
 <tr>
-<td width="46%" valign="middle">
+<td width="44%" valign="middle">
 
-### A2A 多助手通信与安全治理
+### A2A 多助手通信与配额查询 CLI
 
-让多路并发的助手在同一开发机上有序协同：通过 `corral peers` 发现活跃同伴，`corral send <id> "…" --ask` 发起免轮询点对点询问（消息自动带 `[from <agent> · peer, not user]` 来源声明），内置 4 跳链预算、并发配额、`corral a2a pause/resume` 急停开关与 `corral a2a ledger` 账本审计。
+让并发助手在同一开发机上有序协同：用 `corral peers` 发现活跃同伴，`corral send <id> "…" --ask` 发起免轮询点对点询问（自动标注 `[from <agent> · peer, not user]`），内置 4 跳链预算、`corral a2a pause` 急停开关、`corral a2a ledger` 账本审计与 `corral quotas` 5 小时/7 天余量查询。
 
 </td>
-<td width="54%">
-  <img src="docs/screenshots/a2a.png" alt="Corral A2A 协同演示：展示同行探测、带 --ask 自动回传的 corral send、状态流控开关与 24 小时往来账本" width="100%">
+<td width="56%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/a2a-dark.png">
+    <img src="docs/screenshots/a2a-light.png" alt="终端中运行 corral peers、corral send --ask、corral a2a status、corral a2a ledger 与 corral quotas 的实时输出" width="100%">
+  </picture>
 </td>
 </tr>
 </table>
 
 **更多内建能力：**
 
-- **后台工作流编排（`corral workflow`）：** 运行多阶段 Python DAG 编排任务，支持能力路由、触发限流后自动跨助手降级切换（如 `claude` → `codex`）及检查点续跑，与主会话列表干净隔离。
-- **多助手配额查询（`corral quotas`）：** 通过官方 [subswap](https://github.com/x0c/subswap) 插件在终端里实时查询 Claude Code、Codex、Antigravity、OpenCode 与 Pi 的 5 小时/7 天剩余额度。
-- **每周工作战报（`corral flex`）：** 本地汇总六大助手 Token 用量、峰值并发与活跃时段热力图并保存 1200×630 PNG 分享卡（由 [agentflex](https://github.com/corral-dev/agentflex) 驱动）。
+- **后台工作流编排（`corral workflow`）：** 多阶段 Python DAG 编排，支持能力路由、触发限流自动跨助手降级切换（如 `claude` → `codex`）及检查点续跑，与主会话列表干净隔离。
+- **每周工作战报（`corral flex`）：** 本地汇总六大助手近 7 天 Token 与活跃热力图（按 `s` 存 1200×630 PNG），由 [agentflex](https://github.com/corral-dev/agentflex) 驱动。
 - **面向脚本与智能体的只读/执行契约：** `corral list --compact`、`corral search "…" --deep` 与 `corral show <id>` 提供稳定 JSON/TSV/JSONL 输出。
-- **官方插件生态（`corral plugin`）：** 内置 `workflow`、`a2a`、`subswap` 三大官方插件并支持自动依赖校验修复。
-- **原生 Apple 伴侣与自建中继：** 执行 `corral remote pair` 即可通过局域网或自建端到端加密的 [corral-relay](https://github.com/corral-dev/corral-relay) 在原生 Mac / iPhone 客户端（[corral-apple](https://github.com/corral-dev/corral-apple)）上继续推进会话。
+- **官方插件生态（`corral plugin`）：** 内置 `workflow`、`a2a`、`subswap` 三大官方插件并自动校验依赖。
 
 ---
 
@@ -183,65 +235,6 @@
 
 ---
 
-## Corral 全家桶组件
-
-| 组件 | 定位 | 平台与协议 |
-| --- | --- | --- |
-| **[corral-tui](https://github.com/corral-dev/corral-tui)** | 纯 Rust 终端工作台、实时 TUI 托管、A2A、工作流与宿主 CLI | macOS / Linux / Windows · MIT |
-| **[corral-apple](https://github.com/corral-dev/corral-apple)** | 原生 Mac（`macOS 26 (Tahoe)+`）与 iPhone（`iOS 17+`）伴侣端 | Mac：[公证 DMG](https://github.com/corral-dev/corral-apple/releases/latest) / Homebrew Cask · iPhone：Xcode 源码构建 · GPL-3.0 |
-| **[corral-relay](https://github.com/corral-dev/corral-relay)** | 可自建的端到端加密 WebSocket 中继及 APNs 推送桥 | macOS / Linux / Windows · AGPL-3.0-only |
-
----
-
-## 安装
-
-在 **macOS 或 Linux（Homebrew）** 下：
-
-```bash
-brew install x0c/tap/corral
-corral
-```
-
-请使用完整 tap 名称：直接运行 `brew install corral` 会安装另一个同名工具。Homebrew 会自动补全 `tmux`。
-
-在 **Windows（原生 ConPTY 支持，无需 WSL）** PowerShell 下：
-
-```powershell
-irm https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.ps1 | iex
-corral
-```
-
-自动将原生 `corral-tui-rs.exe` 与 `psmux.exe` 安装至 `%LOCALAPPDATA%\Corral\bin` 并写入用户 `PATH`，安装完直接敲 `corral` 即可使用。
-
-更新执行 `brew update && brew upgrade x0c/tap/corral`，或运行 `corral update` 交互升级（会联动保持 `/Applications/Corral.app` 主版本一致，加 `--no-mac` 可跳过）。
-
-<details>
-<summary>不使用 Homebrew（macOS / Linux 安装脚本）</summary>
-
-发布为原生 **Rust** 二进制（`corral`、`corral-tui-rs`），仅依赖 **tmux 3.2+**（macOS 若未安装脚本会自动通过 Homebrew 安装）：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.sh | bash
-corral
-```
-
-若提示找不到 `corral`，请按脚本结尾输出补充 `PATH`。从源码编译需要 Rust（`cargo`）。
-
-</details>
-
-请单独安装并登录至少一个支持的编程助手 CLI。Corral 在允许的范围内默认携带自动授权模式以便后台顺畅运行。
-
-### 配对 Mac 与 iPhone
-
-```bash
-brew install --cask x0c/tap/corral-mac   # 安装已签名公证的 Mac 客户端并同步 corral CLI
-corral remote pair                        # 在开发机上执行配对
-```
-
-同局域网扫码或粘贴配对码直连（可加 `--readonly` 设成只读模式）。外网使用请自建 [corral-relay](https://github.com/corral-dev/corral-relay#quick-start)；开源版不提供公共中继。
-
----
-
 ## 常用快捷键与 CLI 命令
 
 | 快捷键 | 操作 |
@@ -255,7 +248,7 @@ corral remote pair                        # 在开发机上执行配对
 | `Space` 后按 `Enter` | 同仓库 2～4 个会话并排分屏（支持多路实时 TUI） |
 | `Ctrl+T` | 会话菜单：导出、分叉、重启或跨助手上下文接力 |
 | `Ctrl+\` | 焦点一键切回侧边栏 |
-| `F2` | 实时切换浅色 / 深色主题（默认通过 OSC 11 自动跟随终端） |
+| `F2` | 实时切换浅色 / 深色主题（默认自动跟随终端配色） |
 | `Esc` | 关闭当前弹窗或退出（托管中的 `tmux` / `psmux` 会话持续运行） |
 
 ```bash
@@ -265,6 +258,7 @@ corral send <id> "question" --ask  # 发送 A2A 询问并自动接收回复
 corral a2a status && corral a2a ledger --hours 24
 corral quotas                      # 只读查询各助手配额余量
 corral flex                        # 打开近 7 天活动统计动效卡（按 `s` 存 PNG）
+corral remote pair                 # 与可选的原生 Mac / iPhone 客户端配对
 ```
 
 完整 JSON/TSV/JSONL 输出规范与编排协议见 [docs/SKILL.md](docs/SKILL.md)。
@@ -275,15 +269,15 @@ corral flex                        # 打开近 7 天活动统计动效卡（按 
 
 - 会话浏览、全文检索与 `corral flex` 全部只在本机读取，不上传任何源码与会话内容。
 - 可选自动标题会经本地配置的模型网关或已有助手登录态请求摘要；更新检查请求 GitHub。
-- 与 Apple 客户端间传输全程端到端加密。详情见 [隐私声明](PRIVACY.md)。
+- 与远程客户端间传输全程端到端加密。详情见 [隐私声明](PRIVACY.md)。
 - **文档与反馈：** [命令参考](docs/SKILL.md) · [终端使用指南](docs/TERMINAL_UI_KNOWLEDGE_BASE.md) · [远程指南](docs/REMOTE_KNOWLEDGE_BASE.md) · [参与贡献](CONTRIBUTING.md) · [问题反馈](https://github.com/corral-dev/corral-tui/issues/new/choose)
 
-## 相关工具
+## 生态与相关工具
 
 | 仓库 | 说明 |
 | :--- | :--- |
-| **[corral-apple](https://github.com/corral-dev/corral-apple)** | 原生 Mac（`macOS 26 (Tahoe)+`）与 iPhone（`iOS 17+`）伴侣客户端，支持多栏分屏、实时 Metal 终端、工作流拓扑与配额仪表盘。 |
-| **[corral-relay](https://github.com/corral-dev/corral-relay)** | 可自建的端到端加密 WebSocket 中继及 APNs 推送桥接服务。 |
+| **[corral-apple](https://github.com/corral-dev/corral-apple)** | 可选原生 Mac（`macOS 26 (Tahoe)+`，[签名公证 DMG](https://github.com/corral-dev/corral-apple/releases/latest)）与 iPhone（`iOS 17+`，Xcode 源码构建）伴侣客户端 · GPL-3.0 |
+| **[corral-relay](https://github.com/corral-dev/corral-relay)** | 可自建的端到端加密 WebSocket 中继及 APNs 推送桥接服务，用于外网远程接手 · AGPL-3.0-only |
 | **[subswap](https://github.com/x0c/subswap)** | 无需退出登录，一站式查看剩余额度并切换 Claude Code、Codex、Cursor、Kimi Code、OpenCode、Command Code 与 Antigravity 账号。 |
 | **[agentsync](https://github.com/x0c/agentsync)** | 从单一真实来源向各编程助手统一同步 `AGENTS.md`、`CLAUDE.md`、Skills 与 MCP 配置。 |
 | **[agent-doc-skills](https://github.com/x0c/agent-doc-skills)** | 为仓库构建可导航文档体系的技能集（`doc-init`、`doc-update`、`doc-compact`），减少助手每次重新摸索仓库。 |
