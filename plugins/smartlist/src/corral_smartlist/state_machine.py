@@ -384,7 +384,7 @@ def project_snapshot(
     now: float | None = None,
     session_ttl: float = DEFAULT_SESSION_TTL_SECONDS,
 ) -> dict[str, Any]:
-    """Pure read-time projection applying 72h recency decay, redirect resolution, and canonical ordering.
+    """Pure read-time projection applying 36h recency decay, redirect resolution, and canonical ordering.
 
     Never mutates ``state`` and never calls an LLM.
     """

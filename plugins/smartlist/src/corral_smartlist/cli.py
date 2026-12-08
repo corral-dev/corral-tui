@@ -9,6 +9,7 @@ from typing import Any
 
 from corral_smartlist.engine import SmartlistEngine
 from corral_smartlist.errors import EXIT_OK, EXIT_USAGE, SmartlistError, error_envelope, ok_envelope
+from corral_smartlist.ingest import DEFAULT_SESSION_TTL_SECONDS
 from corral_smartlist.rpc import run_rpc_stdio
 
 
@@ -86,7 +87,7 @@ def main(argv: list[str] | None = None, *, engine: SmartlistEngine | None = None
     p_list = sub.add_parser("list", help="Show active domains and recent sessions (never blocks on LLM)")
     p_list.add_argument("--format", choices=["json", "tsv"], default="json")
     p_list.add_argument("--json", action="store_const", const="json", dest="format")
-    p_list.add_argument("--ttl-hours", type=float, default=72.0)
+    p_list.add_argument("--ttl-hours", type=float, default=DEFAULT_SESSION_TTL_SECONDS / 3600.0)
 
     p_refresh = sub.add_parser("refresh", help="Run incremental assignment, split/collapse, and optional consolidation")
     p_refresh.add_argument("--consolidate", action="store_true", help="Force slow-track consolidation")

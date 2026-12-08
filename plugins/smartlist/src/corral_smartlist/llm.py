@@ -787,9 +787,12 @@ def validate_consolidate_response(
     parsed: Any,
     gid_map: dict[str, str],
     active_groups: dict[str, dict[str, Any]],
+    *,
+    pinned_group_ids: set[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if not isinstance(parsed, dict):
         return None, "schema_rejected"
+    protected_sources = pinned_group_ids or set()
     merges: list[dict[str, Any]] = []
     merged_sources: set[str] = set()
     for item in parsed.get("merges") or []:
@@ -809,7 +812,7 @@ def validate_consolidate_response(
             real_src = gid_map[sgid]
             if active_groups[real_src].get("parent_domain_id") or real_src in merged_sources:
                 return None, "schema_rejected"
-            if active_groups[real_src].get("locked_name"):
+            if active_groups[real_src].get("locked_name") or real_src in protected_sources:
                 return None, "schema_rejected"
             merged_sources.add(real_src)
             real_sources.append(real_src)

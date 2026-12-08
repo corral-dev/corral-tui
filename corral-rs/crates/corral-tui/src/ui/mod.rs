@@ -163,7 +163,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState) -> Option<(u16, u16)> {
             BaseFocus::Pane(idx) => {
                 if let (Some(p), Some(rect)) = (app.panes.get(idx), app.hits.pane_rects.get(idx)) {
                     if p.tmux_name.is_some() && p.history_offset == 0 {
-                        let (vx, vy) = p.vt.cursor();
+                        let (vx, vy) = resolve_pane_cursor(&p.vt, cfg!(windows));
                         let cx = (rect.x + vx).min(rect.x + rect.width.saturating_sub(1));
                         let cy = (rect.y + vy).min(rect.y + rect.height.saturating_sub(1));
                         if p.vt.cursor_visible() {
@@ -179,6 +179,19 @@ pub fn render(frame: &mut Frame, app: &mut AppState) -> Option<(u16, u16)> {
         }
     }
     hidden_ime_cursor
+}
+
+/// Resolves the live pane's IME/hardware cursor coordinate. On Windows (`psmux` + ConPTY),
+/// fullscreen TUI agents hide the hardware cursor and draw a single-grapheme reverse-video
+/// software cursor while ConPTY leaves `#{cursor_x}` parked at the far-right edge of the pane;
+/// preferring the software cursor anchors Windows IME preedit and candidate windows at the caret.
+fn resolve_pane_cursor(vt: &crate::core::vt::VtScreen, prefer_software_cursor: bool) -> (u16, u16) {
+    if prefer_software_cursor {
+        if let Some(pos) = vt.find_software_cursor() {
+            return pos;
+        }
+    }
+    vt.cursor()
 }
 
 /// Fills a rectangle directly with spaces (`symbol: None`) and solid fg/bg.

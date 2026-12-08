@@ -629,6 +629,19 @@ pub fn encode_mouse_sequence(
 
 type MouseFlagsCache = Mutex<HashMap<String, (bool, bool, Instant)>>;
 
+fn parse_mouse_flags_line(text: &str, windows_alt_fallback: bool) -> (bool, bool) {
+    let mut parts = text.trim().split('\t');
+    let sgr = parts.next() == Some("1");
+    let any = parts.next() == Some("1");
+    let alt = parts.next() == Some("1");
+    if windows_alt_fallback && alt {
+        // psmux 3.4.0 reports 0 for mouse_sgr_flag & mouse_any_flag even in alternate-screen TUIs.
+        (true, true)
+    } else {
+        (sgr, any)
+    }
+}
+
 /// Queries `(mouse_sgr_flag, mouse_any_flag)` with a 400ms TTL cache so drag streams avoid
 /// repeated tmux roundtrips. Defaults to `(true, true)` when the pane cannot be queried.
 fn query_pane_mouse_flags(tmux_name: &str) -> (bool, bool) {
@@ -643,7 +656,7 @@ fn query_pane_mouse_flags(tmux_name: &str) -> (bool, bool) {
         }
     }
 
-    let fmt = "#{mouse_sgr_flag}\t#{mouse_any_flag}";
+    let fmt = "#{mouse_sgr_flag}\t#{mouse_any_flag}\t#{alternate_on}";
     let raw = if let Some(ch) = get_or_open_channel(tmux_name) {
         ch.request(
             &format!("display-message -t {} -p \"{fmt}\"", tmux_quote(tmux_name)),
@@ -664,10 +677,7 @@ fn query_pane_mouse_flags(tmux_name: &str) -> (bool, bool) {
     });
 
     let flags = if let Some(text) = raw {
-        let mut parts = text.trim().split('\t');
-        let sgr = parts.next() == Some("1");
-        let any = parts.next() == Some("1");
-        (sgr, any)
+        parse_mouse_flags_line(&text, cfg!(windows))
     } else {
         (true, true)
     };
@@ -2436,5 +2446,13 @@ mod tests {
             map_key_to_tmux_name(mk(KeyCode::Char('a'), KeyModifiers::NONE)),
             None
         );
+    }
+
+    #[test]
+    fn parse_mouse_flags_line_enables_sgr_mouse_on_windows_alt_screen() {
+        assert_eq!(parse_mouse_flags_line("0\t0\t1\n", true), (true, true));
+        assert_eq!(parse_mouse_flags_line("0\t0\t0\n", true), (false, false));
+        assert_eq!(parse_mouse_flags_line("0\t0\t1\n", false), (false, false));
+        assert_eq!(parse_mouse_flags_line("1\t1\t1\n", false), (true, true));
     }
 }

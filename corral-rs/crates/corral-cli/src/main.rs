@@ -1182,6 +1182,8 @@ fn run_update_command(
         bail!("{msg}");
     }
 
+    remote_cli::restart_if_running_via_installed_exe();
+
     if as_json || compact {
         print_json(
             &json!({
@@ -1195,6 +1197,38 @@ fn run_update_command(
         println!("corral updated successfully via {channel}");
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BinaryFingerprint {
+    canonical: PathBuf,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+fn binary_fingerprint(path: &std::path::Path) -> Option<BinaryFingerprint> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    Some(BinaryFingerprint {
+        canonical,
+        len: meta.len(),
+        mtime: meta.modified().ok(),
+    })
+}
+
+fn probe_binary_version(path: &std::path::Path) -> Option<String> {
+    let out = Command::new(path).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for token in text.split_whitespace() {
+        let candidate = token.trim_start_matches(['v', 'V']);
+        if parse_ver_tuple(candidate).is_some() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
 }
 
 fn handle_cli_result(res: Result<(), CliError>, json_mode: bool, compact: bool) {
@@ -2468,8 +2502,20 @@ fn dispatch_command(command: Commands) -> Result<()> {
                 let relay_enabled_status =
                     !no_relay && state.relay_enabled && !state.relay_url.is_empty();
                 let tracker_status = status_tracker.clone();
+                let watch_exe = if !remote_cli::is_custom_state_dir()
+                    && std::env::var("CORRAL_REMOTE_NO_SELF_RESTART").ok().as_deref() != Some("1")
+                {
+                    std::env::current_exe()
+                        .ok()
+                        .map(|p| remote_cli::stable_corral_exe(&p))
+                } else {
+                    None
+                };
+                let initial_exe_fp = watch_exe.as_deref().and_then(binary_fingerprint);
                 let status_task = tokio::spawn(async move {
                     let mut tick = tokio::time::interval(Duration::from_secs(3));
+                    let mut tick_count: u64 = 0;
+                    let mut handoff_triggered = false;
                     loop {
                         let payload = tracker_status.snapshot_json(
                             &version_status,
@@ -2481,6 +2527,43 @@ fn dispatch_command(command: Commands) -> Result<()> {
                         if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
                             if std::fs::write(&tmp, bytes).is_ok() {
                                 let _ = std::fs::rename(&tmp, &status_path_bg);
+                            }
+                        }
+                        // Detect out-of-band CLI upgrades (e.g. `brew upgrade corral` or `install.sh`)
+                        // via a cheap stat/readlink every 15s and hand off cleanly to the new binary.
+                        tick_count = tick_count.wrapping_add(1);
+                        if !handoff_triggered && tick_count.is_multiple_of(5) {
+                            if let (Some(ref exe), Some(ref initial_fp)) =
+                                (&watch_exe, &initial_exe_fp)
+                            {
+                                if let Some(current_fp) = binary_fingerprint(exe) {
+                                    if &current_fp != initial_fp {
+                                        let exe_clone = exe.clone();
+                                        let running_ver = version_status.clone();
+                                        let new_ver = tokio::task::spawn_blocking(move || {
+                                            probe_binary_version(&exe_clone)
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                        if let Some(new_ver) = new_ver {
+                                            if new_ver != running_ver {
+                                                handoff_triggered = true;
+                                                let mut cmd = Command::new(exe);
+                                                cmd.args(["remote", "on", "--force", "--quiet"])
+                                                    .stdin(std::process::Stdio::null())
+                                                    .stdout(std::process::Stdio::null())
+                                                    .stderr(std::process::Stdio::null());
+                                                #[cfg(unix)]
+                                                {
+                                                    use std::os::unix::process::CommandExt;
+                                                    cmd.process_group(0);
+                                                }
+                                                let _ = cmd.spawn();
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         tokio::select! {

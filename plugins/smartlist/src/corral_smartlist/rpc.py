@@ -28,11 +28,15 @@ class SmartlistRpcServer:
         self._poll_interval = max(0.05, float(poll_interval_sec))
         self._write_lock = threading.Lock()
         self._watch_lock = threading.Lock()
+        self._refresh_state_lock = threading.Lock()
+        self._refresh_running = False
+        self._refresh_rerun: tuple[bool, bool] | None = None
         self._watching = False
         self._watch_ttl: float | None = None
         self._last_sig: str | None = None
         self._stop_event = threading.Event()
         self._poller: threading.Thread | None = None
+        self._worker_threads: set[threading.Thread] = set()
 
     def _emit_frame(self, frame: dict[str, Any]) -> None:
         if self._emit_fn is not None:
@@ -90,6 +94,53 @@ class SmartlistRpcServer:
             except Exception:
                 pass
 
+    def _start_async_refresh(self, *, consolidate: bool, force: bool) -> bool:
+        """Kick off a serialized background refresh, coalescing concurrent triggers."""
+        with self._refresh_state_lock:
+            if self._refresh_running:
+                prev_c, prev_f = self._refresh_rerun or (False, False)
+                self._refresh_rerun = (prev_c or consolidate, prev_f or force)
+                return False
+            self._refresh_running = True
+
+        def _worker(init_consolidate: bool, init_force: bool) -> None:
+            c, f = init_consolidate, init_force
+            try:
+                while not self._stop_event.is_set():
+                    try:
+                        result = self.engine.refresh(
+                            consolidate=c,
+                            force=f,
+                            on_progress=self._emit_snapshot_if_changed,
+                        )
+                        snap = result.get("snapshot")
+                        if isinstance(snap, dict):
+                            self._emit_snapshot_if_changed(snap)
+                    except Exception:
+                        pass
+                    with self._refresh_state_lock:
+                        nxt = self._refresh_rerun
+                        self._refresh_rerun = None
+                        if nxt is None:
+                            self._refresh_running = False
+                            return
+                        c, f = nxt
+            finally:
+                with self._refresh_state_lock:
+                    self._refresh_running = False
+                    self._refresh_rerun = None
+                self._worker_threads.discard(threading.current_thread())
+
+        t = threading.Thread(
+            target=_worker,
+            args=(consolidate, force),
+            daemon=True,
+            name="corral-smartlist-rpc-refresh",
+        )
+        self._worker_threads.add(t)
+        t.start()
+        return True
+
     def handle_request(self, method: str, params: dict[str, Any], *, readonly: bool = False) -> dict[str, Any]:
         ttl_hours = params.get("ttl_hours")
         ttl_sec = float(ttl_hours) * 3600.0 if isinstance(ttl_hours, (int, float)) and ttl_hours > 0 else None
@@ -126,19 +177,47 @@ class SmartlistRpcServer:
                 )
             consolidate = bool(params.get("consolidate", False))
             force = bool(params.get("force", False))
-            result = self.engine.refresh(consolidate=consolidate, force=force)
+            run_async = bool(params.get("async", False)) or params.get("wait") is False
+            if run_async:
+                self._start_async_refresh(consolidate=consolidate, force=force)
+                snap = self.engine.snapshot(session_ttl=ttl_sec)
+                return {
+                    "revision": snap["revision"],
+                    "snapshot": snap,
+                    "accepted": True,
+                    "running": True,
+                }
+            result = self.engine.refresh(
+                consolidate=consolidate,
+                force=force,
+                on_progress=self._emit_snapshot_if_changed,
+            )
             snap = result["snapshot"]
-            sig = self._snapshot_sig(snap)
-            emit = False
-            with self._watch_lock:
-                if self._watching and sig != self._last_sig:
-                    self._last_sig = sig
-                    emit = True
-            if emit:
-                self._emit_frame({"event": True, "channel": "smartlist", "data": snap})
+            self._emit_snapshot_if_changed(snap)
             return result
 
         raise SmartlistError("usage_error", f"Unknown smartlist RPC method: {method}", EXIT_USAGE)
+
+    def _dispatch_request_frame(self, req_id: int, method: str, params: dict[str, Any], *, readonly: bool) -> None:
+        try:
+            data = self.handle_request(method, params, readonly=readonly)
+            self._emit_frame({"id": req_id, "ok": True, "data": data})
+        except SmartlistError as exc:
+            self._emit_frame(
+                {
+                    "id": req_id,
+                    "ok": False,
+                    "error": {"code": exc.code, "message": exc.message},
+                }
+            )
+        except Exception as exc:
+            self._emit_frame(
+                {
+                    "id": req_id,
+                    "ok": False,
+                    "error": {"code": "internal_error", "message": f"{type(exc).__name__}: {exc}"},
+                }
+            )
 
     def serve_stdio(self, stdin=None) -> int:
         stream = stdin if stdin is not None else sys.stdin
@@ -156,16 +235,6 @@ class SmartlistRpcServer:
                     method = str(req.get("method") or "")
                     params = req.get("params") if isinstance(req.get("params"), dict) else {}
                     readonly = bool(req.get("readonly", False))
-                    data = self.handle_request(method, params, readonly=readonly)
-                    self._emit_frame({"id": req_id, "ok": True, "data": data})
-                except SmartlistError as exc:
-                    self._emit_frame(
-                        {
-                            "id": req_id,
-                            "ok": False,
-                            "error": {"code": exc.code, "message": exc.message},
-                        }
-                    )
                 except Exception as exc:
                     self._emit_frame(
                         {
@@ -174,14 +243,39 @@ class SmartlistRpcServer:
                             "error": {"code": "internal_error", "message": f"{type(exc).__name__}: {exc}"},
                         }
                     )
+                    continue
+                # Run blocking refresh off the stdin reader thread so concurrent snapshot/watch/status never stall.
+                if method == "smartlist.refresh" and not readonly and not (
+                    bool(params.get("async", False)) or params.get("wait") is False
+                ):
+                    def _run_sync_refresh(rid: int, m: str, p: dict[str, Any], ro: bool) -> None:
+                        try:
+                            self._dispatch_request_frame(rid, m, p, readonly=ro)
+                        finally:
+                            self._worker_threads.discard(threading.current_thread())
+
+                    t = threading.Thread(
+                        target=_run_sync_refresh,
+                        args=(req_id, method, params, readonly),
+                        daemon=True,
+                        name=f"corral-smartlist-rpc-req-{req_id}",
+                    )
+                    self._worker_threads.add(t)
+                    t.start()
+                else:
+                    self._dispatch_request_frame(req_id, method, params, readonly=readonly)
         finally:
             self.stop()
         return 0
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._poller is not None and self._poller.is_alive() and threading.current_thread() is not self._poller:
+        cur = threading.current_thread()
+        if self._poller is not None and self._poller.is_alive() and cur is not self._poller:
             self._poller.join(timeout=1.5)
+        for t in list(self._worker_threads):
+            if t.is_alive() and cur is not t:
+                t.join(timeout=1.5)
 
 
 def run_rpc_stdio(engine: SmartlistEngine | None = None) -> int:

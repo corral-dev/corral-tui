@@ -81,7 +81,7 @@ pub fn resolve_tmux_bin() -> &'static str {
                     return p.display().to_string();
                 }
             }
-            return "psmux".to_string();
+            "psmux".to_string()
         }
         #[cfg(not(windows))]
         {

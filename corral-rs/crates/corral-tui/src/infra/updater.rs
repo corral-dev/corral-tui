@@ -1,9 +1,16 @@
-//! Background update check, dismissed-for-today state, and upgrade restart request.
+//! Background update check, automatic verified staging, dismissed-for-today state,
+//! and self-contained cross-platform upgrade & restart.
 
 use crate::infra::data::cache_dir;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const DEFAULT_RELEASE_REPO: &str = "corral-dev/corral-tui";
+const STAGING_DIR_NAME: &str = "update-staging";
+const STAGED_META_FILE: &str = "staged.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateOffer {
@@ -26,8 +33,28 @@ struct DismissState {
     dismissed_day: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct StagedMeta {
+    version: String,
+    target: String,
+    archive: String,
+    sha256: String,
+}
+
 pub fn update_state_path() -> PathBuf {
     cache_dir().join("update.json")
+}
+
+pub fn staging_root_dir() -> PathBuf {
+    cache_dir().join(STAGING_DIR_NAME)
+}
+
+pub fn staged_version_dir(root: &Path, version: &str) -> PathBuf {
+    root.join(normalize_version(version))
+}
+
+pub fn normalize_version(raw: &str) -> String {
+    raw.trim().trim_start_matches(['v', 'V']).to_string()
 }
 
 pub fn parse_version_tuple(raw: &str) -> Vec<u64> {
@@ -81,7 +108,7 @@ pub fn mark_dismissed_at(path: &Path, version: &str, day: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     let st = DismissState {
-        dismissed_version: version.to_string(),
+        dismissed_version: normalize_version(version),
         dismissed_day: day.to_string(),
     };
     if let Ok(json) = serde_json::to_string(&st) {
@@ -96,19 +123,531 @@ pub fn mark_dismissed_today(version: &str) {
     mark_dismissed_at(&update_state_path(), version, &today_key());
 }
 
-pub fn detect_install_channel() -> String {
-    if let Ok(exe) = std::env::current_exe() {
-        let s = exe.to_string_lossy();
-        if s.contains("/Cellar/") || s.contains("/homebrew/") || s.contains("linuxbrew") {
-            return "brew".to_string();
+pub fn detect_install_channel_for(exe: &Path) -> String {
+    if let Ok(override_ch) = std::env::var("CORRAL_CHANNEL") {
+        match override_ch.trim().to_ascii_lowercase().as_str() {
+            "dev" => return "dev".to_string(),
+            "brew" => return "brew".to_string(),
+            "script" => return "script".to_string(),
+            _ => {}
         }
-        if s.contains("/target/debug/") || s.contains("/target/release/") {
-            return "dev".to_string();
-        }
+    }
+    let resolved = std::fs::canonicalize(exe)
+        .unwrap_or_else(|_| exe.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if resolved.contains("/cellar/")
+        || resolved.contains("/homebrew/")
+        || resolved.contains("/linuxbrew/")
+    {
+        return "brew".to_string();
+    }
+    if resolved.contains("/target/debug/") || resolved.contains("/target/release/") {
+        return "dev".to_string();
     }
     "script".to_string()
 }
 
+pub fn detect_install_channel() -> String {
+    match std::env::current_exe() {
+        Ok(exe) => detect_install_channel_for(&exe),
+        Err(_) => "script".to_string(),
+    }
+}
+
+pub fn current_release_target() -> Option<&'static str> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some("x86_64-pc-windows-gnu")
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some("aarch64-apple-darwin")
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some("x86_64-apple-darwin")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some("x86_64-unknown-linux-gnu")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some("aarch64-unknown-linux-gnu")
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        None
+    }
+}
+
+pub fn archive_name_for(version: &str, target: &str) -> String {
+    let ver = normalize_version(version);
+    if target.contains("windows") {
+        format!("corral-{ver}-{target}.zip")
+    } else {
+        format!("corral-{ver}-{target}.tar.gz")
+    }
+}
+
+fn release_repo() -> String {
+    std::env::var("CORRAL_REPO")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEASE_REPO.to_string())
+}
+
+fn release_api_url() -> String {
+    if let Ok(url) = std::env::var("CORRAL_RELEASE_API_URL") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    format!(
+        "https://api.github.com/repos/{}/releases/latest",
+        release_repo()
+    )
+}
+
+fn release_download_base_url(version: &str) -> String {
+    let ver = normalize_version(version);
+    if let Ok(base) = std::env::var("CORRAL_UPDATE_BASE_URL") {
+        let trimmed = base.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    format!(
+        "https://github.com/{}/releases/download/v{ver}",
+        release_repo()
+    )
+}
+
+fn curl_bin() -> &'static str {
+    #[cfg(windows)]
+    {
+        "curl.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "curl"
+    }
+}
+
+fn tar_bin() -> &'static str {
+    #[cfg(windows)]
+    {
+        "tar.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "tar"
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f =
+        std::fs::File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name == filename && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn expected_tui_binary_name(target: &str) -> &'static str {
+    if target.contains("windows") {
+        "corral-tui-rs.exe"
+    } else {
+        "corral-tui-rs"
+    }
+}
+
+fn find_file_in_dir(root: &Path, filename: &str) -> Option<PathBuf> {
+    let direct = root.join(filename);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let nested = p.join(filename);
+            if nested.is_file() {
+                return Some(nested);
+            }
+        }
+    }
+    None
+}
+
+pub fn is_version_staged_in(root: &Path, version: &str, target: &str) -> bool {
+    let dir = staged_version_dir(root, version);
+    let meta_path = dir.join(STAGED_META_FILE);
+    let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+        return false;
+    };
+    let Ok(meta) = serde_json::from_str::<StagedMeta>(&raw) else {
+        return false;
+    };
+    if meta.version != normalize_version(version) || meta.target != target {
+        return false;
+    }
+    find_file_in_dir(&dir, expected_tui_binary_name(target)).is_some()
+}
+
+fn download_url_to_file(url: &str, dest: &Path, timeout_secs: u64) -> Result<(), String> {
+    let out = Command::new(curl_bin())
+        .args([
+            "-fsSL",
+            "--max-time",
+            &timeout_secs.to_string(),
+            "-H",
+            "User-Agent: corral-tui-updater",
+            "-o",
+        ])
+        .arg(dest)
+        .arg(url)
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", curl_bin()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("download failed for {url} (exit {:?})", out.status.code())
+        } else {
+            format!("download failed for {url}: {stderr}")
+        });
+    }
+    Ok(())
+}
+
+fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("failed to create extract dir {}: {e}", dest_dir.display()))?;
+    let is_zip = archive_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+
+    if is_zip {
+        // Windows 10 1803+ ships bsdtar which extracts .zip natively and fast.
+        if let Ok(out) = Command::new(tar_bin())
+            .arg("-xf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(dest_dir)
+            .output()
+        {
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+        #[cfg(windows)]
+        {
+            let ps_src = archive_path.to_string_lossy().replace('\'', "''");
+            let ps_dst = dest_dir.to_string_lossy().replace('\'', "''");
+            let script = format!(
+                "Expand-Archive -LiteralPath '{ps_src}' -DestinationPath '{ps_dst}' -Force"
+            );
+            let out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+                .map_err(|e| format!("failed to invoke powershell Expand-Archive: {e}"))?;
+            if out.status.success() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(format!("failed to extract zip archive: {stderr}"))
+        }
+        #[cfg(not(windows))]
+        {
+            let out = Command::new("unzip")
+                .arg("-oq")
+                .arg(archive_path)
+                .arg("-d")
+                .arg(dest_dir)
+                .output()
+                .map_err(|e| format!("failed to extract zip archive: {e}"))?;
+            if out.status.success() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(format!("unzip failed: {stderr}"))
+        }
+    } else {
+        let out = Command::new(tar_bin())
+            .arg("-xzf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(dest_dir)
+            .output()
+            .map_err(|e| format!("failed to invoke {}: {e}", tar_bin()))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("tar extraction failed: {stderr}"));
+        }
+        Ok(())
+    }
+}
+
+/// Download, SHA-256 verify, and extract a release archive into `root/<version>/`.
+pub fn stage_update_into(
+    root: &Path,
+    version: &str,
+    target: &str,
+    base_url: &str,
+) -> Result<PathBuf, String> {
+    let ver = normalize_version(version);
+    if ver.is_empty() {
+        return Err("empty target version".to_string());
+    }
+    if is_version_staged_in(root, &ver, target) {
+        return Ok(staged_version_dir(root, &ver));
+    }
+    std::fs::create_dir_all(root)
+        .map_err(|e| format!("failed to create staging root {}: {e}", root.display()))?;
+
+    let archive = archive_name_for(&ver, target);
+    let base = base_url.trim_end_matches('/');
+    let archive_url = format!("{base}/{archive}");
+    let sums_url = format!("{base}/SHA256SUMS");
+
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = root.join(format!(".tmp-{ver}-{pid}-{nanos}"));
+    let extract_dir = tmp_dir.join("extracted");
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("failed to create temp dir {}: {e}", tmp_dir.display()))?;
+
+    let result = (|| -> Result<PathBuf, String> {
+        let archive_path = tmp_dir.join(&archive);
+        let sums_path = tmp_dir.join("SHA256SUMS");
+
+        download_url_to_file(&sums_url, &sums_path, 30)?;
+        let sums_text = std::fs::read_to_string(&sums_path)
+            .map_err(|e| format!("failed to read SHA256SUMS: {e}"))?;
+        let expected_sha = parse_sha256sums(&sums_text, &archive)
+            .ok_or_else(|| format!("SHA256SUMS does not contain an entry for {archive}"))?;
+
+        download_url_to_file(&archive_url, &archive_path, 120)?;
+        let actual_sha = sha256_file(&archive_path)?;
+        if actual_sha != expected_sha {
+            return Err(format!(
+                "SHA-256 mismatch for {archive} (expected {expected_sha}, got {actual_sha})"
+            ));
+        }
+
+        extract_archive(&archive_path, &extract_dir)?;
+        let expected_bin = expected_tui_binary_name(target);
+        if find_file_in_dir(&extract_dir, expected_bin).is_none() {
+            return Err(format!(
+                "archive {archive} is missing expected binary {expected_bin}"
+            ));
+        }
+
+        let meta = StagedMeta {
+            version: ver.clone(),
+            target: target.to_string(),
+            archive: archive.clone(),
+            sha256: actual_sha,
+        };
+        let meta_json = serde_json::to_string_pretty(&meta)
+            .map_err(|e| format!("failed to serialize staged metadata: {e}"))?;
+        std::fs::write(extract_dir.join(STAGED_META_FILE), meta_json)
+            .map_err(|e| format!("failed to write staged metadata: {e}"))?;
+
+        let final_dir = staged_version_dir(root, &ver);
+        if final_dir.exists() {
+            let _ = std::fs::remove_dir_all(&final_dir);
+        }
+        std::fs::rename(&extract_dir, &final_dir).map_err(|e| {
+            format!(
+                "failed to commit staged update to {}: {e}",
+                final_dir.display()
+            )
+        })?;
+
+        // Clean up older staged version directories to keep cache tidy.
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p == final_dir || p == tmp_dir {
+                    continue;
+                }
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                }
+            }
+        }
+
+        Ok(final_dir)
+    })();
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+pub fn stage_update_blocking(version: &str) -> Result<PathBuf, String> {
+    let target = current_release_target()
+        .ok_or_else(|| "automatic updates are not supported on this target".to_string())?;
+    let base_url = release_download_base_url(version);
+    stage_update_into(&staging_root_dir(), version, target, &base_url)
+}
+
+/// Remove leftover `*.old` / `*.old.<pid>` files left behind by prior Windows in-place upgrades.
+pub fn cleanup_stale_old_binaries_in(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_corral_old = (lower.starts_with("corral-tui-rs") || lower.starts_with("corral."))
+            && (lower.ends_with(".old") || lower.contains(".old."));
+        if is_corral_old {
+            // Best-effort: if another older process still holds a handle on Windows, ignore.
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+pub fn cleanup_stale_old_binaries() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cleanup_stale_old_binaries_in(dir);
+        }
+    }
+}
+
+fn release_latest_web_url() -> String {
+    format!("https://github.com/{}/releases/latest", release_repo())
+}
+
+pub fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let (_, tag) = trimmed.rsplit_once("/tag/")?;
+    let clean = tag.split(['?', '#']).next().unwrap_or("").trim();
+    let ver = normalize_version(clean);
+    (!ver.is_empty()).then_some(ver)
+}
+
+fn fetch_latest_version_blocking() -> Option<String> {
+    // Allow explicit API URL override for tests / mirrors.
+    if std::env::var("CORRAL_RELEASE_API_URL")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return fetch_latest_version_via_api(&release_api_url());
+    }
+
+    // Primary: follow GitHub's web `/releases/latest` redirect (avoids 60 req/hr unauthenticated
+    // api.github.com rate limits on shared proxy / NAT egress IPs).
+    let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    if let Ok(out) = Command::new(curl_bin())
+        .args([
+            "-fsSL",
+            "-I",
+            "--max-time",
+            "5",
+            "-o",
+            null_sink,
+            "-w",
+            "%{url_effective}",
+            "-H",
+            "User-Agent: corral-tui-updater",
+            &release_latest_web_url(),
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let effective = String::from_utf8_lossy(&out.stdout);
+            if let Some(ver) = extract_tag_from_release_url(&effective) {
+                return Some(ver);
+            }
+        }
+    }
+
+    // Fallback: GitHub REST API.
+    fetch_latest_version_via_api(&release_api_url())
+}
+
+fn fetch_latest_version_via_api(api_url: &str) -> Option<String> {
+    let out = Command::new(curl_bin())
+        .args([
+            "-fsSL",
+            "--max-time",
+            "5",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: corral-tui-updater",
+            api_url,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let tag = val.get("tag_name").and_then(|v| v.as_str())?;
+    let latest = normalize_version(tag);
+    (!latest.is_empty()).then_some(latest)
+}
+
+/// Check GitHub Releases (or `CORRAL_RELEASE_API_URL`) for a newer version.
+/// Never spawns `corral` (which on Windows may be a `.cmd` shim pointing back to `corral-tui-rs.exe`).
 pub fn check_for_update_blocking() -> Option<UpdateOffer> {
     if std::env::var("CORRAL_DISABLE_UPDATE_CHECK")
         .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
@@ -121,91 +660,309 @@ pub fn check_for_update_blocking() -> Option<UpdateOffer> {
     }
     let current = env!("CARGO_PKG_VERSION");
 
-    // Prefer `corral update --status --json` when available, otherwise query GitHub releases.
-    if let Ok(out) = Command::new("corral")
-        .args(["update", "--status", "--json"])
-        .output()
-    {
-        if out.status.success() {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                let data = val.get("data").unwrap_or(&val);
-                let latest = data
-                    .get("latest_version")
-                    .or_else(|| data.get("latest"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .trim_start_matches(['v', 'V'])
-                    .to_string();
-                let ch = data
-                    .get("channel")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&channel)
-                    .to_string();
-                let available = data
-                    .get("update_available")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or_else(|| !latest.is_empty() && is_newer_version(&latest, current));
-                if available && !latest.is_empty() && ch != "dev" {
-                    if is_dismissed_today_at(&update_state_path(), &latest, &today_key()) {
-                        return None;
-                    }
-                    return Some(UpdateOffer {
-                        latest,
-                        channel: ch,
-                        ready: true,
-                    });
-                }
-            }
-        }
-    }
-
-    // Fallback: bounded 3s GitHub release check via curl.
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "3",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: corral-tui-updater",
-            "https://api.github.com/repos/x0c/corral/releases/latest",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let tag = val.get("tag_name").and_then(|v| v.as_str())?;
-    let latest = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    let latest = fetch_latest_version_blocking()?;
     if latest.is_empty() || !is_newer_version(&latest, current) {
         return None;
     }
     if is_dismissed_today_at(&update_state_path(), &latest, &today_key()) {
         return None;
     }
+    let ready = channel == "script"
+        && current_release_target()
+            .is_some_and(|target| is_version_staged_in(&staging_root_dir(), &latest, target));
     Some(UpdateOffer {
         latest,
         channel,
-        ready: false,
+        ready,
     })
 }
 
-pub fn execute_upgrade_and_restart(plan: &UpgradeRestartPlan) {
-    let _ = Command::new("corral").arg("update").status();
-    if let Ok(exe) = std::env::current_exe() {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        let _ = Command::new(exe).args(args).status();
+/// Check for an update, immediately report availability via `on_offer`, and for `script` installs
+/// silently download + verify the update package in the background so clicking upgrade is instant.
+pub fn check_and_stage_update<F>(mut on_offer: F)
+where
+    F: FnMut(Option<UpdateOffer>),
+{
+    cleanup_stale_old_binaries();
+    let Some(offer) = check_for_update_blocking() else {
+        on_offer(None);
+        return;
+    };
+    let should_stage = offer.channel == "script"
+        && !offer.ready
+        && !std::env::var("CORRAL_DISABLE_AUTO_DOWNLOAD")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    let latest = offer.latest.clone();
+    let channel = offer.channel.clone();
+    on_offer(Some(offer));
+
+    if should_stage && stage_update_blocking(&latest).is_ok() {
+        on_offer(Some(UpdateOffer {
+            latest,
+            channel,
+            ready: true,
+        }));
     }
-    let _ = &plan.version;
-    let _ = &plan.channel;
+}
+
+fn replace_file_safely(src: &Path, dst: &Path, make_executable: bool) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("destination {} has no parent directory", dst.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+
+    let file_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid destination filename: {}", dst.display()))?;
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    // Stage the new file in the destination directory first so the final rename is same-volume.
+    let tmp_new = parent.join(format!("{file_name}.new.{pid}.{nanos}"));
+    std::fs::copy(src, &tmp_new).map_err(|e| {
+        format!(
+            "failed to copy {} -> {}: {e}",
+            src.display(),
+            tmp_new.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    if make_executable {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_new, std::fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(not(unix))]
+    let _ = make_executable;
+
+    #[cfg(windows)]
+    {
+        // Windows forbids overwriting a running executable, but allows renaming it out of the way.
+        let backup = parent.join(format!("{file_name}.old.{pid}.{nanos}"));
+        let moved_old = if dst.exists() {
+            std::fs::rename(dst, &backup).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_new);
+                format!(
+                    "failed to move running binary {} -> {}: {e}",
+                    dst.display(),
+                    backup.display()
+                )
+            })?;
+            true
+        } else {
+            false
+        };
+
+        if let Err(e) = std::fs::rename(&tmp_new, dst) {
+            let _ = std::fs::remove_file(&tmp_new);
+            if moved_old {
+                let _ = std::fs::rename(&backup, dst);
+            }
+            return Err(format!(
+                "failed to place new binary {} -> {}: {e}",
+                tmp_new.display(),
+                dst.display()
+            ));
+        }
+        // Best-effort remove backup if it is not locked by a running process.
+        if moved_old {
+            let _ = std::fs::remove_file(&backup);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&tmp_new, dst) {
+            let _ = std::fs::remove_file(&tmp_new);
+            return Err(format!(
+                "failed to replace {} -> {}: {e}",
+                tmp_new.display(),
+                dst.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Apply an already extracted & verified staging directory onto the installation directory
+/// containing `target_exe`. Works for both Windows (rename-then-replace) and Unix (atomic rename).
+pub fn apply_staged_dir(staged_dir: &Path, target_exe: &Path) -> Result<Vec<PathBuf>, String> {
+    let install_dir = target_exe.parent().ok_or_else(|| {
+        format!(
+            "executable {} has no parent directory",
+            target_exe.display()
+        )
+    })?;
+    let mut installed = Vec::new();
+
+    let is_windows_bundle = find_file_in_dir(staged_dir, "corral-tui-rs.exe").is_some();
+    if is_windows_bundle {
+        let tui_src = find_file_in_dir(staged_dir, "corral-tui-rs.exe")
+            .ok_or_else(|| "staged Windows update is missing corral-tui-rs.exe".to_string())?;
+        let tui_dst = install_dir.join("corral-tui-rs.exe");
+        replace_file_safely(&tui_src, &tui_dst, true)?;
+        installed.push(tui_dst);
+
+        if let Some(cli_src) = find_file_in_dir(staged_dir, "corral.exe") {
+            let cli_dst = install_dir.join("corral.exe");
+            replace_file_safely(&cli_src, &cli_dst, true)?;
+            installed.push(cli_dst);
+        } else if !install_dir.join("corral.exe").exists() {
+            if let Some(cmd_src) = find_file_in_dir(staged_dir, "corral.cmd") {
+                let cmd_dst = install_dir.join("corral.cmd");
+                let _ = replace_file_safely(&cmd_src, &cmd_dst, false);
+                installed.push(cmd_dst);
+            }
+        }
+    } else {
+        let tui_src = find_file_in_dir(staged_dir, "corral-tui-rs")
+            .ok_or_else(|| "staged update is missing corral-tui-rs".to_string())?;
+        let tui_dst = install_dir.join("corral-tui-rs");
+        replace_file_safely(&tui_src, &tui_dst, true)?;
+        installed.push(tui_dst);
+
+        if let Some(cli_src) = find_file_in_dir(staged_dir, "corral-rs") {
+            let cli_dst = install_dir.join("corral-rs");
+            replace_file_safely(&cli_src, &cli_dst, true)?;
+            installed.push(cli_dst);
+
+            #[cfg(unix)]
+            {
+                let link_dst = install_dir.join("corral");
+                let _ = std::fs::remove_file(&link_dst);
+                let _ = std::os::unix::fs::symlink("corral-rs", &link_dst);
+            }
+        }
+    }
+
+    cleanup_stale_old_binaries_in(install_dir);
+    Ok(installed)
+}
+
+fn run_brew_upgrade(version: &str, install_dir: Option<&Path>) -> Result<(), String> {
+    let ver = normalize_version(version);
+    // Prefer sibling `corral` CLI if present so its brew retry & remote restart logic runs.
+    let corral_bin = install_dir
+        .map(|d| d.join("corral"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("corral"));
+    if let Ok(status) = Command::new(&corral_bin)
+        .args(["update", "--version", &ver])
+        .status()
+    {
+        if status.success() {
+            return Ok(());
+        }
+    }
+    let status = Command::new("brew")
+        .env_remove("HOMEBREW_NO_AUTO_UPDATE")
+        .args(["upgrade", "x0c/tap/corral"])
+        .status()
+        .map_err(|e| format!("failed to run brew upgrade: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "brew upgrade exited with status {:?}",
+            status.code()
+        ));
+    }
+    Ok(())
+}
+
+fn perform_upgrade(plan: &UpgradeRestartPlan, target_exe: &Path) -> Result<(), String> {
+    let ver = normalize_version(&plan.version);
+    if plan.channel == "brew" {
+        eprintln!("[corral] Upgrading to v{ver} via Homebrew...");
+        return run_brew_upgrade(&ver, target_exe.parent());
+    }
+
+    let target = current_release_target()
+        .ok_or_else(|| "automatic updates are not supported on this platform".to_string())?;
+    let root = staging_root_dir();
+    let staged_dir = if is_version_staged_in(&root, &ver, target) {
+        eprintln!("[corral] Installing pre-downloaded v{ver}...");
+        staged_version_dir(&root, &ver)
+    } else {
+        eprintln!("[corral] Downloading and verifying Corral v{ver} ({target})...");
+        stage_update_into(&root, &ver, target, &release_download_base_url(&ver))?
+    };
+
+    apply_staged_dir(&staged_dir, target_exe)?;
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    Ok(())
+}
+
+pub fn execute_upgrade_and_restart(plan: &UpgradeRestartPlan) {
+    // Capture the original executable path BEFORE any Windows in-place rename.
+    let target_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[corral] Upgrade aborted: cannot resolve current executable path: {e}");
+            return;
+        }
+    };
+    let ver = normalize_version(&plan.version);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    match perform_upgrade(plan, &target_exe) {
+        Ok(()) => {
+            eprintln!("[corral] Upgraded to v{ver}. Restarting...");
+            relaunch_exe(&target_exe, &args);
+        }
+        Err(err) => {
+            eprintln!("[corral] Upgrade to v{ver} failed: {err}");
+            #[cfg(windows)]
+            eprintln!(
+                "[corral] Manual upgrade: irm https://raw.githubusercontent.com/{}/main/install.ps1 | iex",
+                release_repo()
+            );
+            #[cfg(not(windows))]
+            eprintln!(
+                "[corral] Manual upgrade: curl -fsSL https://raw.githubusercontent.com/{}/main/install.sh | bash",
+                release_repo()
+            );
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            relaunch_exe(&target_exe, &args);
+        }
+    }
+}
+
+fn relaunch_exe(target_exe: &Path, args: &[String]) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = Command::new(target_exe).args(args).exec();
+        eprintln!("[corral] Failed to restart {}: {err}", target_exe.display());
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = Command::new(target_exe).args(args).status() {
+            eprintln!("[corral] Failed to restart {}: {err}", target_exe.display());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "corral-updater-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn compares_semver_cleanly() {
@@ -216,17 +973,198 @@ mod tests {
     }
 
     #[test]
+    fn extracts_tag_from_github_release_redirect_url() {
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/corral-dev/corral-tui/releases/tag/v1.0.26"
+            ),
+            Some("1.0.26".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/corral-dev/corral-tui/releases/tag/v1.2.3?foo=bar"
+            ),
+            Some("1.2.3".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/corral-dev/corral-tui/releases"),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_install_channel_handles_windows_and_unix_paths() {
+        assert_eq!(
+            detect_install_channel_for(Path::new(
+                r"C:\Users\dev\Corral\target\release\corral-tui-rs.exe"
+            )),
+            "dev"
+        );
+        assert_eq!(
+            detect_install_channel_for(Path::new("/Users/dev/Corral/target/debug/corral-tui-rs")),
+            "dev"
+        );
+        assert_eq!(
+            detect_install_channel_for(Path::new(
+                "/opt/homebrew/Cellar/corral/1.0.26/bin/corral-tui-rs"
+            )),
+            "brew"
+        );
+        assert_eq!(
+            detect_install_channel_for(Path::new(
+                r"C:\Users\alice\AppData\Local\Corral\bin\corral-tui-rs.exe"
+            )),
+            "script"
+        );
+    }
+
+    #[test]
+    fn parses_sha256sums_lines_and_rejects_invalid_entries() {
+        let good = "a".repeat(64);
+        let sums = format!(
+            "# comment\n{good}  corral-1.0.26-x86_64-pc-windows-gnu.zip\n{} *corral-1.0.26-aarch64-apple-darwin.tar.gz\nshort corral-1.0.26-bad.zip\n",
+            "B".repeat(64)
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "corral-1.0.26-x86_64-pc-windows-gnu.zip"),
+            Some(good)
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "corral-1.0.26-aarch64-apple-darwin.tar.gz"),
+            Some("b".repeat(64))
+        );
+        assert_eq!(parse_sha256sums(&sums, "corral-1.0.26-bad.zip"), None);
+        assert_eq!(parse_sha256sums(&sums, "missing.zip"), None);
+    }
+
+    #[test]
     fn dismiss_state_persists_per_version_and_day() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("corral-update-dismiss-{nanos}.json"));
+        let dir = unique_temp_dir("dismiss");
+        let path = dir.join("update.json");
         assert!(!is_dismissed_today_at(&path, "1.0.19", "2026-12-06"));
         mark_dismissed_at(&path, "1.0.19", "2026-12-06");
         assert!(is_dismissed_today_at(&path, "1.0.19", "2026-12-06"));
         assert!(!is_dismissed_today_at(&path, "1.0.20", "2026-12-06"));
         assert!(!is_dismissed_today_at(&path, "1.0.19", "2026-12-07"));
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stages_verifies_and_applies_update_from_local_release_bundle() {
+        let root = unique_temp_dir("e2e-stage-apply");
+        let repo_dir = root.join("release");
+        let payload_dir = root.join("payload");
+        let staging_dir = root.join("staging");
+        let install_dir = root.join("install");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&payload_dir).unwrap();
+        std::fs::create_dir_all(&install_dir).unwrap();
+
+        let target = "aarch64-apple-darwin";
+        let version = "9.9.9";
+        let archive_name = archive_name_for(version, target);
+        std::fs::write(payload_dir.join("corral-tui-rs"), b"new-tui-binary-v9.9.9").unwrap();
+        std::fs::write(payload_dir.join("corral-rs"), b"new-cli-binary-v9.9.9").unwrap();
+
+        let archive_path = repo_dir.join(&archive_name);
+        let tar_status = Command::new(tar_bin())
+            .args(["-czf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&payload_dir)
+            .args(["corral-tui-rs", "corral-rs"])
+            .status()
+            .unwrap();
+        assert!(tar_status.success());
+
+        let digest = sha256_file(&archive_path).unwrap();
+        std::fs::write(
+            repo_dir.join("SHA256SUMS"),
+            format!("{digest}  {archive_name}\n"),
+        )
+        .unwrap();
+
+        let base_url = format!("file://{}", repo_dir.display());
+        assert!(!is_version_staged_in(&staging_dir, version, target));
+
+        let staged = stage_update_into(&staging_dir, version, target, &base_url).unwrap();
+        assert!(is_version_staged_in(&staging_dir, version, target));
+
+        // Simulate existing older installation + leftover .old file.
+        let installed_tui = install_dir.join("corral-tui-rs");
+        std::fs::write(&installed_tui, b"old-tui-binary-v1.0.25").unwrap();
+        std::fs::write(install_dir.join("corral-tui-rs.old.1234"), b"stale").unwrap();
+
+        apply_staged_dir(&staged, &installed_tui).unwrap();
+
+        assert_eq!(
+            std::fs::read(&installed_tui).unwrap(),
+            b"new-tui-binary-v9.9.9"
+        );
+        assert_eq!(
+            std::fs::read(install_dir.join("corral-rs")).unwrap(),
+            b"new-cli-binary-v9.9.9"
+        );
+        assert!(!install_dir.join("corral-tui-rs.old.1234").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_corrupted_archive_with_sha256_mismatch() {
+        let root = unique_temp_dir("sha-mismatch");
+        let repo_dir = root.join("release");
+        let staging_dir = root.join("staging");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let target = "x86_64-pc-windows-gnu";
+        let version = "9.9.9";
+        let archive_name = archive_name_for(version, target);
+        std::fs::write(repo_dir.join(&archive_name), b"tampered-bytes").unwrap();
+        std::fs::write(
+            repo_dir.join("SHA256SUMS"),
+            format!("{}  {archive_name}\n", "0".repeat(64)),
+        )
+        .unwrap();
+
+        let base_url = format!("file://{}", repo_dir.display());
+        let err = stage_update_into(&staging_dir, version, target, &base_url).unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+        assert!(!is_version_staged_in(&staging_dir, version, target));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn applies_windows_bundle_replacing_existing_exe_and_cmd() {
+        let root = unique_temp_dir("win-apply");
+        let staged_dir = root.join("staged");
+        let install_dir = root.join("bin");
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        std::fs::create_dir_all(&install_dir).unwrap();
+
+        std::fs::write(staged_dir.join("corral-tui-rs.exe"), b"MZ-new-1.0.26").unwrap();
+        std::fs::write(
+            staged_dir.join("corral.cmd"),
+            b"@echo off\r\n\"%~dp0corral-tui-rs.exe\" %*\r\n",
+        )
+        .unwrap();
+
+        let target_exe = install_dir.join("corral-tui-rs.exe");
+        std::fs::write(&target_exe, b"MZ-old-1.0.25").unwrap();
+        std::fs::write(install_dir.join("corral-tui-rs.exe.old"), b"stale").unwrap();
+        std::fs::write(install_dir.join("psmux.exe"), b"keep-psmux").unwrap();
+
+        apply_staged_dir(&staged_dir, &target_exe).unwrap();
+
+        assert_eq!(std::fs::read(&target_exe).unwrap(), b"MZ-new-1.0.26");
+        assert!(install_dir.join("corral.cmd").is_file());
+        assert!(!install_dir.join("corral-tui-rs.exe.old").exists());
+        assert_eq!(
+            std::fs::read(install_dir.join("psmux.exe")).unwrap(),
+            b"keep-psmux"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

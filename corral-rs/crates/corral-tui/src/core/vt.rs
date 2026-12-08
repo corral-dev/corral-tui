@@ -170,6 +170,35 @@ impl VtScreen {
         self.cursor_visible = visible;
     }
 
+    /// Scans bottom-up for a single-grapheme reverse-video (`Modifier::REVERSED`)
+    /// software cursor cell (1-cell ASCII/space or 2-cell wide CJK grapheme).
+    /// Multi-cell reversed highlights/status bars are ignored.
+    pub fn find_software_cursor(&self) -> Option<(u16, u16)> {
+        for y in (0..self.height).rev() {
+            let row = self.phys_row(y) * self.width;
+            let mut x = 0;
+            while x < self.width {
+                if self.cells[row + x].mods.contains(Modifier::REVERSED) {
+                    let start = x;
+                    while x < self.width && self.cells[row + x].mods.contains(Modifier::REVERSED) {
+                        x += 1;
+                    }
+                    let run_len = x - start;
+                    let is_single_grapheme = run_len == 1
+                        || (run_len == 2
+                            && self.cells[row + start].width == 2
+                            && self.cells[row + start + 1].width == 0);
+                    if is_single_grapheme {
+                        return Some((start as u16, y as u16));
+                    }
+                } else {
+                    x += 1;
+                }
+            }
+        }
+        None
+    }
+
     #[inline]
     fn clear_wide_overlap(&mut self, row_base: usize, x: usize) {
         let cell = self.cells[row_base + x];
@@ -1650,5 +1679,24 @@ mod tests {
             muted_luma >= 85,
             "muted text dimmed too heavily: luma={muted_luma}"
         );
+    }
+
+    #[test]
+    fn find_software_cursor_locates_single_grapheme_reversed_caret_and_ignores_bars() {
+        let mut vt = VtScreen::new(40, 5);
+        // Row 0: multi-cell reversed status bar (must be ignored)
+        // Row 2: CJK text followed by 1-cell reversed space caret (Pi style)
+        vt.load_full_capture(
+            "\x1b[7m STATUS BAR \x1b[0m\n\n测试\x1b[0;7m \x1b[0m       \nFooter\n",
+        );
+        assert_eq!(vt.find_software_cursor(), Some((4, 2)));
+
+        // Wide CJK grapheme under block cursor (2-cell run with width=2,0)
+        vt.load_full_capture("Hi\x1b[7m中\x1b[0m\n");
+        assert_eq!(vt.find_software_cursor(), Some((2, 0)));
+
+        // Plain shell without reversed cursor returns None
+        vt.load_full_capture("PS C:\\Users> ls\n");
+        assert_eq!(vt.find_software_cursor(), None);
     }
 }

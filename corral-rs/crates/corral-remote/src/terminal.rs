@@ -778,6 +778,55 @@ impl TmuxControlChannel {
         }
     }
 
+    /// Sends a batch of commands in a single stdin write+flush so `tmux -C`
+    /// executes them back-to-back without yielding to PTY reads in between,
+    /// returning `(lines, barrier_output_seq)` for each command in order.
+    async fn request_ordered_batch(
+        &self,
+        cmds: &[&str],
+    ) -> Result<Vec<(Vec<String>, u64)>, String> {
+        if !self.is_alive() {
+            return Err("channel dead".to_string());
+        }
+        if cmds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rxs = Vec::with_capacity(cmds.len());
+        let mut payload = String::new();
+        for cmd in cmds {
+            payload.push_str(cmd);
+            payload.push('\n');
+        }
+        {
+            let mut stdin_guard = self.stdin.lock().unwrap();
+            let Some(stdin) = stdin_guard.as_mut() else {
+                return Err("stdin closed".to_string());
+            };
+            let mut pending = self.pending.lock().unwrap();
+            for _ in cmds {
+                let (tx, rx) = oneshot::channel();
+                pending.push_back(PendingCmd { tx: Some(tx) });
+                rxs.push(rx);
+            }
+            drop(pending);
+            if stdin.write_all(payload.as_bytes()).is_err() || stdin.flush().is_err() {
+                drop(stdin_guard);
+                self.close();
+                return Err("write failed".to_string());
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let mut results = Vec::with_capacity(rxs.len());
+        for rx in rxs {
+            match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok((Ok(lines), barrier))) => results.push((lines, barrier)),
+                Ok(Ok((Err(e), _))) => return Err(e),
+                _ => return Err("request timeout".to_string()),
+            }
+        }
+        Ok(results)
+    }
+
     /// Sends raw terminal bytes (`send-keys -H`) directly over `-C` stdin (zero fork/exec!).
     fn send_raw_bytes(&self, bytes: &[u8]) -> Result<(), String> {
         use std::fmt::Write as _;
@@ -808,7 +857,12 @@ impl TmuxControlChannel {
         self.send_command(&format!("refresh-client -r {}", tmux_quote(&text)))
     }
 
-    /// Captures full 19-field `PaneState` + screen with ordered output barrier.
+    /// Captures full 19-field `PaneState` + screen with an atomic, gap-free output barrier.
+    ///
+    /// Pipelining `capture-pane` and the post-capture `display-message` in one stdin write
+    /// ensures `tmux -C` executes them back-to-back without interleaving `%output` chunks,
+    /// and always pairs the captured screen with its post-capture `PaneState` and
+    /// `capture_barrier` so active TUI animations never drop mid-frame `%output`.
     async fn capture_ordered_snapshot(
         &self,
         history_lines: usize,
@@ -819,37 +873,58 @@ impl TmuxControlChannel {
             tmux_quote(STATE_FORMAT)
         );
         let hist = history_lines.min(MAX_HISTORY_LINES);
+        let main_alt_cmd = format!("capture-pane -p -e -J -a -q -t {target}");
+        let alt_cmd = format!("capture-pane -p -e -J -t {target}");
+        let main_hist_cmd = format!("capture-pane -p -e -J -S -{hist} -t {target}");
         let mut last_best: Option<(PaneState, Vec<u8>, u64)> = None;
 
         for _ in 0..4 {
-            let (before_lines, before_barrier) = self.request_ordered(&state_cmd).await.ok()?;
-            let state_line = before_lines.first()?;
-            let state = PaneState::parse(state_line)?;
+            let (probe_lines, _) = self.request_ordered(&state_cmd).await.ok()?;
+            let probe_state = PaneState::parse(probe_lines.first()?)?;
 
-            let (main_lines, alt_lines) = if state.alternate {
-                let (main, _) = self
-                    .request_ordered(&format!("capture-pane -p -e -J -a -q -t {target}"))
-                    .await
-                    .ok()?;
-                let (alt, _) = self
-                    .request_ordered(&format!("capture-pane -p -e -J -t {target}"))
-                    .await
-                    .ok()?;
-                (main, Some(alt))
-            } else {
-                let (main, _) = self
-                    .request_ordered(&format!("capture-pane -p -e -J -S -{hist} -t {target}"))
-                    .await
-                    .ok()?;
-                (main, None)
-            };
+            let (main_lines, alt_lines, capture_barrier, after_lines, after_barrier) =
+                if probe_state.alternate {
+                    let mut batch = self
+                        .request_ordered_batch(&[&main_alt_cmd, &alt_cmd, &state_cmd])
+                        .await
+                        .ok()?;
+                    let (after_lines, after_barrier) = batch.pop()?;
+                    let (alt_lines, capture_barrier) = batch.pop()?;
+                    let (main_lines, _) = batch.pop()?;
+                    (
+                        main_lines,
+                        Some(alt_lines),
+                        capture_barrier,
+                        after_lines,
+                        after_barrier,
+                    )
+                } else {
+                    let mut batch = self
+                        .request_ordered_batch(&[&main_hist_cmd, &state_cmd])
+                        .await
+                        .ok()?;
+                    let (after_lines, after_barrier) = batch.pop()?;
+                    let (main_lines, capture_barrier) = batch.pop()?;
+                    (
+                        main_lines,
+                        None,
+                        capture_barrier,
+                        after_lines,
+                        after_barrier,
+                    )
+                };
 
-            let (after_lines, after_barrier) = self.request_ordered(&state_cmd).await.ok()?;
-            let data = build_snapshot(&state, &main_lines, alt_lines.as_deref());
-            if after_barrier == before_barrier && after_lines == before_lines {
-                return Some((state, data, after_barrier));
+            let effective_state = after_lines
+                .first()
+                .and_then(|line| PaneState::parse(line))
+                .unwrap_or_else(|| probe_state.clone());
+            let data = build_snapshot(&effective_state, &main_lines, alt_lines.as_deref());
+            if after_barrier == capture_barrier
+                && effective_state.alternate == probe_state.alternate
+            {
+                return Some((effective_state, data, capture_barrier));
             }
-            last_best = Some((state, data, after_barrier));
+            last_best = Some((effective_state, data, capture_barrier));
         }
         last_best
     }
@@ -1032,7 +1107,7 @@ impl TerminalStreamManager {
         vote: bool,
         theme: Option<Vec<u8>>,
         push_tx: mpsc::UnboundedSender<Value>,
-    ) -> (u64, u64, u64, Vec<u8>) {
+    ) -> Result<(u64, u64, u64, Vec<u8>), String> {
         // Detach any prior stream for the same (ch, key) first so old events stop.
         self.detach(&ch, &key);
         let viewer_id = remote_viewer_id(&ch);
@@ -1055,15 +1130,17 @@ impl TerminalStreamManager {
 
         let Some(ctrl) = TmuxControlChannel::open(&pane) else {
             // Fallback: one-shot peek if control channel failed to open.
+            // Never fabricate an empty snapshot when capture fails: doing so
+            // tricks clients into `phase = .live` on a blank white screen.
             if vote && (active || desired.is_some()) {
                 resize_tmux_window(&pane, win_cols, win_rows);
                 thread::sleep(Duration::from_millis(SIGWINCH_SETTLE_MS));
             }
-            let (actual_cols, actual_rows, data) = peek_snapshot(
-                &pane,
-                Some(DEFAULT_HISTORY_LINES),
-            )
-            .unwrap_or((win_cols, win_rows, Vec::new()));
+            let Some((actual_cols, actual_rows, data)) =
+                peek_snapshot(&pane, Some(DEFAULT_HISTORY_LINES))
+            else {
+                return Err("failed capturing tmux pane".to_string());
+            };
             let snap_evt = json!({
                 "t": "evt",
                 "c": format!("term:{key}"),
@@ -1076,7 +1153,7 @@ impl TerminalStreamManager {
                 }
             });
             let _ = push_tx.send(snap_evt);
-            return (actual_cols, actual_rows, 1, data);
+            return Ok((actual_cols, actual_rows, 1, data));
         };
 
         if let Some(ref report) = theme {
@@ -1194,6 +1271,52 @@ impl TerminalStreamManager {
                             break;
                         }
                         last_flush_at = Instant::now();
+                    } else {
+                        let pane_fallback = ctrl_bg.pane.clone();
+                        let hist_fallback = history_lines;
+                        let fallback = tokio::task::spawn_blocking(move || {
+                            peek_snapshot(&pane_fallback, Some(hist_fallback))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some((f_cols, f_rows, f_data)) = fallback {
+                            last_size = (f_cols, f_rows);
+                            let next_seq = seq_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                            let evt = json!({
+                                "t": "evt",
+                                "c": channel_bg,
+                                "d": {
+                                    "kind": "snapshot",
+                                    "seq": next_seq,
+                                    "cols": f_cols,
+                                    "rows": f_rows,
+                                    "data": BASE64_STD.encode(&f_data),
+                                }
+                            });
+                            if push_bg.send(evt).is_err() {
+                                break;
+                            }
+                            last_flush_at = Instant::now();
+                        } else if !ctrl_bg.is_alive() {
+                            let next_seq = seq_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = push_bg.send(json!({
+                                "t": "evt",
+                                "c": channel_bg,
+                                "d": {
+                                    "kind": "ended",
+                                    "seq": next_seq,
+                                }
+                            }));
+                            for waiter in snapshot_waiters.drain(..) {
+                                let _ = waiter.send(());
+                            }
+                            break;
+                        } else {
+                            // Transient capture miss: retry on next tick instead of leaving client blank.
+                            need_snapshot = true;
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
                     }
                     for waiter in snapshot_waiters.drain(..) {
                         let _ = waiter.send(());
@@ -1478,7 +1601,7 @@ impl TerminalStreamManager {
         }
 
         // The barrier-aligned snapshot event is emitted immediately by the stream task above.
-        (cols, rows, 1, Vec::new())
+        Ok((cols, rows, 1, Vec::new()))
     }
 
     /// Zero-fork hot path for `terminal.input`: writes `send-keys -H` directly
@@ -2169,6 +2292,88 @@ mod tests {
         assert!(
             screen.contains("RAW_OK_123"),
             "expected RAW_OK_123 in captured pane, got: {screen}"
+        );
+    }
+
+    #[test]
+    fn attach_missing_pane_returns_err_without_empty_snapshot() {
+        let mgr = TerminalStreamManager::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let res = mgr.attach(
+            [7u8; 16],
+            "codex:missing".to_string(),
+            "corral-nonexistent-pane-deadbeef".to_string(),
+            80,
+            24,
+            true,
+            false,
+            None,
+            tx,
+        );
+        assert!(
+            res.is_err(),
+            "expected Err when tmux pane cannot be captured"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "must never push a synthetic empty snapshot when capture fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_ordered_snapshot_is_atomic_during_rapid_alt_screen_animation() {
+        let mut rand_bytes = [0u8; 4];
+        let _ = getrandom::getrandom(&mut rand_bytes);
+        let name = format!("corral-test-snap-{:08x}", u32::from_be_bytes(rand_bytes));
+        let socket = corral_core::paths::socket_for_session_name(&name);
+        let conf_path = corral_tmux::prepare_keepalive_server(&socket);
+        // Simulate an actively animating alternate-screen TUI (like Antigravity shimmer).
+        let script = r#"python3 -c '
+import sys, time
+sys.stdout.write("\x1b[?1049h\x1b[2J\x1b[H")
+for i in range(120):
+    sys.stdout.write(f"\x1b[?2026h\x1b[3;1HFrame {i:03d} shimmer\x1b[K\x1b[10;3H\x1b[?2026l")
+    sys.stdout.flush()
+    time.sleep(0.015)
+time.sleep(2)
+'"#;
+        let spawned = corral_tmux::tmux_cmd_for_socket(&socket)
+            .arg("-f")
+            .arg(&conf_path)
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &name,
+                "-x",
+                "53",
+                "-y",
+                "20",
+                "/bin/sh",
+                "-c",
+                script,
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !spawned {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let ctrl = TmuxControlChannel::open(&name).expect("control channel");
+        let snap = ctrl.capture_ordered_snapshot(DEFAULT_HISTORY_LINES).await;
+        ctrl.close();
+        let _ = Command::new(tmux_bin())
+            .args(["-L", &socket, "kill-session", "-t", &name])
+            .status();
+
+        let (state, data, _barrier) = snap.expect("atomic snapshot during animation");
+        assert_eq!(state.cols, 53);
+        assert_eq!(state.rows, 20);
+        assert!(state.alternate, "expected alternate screen state");
+        let text = String::from_utf8_lossy(&data);
+        assert!(
+            text.contains("Frame ") && text.contains("shimmer"),
+            "expected captured alt-screen animation frame, got: {text}"
         );
     }
 }

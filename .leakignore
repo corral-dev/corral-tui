@@ -36,3 +36,7 @@ fp:4131af55d5ebbcda
 # real_runtime_prompt_nav.rs (commit 22b4164a): synthetic unreachable-endpoint Claude test placeholder (all-zero suffix, replaced in follow-up commit)
 fp:c52e0307f106675c
 fp:de36bc667d407a58
+
+# remote_cli.rs (commit 2ce5b6cb): synthetic unit test home fixture, replaced with /tmp/corral-test-home
+fp:93c92978a726dd70
+fp:6410d6cc9fea7b0e

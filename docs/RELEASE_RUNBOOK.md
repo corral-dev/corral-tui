@@ -14,11 +14,7 @@ read only this page. Open another guide only when a phase failure names it.
   registered in `scripts/release_known_issues.json` (in `cli/` or `apple/`) passes and is
   listed in the summary. Register an entry only with its origin, reason, residual risk,
   follow-up and evidence. On macOS the CLI suite must pass completely. Linux test failures may
-  match registered environment-specific entries. A new dependency pin must also reach the `test`
-  workflow's install step and its `cache-dependency-path`: the release resolves through
-  `uv sync --frozen`, so a pin missing from CI turns `main` red and stalls the release
-  workflow's `require-tests` job without failing any release lane (2026-11-16,
-  `seshctl` 0.1.3).
+  match registered environment-specific entries.
 - Versions below 1.0 jump straight to 1.0.0 (owner, 2026-11-19): select those components and pass
   `--bump major`, which takes each of them to `1.0.0` in one step. A component already at 1.0 or
   above keeps its normal step and stays unpublished when only the 0.x components are being
@@ -54,8 +50,9 @@ in a background worker with completion/failure notification, never as a blocking
 continue the same run through publication and verification. Use `status` for a one-shot check.
 
 ```bash
+python3 cli/scripts/release.py sync-deps --commit      # sync seshkit-core / seshctl-core git revs
 python3 cli/scripts/release.py plan                    # versions, changes, notes, recommendation
-python3 cli/scripts/release.py start                   # bump, commit, snapshot, start background run
+python3 cli/scripts/release.py start                   # preflight, bump, commit, snapshot, start background run
 python3 cli/scripts/release.py start --components cli,ios
 python3 cli/scripts/release.py wait                    # until done, a new failure, or 9 minutes
 python3 cli/scripts/release.py status                  # one-shot state without waiting
@@ -66,13 +63,8 @@ python3 cli/scripts/release.py rehearse --components mac,ios   # non-publishing 
 
 `--bump minor|major` overrides the patch step. A `Release: minor` or `Release: major` line
 under `## Unreleased` has the same effect. `Release: hold <reason>` keeps the component out
-of the default scope.
-
-When default `python3` is 3.15+ while `seshctl` pins `<3.15`, run `release.py`
-with Python 3.12 and `CORRAL_CLEAN_PYTHON=/opt/homebrew/bin/python3.12` so `cli.env` and
-clean-venv install checks resolve a compatible wheel (details: `DEVELOPMENT_ENVIRONMENT_GUIDE.md`).
-Environment-improvement item: have `release.py` auto-select a supported `<3.15` interpreter for
-`CORRAL_CLEAN_PYTHON` (not implemented).
+of the default scope. `start` runs a fast preflight (`gh auth`, `linux_host` SSH, export recipe,
+Developer ID identity) before cloning or bumping versions.
 
 ## Release notes
 
@@ -96,9 +88,9 @@ agents apply, and a busy resource is awaited rather than failed:
 
 | Lane | Phases |
 |---|---|
-| CLI | `cli.env` (verify Rust toolchain + tmux) → `cli.gate` (pure-Rust fmt, clippy, cargo test & smoke) → `cli.build` (4 pure-Rust tarballs `corral-{version}-{target}.tar.gz` for macOS arm64/x86_64 & Linux x86_64/arm64; warnings gate) → `cli.linux` (verify Linux binary archive & pure-Rust suite on Linux host) → `cli.tag` → `cli.publish` (GitHub archives, `SHA256SUMS`, pure-Rust Homebrew formula) → `cli.verify` → `cli.install` (install `corral-rs`, `corral-tui-rs` & `corral` symlink to `~/.local/bin`, plus Homebrew upgrade/test) |
-| iPhone | `ios.build` (Release device build; warnings gate) → `ios.deliver` (`ios-deliver`: AppShelf upload plus direct install when the phone is reachable) → `ios.push` (only without a Mac release, which pushes the commit itself) |
-| Mac | `mac.export` (sanitized public tree; privacy preflight) → `mac.public` (public checkout commit) → `mac.analyze` (Debug build and static analysis; warnings gate) → `mac.prepare` (Developer ID archive; warnings gate) → `mac.install` (local install, relaunch, host connection check) → `mac.publish` (notarization, GitHub release, update feed, Homebrew Cask) |
+| CLI | `cli.env` (verify Rust toolchain + tmux) → `cli.gate` (pure-Rust fmt, clippy, cargo test & smoke) → `cli.build` (4 pure-Rust tarballs + Windows zip using persistent `~/.cache/corral-release/cargo-target`; serialized on `corral-heavy-build`; warnings gate) → `cli.linux` (verify Linux binary archive & pure-Rust suite on Linux host) → `cli.tag` (skips duplicate pre-push test gate while keeping `leakgate`) → `cli.publish` (parallel GitHub upload, API digest verification, `SHA256SUMS`, pure-Rust Homebrew formula; skips duplicate `ci-test.py`) → `cli.verify` → `cli.install` (extract prebuilt host archive to `~/.local/bin` + ad-hoc sign, plus Homebrew upgrade/test) |
+| iPhone | `ios.build` (Release device build using persistent `~/.cache/corral-release/derived-data/ios-release`; serialized on `corral-heavy-build`; warnings gate) → `ios.deliver` (`ios-deliver`: AppShelf upload plus direct install when the phone is reachable) → `ios.push` (only without a Mac release, which pushes the commit itself) |
+| Mac | `mac.export` (sanitized public tree; privacy preflight) → `mac.public` (public checkout commit) → `mac.analyze` (Debug build and static analysis using persistent `mac-debug` DerivedData; skipped on version-sync-only releases; warnings gate) → `mac.prepare` (Developer ID archive using persistent `mac-release` DerivedData; warnings gate) → `mac.install` (local install, relaunch, host connection check) → `mac.notarize` (notarize/staple app + DMG and build appcast immediately without waiting for `cli.verify`) → `mac.publish` (wait for `cli.verify`, then GitHub release, update feed, Homebrew Cask) |
 
 A gate failure stops its own lane before anything is published. The other lanes continue.
 `rehearse` runs the same phases in a scratch workspace with versions bumped only inside the

@@ -38,6 +38,24 @@ PY
 NOT_BUILT=()
 BUILT=0
 
+stage_official_plugins() {
+  local dest="$1/plugins"
+  mkdir -p "$dest"
+  for name in workflow smartlist subswap a2a; do
+    if [ -f "plugins/${name}/plugin.json" ]; then
+      mkdir -p "${dest}/${name}"
+      tar -C "plugins/${name}" \
+        --exclude='.venv' \
+        --exclude='__pycache__' \
+        --exclude='.pytest_cache' \
+        --exclude='tests' \
+        --exclude='*.pyc' \
+        --exclude='.DS_Store' \
+        -cf - . | tar -C "${dest}/${name}" -xf -
+    fi
+  done
+}
+
 package_target() {
   local target="$1"
   local builder="${2:-cargo}"
@@ -47,13 +65,15 @@ package_target() {
   else
     cargo build --release --manifest-path corral-rs/Cargo.toml --bin corral-rs --bin corral-tui-rs --target "$target"
   fi
+  local target_dir="${CARGO_TARGET_DIR:-corral-rs/target}"
   local stage
   stage="$(mktemp -d)"
-  cp "corral-rs/target/${target}/release/corral-rs" "$stage/corral-rs"
-  cp "corral-rs/target/${target}/release/corral-tui-rs" "$stage/corral-tui-rs"
+  cp "${target_dir}/${target}/release/corral-rs" "$stage/corral-rs"
+  cp "${target_dir}/${target}/release/corral-tui-rs" "$stage/corral-tui-rs"
   chmod 755 "$stage/corral-rs" "$stage/corral-tui-rs"
   ln -s corral-rs "$stage/corral"
-  tar -C "$stage" -czf "${OUT}/corral-${VERSION}-${target}.tar.gz" corral-rs corral-tui-rs corral
+  stage_official_plugins "$stage"
+  tar -C "$stage" -czf "${OUT}/corral-${VERSION}-${target}.tar.gz" corral-rs corral-tui-rs corral plugins
   rm -rf "$stage"
   BUILT=$((BUILT + 1))
 }
@@ -63,9 +83,10 @@ package_windows_tui() {
   echo "==> Building ${target} (corral-tui-rs.exe via mingw-w64)"
   CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
     cargo build --release --manifest-path corral-rs/Cargo.toml -p corral-tui --bin corral-tui-rs --target "$target"
+  local target_dir="${CARGO_TARGET_DIR:-corral-rs/target}"
   local stage
   stage="$(mktemp -d)"
-  cp "corral-rs/target/${target}/release/corral-tui-rs.exe" "$stage/corral-tui-rs.exe"
+  cp "${target_dir}/${target}/release/corral-tui-rs.exe" "$stage/corral-tui-rs.exe"
   printf '@echo off\r\n"%%~dp0corral-tui-rs.exe" %%*\r\n' > "$stage/corral.cmd"
   (cd "$stage" && zip -q -r "${OUT}/corral-${VERSION}-${target}.zip" corral-tui-rs.exe corral.cmd)
   rm -rf "$stage"

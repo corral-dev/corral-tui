@@ -6,6 +6,22 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.27
+
+### English
+
+- Completed the cross-platform `corral-tui` self-update pipeline, including in-place Windows executable replacement.
+- Improved `smartlist` plugin reliability with async RPC refresh, worker locking, signature fast-path checks, and `origin` fields.
+- Bundled official plugins directly into release archives, `install.sh`, and the Homebrew formula, and surfaced plugin repair diagnostics.
+- Fixed mutable remote status payload handling and tightened full-text search wire-span smoke checks.
+
+### 简体中文
+
+- 完善跨平台 `corral-tui` 自更新链路，支持 Windows 端就地替换二进制文件。
+- 优化 `smartlist` 插件稳定性，补充异步 RPC 刷新、工作进程锁、签名快速通道与 `origin` 字段。
+- 将官方插件直接随发行压缩包、`install.sh` 与 Homebrew 配方一起打包分发，并暴露插件修复诊断信息。
+- 修复远程状态载荷可变性问题，并完善全文搜索协议片段冒烟校验。
+
 ## 1.0.26
 
 ### English

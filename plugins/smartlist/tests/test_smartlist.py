@@ -112,17 +112,20 @@ class CandidateFilterAndProjectionTests(unittest.TestCase):
             _sess("claude:self1", title="[corral-smartlist:fast] classify", mtime=now - 50),
             # Insufficient title must be DROPPED.
             _sess("pi:insuf1", title="hi", mtime=now - 50, title_state="insufficient"),
-            # Stale (> 72h) live session -> pinned_active (NOT in active_sessions).
+            # Stale (> 36h) idle live session (attention=none) -> dropped from both.
             _sess("pi:stale_live", title="Old live tmux", mtime=now - 90 * 3600, live=True),
-            # Stale (> 72h) attention session -> pinned_active.
+            # Stale (> 36h) unread session -> dropped from both.
+            _sess("claude:stale_unread", title="Old unread", mtime=now - 85 * 3600, attention="unread"),
+            # Stale (> 36h) waiting/working attention sessions -> pinned_active.
             _sess("claude:stale_wait", title="Old waiting", mtime=now - 80 * 3600, attention="waiting"),
-            # Stale (> 72h) inactive session -> dropped from both.
+            _sess("pi:stale_work", title="Old working", mtime=now - 75 * 3600, live=True, attention="working"),
+            # Stale (> 36h) inactive session -> dropped from both.
             _sess("claude:stale_dead", title="Old dead", mtime=now - 100 * 3600),
         ]
 
         active, pinned = ingest.normalize_and_filter_sessions(raw, now=now)
         self.assertEqual([s["key"] for s in active], ["codex:handoff1", "claude:human1"])
-        self.assertEqual([s["key"] for s in pinned], ["claude:stale_wait", "pi:stale_live"])
+        self.assertEqual([s["key"] for s in pinned], ["pi:stale_work", "claude:stale_wait"])
 
     def test_probe_source_signature_tracks_rust_cache_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -594,6 +597,68 @@ class LlmPipelineAndResilienceTests(unittest.TestCase):
         self.assertEqual(len(res["snapshot"]["groups"]), 1)
         self.assertEqual(res["snapshot"]["groups"][0]["session_count"], 14)
 
+    def test_keep_unassigned_does_not_retrigger_fast_or_flush_until_input_changes(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_1"] = state_machine.make_group_record(name="Corral", desc="Corral work", now=now - 1000)
+        state["assignments"]["claude:existing"] = {
+            "group_id": "grp_1",
+            "input_fp": "v1:existing",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 1000,
+        }
+        self.store.save_direct(state, now=now - 1000)
+
+        sessions = [
+            _sess("claude:existing", title="Fix Corral bug", mtime=now - 500),
+            _sess("antigravity:greeting", title="Morning Greeting", mtime=now - 600),
+        ]
+        calls: list[str] = []
+
+        def handler(track: str, prompt: str) -> llm.LlmCallResult:
+            calls.append(track)
+            if track == "fast":
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={"decisions": {"s1": {"action": "unassigned", "fit": "no_fit"}}},
+                    model="fake",
+                )
+            if track == "flush":
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={"reactivate": [], "create": [], "keep_unassigned": ["s1"]},
+                    model="fake",
+                )
+            return llm.LlmCallResult(ok=True, parsed={}, model="fake")
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        # First pass: fast marks unassigned; buffer age is 0 so no flush yet.
+        engine.refresh(force=False)
+        self.assertEqual(calls, ["fast"])
+
+        # Advance 10 minutes: flush runs once and keeps unassigned; fast must NOT re-run.
+        self.clock.advance(600)
+        engine.refresh(force=False)
+        self.assertEqual(calls, ["fast", "flush"])
+
+        # Subsequent polls (even 10 minutes later) must NOT call fast or flush again.
+        self.clock.advance(600)
+        engine.refresh(force=False)
+        self.assertEqual(calls, ["fast", "flush"])
+
+        # Once the session title/intent changes, fast + flush re-evaluate.
+        sessions[1] = _sess("antigravity:greeting", title="Fix Corral search", mtime=self.clock.now - 10)
+        engine.refresh(force=False)
+        self.assertEqual(calls, ["fast", "flush", "fast", "flush"])
+
 
 class RpcAndCliTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -851,6 +916,188 @@ class PluginLifecycleAndRpcBridgeIntegrationTests(unittest.TestCase):
         self.assertEqual(dis.returncode, 0, dis.stderr or dis.stdout)
         rm = self._run_corral("plugin", "remove", "smartlist", "--json")
         self.assertEqual(rm.returncode, 0, rm.stderr or rm.stdout)
+
+
+class SmartlistReviewRegressionsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = SmartlistStore(Path(self.tmp.name) / "smartlist")
+        self.clock = _FakeClock()
+
+    def test_source_signature_fast_path_skips_fetch_and_revision_bump(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_1"] = state_machine.make_group_record(name="Corral", desc="Core", now=now - 100)
+        state["assignments"]["pi:s1"] = {
+            "group_id": "grp_1",
+            "input_fp": "v1:s1",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 100,
+        }
+        self.store.save_direct(state, now=now - 100)
+
+        fetch_count = 0
+        current_sig = ["sidebar-snapshot.json:100:50:1"]
+
+        def fetcher() -> list[dict[str, Any]]:
+            nonlocal fetch_count
+            fetch_count += 1
+            return [_sess("pi:s1", title="Fix bug", mtime=now - 50)]
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(lambda _t, _p: llm.LlmCallResult(ok=True, parsed={"decisions": {}})),
+            session_fetcher=fetcher,
+            title_loader=lambda: {},
+            signature_prober=lambda: current_sig[0],
+            clock=self.clock,
+        )
+        first = engine.refresh(force=False)
+        self.assertEqual(fetch_count, 1)
+        rev1 = first["revision"]
+
+        second = engine.refresh(force=False)
+        self.assertEqual(fetch_count, 1)
+        self.assertEqual(second["actions"]["llm_skipped_reason"], "unchanged")
+        self.assertEqual(second["revision"], rev1)
+
+        # Changing signature triggers a real fetch again.
+        current_sig[0] = "sidebar-snapshot.json:200:55:1"
+        engine.refresh(force=False)
+        self.assertEqual(fetch_count, 2)
+
+    def test_bootstrap_preserves_original_group_name_casing_across_chunks(self) -> None:
+        now = self.clock.now
+        sessions = [_sess(f"claude:b{i}", title=f"Corral task {i}", mtime=now - i * 10) for i in range(14)]
+        seen_prompts: list[str] = []
+
+        def handler(track: str, prompt: str) -> llm.LlmCallResult:
+            if track == "bootstrap":
+                seen_prompts.append(prompt)
+                n = len(re.findall(r'"sid":\s*"s\d+"', prompt))
+                sids = [f"s{i}" for i in range(1, n + 1)]
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={
+                        "groups": [{"name": "CorralSync", "desc": "Sync", "sids": sids}],
+                        "unassigned": [],
+                    },
+                    model="fake",
+                )
+            return llm.LlmCallResult(ok=True, parsed={"merges": [], "desc_updates": {}}, model="fake")
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        engine.refresh(force=True)
+        self.assertGreaterEqual(len(seen_prompts), 2)
+        self.assertIn('"CorralSync"', seen_prompts[1])
+        self.assertNotIn('"corralsync"', seen_prompts[1])
+
+    def test_title_upgrade_unassigned_evicts_stale_fallback_assignment(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_1"] = state_machine.make_group_record(name="Corral", desc="Core", now=now - 500)
+        state["assignments"]["pi:u1"] = {
+            "group_id": "grp_1",
+            "input_fp": "v1:old",
+            "title_state": "fallback",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 500,
+        }
+        self.store.save_direct(state, now=now - 500)
+
+        sessions = [_sess("pi:u1", title="Unrelated tax receipt", title_state="stable", mtime=now - 10)]
+
+        def handler(track: str, _prompt: str) -> llm.LlmCallResult:
+            if track == "fast":
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={"decisions": {"s1": {"action": "unassigned", "fit": "no_fit"}}},
+                    model="fake",
+                )
+            return llm.LlmCallResult(ok=True, parsed={"reactivate": [], "create": [], "keep_unassigned": ["s1"]})
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        res = engine.refresh(force=False)
+        saved = self.store.load()
+        self.assertNotIn("pi:u1", saved["assignments"])
+        self.assertIn("pi:u1", saved["unassigned_since"])
+        self.assertEqual(len(res["snapshot"]["groups"]), 0)
+        self.assertEqual(len(res["snapshot"]["fallback_recent"]), 1)
+
+    def test_consolidate_rejects_merging_source_group_with_pinned_session(self) -> None:
+        active_groups = {
+            "grp_a": state_machine.make_group_record(name="Alpha", desc="A", now=100.0),
+            "grp_b": state_machine.make_group_record(name="Beta", desc="B", now=100.0),
+        }
+        gid_map = {"g1": "grp_a", "g2": "grp_b"}
+        validated, err = llm.validate_consolidate_response(
+            {"merges": [{"target_gid": "g1", "source_gids": ["g2"]}], "desc_updates": {}},
+            gid_map,
+            active_groups,
+            pinned_group_ids={"grp_b"},
+        )
+        self.assertIsNone(validated)
+        self.assertEqual(err, "schema_rejected")
+
+    def test_async_rpc_refresh_returns_immediately_and_pushes_event(self) -> None:
+        import threading as _threading
+
+        now = self.clock.now
+        sessions = [_sess("pi:a1", title="Async refresh", mtime=now - 10)]
+        emitted: list[dict[str, Any]] = []
+        done = _threading.Event()
+
+        def handler(track: str, _prompt: str) -> llm.LlmCallResult:
+            if track == "flush":
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={
+                        "reactivate": [],
+                        "create": [{"name": "AsyncDomain", "desc": "Async", "sids": ["s1"]}],
+                        "keep_unassigned": [],
+                    },
+                    model="fake",
+                )
+            return llm.LlmCallResult(ok=True, parsed={"decisions": {}}, model="fake")
+
+        def on_emit(frame: dict[str, Any]) -> None:
+            emitted.append(frame)
+            if frame.get("event") is True and frame.get("channel") == "smartlist":
+                if frame.get("data", {}).get("groups"):
+                    done.set()
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        server = SmartlistRpcServer(engine, emit_fn=on_emit, poll_interval_sec=10.0)
+        try:
+            server.handle_request("smartlist.watch", {}, readonly=True)
+            ack = server.handle_request("smartlist.refresh", {"force": True, "async": True}, readonly=False)
+            self.assertTrue(ack["accepted"])
+            self.assertTrue(ack["running"])
+            self.assertTrue(done.wait(timeout=3.0), f"expected async push event, got {emitted}")
+        finally:
+            server.stop()
 
 
 if __name__ == "__main__":

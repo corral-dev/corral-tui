@@ -38,6 +38,7 @@ pub struct PaneState {
     pub mouse_any_flag: bool,
     pub history_size: usize,
     pub cursor_visible: bool,
+    pub alternate_on: bool,
 }
 
 impl Default for PaneState {
@@ -48,6 +49,7 @@ impl Default for PaneState {
             mouse_any_flag: false,
             history_size: 0,
             cursor_visible: true,
+            alternate_on: false,
         }
     }
 }
@@ -719,7 +721,7 @@ pub fn list_hosted_sessions() -> HashMap<String, LiveHostEntry> {
 
 /// Parses a `display-message` tab-separated pane state line.
 pub fn parse_pane_state_line(text: &str) -> Option<PaneState> {
-    let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
+    let parts: Vec<&str> = text.trim_end_matches(['\r', '\n']).split('\t').collect();
     if parts.len() < 4 {
         return None;
     }
@@ -729,29 +731,39 @@ pub fn parse_pane_state_line(text: &str) -> Option<PaneState> {
         mouse_any_flag: parts[2] == "1",
         history_size: parts[3].parse().unwrap_or(0),
         cursor_visible: parts.get(4).is_none_or(|v| *v != "0"),
+        alternate_on: parts.get(5).is_some_and(|v| *v == "1"),
     })
 }
 
-/// Queries cursor, mouse flag, scrollback size, and cursor visibility via an existing `ControlChannel`.
+/// Normalizes `psmux 3.4.0` pane-state quirks on Windows:
+/// - `#{cursor_flag}` may stay `0` even when the cursor is visible (upstream #810).
+/// - `#{mouse_any_flag}` stays `0` even for fullscreen alternate-screen TUIs (Pi/Claude/OpenCode)
+///   that actively handle SGR 1006 mouse wheel & click events.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn apply_windows_psmux_state_compat(state: &mut PaneState) {
+    state.cursor_visible = true;
+    if state.alternate_on && !state.mouse_any_flag {
+        state.mouse_any_flag = true;
+    }
+}
+
+/// Queries cursor, mouse flag, scrollback size, cursor visibility, and alternate-screen state via an existing `ControlChannel`.
 pub fn query_pane_state_via(ch: &ControlChannel, tmux_name: &str) -> Option<PaneState> {
     let cmd = format!(
-        "display-message -t {} -p \"#{{cursor_x}}\t#{{cursor_y}}\t#{{mouse_any_flag}}\t#{{history_size}}\t#{{cursor_flag}}\"",
+        "display-message -t {} -p \"#{{cursor_x}}\t#{{cursor_y}}\t#{{mouse_any_flag}}\t#{{history_size}}\t#{{cursor_flag}}\t#{{alternate_on}}\"",
         tmux_quote(tmux_name)
     );
     let out = ch.request(&cmd, Duration::from_millis(400)).ok()?;
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut state = parse_pane_state_line(&out)?;
-    // psmux 3.4.0 may report cursor_flag=0 even when the hardware cursor is visible (upstream #810).
     #[cfg(windows)]
-    {
-        state.cursor_visible = true;
-    }
+    apply_windows_psmux_state_compat(&mut state);
     Some(state)
 }
 
-/// Queries cursor, mouse flag, scrollback size, and cursor visibility via a one-shot `tmux display-message`.
+/// Queries cursor, mouse flag, scrollback size, cursor visibility, and alternate-screen state via a one-shot `tmux display-message`.
 pub fn query_pane_state_external(tmux_name: &str) -> Option<PaneState> {
-    let fmt = "#{cursor_x}\t#{cursor_y}\t#{mouse_any_flag}\t#{history_size}\t#{cursor_flag}";
+    let fmt = "#{cursor_x}\t#{cursor_y}\t#{mouse_any_flag}\t#{history_size}\t#{cursor_flag}\t#{alternate_on}";
     let out = tmux_cmd()
         .args(["display-message", "-t", tmux_name, "-p", fmt])
         .output()
@@ -762,9 +774,7 @@ pub fn query_pane_state_external(tmux_name: &str) -> Option<PaneState> {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut state = parse_pane_state_line(&String::from_utf8_lossy(&out.stdout))?;
     #[cfg(windows)]
-    {
-        state.cursor_visible = true;
-    }
+    apply_windows_psmux_state_compat(&mut state);
     Some(state)
 }
 
@@ -784,16 +794,23 @@ pub fn capture_pane(
     history_offset: usize,
     pane_height: u16,
 ) -> Option<(String, PaneState)> {
+    // On Windows (psmux 3.4.0), pass `-N` so trailing styled space cells—specifically
+    // reverse-video software cursors (`\x1b[0;7m \x1b[0m`) drawn by Pi/Claude/Codex—are
+    // preserved instead of trimmed away.
+    let preserve_trailing = if cfg!(windows) { " -N" } else { "" };
     if let Some(ch) = get_or_open_channel(tmux_name) {
         let cap_cmd = if history_offset > 0 {
             let start = -(history_offset as isize);
             let end = start + (pane_height.saturating_sub(1) as isize);
             format!(
-                "capture-pane -t {} -p -e -S {start} -E {end}",
+                "capture-pane -t {} -p -e{preserve_trailing} -S {start} -E {end}",
                 tmux_quote(tmux_name)
             )
         } else {
-            format!("capture-pane -t {} -p -e", tmux_quote(tmux_name))
+            format!(
+                "capture-pane -t {} -p -e{preserve_trailing}",
+                tmux_quote(tmux_name)
+            )
         };
         if let Ok(screen) = ch.request(&cap_cmd, Duration::from_millis(600)) {
             let state = query_pane_state_via(&ch, tmux_name).unwrap_or_default();
@@ -802,6 +819,9 @@ pub fn capture_pane(
     }
 
     let mut args = vec!["capture-pane", "-t", tmux_name, "-p", "-e"];
+    if cfg!(windows) {
+        args.push("-N");
+    }
     let start_str;
     let end_str;
     if history_offset > 0 {
@@ -1333,11 +1353,25 @@ mod tests {
                 mouse_any_flag: true,
                 history_size: 420,
                 cursor_visible: true,
+                alternate_on: false,
             }
         );
-        let hidden = parse_pane_state_line("4\t9\t0\t12\t0\n").unwrap();
+        let hidden = parse_pane_state_line("4\t9\t0\t12\t0\t1\r\n").unwrap();
         assert!(!hidden.cursor_visible);
+        assert!(!hidden.mouse_any_flag);
+        assert!(hidden.alternate_on);
         assert_eq!(hidden.cursor_x, 4);
+
+        let mut win_state = hidden.clone();
+        apply_windows_psmux_state_compat(&mut win_state);
+        assert!(win_state.cursor_visible);
+        assert!(win_state.mouse_any_flag);
+
+        let mut win_normal = parse_pane_state_line("4\t9\t0\t120\t0\t0\n").unwrap();
+        apply_windows_psmux_state_compat(&mut win_normal);
+        assert!(win_normal.cursor_visible);
+        assert!(!win_normal.mouse_any_flag);
+
         assert!(parse_pane_state_line("incomplete").is_none());
     }
 

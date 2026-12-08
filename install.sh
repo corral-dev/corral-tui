@@ -147,6 +147,14 @@ install -m 755 "$CORRAL_RS_SRC" "${LOCAL_BIN}/corral-rs"
 install -m 755 "$CORRAL_TUI_SRC" "${LOCAL_BIN}/corral-tui-rs"
 ln -sf "${LOCAL_BIN}/corral-rs" "${LOCAL_BIN}/corral"
 
+PLUGINS_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type d -name plugins | head -n 1 || true)"
+if [ -n "$PLUGINS_SRC" ] && [ -d "$PLUGINS_SRC" ]; then
+  SHARE_DIR="${CORRAL_SHARE_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/corral}"
+  mkdir -p "$SHARE_DIR"
+  rm -rf "${SHARE_DIR}/plugins"
+  cp -R "$PLUGINS_SRC" "${SHARE_DIR}/plugins"
+fi
+
 "${LOCAL_BIN}/corral" --version
 
 case ":${ORIG_PATH}:" in

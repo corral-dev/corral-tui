@@ -187,12 +187,40 @@ def run_plugin_tests(env: dict[str, str]) -> tuple[int, list[str]]:
     return ran, failures
 
 
+def run_tui_e2e(env: dict[str, str], *, with_win: bool = False) -> tuple[int, list[str]]:
+    e2e_script = ROOT / "scripts" / "tui_e2e.py"
+    if not e2e_script.is_file():
+        return 0, []
+    has_mux = shutil.which("tmux", path=env.get("PATH")) or shutil.which("psmux", path=env.get("PATH"))
+    failures: list[str] = []
+    ran = 0
+    tui_bin = CORRAL_RS / "target" / "debug" / ("corral-tui-rs.exe" if os.name == "nt" else "corral-tui-rs")
+    if has_mux:
+        cmd = [sys.executable, str(e2e_script), "--target", "local"]
+        if tui_bin.is_file():
+            cmd.extend(["--tui-bin", str(tui_bin)])
+        label = "e2e: corral-tui-rs real-PTY (local)"
+        rc, _ = _run_step(label, cmd, cwd=ROOT, env=env)
+        ran += 11
+        if rc != 0:
+            failures.append(label)
+    if with_win:
+        label = "e2e: corral-tui-rs real-PTY (ssh:win)"
+        rc, _ = _run_step(label, [sys.executable, str(e2e_script), "--target", "ssh:win"], cwd=ROOT, env=env)
+        ran += 11
+        if rc != 0:
+            failures.append(label)
+    return ran, failures
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Corral 纯 Rust CI 与本机门禁入口")
     parser.add_argument("--lint-only", action="store_true", help="只跑 rustfmt + clippy")
     parser.add_argument("--skip-lint", action="store_true", help="跳过 rustfmt + clippy，只跑测试与冒烟")
     parser.add_argument("--skip-smoke", action="store_true", help="跳过二进制冒烟与 TUI --bench/--render-test")
     parser.add_argument("--skip-plugins", action="store_true", help="跳过官方 Python 插件（smartlist/workflow）测试")
+    parser.add_argument("--skip-tui-e2e", action="store_true", help="跳过真实 PTY 端到端交互测试（tui_e2e.py）")
+    parser.add_argument("--with-win-e2e", action="store_true", help="额外在远程 Windows 测试机（ssh:win）跑一遍 tui_e2e.py")
     parser.add_argument("--check-stamp", action="store_true", help="检查本工作区完整检查戳是否有效")
     return parser.parse_args(argv)
 
@@ -232,6 +260,11 @@ def main(argv: list[str] | None = None) -> int:
         smoke_count, smoke_failures = run_smoke(env)
         ran_tests += smoke_count
         failures.extend(smoke_failures)
+
+    if not failures and not args.skip_tui_e2e:
+        e2e_count, e2e_failures = run_tui_e2e(env, with_win=args.with_win_e2e)
+        ran_tests += e2e_count
+        failures.extend(e2e_failures)
 
     if not failures and not args.skip_plugins:
         plugin_count, plugin_failures = run_plugin_tests(env)

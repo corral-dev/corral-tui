@@ -292,10 +292,12 @@ pub const SESSION_FIELD_NAMES: &[&str] = &[
     "viewed_at",
     "resumable",
     "resume_command",
+    "first_user_msg",
     "last_user",
     "last_agent",
     "last_msg_role",
     "initiated_by",
+    "origin",
     "delegated_run",
 ];
 
