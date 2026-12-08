@@ -23,9 +23,12 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/split-panes-dark.png">
-    <img src="docs/screenshots/split-panes-light.png" alt="Corral running two live coding-agent TUIs side by side in one terminal beside a 1,009-session six-assistant sidebar" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif">
+    <img src="docs/screenshots/demo-light.gif" alt="Corral full terminal workflow: Ctrl+N new session, live embedded agent TUI, / sidebar quick filter, Ctrl+G Your prompts outline, side-by-side live split panes, Ctrl+T session actions & cross-agent handoff, and Ctrl+F full-text search" width="100%">
   </picture>
+</p>
+<p align="center">
+  <sub>Full terminal workflow: <code>Ctrl+N</code> new session → live agent TUI → <code>/</code> quick filter → <code>Ctrl+G</code> prompt outline → live split view → <code>Ctrl+T</code> actions &amp; handoff → <code>Ctrl+F</code> full-text search.</sub>
 </p>
 
 ## Why Terminal-First & Pure Rust
@@ -81,32 +84,32 @@ Select 2–4 sessions in the same repository (`Space`, then `Enter`) to supervis
 <tr>
 <td width="46%" valign="middle">
 
-### Floating "Your Prompts" Outline Over Live Terminals
+### Sidebar Quick Filter & Floating "Your Prompts" Outline
 
-Never lose your place in long agent runs: press `Ctrl+G` to expand the floating **Your prompts** card directly over a live agent TUI and jump straight to any previous prompt (`Back to latest` snaps back to live output). Filter 1,000+ sessions by **Focus / Active / All**, assistant, or project in milliseconds.
+Tame 1,000+ sessions without leaving the keyboard: press `/` to filter projects and titles as you type, toggle **Focus / Active / All** or filter by assistant, and press `Ctrl+G` to expand the floating **Your prompts** card directly over a live agent TUI (`Back to latest` snaps back to live output).
 
 </td>
 <td width="54%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/prompts-jump-dark.png">
-    <img src="docs/screenshots/prompts-jump-light.png" alt="Expanded Your prompts (4) jump outline floating over a live coding-agent TUI" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/filter-dark.gif">
+    <img src="docs/screenshots/filter-light.gif" alt="Animated demo of Corral sidebar quick filter typing nexus and expanding the floating Your prompts (4) jump outline over a live coding-agent TUI" width="100%">
   </picture>
 </td>
 </tr>
 <tr>
 <td width="46%" valign="middle">
 
-### Cross-Agent Context Handoff
+### Session Actions & Cross-Agent Context Handoff
 
-Want Codex to review what Claude built, or hit a rate limit mid-task? Press `Ctrl+T` and pick **New session from this history** to carry conversation context and the exact working directory cleanly across all six assistants—or export, fork, restart in place, and copy canonical IDs.
+Want Codex to review what Pi or Claude built, or hit a rate limit mid-task? Press `Ctrl+T` to open **Session actions**—export transcripts, fork with the same assistant, restart in place, copy canonical IDs, or pick **New session from this history** to transfer context and working directory cleanly across all six assistants.
 
 [CLI & handoff guide →](docs/SKILL.md)
 
 </td>
 <td width="54%">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/handoff-dark.png">
-    <img src="docs/screenshots/handoff-light.png" alt="Corral Ctrl+T Session actions and cross-agent handoff modal over a live coding-agent TUI" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/actions-dark.gif">
+    <img src="docs/screenshots/actions-light.gif" alt="Animated demo of Corral Ctrl+T Session actions stepping through Export, Copy, Restart, and Cross-Agent Handoff across all six coding assistants" width="100%">
   </picture>
 </td>
 </tr>
