@@ -35,15 +35,16 @@
    - 默认内置 Shell：Windows 优先 `pwsh`，回退 `powershell.exe` / `COMSPEC`。
    - 路径与外部打开：支持 `USERPROFILE` 与 `\` 分隔符；打开文件/目录使用 `cmd /c start ""`。
    - 运行时探测：Windows 按 `PATHEXT`（`.exe` / `.cmd` / `.bat` / `.ps1`）探测 `claude`、`codex`、`opencode`、`cursor`、`pi`、`agy`。
-4. **分发、构建与验证**
-   - 提供原生 PowerShell 安装脚本 `cli/install.ps1`（将 `corral.exe`、`corral-tui-rs.exe`、`psmux.exe` 安装到 `%LOCALAPPDATA%\Corral\bin` 并加入用户 `PATH`）。
+4. **分发、自更新、构建与验证**
+   - 提供原生 PowerShell 安装脚本 `cli/install.ps1`（将 `corral.exe`、`corral-tui-rs.exe`、`psmux.exe` 安装到 `%LOCALAPPDATA%\Corral\bin` 并加入用户 `PATH`），支持 `-Version`、`SHA256SUMS` 校验以及运行中二进制的 rename-then-replace（重命名旧 `.exe` 为 `.old.<pid>` 再写入新二进制，避免 Windows 文件锁导致覆盖失败）。
+   - **TUI 内置自更新全链路（`corral-tui/src/infra/updater.rs`）**：启动及每 6 小时后台检查 GitHub Releases（默认 `corral-dev/corral-tui`），发现新版本后先展示升级提示，再后台静默拉取平台压缩包与 `SHA256SUMS` 并用内置 `sha2` 校验解压到 `~/.cache/corral/update-staging/<version>/`，就绪后自动切换为 `ready` 提示；点击升级时无需依赖外部 `corral` 命令（Windows 仅分发 `corral-tui-rs.exe` + `corral.cmd`），直接原地执行 rename-then-replace（失败自动回滚）并用原路径拉起新版本，下次启动时自动清理残留 `.old*` 文件。
    - macOS 交叉编译命令：`CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc cargo build --release --target x86_64-pc-windows-gnu -p corral-tui --bin corral-tui-rs`（0 warnings，约 12 MB）。
-   - 代码锚点：`corral-core/src/{paths.rs,shell_env.rs,host_viewers.rs,scanner.rs,direct_launch.rs}`、`corral-tmux/src/lib.rs`、`corral-tui/src/{main.rs,infra/tmux.rs,terminal/proto.rs}`、`cli/install.ps1`。
+   - 代码锚点：`corral-core/src/{paths.rs,shell_env.rs,host_viewers.rs,scanner.rs,direct_launch.rs}`、`corral-tmux/src/lib.rs`、`corral-tui/src/{main.rs,infra/tmux.rs,infra/updater.rs,terminal/proto.rs}`、`cli/install.ps1`。
    - 实机验收基线（2026-12-07，Windows 11 x64 `win`）：`corral-tui-rs.exe`（12.1 MB Release，200 帧中位 0.204 ms）+ `psmux 3.4.0` + `pi 1.8.0` + `subswap 1.17.4`（`subswap-opencode-go/deepseek-v4.1-flash`），已通过空格+中文目录启动、特殊字符/中文流式问答、`Ctrl+\`/`Ctrl+N`/`Ctrl+F`/`F2`/`Space` 多选、动态 Resize（`130×32`→`86×22`→`146×36`）及 `Ctrl+Q` 退出后 `corral-keepalive` 保活重连验收。
 
 ## 已知边界（分阶段完善）
 
-- `corral-remote` / `corral-daemon` 的 Windows 服务化与自更新完整闭环在后续迭代补齐；首期聚焦 `corral` CLI + `corral-tui` 本地托管与跨助手接力主路径。
+- `corral-remote` / `corral-daemon` 的 Windows 服务化在后续迭代补齐；首期聚焦 `corral` CLI + `corral-tui` 本地托管、自更新与跨助手接力主路径。
 - Shell 命令拦截 shim 暂保持 Unix only，后续按需补充 PowerShell profile 函数。
 
 ## 历史记录

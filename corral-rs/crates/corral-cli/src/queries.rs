@@ -406,7 +406,8 @@ fn session_to_json(
     let active_run = run.filter(|r| r.is_actively_executing());
     let resume_command =
         build_resume_argv(&s.source, &s.id, &s.path, &s.cwd).map(|argv| format_shell_argv(&argv));
-    let (initiated_by, _, _, _) = infer_origin_from_text(&s.first_user_msg, active_run);
+    let (initiated_by, _sender, _confidence, origin_evidence) =
+        infer_origin_from_text(&s.first_user_msg, active_run);
     json!({
         "ref": preferred_ref,
         "key": key,
@@ -440,10 +441,15 @@ fn session_to_json(
         "viewed_at": s.viewed_at,
         "resumable": resume_command.is_some(),
         "resume_command": resume_command,
+        "first_user_msg": truncate_chars(&s.first_user_msg, 300),
         "last_user": truncate_chars(&s.last_user_msg, 120),
         "last_agent": truncate_chars(&s.last_agent_msg, 120),
         "last_msg_role": s.last_msg_role,
         "initiated_by": initiated_by,
+        "origin": {
+            "initiated_by": initiated_by,
+            "evidence": origin_evidence,
+        },
         "delegated_run": active_run,
     })
 }

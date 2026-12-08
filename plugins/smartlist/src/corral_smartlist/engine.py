@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import json
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -37,6 +39,15 @@ def _cooldown_seconds(reason: str, consecutive_failures: int) -> float:
     return min(300.0, 30.0 * (2 ** min(consecutive_failures, 3)))
 
 
+def _semantic_state_digest(state: dict[str, Any]) -> str:
+    stable = {k: v for k, v in state.items() if k not in {"revision", "updated_at"}}
+    return json.dumps(stable, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _sig_has_real_files(sig: str) -> bool:
+    return bool(sig) and any(not part.endswith(":missing") for part in sig.split("|"))
+
+
 def _is_title_ready(session: dict[str, Any], *, now: float) -> bool:
     tstate = str(session.get("title_state") or "").lower()
     if tstate in {"stable", "failed", "insufficient"}:
@@ -66,6 +77,9 @@ class SmartlistEngine:
         self._signature_prober = signature_prober
         self._clock = clock or time.time
         self.session_ttl = float(session_ttl)
+        self._refresh_lock = threading.Lock()
+        self._cached_sig: str | None = None
+        self._cached_sessions: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
 
     def _now(self) -> float:
         return float(self._clock())
@@ -195,7 +209,17 @@ class SmartlistEngine:
         force: bool = False,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        """Run one refresh pass (UC1-UC8) without holding ``LOCK_EX`` across LLM calls."""
+        """Run one serialized refresh pass (UC1-UC8) without holding ``groups.lock`` across LLM calls."""
+        with self._refresh_lock, self.store.worker_lock():
+            return self._refresh_locked(consolidate=consolidate, force=force, on_progress=on_progress)
+
+    def _refresh_locked(
+        self,
+        *,
+        consolidate: bool = False,
+        force: bool = False,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         now = self._now()
         sig = self._signature_prober() if self._signature_prober is not None else probe_source_signature()
         initial_state = self.store.load()
@@ -210,11 +234,6 @@ class SmartlistEngine:
             else:
                 in_cooldown = now < float(fs.get("cooldown_until") or 0.0)
 
-        active_sessions, pinned_active = self._fetch_sessions()
-        active_by_key = {s["key"]: s for s in active_sessions}
-
-        # Work on an in-memory copy during LLM calls, then merge atomically under LOCK_EX.
-        working = copy.deepcopy(initial_state)
         actions: dict[str, Any] = {
             "bootstrap_created": 0,
             "fast_assigned": 0,
@@ -227,6 +246,56 @@ class SmartlistEngine:
             "llm_skipped_reason": None,
         }
 
+        # Stat-only fast path: skip spawning `corral list` and rewriting state when source files
+        # have not changed and no time-based work (consolidation, flush, split, cooldown retry) is due.
+        can_use_sig_fast_path = (
+            not force
+            and not consolidate
+            and (self._session_fetcher is None or self._signature_prober is not None)
+            and _sig_has_real_files(sig)
+            and sig == initial_state.get("source_signature")
+            and self._cached_sig == sig
+            and self._cached_sessions is not None
+            and bool(initial_state.get("groups"))
+            and not initial_state.get("split_streaks")
+            and not (fs.get("reason") and not in_cooldown)
+        )
+        if can_use_sig_fast_path:
+            due_consolidation = (
+                (now - float(initial_state.get("last_consolidation_at") or 0.0)) >= CONSOLIDATION_INTERVAL_SECONDS
+                and len(state_machine.active_assignable_groups(initial_state)) >= 2
+            )
+            unassigned_map = initial_state.get("unassigned_since") or {}
+            unassigned_flushed = initial_state.get("unassigned_flushed_fp") or {}
+            cached_active, cached_pinned = self._cached_sessions
+            cached_by_key = {s["key"]: s for s in cached_active if (now - s["effective_active_at"]) <= self.session_ttl}
+            buffered_keys = [k for k in unassigned_map if k in cached_by_key]
+            has_unflushed = any(
+                unassigned_flushed.get(k) != cached_by_key[k]["input_fp"] for k in buffered_keys
+            )
+            oldest_age = max((now - unassigned_map[k] for k in buffered_keys), default=0.0)
+            due_flush = bool(buffered_keys) and has_unflushed and (
+                len(buffered_keys) >= FLUSH_MIN_COUNT or oldest_age >= FLUSH_MAX_AGE_SECONDS
+            )
+            if not due_consolidation and not due_flush:
+                actions["llm_skipped_reason"] = "unchanged"
+                snap = state_machine.project_snapshot(
+                    initial_state, cached_active, cached_pinned, now=now, session_ttl=self.session_ttl
+                )
+                return {
+                    "revision": initial_state["revision"],
+                    "actions": actions,
+                    "snapshot": snap,
+                }
+
+        active_sessions, pinned_active = self._fetch_sessions()
+        self._cached_sig = sig
+        self._cached_sessions = (active_sessions, pinned_active)
+        active_by_key = {s["key"]: s for s in active_sessions}
+
+        # Work on an in-memory copy during LLM calls, then merge atomically under LOCK_EX.
+        working = copy.deepcopy(initial_state)
+
         # 1. Local collapse-back evaluation (requires no LLM call).
         collapses = state_machine.evaluate_collapses(working, active_by_key, now=now)
         actions["collapses"] = collapses
@@ -236,11 +305,19 @@ class SmartlistEngine:
         assignments = working.setdefault("assignments", {})
         groups = working.setdefault("groups", {})
         unassigned_since = working.setdefault("unassigned_since", {})
+        unassigned_fp = working.setdefault("unassigned_fp", {})
+        unassigned_flushed_fp = working.setdefault("unassigned_flushed_fp", {})
 
-        # Clean up unassigned_since for sessions no longer active.
+        # Clean up unassigned tracking for sessions no longer active.
         for skey in list(unassigned_since.keys()):
             if skey not in active_by_key:
                 unassigned_since.pop(skey, None)
+        for skey in list(unassigned_fp.keys()):
+            if skey not in active_by_key:
+                unassigned_fp.pop(skey, None)
+        for skey in list(unassigned_flushed_fp.keys()):
+            if skey not in active_by_key:
+                unassigned_flushed_fp.pop(skey, None)
 
         # Resolve resurrected sessions & classify pending sessions.
         resurrected_split_queue: dict[str, list[dict[str, Any]]] = {}
@@ -277,8 +354,9 @@ class SmartlistEngine:
             if _is_title_ready(sess, now=now):
                 if skey not in unassigned_since:
                     pending_fast.append(sess)
-                elif sess["title_state"] == "stable" and not (
-                    isinstance(asn, dict) and asn.get("reevaluated_on_stable")
+                elif unassigned_fp.get(skey) != sess["input_fp"] and (
+                    sess["title_state"] == "stable"
+                    and not (isinstance(asn, dict) and asn.get("reevaluated_on_stable"))
                 ):
                     pending_fast.append(sess)
 
@@ -302,7 +380,8 @@ class SmartlistEngine:
                 ]
                 while pending_chunks:
                     chunk = pending_chunks.pop(0)
-                    prompt, sid_map = llm.build_bootstrap_prompt(chunk, list(name_to_gid.keys()), now=now)
+                    seeded_names = [str(groups[gid].get("name") or "") for gid in name_to_gid.values()]
+                    prompt, sid_map = llm.build_bootstrap_prompt(chunk, seeded_names, now=now)
                     res = transport.complete(prompt, track="bootstrap")
                     if not res.ok:
                         self._audit(
@@ -490,14 +569,17 @@ class SmartlistEngine:
                                     sess["effective_active_at"],
                                 )
                                 unassigned_since.pop(skey, None)
+                                unassigned_fp.pop(skey, None)
+                                unassigned_flushed_fp.pop(skey, None)
                                 batch_assigned += 1
                                 actions["fast_assigned"] += 1
                             else:
-                                # Omitted sids remain pending; explicit unassigned enters buffer.
+                                # Omitted sids remain pending; explicit unassigned evicts non-pinned stale
+                                # fallback assignment and enters the unassigned buffer.
                                 if skey in assignments and not prev.get("pinned"):
-                                    assignments[skey]["reevaluated_on_stable"] = True
-                                else:
-                                    unassigned_since.setdefault(skey, now)
+                                    assignments.pop(skey, None)
+                                unassigned_since.setdefault(skey, now)
+                                unassigned_fp[skey] = sess["input_fp"]
                         self._audit(
                             track="fast",
                             result=res,
@@ -510,12 +592,20 @@ class SmartlistEngine:
             # UC3: Unassigned Buffer Flush (when len >= 2 or oldest >= 5 min or force).
             if not llm_failed and unassigned_since:
                 buffered_keys = [k for k in unassigned_since if k in active_by_key]
+                has_unflushed_change = any(
+                    unassigned_flushed_fp.get(k) != active_by_key[k]["input_fp"] for k in buffered_keys
+                )
                 oldest_age = max((now - unassigned_since[k] for k in buffered_keys), default=0.0)
                 should_flush = bool(buffered_keys) and (
-                    len(buffered_keys) >= FLUSH_MIN_COUNT
-                    or oldest_age >= FLUSH_MAX_AGE_SECONDS
-                    or force
-                    or not state_machine.active_assignable_groups(working)
+                    force
+                    or (
+                        has_unflushed_change
+                        and (
+                            len(buffered_keys) >= FLUSH_MIN_COUNT
+                            or oldest_age >= FLUSH_MAX_AGE_SECONDS
+                            or not state_machine.active_assignable_groups(working)
+                        )
+                    )
                 )
                 if should_flush:
                     buffered_sessions = [active_by_key[k] for k in buffered_keys[:10]]
@@ -574,6 +664,8 @@ class SmartlistEngine:
                                         float(grp.get("last_active_at") or 0.0), sess["effective_active_at"]
                                     )
                                     unassigned_since.pop(skey, None)
+                                    unassigned_fp.pop(skey, None)
+                                    unassigned_flushed_fp.pop(skey, None)
                             for item in validated["create"]:
                                 gid = state_machine.new_group_id("grp")
                                 grp = state_machine.make_group_record(name=item["name"], desc=item["desc"], now=now)
@@ -593,6 +685,13 @@ class SmartlistEngine:
                                         float(grp.get("last_active_at") or 0.0), sess["effective_active_at"]
                                     )
                                     unassigned_since.pop(skey, None)
+                                    unassigned_fp.pop(skey, None)
+                                    unassigned_flushed_fp.pop(skey, None)
+                            for sess in buffered_sessions:
+                                skey = sess["key"]
+                                if skey in unassigned_since:
+                                    unassigned_fp[skey] = sess["input_fp"]
+                                    unassigned_flushed_fp[skey] = sess["input_fp"]
                             self._audit(
                                 track="flush",
                                 result=res,
@@ -690,7 +789,14 @@ class SmartlistEngine:
                         actions_summary={"error": res.error_reason},
                     )
                 else:
-                    validated, verr = llm.validate_consolidate_response(res.parsed, gid_map, assignable_now)
+                    pinned_gids = {
+                        state_machine.resolve_redirect(str(asn.get("group_id") or ""), redirects)
+                        for asn in assignments.values()
+                        if isinstance(asn, dict) and asn.get("pinned") and asn.get("group_id")
+                    }
+                    validated, verr = llm.validate_consolidate_response(
+                        res.parsed, gid_map, assignable_now, pinned_group_ids=pinned_gids
+                    )
                     if verr or validated is None:
                         self._record_failure(working, verr or "schema_rejected", now=now)
                         self._audit(
@@ -741,8 +847,11 @@ class SmartlistEngine:
         state_machine.sync_dormant_statuses(working, final_counts, now=now)
         working["source_signature"] = sig
 
-        # Persist atomically under LOCK_EX, preserving concurrent user pins/renames.
-        saved = self.store.update_merged(lambda _cur: working, now=now, bump_revision=True)
+        # Persist atomically under LOCK_EX only when semantic state changed, preserving concurrent user pins/renames.
+        if _semantic_state_digest(working) != _semantic_state_digest(initial_state):
+            saved = self.store.update_merged(lambda _cur: working, now=now, bump_revision=True)
+        else:
+            saved = initial_state
         snap = state_machine.project_snapshot(
             saved, active_sessions, pinned_active, now=now, session_ttl=self.session_ttl
         )

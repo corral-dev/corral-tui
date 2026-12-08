@@ -14,10 +14,12 @@ import contextlib
 import fcntl
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -28,6 +30,14 @@ APPLE = WORKSPACE / "apple"
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 RELEASES = CONFIG_HOME / "corral/development/releases"
 PRIVATE = CONFIG_HOME / "corral/release"
+RELEASE_CACHE = Path(os.environ.get("CORRAL_RELEASE_CACHE") or (Path.home() / ".cache/corral-release"))
+CARGO_TARGET_CACHE = RELEASE_CACHE / "cargo-target"
+DERIVED_DATA_CACHE = RELEASE_CACHE / "derived-data"
+HEAVY_BUILD_RESOURCE = "corral-heavy-build"
+UPSTREAM_REPOS = {
+    "seshkit-core": ("x0c/seshkit", WORKSPACE.parent / "SeshKit"),
+    "seshctl-core": ("x0c/seshctl", WORKSPACE.parent / "SeshCtl"),
+}
 AGENT_WORKFLOW = CLI / "scripts/agent_workflow.py"
 CLI_REPO = "corral-dev/corral-tui"
 MAC_PUBLIC_REPO = "corral-dev/corral-apple"
@@ -56,11 +66,11 @@ APPLE_VERSION_PATTERNS = {
 LANES = {
     "cli": ["cli.env", "cli.gate", "cli.build", "cli.linux", "cli.tag", "cli.publish", "cli.verify", "cli.install"],
     "ios": ["ios.build", "ios.deliver", "ios.push"],
-    "mac": ["mac.export", "mac.public", "mac.analyze", "mac.prepare", "mac.install", "mac.publish"],
+    "mac": ["mac.export", "mac.public", "mac.analyze", "mac.prepare", "mac.install", "mac.notarize", "mac.publish"],
 }
 # Phases with external effects; rehearsals skip them.
 PUBLISHING = {"cli.tag", "cli.publish", "cli.verify", "cli.install", "ios.deliver", "ios.push",
-              "mac.install", "mac.publish"}
+              "mac.install", "mac.notarize", "mac.publish"}
 EXCERPT = re.compile(r"(?i)(error|fail|traceback|exception|warning:|denied|timed out|refus|错误|失败)")
 
 
@@ -507,6 +517,115 @@ def note(workspace: Path, key: str, value) -> None:
 
 # ---------- start ----------
 
+def preflight(selected: list[str], *, rehearse: bool) -> None:
+    """Fast (<5s) environment and credential checks before cloning or bumping versions."""
+    if rehearse:
+        return
+    problems: list[str] = []
+    cfg = config()
+    if {"cli", "mac"} & set(selected):
+        gh = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, timeout=15)
+        if gh.returncode != 0:
+            problems.append("gh auth status failed (run: gh auth login)")
+    if "cli" in selected:
+        host = cfg.get("linux_host")
+        if host:
+            ssh = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "true"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if ssh.returncode != 0:
+                problems.append(f"linux_host '{host}' is unreachable over SSH")
+    if "mac" in selected:
+        recipe = Path(cfg.get("apple_export_recipe", PRIVATE / "apple-export/recipe.json")).expanduser()
+        if not recipe.is_file():
+            problems.append(f"apple export recipe missing: {recipe}")
+        if sys.platform == "darwin":
+            ident = subprocess.run(
+                ["security", "find-identity", "-v", "-p", "codesigning"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if "Developer ID Application" not in ident.stdout:
+                problems.append("Developer ID Application signing identity not available in Keychain")
+    if problems:
+        raise Failure("preflight failed: " + "; ".join(problems), hint="fix credentials/host access before start")
+
+
+def _resolve_upstream_rev(repo_slug: str, local_dir: Path, *, use_tag: bool, no_fetch: bool) -> tuple[str, str]:
+    """Return (rev_sha, ref_label) from GitHub (or local sibling repo when --no-fetch)."""
+    if not no_fetch:
+        url = f"https://github.com/{repo_slug}.git"
+        if use_tag:
+            res = subprocess.run(
+                ["git", "ls-remote", "--tags", "--sort=-v:refname", url, "v*"],
+                capture_output=True, text=True, timeout=20,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                # Prefer dereferenced annotated tag commit (^{}) when present.
+                lines = [ln.split("\t") for ln in res.stdout.strip().splitlines() if "\t" in ln]
+                top_tag = lines[0][1].removesuffix("^{}")
+                deref = next((sha for sha, ref in lines if ref == top_tag + "^{}"), None)
+                return deref or lines[0][0], top_tag.removeprefix("refs/tags/")
+        res = subprocess.run(
+            ["git", "ls-remote", url, "refs/heads/main"],
+            capture_output=True, text=True, timeout=20,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip().split()[0], "main"
+    if local_dir.is_dir():
+        ref = "HEAD"
+        if use_tag:
+            tag = subprocess.run(
+                ["git", "-C", str(local_dir), "describe", "--tags", "--abbrev=0"],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            if tag:
+                ref = tag
+        sha = subprocess.run(
+            ["git", "-C", str(local_dir), "rev-parse", f"{ref}^{{commit}}"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        return sha, f"local:{ref}"
+    raise Failure(f"cannot resolve upstream revision for {repo_slug}")
+
+
+def sync_deps(*, commit: bool = False, use_tag: bool = False, no_fetch: bool = False, dry_run: bool = False) -> dict:
+    """Sync seshkit-core and seshctl-core git revisions in corral-rs/Cargo.toml and Cargo.lock."""
+    cargo_toml = CLI / "corral-rs/Cargo.toml"
+    original = cargo_toml.read_text(encoding="utf-8")
+    updated = original
+    changes: dict[str, dict[str, str]] = {}
+    unchanged: dict[str, str] = {}
+    for crate, (slug, local_dir) in UPSTREAM_REPOS.items():
+        pattern = re.compile(rf'({re.escape(crate)}\s*=\s*\{{[^}}]*\brev\s*=\s*")([0-9a-f]{{7,40}})(")')
+        match = pattern.search(updated)
+        if not match:
+            continue
+        old_rev = match.group(2)
+        new_rev, ref_label = _resolve_upstream_rev(slug, local_dir, use_tag=use_tag, no_fetch=no_fetch)
+        if new_rev != old_rev:
+            updated = pattern.sub(rf"\g<1>{new_rev}\g<3>", updated, count=1)
+            changes[crate] = {"from": old_rev[:12], "to": new_rev[:12], "ref": ref_label}
+        else:
+            unchanged[crate] = old_rev[:12]
+    if changes and not dry_run:
+        cargo_toml.write_text(updated, encoding="utf-8")
+        env = path_env(Path.home() / ".cargo/bin")
+        cargo_args = ["cargo", "update", "--manifest-path", str(cargo_toml)]
+        for crate in changes:
+            cargo_args += ["-p", crate]
+        res = subprocess.run(cargo_args, cwd=CLI, env=env, capture_output=True, text=True, timeout=180)
+        if res.returncode != 0:
+            cargo_toml.write_text(original, encoding="utf-8")
+            raise Failure(f"cargo update failed: {(res.stderr or res.stdout).strip()[:300]}")
+        if commit:
+            summary_parts = [f"{k}@{v['to']}" for k, v in changes.items()]
+            git(CLI, "commit", "-q", "-m", "chore: sync " + ", ".join(summary_parts), "--",
+                "corral-rs/Cargo.toml", "corral-rs/Cargo.lock")
+    return {"updated": bool(changes), "changes": changes, "unchanged": unchanged,
+            "committed": bool(changes and commit and not dry_run), "dry_run": dry_run}
+
+
 def start(args, rehearse: bool) -> dict:
     report = plan()
     if report["blockers"] and not rehearse:
@@ -532,6 +651,7 @@ def start(args, rehearse: bool) -> dict:
             raise Failure(f"{component}: {info['blocked']}", hint="wait for that work to be committed")
         if not rehearse and info.get("hold"):
             raise Failure(f"{component}: release is on hold: {info['hold']}")
+    preflight(selected, rehearse=rehearse)
     release_id = time.strftime("%Y%m%d-%H%M%S") + ("-rehearsal" if rehearse else "")
     workspace = RELEASES / release_id
     workspace.mkdir(parents=True)
@@ -753,7 +873,11 @@ def phase_cli_env(ctx: Context) -> str:
 
 
 def phase_cli_gate(ctx: Context) -> str:
-    log = ctx.workflow("cli.gate", ctx.cli, [sys.executable, "scripts/ci-test.py"], resource="corral-cli-checks")
+    cargo_bin = Path.home() / ".cargo/bin"
+    log = ctx.workflow("cli.gate", ctx.cli, [
+        "env", f"PATH={cargo_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        sys.executable, "scripts/ci-test.py",
+    ], resource="corral-cli-checks")
     report = ci_report(log.read_text(errors="replace")) or {}
     return f"{report.get('ran_tests', '?')} checks passed, 0 failed"
 
@@ -761,9 +885,13 @@ def phase_cli_gate(ctx: Context) -> str:
 def phase_cli_build(ctx: Context) -> str:
     dist = ctx.workspace / "dist"
     shutil.rmtree(dist, ignore_errors=True)
-    log = ctx.log("cli.build")
-    must(["bash", "scripts/build-dist.sh", str(dist)], log, "pure-Rust archive build failed", cwd=ctx.cli,
-         env=path_env(Path.home() / ".cargo/bin"))
+    CARGO_TARGET_CACHE.mkdir(parents=True, exist_ok=True)
+    cargo_bin = Path.home() / ".cargo/bin"
+    log = ctx.workflow("cli.build", ctx.cli, [
+        "env", f"PATH={cargo_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        f"CARGO_TARGET_DIR={CARGO_TARGET_CACHE}",
+        "bash", "scripts/build-dist.sh", str(dist),
+    ], resource=HEAVY_BUILD_RESOURCE, timeout=3600)
     missing = (dist / "not-built.txt").read_text().strip() if (dist / "not-built.txt").exists() else ""
     archives = sorted(p.name for p in dist.glob("corral-*.tar.gz"))
     if missing or len(archives) != REQUIRED_ARCHIVES:
@@ -833,7 +961,9 @@ def phase_cli_tag(ctx: Context) -> str:
         raise Failure(f"tag {tag} already points at another commit")
     if not existing:
         git(ctx.cli, "tag", "-a", tag, "-F", str(ctx.workspace / "cli-notes.md"))
-    env = path_env(Path.home() / ".cargo/bin")  # the pre-push hook runs cargo fmt/clippy/test
+    # cli.gate already verified fmt/clippy/test on this exact commit; skip duplicate pre-push test runs
+    # while keeping global leakgate hooks active.
+    env = path_env(Path.home() / ".cargo/bin", CORRAL_SKIP_PUSH_GATE="1")
     push(ctx.cli, "origin", ["main", tag], log, env)
     # Publish a sanitized snapshot commit on top of public GitHub main so private
     # development history never reaches the public repository (owner decision 2026-11-27).
@@ -870,6 +1000,7 @@ def phase_cli_publish(ctx: Context) -> str:
     cargo_bin = Path.home() / ".cargo/bin"
     ctx.workflow("cli.publish", ctx.cli, [
         "env", f"PATH={cargo_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        "CORRAL_SKIP_CI_CHECK=1",
         f"RELEASE_NOTES_FILE={ctx.workspace / 'cli-notes.md'}", f"CORRAL_DIST_DIR={ctx.workspace / 'dist'}",
         f"CORRAL_REQUIRE_ARCHIVES={REQUIRED_ARCHIVES}", "bash", "scripts/publish-release.sh", tag,
     ], resource="corral-cli-publication", timeout=3600)
@@ -905,29 +1036,58 @@ def phase_cli_verify(ctx: Context) -> str:
     return f"{len(archives)} archives, checksums, notes and formula verified"
 
 
+def _host_rust_target() -> str | None:
+    arch = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64", "amd64": "x86_64"}.get(platform.machine().lower())
+    if not arch:
+        return None
+    if sys.platform == "darwin":
+        return f"{arch}-apple-darwin"
+    if sys.platform.startswith("linux"):
+        return f"{arch}-unknown-linux-gnu"
+    return None
+
+
 def phase_cli_install(ctx: Context) -> str:
     log = ctx.log("cli.install")
     version = ctx.version("cli")
-    env = path_env(Path.home() / ".cargo/bin")
-    must(["cargo", "build", "--release", "--manifest-path", "corral-rs/Cargo.toml", "--bin", "corral-rs", "--bin", "corral-tui-rs"],
-         log, "local corral-rs + corral-tui-rs release build failed", cwd=CLI, env=env)
     local_bin = Path.home() / ".local/bin"
     local_bin.mkdir(parents=True, exist_ok=True)
-    for src, dst_name in (
-        (CLI / "corral-rs/target/release/corral-rs", "corral-rs"),
-        (CLI / "corral-rs/target/release/corral-tui-rs", "corral-tui-rs"),
-    ):
-        dst = local_bin / dst_name
-        tmp = local_bin / f".{dst_name}.tmp.{os.getpid()}"
-        if tmp.exists() or tmp.is_symlink():
-            tmp.unlink()
-        shutil.copy2(src, tmp)
-        tmp.chmod(0o755)
-        if sys.platform == "darwin" and shutil.which("codesign"):
-            must(["codesign", "--force", "--sign", "-", str(tmp)], log, f"ad-hoc codesign failed for {dst_name}")
-        if dst.exists() or dst.is_symlink():
-            dst.unlink()
-        tmp.replace(dst)
+    host_target = _host_rust_target()
+    prebuilt = (ctx.workspace / "dist" / f"corral-{version}-{host_target}.tar.gz") if host_target else None
+    with tempfile.TemporaryDirectory(prefix="corral-install-") as tmp_dir:
+        if prebuilt and prebuilt.is_file():
+            with tarfile.open(prebuilt, "r:gz") as tf:
+                for member_name in ("corral-rs", "corral-tui-rs"):
+                    member = tf.getmember(member_name)
+                    if not member.isfile():
+                        raise Failure(f"unexpected archive entry: {member_name}", log=log)
+                    extracted = tf.extractfile(member)
+                    assert extracted is not None
+                    (Path(tmp_dir) / member_name).write_bytes(extracted.read())
+            sources = (
+                (Path(tmp_dir) / "corral-rs", "corral-rs"),
+                (Path(tmp_dir) / "corral-tui-rs", "corral-tui-rs"),
+            )
+        else:
+            env = path_env(Path.home() / ".cargo/bin")
+            must(["cargo", "build", "--release", "--manifest-path", "corral-rs/Cargo.toml", "--bin", "corral-rs", "--bin", "corral-tui-rs"],
+                 log, "local corral-rs + corral-tui-rs release build failed", cwd=CLI, env=env)
+            sources = (
+                (CLI / "corral-rs/target/release/corral-rs", "corral-rs"),
+                (CLI / "corral-rs/target/release/corral-tui-rs", "corral-tui-rs"),
+            )
+        for src, dst_name in sources:
+            dst = local_bin / dst_name
+            tmp = local_bin / f".{dst_name}.tmp.{os.getpid()}"
+            if tmp.exists() or tmp.is_symlink():
+                tmp.unlink()
+            shutil.copy2(src, tmp)
+            tmp.chmod(0o755)
+            if sys.platform == "darwin" and shutil.which("codesign"):
+                must(["codesign", "--force", "--sign", "-", str(tmp)], log, f"ad-hoc codesign failed for {dst_name}")
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            tmp.replace(dst)
     link = local_bin / "corral"
     if link.exists() or link.is_symlink():
         link.unlink()
@@ -949,15 +1109,26 @@ def phase_cli_install(ctx: Context) -> str:
     return result
 
 
+def ios_derived_data() -> Path:
+    path = DERIVED_DATA_CACHE / "ios-release"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def phase_ios_build(ctx: Context) -> str:
+    dd = ios_derived_data()
     log = ctx.workflow("ios.build", ctx.apple, ["env", "CONFIGURATION=Release", "DESTINATION=generic/platform=iOS",
-                                                 "bash", "scripts/ios_sim.sh", "build"], resource="corral-apple-build")
+                                                 f"DERIVED_DATA={dd}",
+                                                 "bash", "scripts/ios_sim.sh", "build"], resource=HEAVY_BUILD_RESOURCE)
     if not ios_app(ctx).is_dir():
         raise Failure("Release iPhone app was not produced", log=log)
     return ctx.warnings_gate([log], "apple")
 
 
 def ios_app(ctx: Context) -> Path:
+    cached = ios_derived_data() / "Build/Products/Release-iphoneos/Corral.app"
+    if cached.is_dir():
+        return cached
     return ctx.apple / ".derivedData/Build/Products/Release-iphoneos/Corral.app"
 
 
@@ -967,7 +1138,7 @@ def phase_ios_deliver(ctx: Context) -> str:
     summary = next((line[2:].strip() for line in notes.splitlines() if line.startswith("- ")), "")[:200]
     argv = ["ios-deliver", "--json", "run", str(ios_app(ctx)), "--notes", summary, "--wait"]
     if device:
-        argv[4:4] = ["--device", device]
+        argv[4:4] = ["--device", device, "--mode", "both"]
     else:
         argv[4:4] = ["--mode", "upload"]
     result = subprocess.run(argv, capture_output=True, text=True, timeout=3600)
@@ -1034,22 +1205,29 @@ def phase_mac_public(ctx: Context) -> str:
 
 
 def phase_mac_analyze(ctx: Context) -> str:
+    if (ctx.state.get("versions", {}).get("mac") or {}).get("sync_only"):
+        raise Skip("version-sync release with no Mac code changes")
+    dd = DERIVED_DATA_CACHE / "mac-debug"
+    dd.mkdir(parents=True, exist_ok=True)
     log = ctx.workflow("mac.analyze", ctx.apple, ["bash", "-c", (
-        "xcodegen generate -q && xcodebuild -project Corral.xcodeproj -scheme CorralMac -configuration Debug "
-        "-destination platform=macOS -derivedDataPath .derivedData-mac -skipPackagePluginValidation build analyze")],
-        resource="corral-apple-build")
+        f"xcodegen generate -q && xcodebuild -project Corral.xcodeproj -scheme CorralMac -configuration Debug "
+        f"-destination platform=macOS -derivedDataPath '{dd}' -skipPackagePluginValidation build analyze")],
+        resource=HEAVY_BUILD_RESOURCE)
     return ctx.warnings_gate([log], "apple")
 
 
 def phase_mac_prepare(ctx: Context) -> str:
     receipt_dir = ctx.workspace / "mac"
     receipt = receipt_dir / "receipt.json"
-    if receipt_dir.exists() and (not receipt.exists() or json.loads(receipt.read_text()).get("phase") != "prepared"):
+    if receipt_dir.exists() and (not receipt.exists() or json.loads(receipt.read_text()).get("phase") not in {"prepared", "notarizing", "notarized", "publishing", "complete"}):
         shutil.rmtree(receipt_dir)  # An interrupted preparation restarts from a clean receipt directory.
+    dd = DERIVED_DATA_CACHE / "mac-release"
+    dd.mkdir(parents=True, exist_ok=True)
     ctx.workflow("mac.prepare", ctx.apple, [
         "python3", "scripts/publish-mac-release.py", "--prepare-only", "--public-source", str(ctx.workspace / "public"),
         "--notes-file", str(ctx.workspace / "apple-notes.md"), "--receipt-dir", str(receipt_dir),
-    ], resource="corral-apple-build")
+        "--derived-data", str(dd),
+    ], resource=HEAVY_BUILD_RESOURCE)
     return ctx.warnings_gate([receipt_dir / "archive.log", receipt_dir / "export.log"], "apple")
 
 
@@ -1097,6 +1275,14 @@ def wait_for_cli_verify(ctx: Context, *, poll_interval: float = 5.0, timeout: fl
         update_phase(ctx.workspace, "mac.publish", note="waiting for cli.verify")
         if poll_interval > 0:
             time.sleep(poll_interval)
+
+
+def phase_mac_notarize(ctx: Context) -> str:
+    """Notarize, staple and build DMG/appcast immediately after mac.install without waiting for cli.verify."""
+    receipt_dir = ctx.workspace / "mac"
+    ctx.workflow("mac.notarize", ctx.apple, ["python3", "scripts/publish-mac-release.py", "--notarize-prepared",
+                                             str(receipt_dir)], resource="corral-mac-notarization", timeout=7200)
+    return "app and dmg notarized and stapled"
 
 
 def phase_mac_publish(ctx: Context) -> str:
@@ -1275,6 +1461,11 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("plan")
+    sync = sub.add_parser("sync-deps")
+    sync.add_argument("--commit", action="store_true", help="Commit updated Cargo.toml and Cargo.lock")
+    sync.add_argument("--tag", action="store_true", help="Pin to latest v* tag instead of main HEAD")
+    sync.add_argument("--no-fetch", action="store_true", help="Read local sibling SeshKit/SeshCtl repos offline")
+    sync.add_argument("--dry-run", action="store_true", help="Report available upstream rev updates without modifying files")
     for name in ("start", "rehearse"):
         s = sub.add_parser(name)
         s.add_argument("--components", help="Comma-separated subset of cli,mac,ios (default: plan recommendation)")
@@ -1301,6 +1492,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "plan":
             data = plan()
+        elif args.command == "sync-deps":
+            data = sync_deps(commit=args.commit, use_tag=args.tag, no_fetch=args.no_fetch, dry_run=args.dry_run)
         elif args.command in ("start", "rehearse"):
             data = start(args, rehearse=args.command == "rehearse")
         else:

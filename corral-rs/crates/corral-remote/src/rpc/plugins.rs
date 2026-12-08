@@ -6,8 +6,9 @@ use std::path::Path;
 
 use corral_core::paths::plugins_dir;
 use corral_core::plugins::{
-    doctor_plugins_in, install_plugin_spec, load_plugin_index_from, rebuild_plugin_index_in,
-    remove_plugin_in, set_plugin_enabled_in, upgrade_plugin_in, PluginDoctorEntry,
+    doctor_plugins_in, format_doctor_issue, install_plugin_spec, load_plugin_index_from,
+    rebuild_plugin_index_in, remove_plugin_in, repair_plugins_in, set_plugin_enabled_in,
+    upgrade_plugin_in, PluginDoctorEntry,
 };
 use serde_json::{json, Value};
 
@@ -413,12 +414,19 @@ pub fn handle_plugin_management_rpc(
                 ));
             }
             let root = plugins_dir();
-            let mut repaired = Vec::new();
-            if fix && rebuild_plugin_index_in(&root).is_ok() {
-                repaired.push("index.json".to_string());
+            let (checks, repaired, issues) = if fix {
+                let res = repair_plugins_in(&root);
                 broadcast_plugin_state_change(ctx);
-            }
-            let checks = doctor_plugins_in(&root);
+                res
+            } else {
+                let checks = doctor_plugins_in(&root);
+                let issues = checks
+                    .iter()
+                    .filter(|c| c.enabled && !c.ok)
+                    .filter_map(|c| format_doctor_issue(c).map(|msg| format!("{}: {msg}", c.name)))
+                    .collect();
+                (checks, Vec::new(), issues)
+            };
             let healthy = checks.iter().all(|c| !c.enabled || c.ok);
             Some(ok_response(
                 req_id,
@@ -426,6 +434,7 @@ pub fn handle_plugin_management_rpc(
                     "healthy": healthy,
                     "checks": checks,
                     "repaired": repaired,
+                    "issues": issues,
                 }),
             ))
         }
@@ -450,14 +459,24 @@ pub fn handle_plugin_namespace_rpc(
                 c.hub.watch_plugin_channel(&c.channel_id, ch);
             } else if method.ends_with(".unwatch") || method.ends_with(".unsubscribe") {
                 c.hub.unwatch_plugin_channel(&c.channel_id, &ch);
+                // Only forward unwatch to the plugin process when the last subscriber leaves.
+                if c.hub.has_plugin_channel_subscribers(&ch) {
+                    return Some(ok_response(req_id, json!({ "ok": true })));
+                }
             }
         }
-        return Some(
-            match mgr.call(method, params.clone(), readonly, DEFAULT_CALL_TIMEOUT) {
-                Ok(data) => ok_response(req_id, data),
-                Err(e) => err_response(req_id, e.code, &e.message),
-            },
-        );
+        let is_sync_smartlist_refresh = method == "smartlist.refresh"
+            && params.get("async").and_then(Value::as_bool) != Some(true)
+            && params.get("wait").and_then(Value::as_bool) != Some(false);
+        let timeout = if is_sync_smartlist_refresh {
+            std::time::Duration::from_secs(180)
+        } else {
+            DEFAULT_CALL_TIMEOUT
+        };
+        return Some(match mgr.call(method, params.clone(), readonly, timeout) {
+            Ok(data) => ok_response(req_id, data),
+            Err(e) => err_response(req_id, e.code, &e.message),
+        });
     }
 
     // CLI-mode `subswap` plugin (declares `remote_namespaces: ["quotas."]` without `rpc_args`)

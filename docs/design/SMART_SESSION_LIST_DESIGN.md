@@ -93,11 +93,12 @@ Instead of duplicating Core's scanner, liveness annotator, or `AttentionStore` i
 `smartlist` reuses `PluginRpcManager` (`cli/src/corral/remote/plugin_rpc.py`) with zero permanent background daemon:
 
 - **Capability advertisement:** `corral remote` automatically advertises `hello.capabilities.plugins.smartlist` (`namespaces: ["smartlist."]`) and emits `capabilities.changed` on `plugin.set_enabled` / `install` / `remove`.
-- **Lazy execution & memory budget:** `corral-smartlist --rpc-stdio` spawns on the first `smartlist.*` RPC from a paired client, runs a lightweight internal poll timer (every 15–30 s) while at least one `smartlist.watch` subscriber is active, and exits automatically after 120 s of idle time.
+- **Lazy execution & memory budget:** `corral-smartlist --rpc-stdio` spawns on the first `smartlist.*` RPC from a paired client, runs a lightweight internal poll timer (every 10–30 s) while at least one `smartlist.watch` subscriber is active, and exits automatically after 120 s of idle time. `SubscriptionHub` reference-counts plugin channel subscribers so one client calling `smartlist.unwatch` never stops pushes for other active clients; only the last subscriber leaving forwards `smartlist.unwatch` to the plugin.
+- **Non-blocking refresh & timeout boundary:** `smartlist.refresh` runs on a single serialized background worker thread (shared with the poll loop) rather than blocking the stdio request loop or hitting the 15 s default plugin RPC timeout; mutating calls return the current snapshot immediately (`accepted: true`, `running: true`) and push updated projections over the `smartlist` event channel as work progresses and finishes.
 - **RPC methods:**
   - Readonly (allowed for read-only paired devices): `smartlist.snapshot`, `smartlist.watch`, `smartlist.unwatch`, `smartlist.status`.
   - Mutating (requires full access): `smartlist.refresh` (trigger immediate incremental/consolidation pass), and reserved v2 user-override actions (`smartlist.pin`, `smartlist.rename`, `smartlist.move`).
-- **Avoiding Core's 80-row phone window truncation:** Because `SessionHub.list_snapshot()` truncates to `_PHONE_LIST_LIMIT = 80`, `smartlist.snapshot` embeds compact member summaries (`key`, `title`, `runtime`, `mtime`, `live`, `attention_kind`, `project`) for every active smart-group member. Clients can render complete groups even for sessions outside the 80-row window and reconcile provisional/canonical keys via `list_snapshot.aliases` and `retained_keys`.
+- **Avoiding Core's 80-row phone window truncation:** Because `SessionHub.list_snapshot()` truncates to `_PHONE_LIST_LIMIT = 80`, `smartlist.snapshot` embeds compact member summaries (`key`, `title`, `runtime`, `mtime`, `live`, `attention_kind`, `project`) for every active smart-group member. Clients resolve members against live `SessionSummary` records (reconciling provisional/canonical keys via `aliases`) and synthesize lightweight fallback `SessionSummary` rows from the embedded summary when a member lies outside the 80-row window.
 
 ### 2.5 CLI Surface (`agent-friendly-cli`)
 
@@ -115,11 +116,11 @@ Instead of duplicating Core's scanner, liveness annotator, or `AttentionStore` i
 | **UC1 Cold-Start Bootstrap** | Empty `groups.json` or schema bump with `> 12` active sessions | Two-phase bootstrap: chunked coarse domain seeding → cross-chunk merge → post-bootstrap localized split evaluation. | Yes (bounded batches) |
 | **UC2 Fast-Track Incremental Assignment** | New/eligible sessions detected (on watch poll or `refresh`) | Classify 3–5 pending sessions strictly into `{assign_active, unassigned}` against active groups only. | Yes (lightweight) |
 | **UC3 Unassigned Buffer Flush** | `unassigned >= 2` or buffer age `>= 5–10 min` | Match buffered sessions against 14-day dormant groups (`reactivate`) first, then propose new domains (`create`) only for coherent workstreams. | Yes (lightweight) |
-| **UC4 Real-Time Recency Decay** | Every `snapshot` / `list` read | Local projection removes sessions older than `session_ttl` (72 h) and hides domains with 0 active members (`dormant`), keeping 14 d memory for reactivation. | No (local) |
+| **UC4 Real-Time Recency Decay** | Every `snapshot` / `list` read | Local projection removes sessions older than `session_ttl` (36 h) and hides domains with 0 active members (`dormant`), keeping 14 d memory for reactivation. | No (local) |
 | **UC5 Dynamic Domain Area (Split / Collapse)** | Group hits `>= 9` active human sessions, or sibling sub-groups shrink to `<= 4` | Localized split of the overflowing group into 2–4 sub-groups (or `keep_unified`), or atomic collapse back to parent domain with tombstone redirects. | Split: Yes; Collapse: Local or Slow Track |
 | **UC6 Periodic Consolidation** | Every 6–12 h or fragmentation threshold | Merge semantically overlapping root groups, refine descriptions under high name inertia, GC expired (> 14 d) dormant groups. | Yes (low-frequency) |
-| **UC7 Title Upgrade & Resurrected Session** | `TitleState` upgrades fallback → stable title, or a > 72 h session becomes active again | Allow one automatic re-classification on fallback→stable title upgrade; resolve resurrected session `group_id` via `group_redirects` (re-classifying into active children if parent split). | Conditional |
-| **UC8 Offline / Channel Failure** | Gateway unreachable, quota exhausted, or local CLI failure | Keep last valid `groups.json` snapshot, continue local 72 h TTL trimming, place new sessions into a local fallback bucket (`Recent / Uncategorized`), record structured failure + cooldown. | No |
+| **UC7 Title Upgrade & Resurrected Session** | `TitleState` upgrades fallback → stable title, or a > 36 h session becomes active again | Allow one automatic re-classification on fallback→stable title upgrade; resolve resurrected session `group_id` via `group_redirects` (re-classifying into active children if parent split). | Conditional |
+| **UC8 Offline / Channel Failure** | Gateway unreachable, quota exhausted, or local CLI failure | Keep last valid `groups.json` snapshot, continue local 36 h TTL trimming, place new sessions into a local fallback bucket (`Recent / Uncategorized`), record structured failure + cooldown. | No |
 
 ---
 
@@ -135,9 +136,9 @@ From the `$CORRAL_BIN list --json --limit 200` snapshot, exclude:
 ### 4.2 Recency Timestamp & TTL Windows
 
 - **Effective activity timestamp:** `effective_active_at = max(float(mtime or 0), float(file_mtime or 0) if live else 0)` (requiring `mtime > 0`), handling hot sessions updated via `_freshen_from_disk`.
-- **Session recency window (`session_ttl`):** Default **72 hours (3 days)**, configurable. Computed dynamically at read/projection time so expired sessions disappear immediately on wall-clock drift without waiting for a worker rewrite.
+- **Session recency window (`session_ttl`):** Default **36 hours** (owner ruling 2026-12-08: older sessions are out of focus and should not linger in Smart List), configurable. Computed dynamically at read/projection time so expired sessions disappear immediately on wall-clock drift without waiting for a worker rewrite.
 - **Domain recency:** `group.last_active_at = max(effective_active_at of active members)`. When active member count drops to `0`, the group projects as `dormant` (hidden from the active list) while retaining metadata for **`dormant_memory_ttl = 14 days`** so returning work can reactivate the same group ID and name.
-- **Stale `live` / `attention_kind` isolation:** A forgotten tmux session (`live`) or unresolved `attention_kind` older than 72 h is surfaced in a separate `pinned_active` projection section rather than kept inside the LLM active taxonomy. This ensures stale live panes stay visible without keeping dead domains alive or inflating split counts.
+- **Stale active-attention isolation:** A session older than `session_ttl` is surfaced in `pinned_active` only when it is actively working or waiting for user input (`attention_kind` in `{"working", "waiting"}`). Idle stale keepalive panes (`live == true`, `attention_kind == "none"`) and old `unread` rows are excluded rather than flooding the top of Smart List. Client-side 0 ms optimistic staging (`smartStagingNew`) only inserts unseen `live` sessions that were active within the last 5 minutes, preventing stale pinned/out-of-window live sessions from getting stuck in "Organizing".
 - **Canonical ordering:** Active domains sort by `last_active_at` descending; sessions within each domain sort by `effective_active_at` descending.
 
 ---
@@ -154,7 +155,7 @@ A domain group is useful when a user can scan it at a glance (**target density: 
 4. **Tombstone & redirect table (`group_redirects: old_id -> current_id`):**
    - When `P` splits into children `{C1..Ck}`, `P` transitions to `status = "split"` (not `dormant`), recording `split_children: [C1..Ck]`.
    - When sibling children collapse back into `P`, every child is marked `status = "collapsed"` with `group_redirects[Ci] = P` and **removed from the dormant reactivation pool** so a later flush can never reactivate a dead child alongside active `P`.
-   - Any resurrected > 72 h session resolves its stored `group_id` transitively through `group_redirects`; if it resolves to a `split` parent `P`, the session is queued for localized assignment strictly among `P`'s active children.
+   - Any resurrected > 36 h session resolves its stored `group_id` transitively through `group_redirects`; if it resolves to a `split` parent `P`, the session is queued for localized assignment strictly among `P`'s active children.
 
 ### 5.2 Hysteresis & Cooldown Gates (Anti-Oscillation)
 
@@ -172,7 +173,7 @@ A domain group is useful when a user can scan it at a glance (**target density: 
 `smartlist` reads the same user gateway configuration as `titlegen.py` without importing Core:
 - Config file: `$CORRAL_CONFIG_DIR/llm-gateway.json` (`base_url`, `api_key`, optional `smartlist_model` falling back to `model` or live `/v1/models` preferring `budget-chat`).
 - Environment overrides: `CORRAL_LLM_GATEWAY_URL`, `CORRAL_LLM_GATEWAY_KEY`, `CORRAL_SMARTLIST_MODEL`, `CORRAL_TITLE_MODEL`, `CORRAL_LLM_GATEWAY_CONFIG`.
-- **Gateway parameters:** `temperature = 0`, `max_tokens = 4096` (higher than titlegen's 2048 so routed reasoning models do not exhaust output budget on structured JSON), explicit inspection of `finish_reason` and HTTP status.
+- **Gateway parameters:** `temperature = 0`, `max_tokens = 8192` (configurable via `CORRAL_SMARTLIST_MAX_TOKENS`, higher than titlegen's 2048 so routed reasoning models do not exhaust output budget on structured JSON), explicit inspection of `finish_reason` and HTTP status.
 - **Local CLI fallback:** When gateway URL/key is absent, reuses the same isolated one-shot ephemeral CLI subprocess pattern (private `.seshkit-ignore` workspace, `[corral-smartlist:` prompt marker, process-group kill on timeout, serial execution). Local CLI fallback ignores `max_tokens` and `smartlist_model`.
 
 ### 6.2 Three-Tier Task Decomposition

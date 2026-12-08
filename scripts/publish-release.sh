@@ -55,7 +55,9 @@ echo "==> 发布 ${TAG}"
   || die "当前提交与 ${TAG} 不一致；请发布当前完整提交对应的标签"
 
 # 发版硬门槛：纯 Rust fmt + clippy + test + 冒烟。
-if python3 scripts/ci-test.py --check-stamp >/dev/null; then
+if [ "${CORRAL_SKIP_CI_CHECK:-0}" = "1" ]; then
+  echo "==> 上游发布门禁已通过（CORRAL_SKIP_CI_CHECK=1），跳过重复检查"
+elif python3 scripts/ci-test.py --check-stamp >/dev/null; then
   echo "==> 完整检查已在本工作区跑过（产品代码未改），跳过重复"
 else
   echo "==> 发版前强制跑 CI 同源检查"

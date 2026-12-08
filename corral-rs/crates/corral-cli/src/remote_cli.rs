@@ -278,7 +278,7 @@ pub fn dispatch_remote(sub: RemoteCommands) -> (Result<(), CliError>, bool, bool
     }
 }
 
-fn is_custom_state_dir() -> bool {
+pub fn is_custom_state_dir() -> bool {
     std::env::var("CORRAL_STATE_DIR")
         .ok()
         .is_some_and(|v| !v.trim().is_empty())
@@ -393,28 +393,44 @@ fn stop_service(dir: &Path) -> Result<bool, CliError> {
     Ok(stopped_any)
 }
 
-#[cfg(target_os = "macos")]
-fn write_launchd_plist(exe: &Path) -> Result<PathBuf, CliError> {
-    let plist_path = launchd_plist_path();
-    if let Some(parent) = plist_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| CliError {
-            exit_code: 1,
-            code: "io_error".into(),
-            message: format!("Failed creating LaunchAgents directory: {e}"),
-            hint: None,
-            next_commands: Vec::new(),
-        })?;
-    }
+/// Prefer a stable symlink path (e.g. `/opt/homebrew/bin/corral` or `~/.local/bin/corral`)
+/// over a versioned Cellar path so launchd plists and self-upgrade checks survive upgrades.
+pub fn stable_corral_exe(exe: &Path) -> PathBuf {
+    let Ok(target_canon) = fs::canonicalize(exe) else {
+        return exe.to_path_buf();
+    };
     let home = corral_core::paths::home_dir();
+    let candidates = [
+        PathBuf::from("/opt/homebrew/bin/corral"),
+        PathBuf::from("/usr/local/bin/corral"),
+        home.join(".local").join("bin").join("corral"),
+    ];
+    for candidate in candidates {
+        if let Ok(cand_canon) = fs::canonicalize(&candidate) {
+            if cand_canon == target_canon {
+                return candidate;
+            }
+        }
+    }
+    exe.to_path_buf()
+}
+
+/// Extracts the actual running daemon version from `remote-status.json`.
+/// Never fabricates the CLI's own `CARGO_PKG_VERSION`, so callers can reliably
+/// detect legacy/unversioned or outdated daemons that need a restart.
+fn extract_running_version(snapshot: Option<&Value>) -> Option<String> {
+    snapshot
+        .and_then(|s| s.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(target_os = "macos")]
+fn render_launchd_plist(exe: &Path, path_env: &str, home: &Path) -> String {
     let logs_dir = home.join("Library").join("Logs").join("corral");
-    let _ = fs::create_dir_all(&logs_dir);
-    let path_env = std::env::var("PATH").unwrap_or_else(|_| {
-        format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            home.display()
-        )
-    });
-    let xml = format!(
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -457,7 +473,33 @@ fn write_launchd_plist(exe: &Path) -> Result<PathBuf, CliError> {
         exe = exe.display(),
         err_log = logs_dir.join("remote.err.log").display(),
         out_log = logs_dir.join("remote.out.log").display(),
-    );
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn sync_launchd_plist(exe: &Path) -> Result<(PathBuf, bool), CliError> {
+    let plist_path = launchd_plist_path();
+    if let Some(parent) = plist_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| CliError {
+            exit_code: 1,
+            code: "io_error".into(),
+            message: format!("Failed creating LaunchAgents directory: {e}"),
+            hint: None,
+            next_commands: Vec::new(),
+        })?;
+    }
+    let home = corral_core::paths::home_dir();
+    let logs_dir = home.join("Library").join("Logs").join("corral");
+    let _ = fs::create_dir_all(&logs_dir);
+    let stable_exe = stable_corral_exe(exe);
+    let path_env = corral_core::shell_env::resolved_path();
+    let xml = render_launchd_plist(&stable_exe, path_env, &home);
+    let unchanged = fs::read_to_string(&plist_path)
+        .ok()
+        .is_some_and(|existing| existing == xml);
+    if unchanged {
+        return Ok((plist_path, false));
+    }
     fs::write(&plist_path, xml).map_err(|e| CliError {
         exit_code: 1,
         code: "io_error".into(),
@@ -465,19 +507,42 @@ fn write_launchd_plist(exe: &Path) -> Result<PathBuf, CliError> {
         hint: None,
         next_commands: Vec::new(),
     })?;
-    Ok(plist_path)
+    Ok((plist_path, true))
+}
+
+/// Restarts an already-running local remote service using the newly installed
+/// `corral` executable after an in-place CLI upgrade (`corral update`).
+pub fn restart_if_running_via_installed_exe() {
+    let dir = remote_dir();
+    let state = load_state_from(&dir);
+    if !state.wanted || read_live_pid_in(&dir).is_none() {
+        return;
+    }
+    let bin = corral_core::shell_env::which("corral")
+        .or_else(|| std::env::current_exe().ok().map(|p| stable_corral_exe(&p)));
+    if let Some(exe) = bin {
+        let _ = Command::new(exe)
+            .args(["remote", "on", "--force", "--quiet"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// Ensures `corral-rs serve` is running. Returns `(pid, started_or_restarted)`.
 fn ensure_service_running(dir: &Path, force: bool) -> Result<(Option<u32>, bool), CliError> {
-    if let Some(pid) = read_live_pid_in(dir) {
-        if !force {
-            return Ok((Some(pid), false));
-        }
-    }
+    let previous_pid = read_live_pid_in(dir);
+    let running_version = if previous_pid.is_some() {
+        extract_running_version(read_status_snapshot(dir).as_ref())
+    } else {
+        None
+    };
+    let version_stale =
+        previous_pid.is_some() && running_version.as_deref() != Some(env!("CARGO_PKG_VERSION"));
 
     if std::env::var("CORRAL_REMOTE_NO_SPAWN").ok().as_deref() == Some("1") {
-        return Ok((read_live_pid_in(dir), false));
+        return Ok((previous_pid, false));
     }
 
     let exe = std::env::current_exe().map_err(|e| CliError {
@@ -490,41 +555,60 @@ fn ensure_service_running(dir: &Path, force: bool) -> Result<(Option<u32>, bool)
 
     #[cfg(target_os = "macos")]
     if !is_custom_state_dir() {
-        let plist = if launchd_plist_path().is_file() {
-            launchd_plist_path()
-        } else {
-            write_launchd_plist(&exe)?
-        };
+        let (plist, plist_changed) = sync_launchd_plist(&exe)?;
+        let need_restart = force || plist_changed || version_stale;
+        if previous_pid.is_some() && !need_restart {
+            return Ok((previous_pid, false));
+        }
         if let Some(uid) = current_uid() {
             let domain_service = format!("gui/{uid}/{LAUNCHD_LABEL}");
-            let kick = Command::new("launchctl")
+            if need_restart {
+                // Reload the job definition whenever the plist or binary version changed;
+                // `launchctl kickstart -k` alone keeps the old cached ProgramArguments.
+                let _ = Command::new("launchctl")
+                    .args(["bootout", &domain_service])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if let Some(old_pid) = previous_pid {
+                    let wait_old = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < wait_old && is_pid_alive(old_pid) {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    if is_pid_alive(old_pid) {
+                        let _ = stop_service(dir);
+                    }
+                }
+            }
+            let _ = Command::new("launchctl")
+                .args(["bootstrap", &format!("gui/{uid}"), &plist.to_string_lossy()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = Command::new("launchctl")
                 .args(["kickstart", "-k", &domain_service])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            if !kick.is_ok_and(|s| s.success()) {
-                let _ = Command::new("launchctl")
-                    .args(["bootstrap", &format!("gui/{uid}"), &plist.to_string_lossy()])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                let _ = Command::new("launchctl")
-                    .args(["kickstart", "-k", &domain_service])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
+
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 if let Some(pid) = read_live_pid_in(dir) {
-                    return Ok((Some(pid), true));
+                    if !need_restart || Some(pid) != previous_pid {
+                        return Ok((Some(pid), true));
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(120));
             }
         }
     }
 
-    if force {
+    let need_restart = force || version_stale;
+    if previous_pid.is_some() && !need_restart {
+        return Ok((previous_pid, false));
+    }
+
+    if previous_pid.is_some() && need_restart {
         let _ = stop_service(dir);
     }
 
@@ -550,7 +634,9 @@ fn ensure_service_running(dir: &Path, force: bool) -> Result<(Option<u32>, bool)
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Some(pid) = read_live_pid_in(dir) {
-            return Ok((Some(pid), true));
+            if !need_restart || Some(pid) != previous_pid {
+                return Ok((Some(pid), true));
+            }
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -600,13 +686,7 @@ pub fn cmd_status_with_devices(
     if local_hints.is_empty() && state.local_enabled && effective_port > 0 {
         local_hints = build_local_hints(effective_port);
     }
-    let running_version = snapshot
-        .as_ref()
-        .and_then(|s| s.get("version"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(env!("CARGO_PKG_VERSION"))
-        .to_string();
+    let running_version = extract_running_version(snapshot.as_ref());
     let online = snapshot
         .as_ref()
         .and_then(|s| s.get("online"))
@@ -642,12 +722,10 @@ pub fn cmd_status_with_devices(
         .collect();
     let mut payload = json!({
         "running": running,
-        "enabled": running,
         "wanted": state.wanted,
         "autostart": autostart_is_installed(),
         "pid": pid,
         "version": running_version,
-        "remote_dir": dir,
         "host_id": state.host_id,
         "host_name": state.host_name,
         "relay_enabled": state.relay_enabled,
@@ -678,7 +756,10 @@ pub fn cmd_status_with_devices(
             pid.map(|p| format!(" (pid {p})")).unwrap_or_default()
         );
         println!("  wanted         : {}", state.wanted);
-        println!("  version        : {}", running_version);
+        println!(
+            "  version        : {}",
+            running_version.as_deref().unwrap_or("unknown")
+        );
         println!("  remote_dir     : {}", dir.display());
         println!("  host_id        : {}", state.host_id);
         println!("  host_name      : {}", state.host_name);
@@ -1448,4 +1529,36 @@ pub fn cmd_whoami(as_json: bool, compact: bool) -> Result<(), CliError> {
         println!("Not signed in.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_running_version_never_fabricates_cli_version() {
+        assert_eq!(extract_running_version(None), None);
+        assert_eq!(extract_running_version(Some(&json!({}))), None);
+        assert_eq!(
+            extract_running_version(Some(&json!({"version": "  "}))),
+            None
+        );
+        assert_eq!(
+            extract_running_version(Some(&json!({"version": "1.0.18"}))),
+            Some("1.0.18".to_string())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn render_launchd_plist_embeds_exe_and_resolved_path() {
+        let xml = render_launchd_plist(
+            Path::new("/opt/homebrew/bin/corral"),
+            "/opt/homebrew/bin:/usr/bin:/bin",
+            Path::new("/tmp/corral-test-home"),
+        );
+        assert!(xml.contains("<string>/opt/homebrew/bin/corral</string>"));
+        assert!(xml.contains("<string>/opt/homebrew/bin:/usr/bin:/bin</string>"));
+        assert!(xml.contains("<string>serve</string>"));
+    }
 }

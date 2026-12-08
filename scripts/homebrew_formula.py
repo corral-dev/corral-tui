@@ -171,12 +171,14 @@ def build_formula(version: str, slots: dict[str, tuple[str, str, bool]], repo: s
             '      bin.install "corral-rs/target/release/corral-tui-rs"',
             "    end",
             '    bin.install_symlink "corral-rs" => "corral"',
+            '    pkgshare.install "plugins" if File.directory?("plugins")',
         ]
     else:
         install_lines += [
             '    bin.install "corral-rs"',
             '    bin.install "corral-tui-rs"',
             '    bin.install_symlink "corral-rs" => "corral"',
+            '    pkgshare.install "plugins" if File.directory?("plugins")',
         ]
     install_lines.append("  end")
 

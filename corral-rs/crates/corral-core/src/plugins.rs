@@ -624,6 +624,67 @@ pub fn doctor_plugins_in(plugins_root: &Path) -> Vec<PluginDoctorEntry> {
     out
 }
 
+/// Formats a concise human-readable issue summary for a single unhealthy doctor entry.
+pub fn format_doctor_issue(doc: &PluginDoctorEntry) -> Option<String> {
+    if doc.ok {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !doc.entrypoint_exists {
+        parts.push("entrypoint missing".to_string());
+    } else if !doc.entrypoint_executable {
+        parts.push("entrypoint not executable".to_string());
+    }
+    if !doc.missing_dependencies.is_empty() {
+        parts.push(format!(
+            "missing dependencies: {}",
+            doc.missing_dependencies.join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        parts.push("runtime environment unhealthy".to_string());
+    }
+    Some(parts.join("; "))
+}
+
+/// Attempts automated plugin repairs (index rebuild, executable bit, reinstalling broken official plugins),
+/// then returns `(checks, repaired, remaining_issues)`.
+pub fn repair_plugins_in(
+    plugins_root: &Path,
+) -> (Vec<PluginDoctorEntry>, Vec<String>, Vec<String>) {
+    let mut repaired = Vec::new();
+    if rebuild_plugin_index_in(plugins_root).is_ok() {
+        repaired.push("index.json".to_string());
+    }
+    let initial = doctor_plugins_in(plugins_root);
+    for doc in initial {
+        if doc.ok {
+            continue;
+        }
+        #[cfg(unix)]
+        if doc.entrypoint_exists && !doc.entrypoint_executable {
+            use std::os::unix::fs::PermissionsExt;
+            let ep = Path::new(&doc.entrypoint);
+            if std::fs::set_permissions(ep, std::fs::Permissions::from_mode(0o755)).is_ok() {
+                repaired.push(format!("{}:chmod", doc.name));
+                continue;
+            }
+        }
+        if (!doc.entrypoint_exists || doc.missing_dependencies.is_empty())
+            && upgrade_plugin_in(plugins_root, &doc.name).is_ok()
+        {
+            repaired.push(format!("{}:reinstalled", doc.name));
+        }
+    }
+    let checks = doctor_plugins_in(plugins_root);
+    let issues = checks
+        .iter()
+        .filter(|c| c.enabled && !c.ok)
+        .filter_map(|c| format_doctor_issue(c).map(|msg| format!("{}: {msg}", c.name)))
+        .collect();
+    (checks, repaired, issues)
+}
+
 /// Dispatches a top-level CLI invocation to a plugin executable.
 pub fn dispatch_plugin_cli(entry: &PluginIndexEntry, args: &[String]) -> Result<i32> {
     let ep = Path::new(&entry.entrypoint);
@@ -768,16 +829,26 @@ fn find_official_plugin_source(name: &str) -> Option<PathBuf> {
     {
         candidates.push(PathBuf::from(env_root).join(name));
     }
+    if let Ok(exe) = std::env::current_exe() {
+        let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+        for anc in resolved.ancestors().take(6) {
+            candidates.push(anc.join("share/corral/plugins").join(name));
+            candidates.push(anc.join("plugins").join(name));
+        }
+    }
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(xdg_data).join("corral/plugins").join(name));
+    }
+    candidates.push(
+        crate::paths::home_dir()
+            .join(".local/share/corral/plugins")
+            .join(name),
+    );
     candidates.push(
         crate::paths::home_dir()
             .join("Codes/Corral/cli/plugins")
             .join(name),
     );
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().take(6) {
-            candidates.push(anc.join("plugins").join(name));
-        }
-    }
     candidates
         .into_iter()
         .find(|cand| cand.join("plugin.json").is_file())

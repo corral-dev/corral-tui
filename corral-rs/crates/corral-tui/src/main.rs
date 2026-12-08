@@ -106,12 +106,17 @@ fn parse_args() -> CliArgs {
                     }
                 }
             }
+            "--version" | "-V" => {
+                println!("corral-tui-rs {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 println!(concat!(
                     "corral-tui-rs v",
                     env!("CARGO_PKG_VERSION"),
                     " — Modern Event-Driven Rust TUI for Corral\n\n\
                      OPTIONS:\n  \
+                       --version, -V           Print version and exit\n  \
                        --demo                  Run with synthetic demo sessions\n  \
                        --theme <dark|light>    Override auto OSC 11 theme (F2 toggles live)\n  \
                        --read-only             Do not write back to SQLite layout DB\n  \
@@ -672,9 +677,26 @@ async fn run_event_loop(
 
     if !app.is_demo {
         let tx_u = action_tx.clone();
-        tokio::task::spawn_blocking(move || {
-            let offer = infra::updater::check_for_update_blocking();
-            let _ = tx_u.send(Action::UpdateChecked(offer));
+        tokio::spawn(async move {
+            let run_once = |tx: UnboundedSender<Action>| async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    infra::updater::check_and_stage_update(|offer| {
+                        let _ = tx.send(Action::UpdateChecked(offer));
+                    });
+                })
+                .await;
+            };
+            run_once(tx_u.clone()).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await; // consume immediate first tick
+            loop {
+                interval.tick().await;
+                if tx_u.is_closed() {
+                    break;
+                }
+                run_once(tx_u.clone()).await;
+            }
         });
     }
 
@@ -4671,7 +4693,24 @@ mod tests {
         assert!(svg.contains("</svg>"));
 
         let close_r = app.hits.update_toast_close_rect;
+        let toast_r = app.hits.update_toast_rect;
         assert!(close_r.width >= 2);
+        assert!(toast_r.width > close_r.width);
+
+        // Clicking the toast body emits UpgradeAndRestart.
+        let upgrade_eff = app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toast_r.x + 1,
+            row: toast_r.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(upgrade_eff.iter().any(|e| matches!(
+            e,
+            Effect::UpgradeAndRestart { version, channel }
+                if version == "9.9.9" && channel == "homebrew"
+        )));
+
+        // Clicking the close button dismisses the toast.
         let eff = app.update(Action::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: close_r.x,

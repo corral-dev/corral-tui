@@ -71,6 +71,8 @@ def empty_state(now: float | None = None) -> dict[str, Any]:
         "group_redirects": {},
         "assignments": {},
         "unassigned_since": {},
+        "unassigned_fp": {},
+        "unassigned_flushed_fp": {},
         "split_streaks": {},
         "failure_state": {
             "reason": None,
@@ -100,6 +102,16 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
     out["unassigned_since"] = (
         {str(k): float(v) for k, v in raw.get("unassigned_since", {}).items() if isinstance(v, (int, float))}
         if isinstance(raw.get("unassigned_since"), dict)
+        else {}
+    )
+    out["unassigned_fp"] = (
+        {str(k): str(v) for k, v in raw.get("unassigned_fp", {}).items() if isinstance(v, str)}
+        if isinstance(raw.get("unassigned_fp"), dict)
+        else {}
+    )
+    out["unassigned_flushed_fp"] = (
+        {str(k): str(v) for k, v in raw.get("unassigned_flushed_fp", {}).items() if isinstance(v, str)}
+        if isinstance(raw.get("unassigned_flushed_fp"), dict)
         else {}
     )
     out["split_streaks"] = (
@@ -155,6 +167,10 @@ class SmartlistStore:
         return self.root / "groups.lock"
 
     @property
+    def worker_lock_path(self) -> Path:
+        return self.root / "worker.lock"
+
+    @property
     def audit_path(self) -> Path:
         return self.root / "audit.jsonl"
 
@@ -174,8 +190,19 @@ class SmartlistStore:
     @contextmanager
     def exclusive_lock(self, *, nonblocking: bool = False):
         """Acquire ``LOCK_EX`` on ``groups.lock`` and guarantee close on exit."""
+        with self._file_lock(self.lock_path, nonblocking=nonblocking) as acquired:
+            yield acquired
+
+    @contextmanager
+    def worker_lock(self, *, nonblocking: bool = False):
+        """Serialize refresh workers across processes without holding ``groups.lock`` across LLM calls."""
+        with self._file_lock(self.worker_lock_path, nonblocking=nonblocking) as acquired:
+            yield acquired
+
+    @contextmanager
+    def _file_lock(self, path: Path, *, nonblocking: bool = False):
         _ensure_dir(self.root)
-        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         acquired = False
         try:
             flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)

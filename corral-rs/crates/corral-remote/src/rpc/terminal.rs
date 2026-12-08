@@ -452,7 +452,7 @@ pub fn handle_terminal_rpc(
             let attach_theme = explicit_theme.or(theme);
             let (actual_cols, actual_rows, seq, data) = if let Some(c) = ctx {
                 if let Some(push_tx) = c.hub.push_sender_for(&c.channel_id) {
-                    c.hub.terminals().attach(
+                    match c.hub.terminals().attach(
                         c.channel_id,
                         key.to_string(),
                         pane.clone(),
@@ -462,20 +462,26 @@ pub fn handle_terminal_rpc(
                         allow_vote,
                         attach_theme,
                         push_tx,
-                    )
+                    ) {
+                        Ok(res) => res,
+                        Err(msg) => return err_response(req_id, "unavailable", &msg),
+                    }
                 } else {
                     if active && allow_vote {
                         resize_tmux_window(&pane, cols, rows);
                     }
-                    let (c2, r2, d) =
-                        peek_snapshot(&pane, None).unwrap_or((cols, rows, Vec::new()));
+                    let Some((c2, r2, d)) = peek_snapshot(&pane, None) else {
+                        return err_response(req_id, "unavailable", "failed capturing tmux pane");
+                    };
                     (c2, r2, 1, d)
                 }
             } else {
                 if active && allow_vote {
                     resize_tmux_window(&pane, cols, rows);
                 }
-                let (c2, r2, d) = peek_snapshot(&pane, None).unwrap_or((cols, rows, Vec::new()));
+                let Some((c2, r2, d)) = peek_snapshot(&pane, None) else {
+                    return err_response(req_id, "unavailable", "failed capturing tmux pane");
+                };
                 (c2, r2, 1, d)
             };
             ok_response(

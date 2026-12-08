@@ -19,7 +19,7 @@ DEFAULT_MAX_ACTIVE_SESSIONS = 24
 DEFAULT_FETCH_LIMIT = 200
 DEFAULT_FETCH_FIELDS = (
     "ref,key,id,runtime,title,status,attention,live,keepalive_name,"
-    "mtime,file_mtime,cwd,cwd_display,last_user,initiated_by"
+    "mtime,file_mtime,cwd,cwd_display,first_user_msg,last_user,initiated_by,origin"
 )
 
 _AUTOMATION_EVIDENCE_MARKERS = (
@@ -255,9 +255,11 @@ def normalize_and_filter_sessions(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Apply Layer 1 eligibility filtering and split into ``(active_sessions, pinned_active)``.
 
-    ``active_sessions`` contains eligible human sessions within ``session_ttl`` (default 72 h).
-    ``pinned_active`` contains stale (> ``session_ttl``) live or attention-bearing sessions
-    isolated from the LLM taxonomy and split counts.
+    ``active_sessions`` contains eligible human sessions within ``session_ttl`` (default 36 h).
+    ``pinned_active`` contains stale (> ``session_ttl``) sessions that are actively working or
+    waiting for user input, isolated from the LLM taxonomy and split counts. Idle stale live
+    panes (``attention_kind == "none"``) are excluded so forgotten keepalive panes do not flood
+    the top of Smart List.
     """
     ts = float(time.time() if now is None else now)
     titles_map = title_cache if title_cache is not None else {}
@@ -328,7 +330,7 @@ def normalize_and_filter_sessions(
 
         if (ts - effective_at) <= session_ttl:
             active.append(record)
-        elif live or attention != "none":
+        elif attention in {"working", "waiting"}:
             pinned_active.append(record)
 
     active.sort(key=lambda item: (-item["effective_active_at"], item["key"]))
