@@ -155,80 +155,16 @@ Coordinate parallel agents safely from one workspace: discover sibling sessions 
   <img src="docs/screenshots/a2a.png" alt="Corral A2A peer coordination running corral peers, corral send --ask, corral a2a status, and corral a2a ledger" width="100%">
 </td>
 </tr>
-<tr>
-<td width="46%" valign="middle">
-
-### Background Workflows & Quota Fallback
-
-Orchestrate multi-stage Python playbooks (`corral workflow`) with capability routing, automatic rate-limit fallback (`claude` → `codex`), and resumable checkpoints in the background—without cluttering your interactive session list—and inspect live task DAGs on macOS.
-
-</td>
-<td width="54%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mac-workflows-dark.png">
-    <img src="docs/screenshots/mac-workflows-light.png" alt="Live 24-module workflow DAG graph showing capability routing, automatic fallback routing from quota limits, step JSON details, and resume button" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="46%" valign="middle">
-
-### Real-Time Multi-Assistant Quotas
-
-Inspect read-only 5-hour and 7-day remaining quotas and countdowns across Claude Code, Codex, Antigravity, OpenCode, and Pi via `corral quotas` and the official [subswap](https://github.com/x0c/subswap) plugin—in the CLI as well as Mac and iPhone dashboards.
-
-</td>
-<td width="54%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mac-quotas-dark.png">
-    <img src="docs/screenshots/mac-quotas-light.png" alt="Real-time account quota dashboard showing 5-hour and 7-day ring gauges across Claude, Codex, and Antigravity accounts" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="46%" valign="middle">
-
-### Chat UI <-> Metal Terminal on Mac
-
-Pair with `corral remote pair` and open the native Mac companion (`corral-apple`) to toggle any pane cleanly between rendered Markdown code cards (with drag-selection, Copy, and `:line` Finder links) and a Metal-backed live agent terminal.
-
-[corral-apple →](https://github.com/corral-dev/corral-apple) · [Remote guide →](docs/REMOTE_KNOWLEDGE_BASE.md)
-
-</td>
-<td width="54%">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mac-terminal-dark.png">
-    <img src="docs/screenshots/mac-terminal-light.png" alt="Corral for Mac displaying rendered Markdown chat on the left beside a live Metal-rendered Codex agent terminal on the right" width="100%">
-  </picture>
-</td>
-</tr>
-<tr>
-<td width="46%" valign="middle">
-
-### Pick Up from Your iPhone
-
-Leave your desk without stopping your agents. Connect over local Wi-Fi or your self-hosted E2EE [corral-relay](https://github.com/corral-dev/corral-relay) to triage waiting (`?`) and unread (`●`) sessions, read syntax-highlighted code cards, queue follow-ups, answer questions, and get APNs alerts. (iPhone currently requires building from source with Xcode; no public App Store or TestFlight download yet.)
-
-</td>
-<td width="54%" align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/iphone-sessions-dark.png">
-    <img src="docs/screenshots/iphone-sessions-light.png" alt="Corral for iPhone session list with unread and waiting status indicators across assistants" width="48%">
-  </picture>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/iphone-chat-dark.png">
-    <img src="docs/screenshots/iphone-chat-light.png" alt="Corral for iPhone conversation view with code cards and tool activity" width="48%">
-  </picture>
-</td>
-</tr>
 </table>
 
 **Also in the box:**
 
+- **Background workflows (`corral workflow`):** Run multi-stage Python DAG playbooks with capability routing, automatic rate-limit fallback (`claude` → `codex`), and resumable checkpoints without cluttering your interactive session list.
+- **Multi-assistant quotas (`corral quotas`):** Check read-only 5-hour and 7-day remaining quotas across Claude Code, Codex, Antigravity, OpenCode, and Pi via the official [subswap](https://github.com/x0c/subswap) plugin.
 - **Weekly activity card (`corral flex`):** Generate an animated local summary or 1200×630 PNG across all six assistants—powered by [agentflex](https://github.com/corral-dev/agentflex).
 - **Scriptable automation contract:** `corral list --compact`, `corral search "term" --deep`, and `corral show <id>` emit clean JSON/TSV/JSONL for scripts and coding agents.
 - **Official plugin runtime (`corral plugin`):** Bundles `workflow`, `a2a`, and `subswap` cleanly with zero lock-in and automatic dependency checks.
-- **Concise generated titles:** Optional local-gateway or installed-CLI title summaries keep long histories recognizable at a glance.
+- **Native Apple companions & self-hosted relay:** Pair with `corral remote pair` to continue from the native Mac or iPhone apps ([corral-apple](https://github.com/corral-dev/corral-apple)) over LAN or a self-hosted E2EE [corral-relay](https://github.com/corral-dev/corral-relay).
 
 ---
 
