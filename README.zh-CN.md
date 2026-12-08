@@ -24,11 +24,11 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif">
-    <img src="docs/screenshots/demo-light.gif" alt="Corral 终端日常主力工作流：六大助手实时工作台、Ctrl+N 一键新建会话，以及 Space+Enter 双栏实时 Agent 分屏与 + New pane" width="100%">
+    <img src="docs/screenshots/demo-light.gif" alt="Corral 终端日常主力工作流：点击 + New session 在侧边栏拉起实时编程助手会话，再点击 + New pane 并排打开实时终端分屏" width="100%">
   </picture>
 </p>
 <p align="center">
-  <sub>日常主力旅程：实时终端工作台 → <code>⌃N</code> 拉起六大助手 → <code>Space + ↵</code> 双栏实时分屏与 <code>+ New pane</code>。</sub>
+  <sub>日常主力旅程：实时终端工作台 → 点击 <code>+ New session</code> 拉起新会话并加入侧边栏 → 点击 <code>+ New pane → Terminal</code> 并排实时分屏。</sub>
 </p>
 
 ---

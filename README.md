@@ -24,11 +24,11 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif">
-    <img src="docs/screenshots/demo-light.gif" alt="Corral daily terminal workflow: live six-assistant workspace, Ctrl+N new session, and Space+Enter side-by-side live agent split panes with + New pane" width="100%">
+    <img src="docs/screenshots/demo-light.gif" alt="Corral daily terminal workflow: click + New session to launch a live coding agent into the sidebar, then click + New pane to split side-by-side with a live terminal" width="100%">
   </picture>
 </p>
 <p align="center">
-  <sub>Core daily journey: live terminal workspace → <code>⌃N</code> launch any of 6 agents → <code>Space + ↵</code> side-by-side live split panes &amp; <code>+ New pane</code>.</sub>
+  <sub>Core daily journey: live terminal workspace → click <code>+ New session</code> to spawn a live agent into the sidebar → click <code>+ New pane → Terminal</code> for side-by-side split panes.</sub>
 </p>
 
 ---
