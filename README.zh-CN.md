@@ -28,7 +28,7 @@
   </picture>
 </p>
 <p align="center">
-  <sub>终端完整工作流：<code>Ctrl+N</code> 新建会话 → 实时 Agent TUI → <code>/</code> 与 <code>Focus</code> 快筛 → <code>Ctrl+G</code> 提问跳转 → 双栏实时分屏 → <code>Ctrl+T</code> 会话操作与接力 → <code>Ctrl+F</code> 全文检索 → <code>F2</code> 深浅主题切换。</sub>
+  <sub>真实终端工作流：实时工作台 → <code>Space + ↵</code> 双栏实时分屏与 <code>+ New pane</code> → <code>⌃G</code> 提问跳转 → <code>⌃T</code> 跨助手接力 → <code>Focus</code> 与 <code>/</code> 快筛 → <code>⌃F</code> 全文检索 → <code>⌃N</code> 新建会话。</sub>
 </p>
 
 ---

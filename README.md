@@ -28,7 +28,7 @@
   </picture>
 </p>
 <p align="center">
-  <sub>Full terminal workflow: <code>Ctrl+N</code> new session → live agent TUI → <code>/</code> &amp; <code>Focus</code> filter → <code>Ctrl+G</code> prompt jump → live split panes → <code>Ctrl+T</code> actions &amp; handoff → <code>Ctrl+F</code> search → <code>F2</code> theme toggle.</sub>
+  <sub>Real terminal workflow: live workspace → <code>Space + ↵</code> side-by-side live agents &amp; <code>+ New pane</code> → <code>⌃G</code> prompt jump → <code>⌃T</code> cross-agent handoff → <code>Focus</code> &amp; <code>/</code> quick filter → <code>⌃F</code> full-text search → <code>⌃N</code> new session.</sub>
 </p>
 
 ---
