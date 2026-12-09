@@ -6,6 +6,18 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.29
+
+### English
+
+- Integrated the official `smartlist` session grouping plugin into `corral-tui`'s sidebar.
+- Gated Unix-only lock imports in external dependency management for native Windows compatibility.
+
+### 简体中文
+
+- 在 `corral-tui` 侧边栏接入官方 `smartlist` 智能会话分组插件。
+- 为外部依赖管理中的 Unix 专属文件锁导入增加平台门控，修复原生 Windows 兼容性。
+
 ## 1.0.28
 
 ### English

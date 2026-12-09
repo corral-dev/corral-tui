@@ -300,6 +300,26 @@ impl AppState {
                         self.older_expanded = !self.older_expanded;
                         self.rebuild_rows(None);
                     }
+                    Some(SidebarRow::SmartSectionHeader {
+                        section_id,
+                        collapsed,
+                        ..
+                    }) => {
+                        self.smart_section_collapsed.insert(section_id, !collapsed);
+                        self.rebuild_rows(None);
+                    }
+                    Some(SidebarRow::SmartShowMore {
+                        section_id,
+                        expanded,
+                        ..
+                    }) => {
+                        if expanded {
+                            self.smart_expanded_full_groups.remove(&section_id);
+                        } else {
+                            self.smart_expanded_full_groups.insert(section_id);
+                        }
+                        self.rebuild_rows(None);
+                    }
                     Some(SidebarRow::GroupCard { group_id, .. }) => {
                         let mut new_val = false;
                         if let Some(g) =
@@ -365,6 +385,26 @@ impl AppState {
                     match self.rows.get(self.selected_row).cloned() {
                         Some(SidebarRow::OlderStack { .. }) => {
                             self.older_expanded = !self.older_expanded;
+                            self.rebuild_rows(None);
+                        }
+                        Some(SidebarRow::SmartSectionHeader {
+                            section_id,
+                            collapsed,
+                            ..
+                        }) => {
+                            self.smart_section_collapsed.insert(section_id, !collapsed);
+                            self.rebuild_rows(None);
+                        }
+                        Some(SidebarRow::SmartShowMore {
+                            section_id,
+                            expanded,
+                            ..
+                        }) => {
+                            if expanded {
+                                self.smart_expanded_full_groups.remove(&section_id);
+                            } else {
+                                self.smart_expanded_full_groups.insert(section_id);
+                            }
                             self.rebuild_rows(None);
                         }
                         Some(SidebarRow::SessionCard { session_key, .. }) => {
@@ -1470,10 +1510,18 @@ impl AppState {
                     return true;
                 }
                 if hit(self.hits.focus_chip_rect, x, y) {
-                    self.quick_filter = self.quick_filter.next();
-                    self.list_scroll_lines = 0;
-                    self.scroll_to_selected = true;
-                    self.rebuild_rows(None);
+                    if self.smart_available {
+                        self.toggle_smart_mode(effects);
+                    } else {
+                        self.quick_filter = self.quick_filter.next();
+                        self.list_scroll_lines = 0;
+                        self.scroll_to_selected = true;
+                        self.rebuild_rows(None);
+                    }
+                    return true;
+                }
+                if self.smart_error.is_some() && hit(self.hits.smart_banner_rect, x, y) {
+                    self.trigger_smart_refresh(true, effects);
                     return true;
                 }
 
@@ -1688,6 +1736,26 @@ impl AppState {
                                     self.older_expanded = !self.older_expanded;
                                     self.rebuild_rows(None);
                                 }
+                                SidebarRow::SmartSectionHeader {
+                                    section_id,
+                                    collapsed,
+                                    ..
+                                } => {
+                                    self.smart_section_collapsed.insert(section_id, !collapsed);
+                                    self.rebuild_rows(None);
+                                }
+                                SidebarRow::SmartShowMore {
+                                    section_id,
+                                    expanded,
+                                    ..
+                                } => {
+                                    if expanded {
+                                        self.smart_expanded_full_groups.remove(&section_id);
+                                    } else {
+                                        self.smart_expanded_full_groups.insert(section_id);
+                                    }
+                                    self.rebuild_rows(None);
+                                }
                                 SidebarRow::GroupCard {
                                     group_id,
                                     member_keys,
@@ -1842,6 +1910,16 @@ impl AppState {
             MouseEventKind::Down(btn @ (MouseButton::Middle | MouseButton::Right))
             | MouseEventKind::Up(btn @ (MouseButton::Middle | MouseButton::Right))
             | MouseEventKind::Drag(btn @ (MouseButton::Middle | MouseButton::Right)) => {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right))
+                    && self.modals.is_empty()
+                    && self.smart_available
+                    && self.smart_enabled
+                    && hit(self.hits.focus_chip_rect, x, y)
+                {
+                    self.trigger_smart_refresh(true, effects);
+                    self.status_toast = Some(self.lang.smart_refreshing().to_string());
+                    return true;
+                }
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right))
                     && matches!(self.modals.last(), Some(Modal::NewSession(_)))
                 {

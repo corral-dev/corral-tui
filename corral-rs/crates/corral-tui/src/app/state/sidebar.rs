@@ -67,6 +67,7 @@ impl AppState {
             .sessions
             .get(key)
             .or_else(|| self.extra_search_sessions.get(key))
+            .or_else(|| self.smart_fallback_sessions.get(key))
     }
 
     pub fn session_matches_project_filter(&self, s: &SessionItem) -> bool {
@@ -293,6 +294,7 @@ impl AppState {
             .remove(key)
             .and_then(|s| s.hosted_tmux_name);
         self.extra_search_sessions.remove(key);
+        self.smart_fallback_sessions.remove(key);
         self.data.order.retain(|k| k != key);
         self.extra_search_order.retain(|k| k != key);
         self.data.pinned_sessions.remove(key);
@@ -314,6 +316,11 @@ impl AppState {
         let prev_key = keep_key
             .map(|s| s.to_string())
             .or_else(|| self.selected_session_key());
+
+        if self.is_smart_mode_active() {
+            self.rebuild_smart_rows(prev_key);
+            return;
+        }
 
         let has_query = !self.filter_query.trim().is_empty();
         let entries = self.visible_session_entries();
@@ -722,6 +729,315 @@ impl AppState {
             .rows
             .iter()
             .position(|r| r.is_selectable())
+            .unwrap_or(0);
+    }
+
+    fn rebuild_smart_rows(&mut self, prev_key: Option<String>) {
+        const OPTIMISTIC_STAGING_RECENCY_SECS: f64 = 300.0;
+        const SMART_GROUP_PREVIEW_LIMIT: usize = 3;
+        const SMART_DEFAULT_EXPANDED_GROUP_COUNT: usize = 4;
+
+        let has_scope = !self.runtime_filters.is_empty() || !self.project_filters.is_empty();
+        let now = now_epoch();
+
+        // Build live candidate lookup respecting runtime/project filters and tombstones.
+        let mut live_by_key: HashMap<String, SessionItem> = HashMap::new();
+        let mut filtered_live_order: Vec<String> = Vec::new();
+        for key in &self.data.order {
+            if self.tombstones.contains(key) {
+                continue;
+            }
+            let Some(s) = self.data.sessions.get(key) else {
+                continue;
+            };
+            if !self.runtime_filters.is_empty() && !self.runtime_filters.contains(&s.runtime) {
+                continue;
+            }
+            if !self.session_matches_project_filter(s) {
+                continue;
+            }
+            live_by_key.insert(key.clone(), s.clone());
+            filtered_live_order.push(key.clone());
+        }
+
+        let mut fallback_store: HashMap<String, SessionItem> = HashMap::new();
+
+        struct SmartSection {
+            id: String,
+            title: String,
+            is_staging: bool,
+            is_pinned_active: bool,
+            is_smart_group: bool,
+            keys: Vec<String>,
+        }
+
+        let mut sections: Vec<SmartSection> = Vec::new();
+        let mut total_visible = 0usize;
+
+        if let Some(snapshot) = self.smart_snapshot.clone() {
+            let mut seen: HashSet<String> = HashSet::new();
+
+            let mut resolve_members = |members: &[crate::infra::smartlist::SmartListMember],
+                                       allow_fallback: bool,
+                                       fb_map: &mut HashMap<String, SessionItem>|
+             -> Vec<String> {
+                let mut out = Vec::new();
+                for m in members {
+                    if self.tombstones.contains(&m.key)
+                        || (!m.ref_id.is_empty() && self.tombstones.contains(&m.ref_id))
+                    {
+                        continue;
+                    }
+                    if !seen.insert(m.key.clone()) {
+                        continue;
+                    }
+                    if live_by_key.contains_key(&m.key) {
+                        out.push(m.key.clone());
+                    } else if allow_fallback {
+                        let fb = m.to_fallback_session_item();
+                        if !self.runtime_filters.is_empty()
+                            && !self.runtime_filters.contains(&fb.runtime)
+                        {
+                            continue;
+                        }
+                        if !self.session_matches_project_filter(&fb) {
+                            continue;
+                        }
+                        fb_map.insert(fb.key.clone(), fb);
+                        out.push(m.key.clone());
+                    }
+                }
+                out
+            };
+
+            let mut staging_keys =
+                resolve_members(&snapshot.staging_new, false, &mut fallback_store);
+            let pinned_keys = resolve_members(&snapshot.pinned_active, true, &mut fallback_store);
+
+            let mut ordered_groups: Vec<(f64, usize, SmartSection)> = Vec::new();
+            for (idx, group) in snapshot.groups.iter().enumerate() {
+                let keys = resolve_members(&group.sessions, true, &mut fallback_store);
+                if !keys.is_empty() {
+                    let last_active = keys
+                        .iter()
+                        .filter_map(|k| {
+                            live_by_key
+                                .get(k)
+                                .or_else(|| fallback_store.get(k))
+                                .map(|s| s.mtime)
+                        })
+                        .fold(group.last_active_at, f64::max);
+                    ordered_groups.push((
+                        last_active,
+                        idx,
+                        SmartSection {
+                            id: format!("smart.group.{}", group.id),
+                            title: if group.name.is_empty() {
+                                group.id.clone()
+                            } else {
+                                group.name.clone()
+                            },
+                            is_staging: false,
+                            is_pinned_active: false,
+                            is_smart_group: true,
+                            keys,
+                        },
+                    ));
+                }
+            }
+
+            let fallback_keys =
+                resolve_members(&snapshot.fallback_recent, true, &mut fallback_store);
+            if !fallback_keys.is_empty() {
+                let last_active = fallback_keys
+                    .iter()
+                    .filter_map(|k| {
+                        live_by_key
+                            .get(k)
+                            .or_else(|| fallback_store.get(k))
+                            .map(|s| s.mtime)
+                    })
+                    .fold(0.0_f64, f64::max);
+                ordered_groups.push((
+                    last_active,
+                    snapshot.groups.len(),
+                    SmartSection {
+                        id: "smart.fallback".to_string(),
+                        title: self.lang.smart_fallback_title().to_string(),
+                        is_staging: false,
+                        is_pinned_active: false,
+                        is_smart_group: false,
+                        keys: fallback_keys,
+                    },
+                ));
+            }
+
+            ordered_groups.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+            // 0ms optimistic staging for brand-new live sessions active within 5 minutes.
+            for key in &filtered_live_order {
+                if let Some(s) = live_by_key.get(key) {
+                    if s.live
+                        && (now - s.mtime) <= OPTIMISTIC_STAGING_RECENCY_SECS
+                        && seen.insert(key.clone())
+                    {
+                        staging_keys.insert(0, key.clone());
+                    }
+                }
+            }
+
+            if !staging_keys.is_empty() {
+                sections.push(SmartSection {
+                    id: "smart.staging".to_string(),
+                    title: self.lang.smart_staging_title().to_string(),
+                    is_staging: true,
+                    is_pinned_active: false,
+                    is_smart_group: false,
+                    keys: staging_keys,
+                });
+            }
+            if !pinned_keys.is_empty() {
+                sections.push(SmartSection {
+                    id: "smart.pinned_active".to_string(),
+                    title: self.lang.smart_pinned_active_title().to_string(),
+                    is_staging: false,
+                    is_pinned_active: true,
+                    is_smart_group: false,
+                    keys: pinned_keys,
+                });
+            }
+            for (_, _, sec) in ordered_groups {
+                sections.push(sec);
+            }
+        }
+        self.smart_fallback_sessions = fallback_store;
+
+        // Cold-start or empty-snapshot fallback: show live sessions under Recent Other.
+        if sections.is_empty() && !filtered_live_order.is_empty() {
+            sections.push(SmartSection {
+                id: "smart.fallback".to_string(),
+                title: self.lang.smart_fallback_title().to_string(),
+                is_staging: false,
+                is_pinned_active: false,
+                is_smart_group: false,
+                keys: filtered_live_order,
+            });
+        }
+
+        // Count non-pinned/non-staging group sections to apply the 4-group default expansion rule.
+        let group_section_count = sections
+            .iter()
+            .filter(|s| !s.is_staging && !s.is_pinned_active)
+            .count();
+
+        let mut rows: Vec<SidebarRow> = Vec::with_capacity(64);
+        let mut raw_sections: Vec<(String, usize, usize, usize)> =
+            Vec::with_capacity(sections.len());
+        let mut group_ord = 0usize;
+
+        for sec in sections {
+            let count = sec.keys.len();
+            total_visible += count;
+
+            let default_collapsed = if has_scope || sec.is_staging || sec.is_pinned_active {
+                false
+            } else {
+                let ord = group_ord;
+                group_ord += 1;
+                if group_section_count <= 1 {
+                    false
+                } else {
+                    ord >= SMART_DEFAULT_EXPANDED_GROUP_COUNT
+                }
+            };
+            let collapsed = if has_scope {
+                false
+            } else {
+                self.smart_section_collapsed
+                    .get(&sec.id)
+                    .copied()
+                    .unwrap_or(default_collapsed)
+            };
+
+            let first_row = rows.len();
+            rows.push(SidebarRow::SmartSectionHeader {
+                section_id: sec.id.clone(),
+                title: sec.title.clone(),
+                count,
+                collapsed,
+                is_staging: sec.is_staging,
+            });
+
+            if !collapsed {
+                let show_all = has_scope
+                    || !sec.is_smart_group
+                    || self.smart_expanded_full_groups.contains(&sec.id)
+                    || count <= SMART_GROUP_PREVIEW_LIMIT;
+                let display_count = if show_all {
+                    count
+                } else {
+                    SMART_GROUP_PREVIEW_LIMIT
+                };
+                for (idx, key) in sec.keys.iter().take(display_count).enumerate() {
+                    let stripe = (display_count - 1 - idx) % 2 == 1;
+                    rows.push(SidebarRow::SessionCard {
+                        session_key: key.clone(),
+                        in_group: None,
+                        is_last_member: false,
+                        stripe,
+                        title_match_indices: Vec::new(),
+                    });
+                }
+                if sec.is_smart_group && !has_scope && count > SMART_GROUP_PREVIEW_LIMIT {
+                    rows.push(SidebarRow::SmartShowMore {
+                        section_id: sec.id.clone(),
+                        hidden_count: count - SMART_GROUP_PREVIEW_LIMIT,
+                        expanded: show_all,
+                    });
+                }
+            }
+
+            raw_sections.push((sec.title, count, first_row, rows.len()));
+        }
+
+        self.visible_session_count = total_visible;
+
+        let mut offsets = Vec::with_capacity(rows.len() + 1);
+        let mut acc = 0usize;
+        offsets.push(0);
+        for r in &rows {
+            acc += r.height() as usize;
+            offsets.push(acc);
+        }
+        self.section_anchors = raw_sections
+            .into_iter()
+            .map(
+                |(label, count, first_row_idx, end_row_idx)| SidebarSectionAnchor {
+                    label,
+                    count,
+                    start_line: offsets.get(first_row_idx).copied().unwrap_or(0),
+                    end_line: offsets.get(end_row_idx).copied().unwrap_or(acc),
+                    first_row_idx,
+                },
+            )
+            .collect();
+        self.rows = rows;
+        self.row_line_offsets = offsets;
+
+        if let Some(pk) = prev_key {
+            if let Some(pos) = self.rows.iter().position(|r| match r {
+                SidebarRow::SessionCard { session_key, .. } => session_key == &pk,
+                _ => false,
+            }) {
+                self.selected_row = pos;
+                return;
+            }
+        }
+        self.selected_row = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, SidebarRow::SessionCard { .. }))
+            .or_else(|| self.rows.iter().position(|r| r.is_selectable()))
             .unwrap_or(0);
     }
 

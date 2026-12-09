@@ -1,6 +1,6 @@
 # Corral Smart Session List Plugin Design
 
-Status: **Proposed Backend Architecture (2026-12-04); frontend presentation deferred.**
+Status: **Backend & Client Surfaces Implemented (2026-12-09): plugin backend, Apple (Mac/iOS), and Rust TUI.**
 
 This document specifies the backend architecture, pluginization boundaries, dynamic domain grouping algorithm ("Dynamic Domain Area"), LLM invocation pipeline, and remote RPC contract for Corral's **Smart Session List** (`smartlist`) official plugin.
 
@@ -27,7 +27,7 @@ Smart Session List is an **official external executable plugin** (`name: "smartl
 | **SeshKit** | Native history parsing, real activity timestamps (`effective_session_time` → `mtime`), normalized excerpts, `cwd`/`project`, and runtime continuation metadata (`superseded_by`). |
 | **Corral Core** | Session discovery (`scan_index`), liveness (`liveness.annotate`), `AttentionStore`, `TitleState` resolved titles, `infer_session_origin()`, plugin visibility (`is_hidden_session`), plugin lifecycle (`corral plugin`), and on-demand remote RPC bridge (`PluginRpcManager`). |
 | **`smartlist` Plugin** | Recent-session filtering, dynamic domain taxonomy induction, adaptive split/collapse state machine, LLM classification pipeline, durable state (`groups.json`), CLI commands, and `smartlist.*` stdio JSON-RPC server. |
-| **Clients (TUI / Mac / iOS)** | Read-only consumers of `smartlist.*` projection snapshots (gated on `hello.capabilities.plugins.smartlist`; UI design deferred to a follow-up phase). |
+| **Clients (TUI / Mac / iOS)** | Read-only consumers of `smartlist.*` projection snapshots (Apple gated on `hello.capabilities.plugins.smartlist`; Rust TUI gated on local enabled `smartlist.` plugin via on-demand `--rpc-stdio`). |
 
 **Zero reverse imports:** Corral Core never imports `corral_smartlist`, and the plugin's isolated `.venv` never installs `corral`, `textual`, or the Rust `_native` wheel. Disabling or removing `smartlist` leaves Core cold-start latency, memory footprint, and `list_snapshot` payloads completely unchanged.
 
@@ -139,7 +139,7 @@ From the `$CORRAL_BIN list --json --limit 200` snapshot, exclude:
 - **Session recency window (`session_ttl`):** Default **36 hours** (owner ruling 2026-12-08: older sessions are out of focus and should not linger in Smart List), configurable. Computed dynamically at read/projection time so expired sessions disappear immediately on wall-clock drift without waiting for a worker rewrite.
 - **Domain recency:** `group.last_active_at = max(effective_active_at of active members)`. When active member count drops to `0`, the group projects as `dormant` (hidden from the active list) while retaining metadata for **`dormant_memory_ttl = 14 days`** so returning work can reactivate the same group ID and name.
 - **Stale active-attention isolation:** A session older than `session_ttl` is surfaced in `pinned_active` only when it is actively working or waiting for user input (`attention_kind` in `{"working", "waiting"}`). Idle stale keepalive panes (`live == true`, `attention_kind == "none"`) and old `unread` rows are excluded rather than flooding the top of Smart List. Client-side 0 ms optimistic staging (`smartStagingNew`) only inserts unseen `live` sessions that were active within the last 5 minutes, preventing stale pinned/out-of-window live sessions from getting stuck in "Organizing".
-- **Canonical ordering:** Active domains sort by `last_active_at` descending; sessions within each domain sort by `effective_active_at` descending.
+- **Canonical ordering:** Active domains and the non-empty `fallback_recent` ("Recent Other") bucket sort together by `last_active_at` descending (using each section's most recent member activity), so newly opened unassigned sessions surface at the top alongside active work rather than being buried at the bottom; sessions within each section sort by `effective_active_at` descending.
 
 ---
 
@@ -181,15 +181,15 @@ A domain group is useful when a user can scan it at a glance (**target density: 
 To stay reliable on `budget-chat` / routed reasoning models and serial local CLIs, taxonomy work is split into three small, bounded prompts:
 
 1. **Fast Track (Incremental Assignment)**
-   - **Input:** Active groups only (`gid`, `name`, 1-line `desc`; omit samples when `K > 10`) + micro-batch of **3–5 pending sessions** (`sid`, `title`, peeled `user_intent` placed *before* `project/cwd`, `age`). Short IDs (`s1..s5`, `g1..gK`) prevent UUID hallucination.
-   - **Prompt framing:** Explicitly group by work goal/intent rather than directory; generic/empty intents must return `unassigned`.
+   - **Input:** Active groups only (`gid`, `name`, 1-line `desc`; omit samples when `K > 10`) + micro-batch of **3–5 pending sessions** (`sid`, `title`, peeled `user_intent` from `first_user_msg`, optional `latest_msg` from `last_user` when distinct, `project`, `age`). Short IDs (`s1..s5`, `g1..gK`) prevent UUID hallucination.
+   - **Prompt framing:** Classify strictly by primary work goal/product/topic (weighing `title` and `latest_msg` heavily rather than incidental keyword mentions in pasted background text); generic/empty intents or weak keyword-only overlaps must return `unassigned`.
    - **Output:** Strict JSON mapping each `sid` to `{action: "assign_active" | "unassigned", gid?, fit: "fit" | "no_fit"}`. Only `"fit"` assigns; omitted `sid`s remain pending for retry rather than silently becoming `unassigned`.
 2. **Unassigned Buffer Flush** (triggered when `len(unassigned) >= 2` or oldest unassigned `>= 5–10 min`)
-   - **Input:** Buffered `unassigned` sessions + 14-day `dormant` root groups (excluding `collapsed`/`split` tombstones) + active root group names (to avoid duplicates).
-   - **Output:** `{reactivate(dormant_gid, sids[]) | create(name, desc, sids[]) | keep_unassigned(sids[])}`. Requires `>= 2` related sessions or a strong distinct project/workstream signal to `create`.
+   - **Input:** Buffered `unassigned` sessions + 14-day `dormant` root groups (excluding `collapsed`/`split` tombstones) + active assignable group names (to avoid duplicates, including active split children).
+   - **Output:** `{reactivate(dormant_gid, sids[]) | create(name, desc, sids[]) | keep_unassigned(sids[])}`. Reactivate a dormant group only when the session's primary goal genuinely matches that domain (never force-fit on incidental tool/protocol keywords). Requires `>= 2` related sessions or a strong distinct project/workstream signal to `create`.
 3. **Slow Track (Periodic Consolidation, every 6–12 h)**
-   - **Input:** Active groups (`gid`, `parent_domain_id`, `name`, `desc`, `locked_name`, member titles).
-   - **Output:** `merges` (only compatible root-with-root or explicit detachment), `desc_updates` (high name inertia; `locked_name == true` immutable).
+   - **Input:** Active groups (`gid`, `parent_domain_id`, `name`, `desc`, `locked_name`, active members with `sid`/`title`/`project`).
+   - **Output:** `merges` (only compatible root-with-root), `desc_updates` (high name inertia; `locked_name == true` immutable), and conservative `reassignments` (`[{sid, target_gid | null}]`) to move or evict clear misfit sessions without touching `pinned` entries.
 
 ### 6.3 Cold-Start Bootstrap & Stateless Title Readiness
 

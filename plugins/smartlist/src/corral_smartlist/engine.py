@@ -243,6 +243,7 @@ class SmartlistEngine:
             "keep_unified": [],
             "collapses": [],
             "merges": 0,
+            "reassignments": 0,
             "llm_skipped_reason": None,
         }
 
@@ -611,7 +612,7 @@ class SmartlistEngine:
                     buffered_sessions = [active_by_key[k] for k in buffered_keys[:10]]
                     dormant_pool = state_machine.dormant_reactivation_pool(working, now=now)
                     active_names = [
-                        str(g.get("name") or "") for g in state_machine.active_root_groups(working).values()
+                        str(g.get("name") or "") for g in state_machine.active_assignable_groups(working).values()
                     ]
                     prompt, sid_map, gid_map = llm.build_flush_prompt(
                         buffered_sessions, dormant_pool, active_names, now=now
@@ -776,7 +777,9 @@ class SmartlistEngine:
                 titles_by_group = {
                     gid: [s["title"] for s in slist] for gid, slist in members_by_group.items()
                 }
-                prompt, gid_map = llm.build_consolidate_prompt(assignable_now, titles_by_group)
+                prompt, gid_map, sid_map = llm.build_consolidate_prompt(
+                    assignable_now, titles_by_group, members_by_group=members_by_group
+                )
                 res = transport.complete(prompt, track="consolidate")
                 if not res.ok:
                     self._record_failure(working, res.error_reason or "unreachable", now=now)
@@ -795,7 +798,11 @@ class SmartlistEngine:
                         if isinstance(asn, dict) and asn.get("pinned") and asn.get("group_id")
                     }
                     validated, verr = llm.validate_consolidate_response(
-                        res.parsed, gid_map, assignable_now, pinned_group_ids=pinned_gids
+                        res.parsed,
+                        gid_map,
+                        assignable_now,
+                        pinned_group_ids=pinned_gids,
+                        sid_map=sid_map,
                     )
                     if verr or validated is None:
                         self._record_failure(working, verr or "schema_rejected", now=now)
@@ -829,6 +836,42 @@ class SmartlistEngine:
                         for gid, new_desc in validated["desc_updates"].items():
                             if gid in groups and isinstance(groups[gid], dict):
                                 groups[gid]["desc"] = new_desc
+                        for move in validated.get("reassignments") or []:
+                            skey = move["session_key"]
+                            sess = active_by_key.get(skey)
+                            if sess is None:
+                                continue
+                            prev = assignments.get(skey) if isinstance(assignments.get(skey), dict) else {}
+                            if prev.get("pinned"):
+                                continue
+                            target_id = move["target_id"]
+                            if target_id is None:
+                                if skey in assignments:
+                                    assignments.pop(skey, None)
+                                    unassigned_since[skey] = now
+                                    unassigned_fp[skey] = sess["input_fp"]
+                                    unassigned_flushed_fp[skey] = sess["input_fp"]
+                                    actions["reassignments"] += 1
+                            elif target_id in groups and groups[target_id].get("status") == "active":
+                                current_gid = state_machine.resolve_redirect(str(prev.get("group_id") or ""), redirects)
+                                if current_gid != target_id:
+                                    assignments[skey] = {
+                                        "group_id": target_id,
+                                        "input_fp": sess["input_fp"],
+                                        "title_state": sess["title_state"],
+                                        "source": "llm",
+                                        "pinned": False,
+                                        "assigned_at": now,
+                                        "reevaluated_on_stable": bool(prev.get("reevaluated_on_stable")),
+                                    }
+                                    groups[target_id]["last_active_at"] = max(
+                                        float(groups[target_id].get("last_active_at") or 0.0),
+                                        sess["effective_active_at"],
+                                    )
+                                    unassigned_since.pop(skey, None)
+                                    unassigned_fp.pop(skey, None)
+                                    unassigned_flushed_fp.pop(skey, None)
+                                    actions["reassignments"] += 1
                         working["last_consolidation_at"] = now
                         self._audit(
                             track="consolidate",
@@ -839,6 +882,7 @@ class SmartlistEngine:
                             actions_summary={
                                 "merges": actions["merges"],
                                 "desc_updates": len(validated["desc_updates"]),
+                                "reassignments": actions["reassignments"],
                             },
                         )
 

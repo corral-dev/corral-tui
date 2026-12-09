@@ -523,21 +523,24 @@ def _format_age(seconds: float) -> str:
 
 
 def _session_prompt_rows(sessions: list[dict[str, Any]], *, now: float) -> tuple[list[dict[str, str]], dict[str, str]]:
-    """Build compact session rows with short IDs ``s1..sN`` and ``user_intent`` placed before ``project``."""
+    """Build compact session rows with short IDs ``s1..sN``, ``user_intent``, and distinct ``latest_msg``."""
     rows: list[dict[str, str]] = []
     sid_to_key: dict[str, str] = {}
     for idx, sess in enumerate(sessions, start=1):
         sid = f"s{idx}"
         sid_to_key[sid] = sess["key"]
-        rows.append(
-            {
-                "sid": sid,
-                "title": str(sess.get("title") or "")[:120],
-                "user_intent": str(sess.get("user_intent") or "")[:200],
-                "project": str(sess.get("project") or ""),
-                "age": _format_age(now - float(sess.get("effective_active_at") or now)),
-            }
-        )
+        user_intent = str(sess.get("user_intent") or "").strip()[:180]
+        latest_msg = str(sess.get("last_user") or "").strip()[:180]
+        row: dict[str, str] = {
+            "sid": sid,
+            "title": str(sess.get("title") or "")[:120],
+            "user_intent": user_intent,
+            "project": str(sess.get("project") or ""),
+            "age": _format_age(now - float(sess.get("effective_active_at") or now)),
+        }
+        if latest_msg and latest_msg != user_intent:
+            row["latest_msg"] = latest_msg
+        rows.append(row)
     return rows, sid_to_key
 
 
@@ -569,10 +572,11 @@ def build_fast_track_prompt(
         f"{PROMPT_MARKER}fast]\n"
         "You classify coding sessions into existing active work-domain groups.\n"
         "Rules:\n"
-        "1. Group strictly by work goal/product/topic, NOT by generic parent folders (e.g. Codes, ~, tmp, proj).\n"
-        "2. Use \"unassigned\" for one-off unrelated chores, generic/unclear intents, or when no group genuinely fits.\n"
-        "3. Use ONLY the provided sid and gid identifiers. Do not invent new groups.\n"
-        "4. Output ONLY compact raw JSON (no markdown fences, no commentary) with key 'decisions' mapping each sid to:\n"
+        "1. Classify strictly by the session's PRIMARY work goal/product/topic (weigh title and latest_msg heavily; do NOT match by generic parent folders like Codes, ~, tmp, proj).\n"
+        "2. Do NOT force-match a session to a group merely because a tool, protocol, or buzzword (e.g. MCP, Skill, CLI, Agent, E2E) is mentioned in passing inside pasted background text in user_intent.\n"
+        "3. Use \"unassigned\" for one-off unrelated chores, generic/unclear intents, or whenever no active group genuinely shares the same primary workstream.\n"
+        "4. Use ONLY the provided sid and gid identifiers. Do not invent new groups.\n"
+        "5. Output ONLY compact raw JSON (no markdown fences, no commentary) with key 'decisions' mapping each sid to:\n"
         "   {\"action\": \"assign_active\", \"gid\": \"gX\", \"fit\": \"fit\"}\n"
         "   or {\"action\": \"unassigned\", \"fit\": \"no_fit\"}.\n\n"
         f"Active groups:\n{json.dumps(g_rows, ensure_ascii=False)}\n\n"
@@ -623,9 +627,9 @@ def build_flush_prompt(
         f"{PROMPT_MARKER}flush]\n"
         "You organize unassigned sessions into dormant or new work-domain groups.\n"
         "Rules:\n"
-        "1. Prefer reactivating a matching dormant group before creating a new domain.\n"
-        "2. Group strictly by shared work goal/product/topic, NOT by generic parent folders (e.g. Codes, ~, tmp, proj).\n"
-        "3. Create a new group ONLY for >= 2 genuinely related sessions (or 1 session only if it is a clear standalone product/workstream). Put isolated one-off chores into keep_unassigned.\n"
+        "1. Reactivate a dormant group ONLY when a session's PRIMARY work goal (weighing title and latest_msg heavily) clearly belongs to that dormant group's exact domain. Do NOT force-fit a session into a dormant group merely because of incidental keywords (e.g. mentioning 'MCP', 'Skill', 'CLI', 'Agent') in pasted background text.\n"
+        "2. Group strictly by shared primary work goal/product/topic, NOT by generic parent folders (e.g. Codes, ~, tmp, proj).\n"
+        "3. Create a new group ONLY for >= 2 genuinely related sessions (or 1 session only if it is a clear standalone product/workstream). Put isolated one-off chores or uncertain sessions into keep_unassigned.\n"
         "4. Domain names MUST be natural, grammatical, and sidebar-friendly (concise 1-4 word phrase or equivalent length in the sessions' dominant language). Connect multi-facet topics with a natural conjunction rather than stacking bare nouns; keep desc to one short phrase.\n"
         "5. Avoid duplicating any existing active domain name.\n"
         "6. Output ONLY compact raw JSON (no markdown fences, no commentary):\n"
@@ -753,34 +757,56 @@ def validate_split_response(
 def build_consolidate_prompt(
     active_groups: dict[str, dict[str, Any]],
     member_titles_by_group: dict[str, list[str]],
-) -> tuple[str, dict[str, str]]:
+    *,
+    members_by_group: dict[str, list[dict[str, Any]]] | None = None,
+) -> tuple[str, dict[str, str], dict[str, str]]:
     g_rows: list[dict[str, Any]] = []
     gid_map: dict[str, str] = {}
+    sid_map: dict[str, str] = {}
+    s_counter = 0
     for idx, (real_id, grp) in enumerate(sorted(active_groups.items()), start=1):
         short_id = f"g{idx}"
         gid_map[short_id] = real_id
-        g_rows.append(
-            {
-                "gid": short_id,
-                "name": str(grp.get("name") or ""),
-                "desc": str(grp.get("desc") or "")[:160],
-                "is_root": not bool(grp.get("parent_domain_id")),
-                "locked_name": bool(grp.get("locked_name", False)),
-                "sample_titles": member_titles_by_group.get(real_id, [])[:6],
-            }
-        )
+        row: dict[str, Any] = {
+            "gid": short_id,
+            "name": str(grp.get("name") or ""),
+            "desc": str(grp.get("desc") or "")[:160],
+            "is_root": not bool(grp.get("parent_domain_id")),
+            "locked_name": bool(grp.get("locked_name", False)),
+        }
+        if members_by_group is not None:
+            member_rows: list[dict[str, str]] = []
+            for sess in (members_by_group.get(real_id) or [])[:8]:
+                s_counter += 1
+                sid = f"s{s_counter}"
+                sid_map[sid] = sess["key"]
+                m_row = {
+                    "sid": sid,
+                    "title": str(sess.get("title") or "")[:100],
+                    "project": str(sess.get("project") or ""),
+                }
+                latest = str(sess.get("last_user") or "").strip()[:120]
+                if latest:
+                    m_row["latest_msg"] = latest
+                member_rows.append(m_row)
+            row["members"] = member_rows
+        else:
+            row["sample_titles"] = member_titles_by_group.get(real_id, [])[:6]
+        g_rows.append(row)
     prompt = (
         f"{PROMPT_MARKER}consolidate]\n"
-        "Review active work-domain groups for consolidation.\n"
+        "Review active work-domain groups for consolidation and clear misfit correction.\n"
         "Rules:\n"
         "1. Merge ONLY semantically overlapping root groups (is_root=true). Never merge child sub-groups.\n"
         "2. Keep high name inertia; NEVER rename groups with locked_name=true.\n"
-        "3. Output ONLY compact raw JSON (no markdown fences, no commentary):\n"
+        "3. In 'reassignments', move or evict ONLY clear misfit sessions whose primary topic clearly does not belong in their current group (e.g. matched only by an incidental keyword). Use target_gid='gX' to move to a clearly better active group, or target_gid=null to unassign. Leave well-placed sessions untouched.\n"
+        "4. Output ONLY compact raw JSON (no markdown fences, no commentary):\n"
         "   {\"merges\": [{\"target_gid\": \"g1\", \"source_gids\": [\"g2\"]}],\n"
-        "    \"desc_updates\": {\"g1\": \"updated 1-line description\"}}\n\n"
+        "    \"desc_updates\": {\"g1\": \"updated 1-line description\"},\n"
+        "    \"reassignments\": [{\"sid\": \"s3\", \"target_gid\": \"g1\"}, {\"sid\": \"s4\", \"target_gid\": null}]}\n\n"
         f"Groups:\n{json.dumps(g_rows, ensure_ascii=False)}\n"
     )
-    return prompt, gid_map
+    return prompt, gid_map, sid_map
 
 
 def validate_consolidate_response(
@@ -789,6 +815,7 @@ def validate_consolidate_response(
     active_groups: dict[str, dict[str, Any]],
     *,
     pinned_group_ids: set[str] | None = None,
+    sid_map: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if not isinstance(parsed, dict):
         return None, "schema_rejected"
@@ -829,7 +856,33 @@ def validate_consolidate_response(
         if desc.strip():
             desc_updates[real_id] = desc.strip()[:200]
 
-    return {"merges": merges, "desc_updates": desc_updates}, None
+    reassignments: list[dict[str, str | None]] = []
+    raw_reassignments = parsed.get("reassignments")
+    if raw_reassignments is not None:
+        if not isinstance(raw_reassignments, list):
+            return None, "schema_rejected"
+        valid_sids = sid_map or {}
+        seen_sids: set[str] = set()
+        for item in raw_reassignments:
+            if not isinstance(item, dict):
+                return None, "schema_rejected"
+            sid = str(item.get("sid") or "").strip()
+            if sid not in valid_sids or sid in seen_sids:
+                return None, "schema_rejected"
+            raw_target = item.get("target_gid")
+            if raw_target is None or (isinstance(raw_target, str) and not raw_target.strip()):
+                real_target_id: str | None = None
+            else:
+                tgid = str(raw_target).strip()
+                if tgid not in gid_map:
+                    return None, "schema_rejected"
+                real_target_id = gid_map[tgid]
+                if real_target_id in merged_sources:
+                    return None, "schema_rejected"
+            seen_sids.add(sid)
+            reassignments.append({"session_key": valid_sids[sid], "target_id": real_target_id})
+
+    return {"merges": merges, "desc_updates": desc_updates, "reassignments": reassignments}, None
 
 
 def build_bootstrap_prompt(
@@ -843,7 +896,7 @@ def build_bootstrap_prompt(
         f"{PROMPT_MARKER}bootstrap]\n"
         "Seed coarse active work-domain groups from these recent coding sessions.\n"
         "Rules:\n"
-        "1. Group strictly by shared work goal/product/topic across repositories, NOT by generic parent folders (e.g. Codes, ~, tmp, proj).\n"
+        "1. Group strictly by shared PRIMARY work goal/product/topic across repositories (weigh title and latest_msg heavily; do NOT group by generic parent folders like Codes, ~, tmp, proj or incidental tool/protocol keywords like MCP, Skill, CLI).\n"
         "2. Put isolated one-off chores (e.g. uninstalling an app, checking an email, random lookup) into unassigned rather than forcing them into a catch-all group.\n"
         "3. Reuse an existing domain name when sessions belong to it.\n"
         "4. Domain names MUST be natural, grammatical, and sidebar-friendly (concise 1-4 word phrase or equivalent length in the sessions' dominant language). Connect multi-facet topics with a natural conjunction rather than stacking bare nouns; keep desc to one short phrase.\n"
