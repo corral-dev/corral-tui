@@ -6,6 +6,7 @@
 use crate::app::modal::{PluginRow, SearchHit};
 use crate::core::theme::ThemeMode;
 use crate::infra::data::{ConversationMessage, SessionItem, WorkspaceData};
+use crate::infra::smartlist::SmartListSnapshot;
 use crate::infra::tmux::PaneState;
 use crate::infra::updater::UpdateOffer;
 use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -115,6 +116,12 @@ pub enum Action {
         rows: Vec<PluginRow>,
         status: String,
     },
+    SmartListSnapshot {
+        snapshot: SmartListSnapshot,
+        refreshing: bool,
+    },
+    SmartListError(String),
+    SmartListAvailability(bool),
     UpdateChecked(Option<UpdateOffer>),
     ThemeChanged(ThemeMode),
     Tick,
@@ -256,6 +263,12 @@ pub enum Effect {
     },
     SetSidebarWidth(u16),
     SetSidebarVisible(bool),
+    SetSmartListEnabled(bool),
+    ActivateSmartList,
+    DeactivateSmartList,
+    RefreshSmartList {
+        force: bool,
+    },
     RemoveQuickStart {
         runtime_id: String,
         cwd: String,

@@ -36,7 +36,22 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let y_new = area.y;
     let y_filter = area.y + 2;
     let y_chips = area.y + 3;
-    let list_area = Rect::new(x0, area.y + 5, w, area.height - 5);
+    let mut list_top_y = area.y + 5;
+    let smart_mode_active = app.is_smart_mode_active();
+    let show_smart_banner = smart_mode_active
+        && (app.smart_loading || app.smart_refreshing || app.smart_error.is_some())
+        && area.height > 7;
+    if show_smart_banner {
+        list_top_y += 1;
+    }
+    let list_area = Rect::new(
+        x0,
+        list_top_y,
+        w,
+        area.y
+            .saturating_add(area.height)
+            .saturating_sub(list_top_y),
+    );
 
     // 1. + New session (row 0) + owned blank row (row 1)
     app.hits.new_session_rect = Rect::new(x0, y_new, w, 2);
@@ -90,6 +105,8 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let mut count_writer = StackStr::new(&mut count_buf);
     if filter_active {
         let _ = write!(count_writer, "{visible}/{total}");
+    } else if smart_mode_active {
+        let _ = write!(count_writer, "{visible}");
     } else {
         let _ = write!(count_writer, "{total}");
     }
@@ -156,7 +173,19 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     fill_row(buf, x0, y_chips, w, pal.foreground, pal.surface);
     fill_row(buf, x0, y_chips + 1, w, pal.foreground, pal.surface);
 
-    let focus_lbl = if lang.is_zh() {
+    let smart_chip_text = if app.smart_available {
+        let glyph = if app.smart_loading || app.smart_refreshing {
+            "◌"
+        } else {
+            "✦"
+        };
+        Some(format!("{glyph} {}", lang.smart_word()))
+    } else {
+        None
+    };
+    let focus_lbl: &str = if let Some(ref s) = smart_chip_text {
+        s.as_str()
+    } else if lang.is_zh() {
         match app.quick_filter {
             QuickFilterMode::Active => lang.active_word(),
             QuickFilterMode::Off | QuickFilterMode::Focus => lang.focus_word(),
@@ -164,10 +193,14 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     } else {
         app.quick_filter.label()
     };
-    let focus_slot_w = lang.focus_word().width().max(lang.active_word().width()) + 2;
+    let focus_slot_w = if let Some(ref s) = smart_chip_text {
+        s.width() + 2
+    } else {
+        lang.focus_word().width().max(lang.active_word().width()) + 2
+    };
     let focus_w = (focus_slot_w as u16).min(w);
     let fx = right_edge.saturating_sub(focus_w);
-    // Available space for `Agent chip + 1 gap + Project chip` (leaving >=1 blank cell before Focus)
+    // Available space for `Agent chip + 1 gap + Project chip` (leaving >=1 blank cell before Focus/Smart)
     let avail_pickers = w_usize.saturating_sub(focus_slot_w + 1);
 
     let agent_val: String = if app.runtime_filters.is_empty() {
@@ -208,7 +241,12 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     } else {
         pal.panel
     };
-    let focus_bg = if app.quick_filter != QuickFilterMode::Off {
+    let focus_selected = if app.smart_available {
+        app.smart_enabled
+    } else {
+        app.quick_filter != QuickFilterMode::Off
+    };
+    let focus_bg = if focus_selected {
         pal.primary_muted
     } else {
         pal.panel
@@ -251,7 +289,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
             CellStyle::plain(pal.foreground, proj_bg),
         );
     }
-    let focus_mod = if app.quick_filter != QuickFilterMode::Off {
+    let focus_mod = if focus_selected {
         Modifier::BOLD
     } else {
         Modifier::empty()
@@ -266,6 +304,72 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
         focus_lbl,
         CellStyle::new(pal.foreground, focus_bg, focus_mod),
     );
+
+    if show_smart_banner {
+        let by = area.y + 5;
+        let banner_rect = Rect::new(x0, by, w, 1);
+        app.hits.smart_banner_rect = banner_rect;
+        fill_row(buf, x0, by, w, pal.muted, pal.panel);
+        if app.smart_loading || app.smart_refreshing {
+            let msg = match app.smart_snapshot.as_ref() {
+                None => lang.smart_organizing_initial().to_string(),
+                Some(snap) if snap.groups.is_empty() => lang.smart_organizing_initial().to_string(),
+                Some(snap) if !snap.staging_new.is_empty() => {
+                    lang.smart_organizing_new(snap.staging_new.len())
+                }
+                _ => lang.smart_refreshing().to_string(),
+            };
+            let bx = draw_str(
+                buf,
+                x0,
+                by,
+                right_edge,
+                " ◌ ",
+                CellStyle::plain(pal.primary, pal.panel),
+            );
+            draw_str(
+                buf,
+                bx,
+                by,
+                right_edge,
+                &truncate_ellipsis(&msg, right_edge.saturating_sub(bx) as usize),
+                CellStyle::plain(pal.muted, pal.panel),
+            );
+        } else if app.smart_error.is_some() {
+            let retry_lbl = format!(" {} ", lang.retry_word());
+            let retry_w = retry_lbl.width() as u16;
+            let retry_x = right_edge.saturating_sub(retry_w);
+            let bx = draw_str(
+                buf,
+                x0,
+                by,
+                retry_x,
+                " ⚠ ",
+                CellStyle::plain(pal.warning, pal.panel),
+            );
+            draw_str(
+                buf,
+                bx,
+                by,
+                retry_x,
+                &truncate_ellipsis(
+                    lang.smart_update_failed(),
+                    retry_x.saturating_sub(bx) as usize,
+                ),
+                CellStyle::plain(pal.muted, pal.panel),
+            );
+            draw_str(
+                buf,
+                retry_x,
+                by,
+                right_edge,
+                &retry_lbl,
+                CellStyle::bold(pal.primary, pal.panel),
+            );
+        }
+    } else {
+        app.hits.smart_banner_rect = Rect::default();
+    }
 
     // 4. Scrollable session list + bidirectional vertical stacked sticky section headers
     app.hits.list_rect = list_area;
@@ -398,6 +502,102 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
         match row {
             SidebarRow::Separator { label } => {
                 draw_section_divider_row(buf, x0, render_y, w, right_edge, label, &pal);
+            }
+            SidebarRow::SmartSectionHeader {
+                title,
+                count,
+                collapsed,
+                is_staging,
+                ..
+            } => {
+                let bg = if is_selected {
+                    pal.block_cursor
+                } else {
+                    pal.surface
+                };
+                fill_row(buf, x0, render_y, w, pal.foreground, bg);
+                let rail = if is_selected { "▎" } else { " " };
+                let rail_st =
+                    CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg);
+                let arrow = if *collapsed { "▶ " } else { "▼ " };
+                let count_txt = format!(" {count} ");
+                let count_w = count_txt.width() as u16;
+                let count_x = right_edge.saturating_sub(count_w);
+                let mut hx = draw_str(buf, x0, render_y, right_edge, rail, rail_st);
+                let title_fg = if *is_staging {
+                    pal.primary
+                } else {
+                    pal.foreground
+                };
+                hx = draw_str(
+                    buf,
+                    hx,
+                    render_y,
+                    count_x,
+                    arrow,
+                    CellStyle::plain(pal.muted, bg),
+                );
+                let title_max = count_x.saturating_sub(hx) as usize;
+                let shown = truncate_ellipsis(title, title_max);
+                hx = draw_str(
+                    buf,
+                    hx,
+                    render_y,
+                    count_x,
+                    &shown,
+                    CellStyle::bold(title_fg, bg),
+                );
+                if hx + 2 < count_x {
+                    let rule_start = hx + 1;
+                    let rule_len = count_x.saturating_sub(rule_start);
+                    draw_repeat_sym(
+                        buf,
+                        rule_start,
+                        render_y,
+                        count_x,
+                        rule_len,
+                        "─",
+                        CellStyle::plain(pal.muted, bg),
+                    );
+                }
+                draw_str(
+                    buf,
+                    count_x,
+                    render_y,
+                    right_edge,
+                    &count_txt,
+                    CellStyle::plain(pal.muted, bg),
+                );
+            }
+            SidebarRow::SmartShowMore {
+                hidden_count,
+                expanded,
+                ..
+            } => {
+                let bg = if is_selected {
+                    pal.block_cursor
+                } else {
+                    pal.surface
+                };
+                fill_row(buf, x0, render_y, w, pal.muted, bg);
+                let rail = if is_selected { "▎" } else { " " };
+                let rail_st =
+                    CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg);
+                let mut mx = draw_str(buf, x0, render_y, right_edge, rail, rail_st);
+                let label = if *expanded {
+                    format!("  ▴ {}", lang.smart_show_less())
+                } else {
+                    format!("  ▾ {}", lang.smart_show_more(*hidden_count))
+                };
+                mx = draw_str(
+                    buf,
+                    mx,
+                    render_y,
+                    right_edge,
+                    &truncate_ellipsis(&label, right_edge.saturating_sub(mx) as usize),
+                    CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg),
+                );
+                let _ = mx;
             }
             SidebarRow::OlderStack { count, expanded } => {
                 let bg = if is_selected {

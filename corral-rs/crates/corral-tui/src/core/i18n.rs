@@ -569,4 +569,92 @@ impl UiLang {
             "Plugins"
         }
     }
+
+    pub fn smart_word(self) -> &'static str {
+        if self.is_zh() {
+            "智能"
+        } else {
+            "Smart"
+        }
+    }
+
+    pub fn smart_staging_title(self) -> &'static str {
+        if self.is_zh() {
+            "新会话 · 整理中"
+        } else {
+            "New & Organizing"
+        }
+    }
+
+    pub fn smart_pinned_active_title(self) -> &'static str {
+        if self.is_zh() {
+            "进行中"
+        } else {
+            "Active"
+        }
+    }
+
+    pub fn smart_fallback_title(self) -> &'static str {
+        if self.is_zh() {
+            "近期其他"
+        } else {
+            "Recent Other"
+        }
+    }
+
+    pub fn smart_show_more(self, hidden: usize) -> String {
+        if self.is_zh() {
+            format!("展开其余 {hidden} 条")
+        } else {
+            format!("Show {hidden} more")
+        }
+    }
+
+    pub fn smart_show_less(self) -> &'static str {
+        if self.is_zh() {
+            "收起部分"
+        } else {
+            "Show less"
+        }
+    }
+
+    pub fn smart_organizing_initial(self) -> &'static str {
+        if self.is_zh() {
+            "正在整理近期会话…"
+        } else {
+            "Organizing recent sessions…"
+        }
+    }
+
+    pub fn smart_organizing_new(self, count: usize) -> String {
+        if self.is_zh() {
+            format!("正在归类 {count} 条新会话…")
+        } else {
+            format!("Organizing {count} new sessions…")
+        }
+    }
+
+    pub fn smart_refreshing(self) -> &'static str {
+        if self.is_zh() {
+            "正在整理智能分组…"
+        } else {
+            "Refreshing Smart Groups…"
+        }
+    }
+
+    pub fn smart_update_failed(self) -> &'static str {
+        if self.is_zh() {
+            "分组更新失败"
+        } else {
+            "Couldn't update smart groups"
+        }
+    }
+
+    pub fn retry_word(self) -> &'static str {
+        if self.is_zh() {
+            "重试"
+        } else {
+            "Retry"
+        }
+    }
 }

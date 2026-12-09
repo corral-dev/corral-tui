@@ -1055,6 +1055,127 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
         self.assertIsNone(validated)
         self.assertEqual(err, "schema_rejected")
 
+    def test_prompt_rows_include_distinct_latest_msg(self) -> None:
+        now = self.clock.now
+        raw = [
+            {
+                "key": "antigravity:s1",
+                "runtime": "antigravity",
+                "title": "Colab CLI 教学对比",
+                "first_user_msg": "接入 Terminal MCP 后可以调用 google-colab-cli",
+                "last_user": "我一个月1000的CU够跑多久？L4相当于哪款显卡？",
+                "cwd": "/Users/test/Codes",
+                "mtime": now - 60,
+                "live": True,
+                "attention": "none",
+            },
+            {
+                "key": "antigravity:s2",
+                "runtime": "antigravity",
+                "title": "Same msg",
+                "first_user_msg": "same prompt",
+                "last_user": "same prompt",
+                "cwd": "/Users/test/Codes",
+                "mtime": now - 120,
+                "live": True,
+                "attention": "none",
+            },
+        ]
+        active, _ = ingest.normalize_and_filter_sessions(raw, now=now)
+        rows, _ = llm._session_prompt_rows(active, now=now)
+        self.assertEqual(rows[0]["latest_msg"], "我一个月1000的CU够跑多久？L4相当于哪款显卡？")
+        self.assertNotIn("latest_msg", rows[1])
+
+    def test_consolidate_reassigns_and_evicts_misfits_respecting_pins(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_mcp"] = state_machine.make_group_record(
+            name="Agent MCP", desc="Sandbox MCP server", now=now - 100
+        )
+        state["groups"]["grp_sync"] = state_machine.make_group_record(
+            name="AgentSync", desc="AgentSync app", now=now - 100
+        )
+        state["assignments"]["pi:mcp1"] = {
+            "group_id": "grp_mcp",
+            "input_fp": "v1:1",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 50,
+        }
+        state["assignments"]["pi:colab"] = {
+            "group_id": "grp_mcp",
+            "input_fp": "v1:2",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 50,
+        }
+        state["assignments"]["pi:pinned_misfit"] = {
+            "group_id": "grp_mcp",
+            "input_fp": "v1:3",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": True,
+            "assigned_at": now - 50,
+        }
+        state["assignments"]["pi:sync_misfit"] = {
+            "group_id": "grp_mcp",
+            "input_fp": "v1:4",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 50,
+        }
+        self.store.update_merged(lambda _cur: state, now=now)
+
+        sessions = [
+            _sess("pi:mcp1", title="Build terminal MCP", mtime=now - 10),
+            _sess("pi:colab", title="Colab GPU billing", mtime=now - 20),
+            _sess("pi:pinned_misfit", title="Pinned item", mtime=now - 30),
+            _sess("pi:sync_misfit", title="AgentSync E2E", mtime=now - 40),
+        ]
+
+        def handler(track: str, prompt: str) -> llm.LlmCallResult:
+            self.assertEqual(track, "consolidate")
+            # Parse member sids from prompt so test does not hardcode ordering.
+            payload_start = prompt.index("Groups:\n") + len("Groups:\n")
+            groups_data = json.loads(prompt[payload_start:].strip())
+            sid_by_title: dict[str, str] = {}
+            gid_by_name: dict[str, str] = {}
+            for g in groups_data:
+                gid_by_name[g["name"]] = g["gid"]
+                for m in g.get("members") or []:
+                    sid_by_title[m["title"]] = m["sid"]
+            return llm.LlmCallResult(
+                ok=True,
+                parsed={
+                    "merges": [],
+                    "desc_updates": {},
+                    "reassignments": [
+                        {"sid": sid_by_title["Colab GPU billing"], "target_gid": None},
+                        {"sid": sid_by_title["Pinned item"], "target_gid": None},
+                        {"sid": sid_by_title["AgentSync E2E"], "target_gid": gid_by_name["AgentSync"]},
+                    ],
+                },
+                model="fake",
+            )
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        res = engine.refresh(consolidate=True, force=True)
+        saved = self.store.load()
+        self.assertEqual(res["actions"]["reassignments"], 2)
+        self.assertNotIn("pi:colab", saved["assignments"])
+        self.assertIn("pi:colab", saved["unassigned_since"])
+        self.assertEqual(saved["assignments"]["pi:pinned_misfit"]["group_id"], "grp_mcp")
+        self.assertEqual(saved["assignments"]["pi:sync_misfit"]["group_id"], "grp_sync")
+
     def test_async_rpc_refresh_returns_immediately_and_pushes_event(self) -> None:
         import threading as _threading
 

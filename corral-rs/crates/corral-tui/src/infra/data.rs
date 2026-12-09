@@ -108,6 +108,7 @@ pub struct WorkspaceData {
     pub pinned_sessions: HashMap<String, f64>,
     pub sidebar_width: u16,
     pub sidebar_visible: bool,
+    pub smart_list_enabled: bool,
     pub layout_revision: i64,
     pub last_focus_key: String,
     pub last_project: String,
@@ -823,7 +824,7 @@ impl SidebarLayoutDb {
 
         data.layout_revision = 0;
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT key, value FROM layout_meta WHERE key IN ('revision', 'sidebar_width', 'sidebar_visible', 'last_focus_key', 'last_project')",
+            "SELECT key, value FROM layout_meta WHERE key IN ('revision', 'sidebar_width', 'sidebar_visible', 'smart_list_enabled', 'last_focus_key', 'last_project')",
         ) {
             if let Ok(rows) =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -842,6 +843,9 @@ impl SidebarLayoutDb {
                         }
                         "sidebar_visible" => {
                             data.sidebar_visible = val != "0";
+                        }
+                        "smart_list_enabled" => {
+                            data.smart_list_enabled = val == "1";
                         }
                         "last_focus_key" => {
                             data.last_focus_key = val;
@@ -971,6 +975,10 @@ impl SidebarLayoutDb {
 
     pub fn set_sidebar_visible(&self, visible: bool) {
         self.set_meta_key("sidebar_visible", if visible { "1" } else { "0" });
+    }
+
+    pub fn set_smart_list_enabled(&self, enabled: bool) {
+        self.set_meta_key("smart_list_enabled", if enabled { "1" } else { "0" });
     }
 
     pub fn set_focus(&self, project_cwd: &str, focus_key: &str) {

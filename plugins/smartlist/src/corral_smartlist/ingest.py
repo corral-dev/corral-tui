@@ -301,6 +301,7 @@ def normalize_and_filter_sessions(
             or raw.get("summary")
             or ""
         ).strip()
+        last_user = str(raw.get("last_user") or "").strip()
         if _is_low_intent(raw, title, user_intent, title_state):
             continue
 
@@ -317,6 +318,7 @@ def normalize_and_filter_sessions(
             "title": title or user_intent[:80],
             "title_state": title_state,
             "user_intent": user_intent[:300],
+            "last_user": last_user[:240],
             "project": project,
             "cwd": cwd,
             "mtime": float(raw.get("mtime") or effective_at),

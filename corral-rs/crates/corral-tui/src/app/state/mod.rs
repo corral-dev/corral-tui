@@ -18,6 +18,7 @@ use crate::infra::data::{
     load_recent_combos, now_epoch, recent_day_bounds, AttentionDot, ConversationMessage,
     QuickFilterMode, SessionItem, SplitGroup, WorkspaceData, ACTIVE_RUNTIMES,
 };
+use crate::infra::smartlist::{is_smartlist_available, SmartListSnapshot};
 use crate::infra::tmux::PaneState;
 use crate::infra::updater::UpdateOffer;
 use crossterm::event::{
@@ -64,12 +65,26 @@ pub enum SidebarRow {
         count: usize,
         expanded: bool,
     },
+    SmartSectionHeader {
+        section_id: String,
+        title: String,
+        count: usize,
+        collapsed: bool,
+        is_staging: bool,
+    },
+    SmartShowMore {
+        section_id: String,
+        hidden_count: usize,
+        expanded: bool,
+    },
 }
 
 impl SidebarRow {
     pub fn height(&self) -> u16 {
         match self {
-            Self::Separator { .. } => 1,
+            Self::Separator { .. }
+            | Self::SmartSectionHeader { .. }
+            | Self::SmartShowMore { .. } => 1,
             Self::GroupCard { .. } | Self::SessionCard { .. } | Self::OlderStack { .. } => 3,
         }
     }
@@ -156,6 +171,7 @@ pub struct HitRegions {
     pub project_chip_rect: Rect,
     pub project_clear_rect: Rect,
     pub focus_chip_rect: Rect,
+    pub smart_banner_rect: Rect,
     pub sidebar_toggle_rect: Rect,
     pub topbar_runtime_rects: Vec<(Rect, String)>,
     pub list_rect: Rect,
@@ -209,6 +225,17 @@ pub struct AppState {
     pub visible_session_count: usize,
     pub extra_search_sessions: HashMap<String, SessionItem>,
     pub extra_search_order: Vec<String>,
+
+    // Smart Session List (`smartlist` official plugin)
+    pub smart_available: bool,
+    pub smart_enabled: bool,
+    pub smart_loading: bool,
+    pub smart_refreshing: bool,
+    pub smart_error: Option<String>,
+    pub smart_snapshot: Option<SmartListSnapshot>,
+    pub smart_fallback_sessions: HashMap<String, SessionItem>,
+    pub smart_section_collapsed: HashMap<String, bool>,
+    pub smart_expanded_full_groups: HashSet<String>,
 
     // Sidebar
     pub rows: Vec<SidebarRow>,
@@ -280,6 +307,8 @@ impl AppState {
     ) -> Self {
         let sidebar_width = data.sidebar_width.clamp(28, 72);
         let sidebar_visible = data.sidebar_visible;
+        let smart_available = !is_demo && is_smartlist_available();
+        let smart_enabled = smart_available && data.smart_list_enabled;
         let mut conv_stamps = HashMap::with_capacity(conversations.len());
         for k in conversations.keys() {
             if let Some(s) = data.sessions.get(k) {
@@ -313,6 +342,15 @@ impl AppState {
             visible_session_count: 0,
             extra_search_sessions: HashMap::new(),
             extra_search_order: Vec::new(),
+            smart_available,
+            smart_enabled,
+            smart_loading: false,
+            smart_refreshing: false,
+            smart_error: None,
+            smart_snapshot: None,
+            smart_fallback_sessions: HashMap::new(),
+            smart_section_collapsed: HashMap::new(),
+            smart_expanded_full_groups: HashSet::new(),
             rows: Vec::new(),
             row_line_offsets: vec![0],
             section_anchors: Vec::new(),
@@ -385,8 +423,53 @@ impl AppState {
             self.cold_scan_triggered = true;
             effects.push(Effect::ColdScanWorkspace);
         }
+        if !self.is_demo && self.smart_available && self.smart_enabled {
+            self.smart_loading = true;
+            effects.push(Effect::ActivateSmartList);
+        }
         self.collect_missing_pane_effects(&mut effects);
         effects
+    }
+
+    pub fn is_smart_mode_active(&self) -> bool {
+        self.smart_available && self.smart_enabled && self.filter_query.trim().is_empty()
+    }
+
+    pub fn toggle_smart_mode(&mut self, effects: &mut Vec<Effect>) {
+        if !self.smart_available {
+            return;
+        }
+        self.smart_enabled = !self.smart_enabled;
+        if self.smart_enabled {
+            self.quick_filter = QuickFilterMode::Off;
+            self.smart_error = None;
+            if self.smart_snapshot.is_none() {
+                self.smart_loading = true;
+            }
+            effects.push(Effect::ActivateSmartList);
+        } else {
+            self.smart_loading = false;
+            self.smart_refreshing = false;
+            self.smart_error = None;
+            effects.push(Effect::DeactivateSmartList);
+        }
+        if !self.read_only && !self.is_demo {
+            effects.push(Effect::SetSmartListEnabled(self.smart_enabled));
+        }
+        self.list_scroll_lines = 0;
+        self.scroll_to_selected = true;
+        self.rebuild_rows(None);
+        self.dirty = true;
+    }
+
+    pub fn trigger_smart_refresh(&mut self, force: bool, effects: &mut Vec<Effect>) {
+        if !self.smart_available || !self.smart_enabled {
+            return;
+        }
+        self.smart_error = None;
+        self.smart_refreshing = true;
+        effects.push(Effect::RefreshSmartList { force });
+        self.dirty = true;
     }
 
     /// Pure TEA state transition: consumes an `Action` and returns side-effect `Effect`s.
@@ -993,6 +1076,23 @@ impl AppState {
                 self.dirty = true;
             }
             Action::PluginsLoaded { rows, status } => {
+                if !self.is_demo {
+                    let next_avail = rows.iter().any(|r| r.name == "smartlist" && r.enabled);
+                    if next_avail != self.smart_available {
+                        self.smart_available = next_avail;
+                        if !next_avail {
+                            self.smart_loading = false;
+                            self.smart_refreshing = false;
+                            self.smart_error = None;
+                            effects.push(Effect::DeactivateSmartList);
+                            self.rebuild_rows(None);
+                        } else if self.smart_enabled {
+                            self.smart_loading = self.smart_snapshot.is_none();
+                            effects.push(Effect::ActivateSmartList);
+                            self.rebuild_rows(None);
+                        }
+                    }
+                }
                 if let Some(Modal::Plugins {
                     rows: slot,
                     cursor,
@@ -1008,6 +1108,41 @@ impl AppState {
                     *st = status;
                 }
                 self.dirty = true;
+            }
+            Action::SmartListSnapshot {
+                snapshot,
+                refreshing,
+            } => {
+                self.smart_loading = false;
+                self.smart_refreshing = refreshing;
+                self.smart_error = None;
+                self.smart_snapshot = Some(snapshot);
+                if self.is_smart_mode_active() {
+                    self.rebuild_rows(None);
+                }
+                self.dirty = true;
+            }
+            Action::SmartListError(msg) => {
+                self.smart_loading = false;
+                self.smart_refreshing = false;
+                self.smart_error = Some(msg);
+                self.dirty = true;
+            }
+            Action::SmartListAvailability(avail) => {
+                if avail != self.smart_available {
+                    self.smart_available = avail;
+                    if !avail {
+                        self.smart_loading = false;
+                        self.smart_refreshing = false;
+                        self.smart_error = None;
+                        effects.push(Effect::DeactivateSmartList);
+                    } else if self.smart_enabled {
+                        self.smart_loading = self.smart_snapshot.is_none();
+                        effects.push(Effect::ActivateSmartList);
+                    }
+                    self.rebuild_rows(None);
+                    self.dirty = true;
+                }
             }
             Action::UpdateChecked(offer) => {
                 self.update_offer = offer;

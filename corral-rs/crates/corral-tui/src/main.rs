@@ -642,6 +642,7 @@ struct EffectExecCtx<'a> {
     launch_cooldown_until: &'a mut Option<Instant>,
     outer_colors: &'a Option<proto::TerminalColors>,
     capture_sched: &'a mut PaneCaptureScheduler,
+    smartlist_client: &'a Arc<infra::smartlist::SmartListClient>,
 }
 
 async fn run_event_loop(
@@ -746,6 +747,7 @@ async fn run_event_loop(
     let mut active_search_cancel = Arc::new(AtomicBool::new(false));
     let mut launch_cooldown_until: Option<Instant> = None;
     let mut capture_sched = PaneCaptureScheduler::default();
+    let smartlist_client = Arc::new(infra::smartlist::SmartListClient::new());
     {
         let mut ctx = EffectExecCtx {
             pending_search_query: &mut pending_search_query,
@@ -755,6 +757,7 @@ async fn run_event_loop(
             launch_cooldown_until: &mut launch_cooldown_until,
             outer_colors: &outer_colors,
             capture_sched: &mut capture_sched,
+            smartlist_client: &smartlist_client,
         };
         if execute_effects(startup_effects, app, &action_tx, &mut ctx) {
             return Ok(());
@@ -821,6 +824,7 @@ async fn run_event_loop(
                     launch_cooldown_until: &mut launch_cooldown_until,
                     outer_colors: &outer_colors,
                     capture_sched: &mut capture_sched,
+                    smartlist_client: &smartlist_client,
                 };
                 if execute_effects(sync_effects, app, &action_tx, &mut ctx) {
                     break;
@@ -981,6 +985,7 @@ async fn run_event_loop(
                             launch_cooldown_until: &mut launch_cooldown_until,
                             outer_colors: &outer_colors,
                             capture_sched: &mut capture_sched,
+            smartlist_client: &smartlist_client,
                         };
                         if execute_effects(effects, app, &action_tx, &mut ctx) {
                             quit_now = true;
@@ -1217,6 +1222,7 @@ async fn run_event_loop(
                     launch_cooldown_until: &mut launch_cooldown_until,
                     outer_colors: &outer_colors,
                     capture_sched: &mut capture_sched,
+            smartlist_client: &smartlist_client,
                 };
                 if execute_effects(sync_effects, app, &action_tx, &mut ctx) {
                     break;
@@ -1241,6 +1247,7 @@ async fn run_event_loop(
                     launch_cooldown_until: &mut launch_cooldown_until,
                     outer_colors: &outer_colors,
                     capture_sched: &mut capture_sched,
+            smartlist_client: &smartlist_client,
                 };
                 if execute_effects(effects, app, &action_tx, &mut ctx) {
                     break;
@@ -1264,6 +1271,7 @@ async fn run_event_loop(
                     launch_cooldown_until: &mut launch_cooldown_until,
                     outer_colors: &outer_colors,
                     capture_sched: &mut capture_sched,
+            smartlist_client: &smartlist_client,
                 };
                 if execute_effects(effects, app, &action_tx, &mut ctx) {
                     break;
@@ -2233,6 +2241,36 @@ fn execute_effects(
                     SidebarLayoutDb::default_db().set_sidebar_visible(v);
                 });
             }
+            Effect::SetSmartListEnabled(enabled) => {
+                tokio::task::spawn_blocking(move || {
+                    SidebarLayoutDb::default_db().set_smart_list_enabled(enabled);
+                });
+            }
+            Effect::ActivateSmartList => {
+                let client = ctx.smartlist_client.clone();
+                let tx_s = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(err) = client.activate(tx_s.clone()) {
+                        let _ = tx_s.send(Action::SmartListError(err));
+                    }
+                });
+            }
+            Effect::DeactivateSmartList => {
+                let client = ctx.smartlist_client.clone();
+                tokio::task::spawn_blocking(move || {
+                    client.deactivate();
+                });
+            }
+            Effect::RefreshSmartList { force } => {
+                let client = ctx.smartlist_client.clone();
+                let tx_s = tx.clone();
+                let ro = app.read_only;
+                tokio::task::spawn_blocking(move || {
+                    if let Err(err) = client.refresh(tx_s.clone(), force, ro) {
+                        let _ = tx_s.send(Action::SmartListError(err));
+                    }
+                });
+            }
             Effect::RemoveQuickStart {
                 runtime_id,
                 cwd,
@@ -2801,6 +2839,7 @@ fn update_pointer_shape(app: &AppState, x: u16, y: u16, tracker: &mut PointerTra
         || hit(app.hits.agent_chip_rect, x, y)
         || hit(app.hits.project_chip_rect, x, y)
         || hit(app.hits.focus_chip_rect, x, y)
+        || (app.smart_error.is_some() && hit(app.hits.smart_banner_rect, x, y))
         || hit(app.hits.sidebar_toggle_rect, x, y)
         || hit(app.hits.footer_brand_rect, x, y)
         || app
@@ -4932,5 +4971,319 @@ mod tests {
             line0.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"),
             "live VT content must not be truncated mid-drag: {line0:?}"
         );
+    }
+
+    #[test]
+    fn smartlist_toggle_renders_sections_collapse_show_more_and_refresh() {
+        use crate::app::modal::PluginRowKind;
+        use crate::app::state::{BaseFocus, SidebarRow};
+        use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
+
+        let mut app = make_demo_app();
+        app.lang = crate::core::i18n::UiLang::En;
+        app.is_demo = false;
+        app.read_only = false;
+        app.smart_available = true;
+        let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+
+        // When smartlist plugin is available, the right chip shows `✦ Smart`
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let chip_row: String = (0..39)
+            .map(|x| {
+                term.backend()
+                    .buffer()
+                    .cell((x, app.hits.focus_chip_rect.y))
+                    .unwrap()
+                    .symbol()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            chip_row.contains("Smart"),
+            "expected Smart chip when plugin is available, got: {chip_row:?}"
+        );
+
+        // Left-click Smart chip activates smart mode and emits ActivateSmartList
+        let fx = app.hits.focus_chip_rect.x + 1;
+        let fy = app.hits.focus_chip_rect.y;
+        let effects = app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: fx,
+            row: fy,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.is_smart_mode_active());
+        assert!(app.smart_loading);
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::ActivateSmartList)));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::SetSmartListEnabled(true))));
+
+        // Deliver a snapshot with 5 members in one group (triggers Show 2 more),
+        // 1 absent staging member (must NOT synthesize ghost), and 1 fallback member.
+        let now = data::now_epoch();
+        let keys: Vec<String> = app.data.order.iter().take(6).cloned().collect();
+        assert!(keys.len() >= 6);
+        let mk_member = |k: &str, mtime: f64| SmartListMember {
+            key: k.to_string(),
+            ref_id: k.to_string(),
+            title: format!("Title {k}"),
+            runtime: "codex".to_string(),
+            mtime,
+            effective_active_at: mtime,
+            live: false,
+            attention_kind: "none".to_string(),
+            project: "Corral".to_string(),
+        };
+        let snapshot = SmartListSnapshot {
+            schema_version: 1,
+            revision: 12,
+            generated_at: now,
+            session_ttl_seconds: 129600.0,
+            staging_new: vec![mk_member("codex:deleted-ghost-session", now)],
+            pinned_active: vec![],
+            groups: vec![SmartListGroup {
+                id: "grp_corral".to_string(),
+                name: "Corral Smart".to_string(),
+                desc: "Smart list integration".to_string(),
+                last_active_at: now - 10.0,
+                session_count: 5,
+                sessions: vec![
+                    mk_member(&keys[0], now - 10.0),
+                    mk_member(&keys[1], now - 20.0),
+                    mk_member(&keys[2], now - 30.0),
+                    mk_member(&keys[3], now - 40.0),
+                    mk_member(&keys[4], now - 50.0),
+                ],
+                ..Default::default()
+            }],
+            fallback_recent: vec![mk_member(&keys[5], now - 5.0)],
+            failure_state: None,
+        };
+        app.update(Action::SmartListSnapshot {
+            snapshot,
+            refreshing: false,
+        });
+        assert!(!app.smart_loading);
+
+        // Ghost staging member must NOT appear; Show 2 more row must exist for grp_corral
+        assert!(
+            !app.rows.iter().any(
+                |r| matches!(r, SidebarRow::SessionCard { session_key, .. } if session_key == "codex:deleted-ghost-session")
+            ),
+            "staging_new must never synthesize absent fallback sessions"
+        );
+        let show_more_idx = app
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r,
+                    SidebarRow::SmartShowMore {
+                        hidden_count: 2,
+                        expanded: false,
+                        ..
+                    }
+                )
+            })
+            .expect("expected SmartShowMore(2) row for 5-member group");
+
+        // Render and verify SmartShowMore expands on Space
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        app.selected_row = show_more_idx;
+        app.base_focus = BaseFocus::Sidebar;
+        app.update(Action::Key(KeyEvent::new(
+            KeyCode::Char(' '),
+            KeyModifiers::NONE,
+        )));
+        assert!(app
+            .rows
+            .iter()
+            .any(|r| matches!(r, SidebarRow::SmartShowMore { expanded: true, .. })));
+
+        // Collapse grp_corral header hides its cards
+        let hdr_idx = app
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r,
+                    SidebarRow::SmartSectionHeader { section_id, .. } if section_id == "smart.group.grp_corral"
+                )
+            })
+            .expect("expected grp_corral header");
+        app.selected_row = hdr_idx;
+        app.update(Action::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.rows.iter().any(|r| matches!(
+            r,
+            SidebarRow::SmartSectionHeader { section_id, collapsed: true, .. } if section_id == "smart.group.grp_corral"
+        )));
+
+        // Deleting a session immediately removes it from smart sections
+        app.delete_session_optimistic(&keys[5]);
+        assert!(!app.rows.iter().any(
+            |r| matches!(r, SidebarRow::SessionCard { session_key, .. } if session_key == &keys[5])
+        ));
+
+        // Right-click Smart chip triggers forced refresh
+        let ref_effects = app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: fx,
+            row: fy,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.smart_refreshing);
+        assert!(ref_effects
+            .iter()
+            .any(|e| matches!(e, Effect::RefreshSmartList { force: true })));
+
+        // Error banner renders and clicking it retries refresh
+        app.update(Action::SmartListError("gateway timeout".into()));
+        assert!(app.smart_error.is_some());
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        assert!(app.hits.smart_banner_rect.width > 0);
+        let retry_effects = app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app.hits.smart_banner_rect.x + 2,
+            row: app.hits.smart_banner_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(retry_effects
+            .iter()
+            .any(|e| matches!(e, Effect::RefreshSmartList { force: true })));
+
+        // Typing a filter query falls back out of smart mode; clearing restores it
+        app.filter_query = "corral".to_string();
+        assert!(!app.is_smart_mode_active());
+        app.filter_query.clear();
+        assert!(app.is_smart_mode_active());
+
+        // Disabling smartlist plugin in Settings deactivates smart mode
+        let disable_effects = app.update(Action::PluginsLoaded {
+            rows: vec![crate::app::modal::PluginRow {
+                kind: PluginRowKind::Installed,
+                name: "smartlist".to_string(),
+                version: "0.1.0".to_string(),
+                description: "Smart list".to_string(),
+                enabled: false,
+                commands: vec!["smartlist".to_string()],
+                status: "disabled".to_string(),
+                entrypoint: String::new(),
+            }],
+            status: "Disabled smartlist".to_string(),
+        });
+        assert!(!app.smart_available);
+        assert!(!app.is_smart_mode_active());
+        assert!(disable_effects
+            .iter()
+            .any(|e| matches!(e, Effect::DeactivateSmartList)));
+    }
+
+    #[test]
+    fn smartlist_optimistic_staging_and_default_four_groups_expanded() {
+        use crate::app::state::SidebarRow;
+        use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
+
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.smart_available = true;
+        app.smart_enabled = true;
+        let now = data::now_epoch();
+        // Mark the first demo session as brand-new live so 0ms optimistic staging surfaces it
+        let fresh_key = app.data.order[0].clone();
+        if let Some(s) = app.data.sessions.get_mut(&fresh_key) {
+            s.live = true;
+            s.mtime = now - 30.0;
+        }
+        // Build 5 groups using keys[1..6]
+        let mut groups = Vec::new();
+        for i in 0..5 {
+            let k = app.data.order[i + 1].clone();
+            groups.push(SmartListGroup {
+                id: format!("g{i}"),
+                name: format!("Domain {i}"),
+                last_active_at: now - (i as f64 * 100.0),
+                session_count: 1,
+                sessions: vec![SmartListMember {
+                    key: k.clone(),
+                    ref_id: k,
+                    title: format!("Item {i}"),
+                    runtime: "codex".to_string(),
+                    mtime: now - (i as f64 * 100.0),
+                    effective_active_at: now - (i as f64 * 100.0),
+                    live: false,
+                    attention_kind: "none".to_string(),
+                    project: "Corral".to_string(),
+                }],
+                ..Default::default()
+            });
+        }
+        app.update(Action::SmartListSnapshot {
+            snapshot: SmartListSnapshot {
+                schema_version: 1,
+                revision: 2,
+                generated_at: now,
+                session_ttl_seconds: 129600.0,
+                groups,
+                ..Default::default()
+            },
+            refreshing: false,
+        });
+
+        // Optimistic staging section should be first
+        assert!(matches!(
+            app.rows.first(),
+            Some(SidebarRow::SmartSectionHeader {
+                is_staging: true,
+                collapsed: false,
+                ..
+            })
+        ));
+        // Among the 5 domain groups, first 4 expanded and 5th collapsed by default
+        let domain_headers: Vec<bool> = app
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                SidebarRow::SmartSectionHeader {
+                    section_id,
+                    collapsed,
+                    ..
+                } if section_id.starts_with("smart.group.") => Some(*collapsed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(domain_headers, vec![false, false, false, false, true]);
+    }
+
+    #[test]
+    fn smartlist_layout_db_persists_enabled_flag() {
+        let dir =
+            std::env::temp_dir().join(format!("corral-tui-smartlist-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = SidebarLayoutDb::new(dir.join("sidebar-layout.sqlite3"));
+        db.set_smart_list_enabled(true);
+        let mut ws = data::WorkspaceData::default();
+        db.load_into(&mut ws);
+        assert!(ws.smart_list_enabled);
+
+        db.set_smart_list_enabled(false);
+        db.load_into(&mut ws);
+        assert!(!ws.smart_list_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
