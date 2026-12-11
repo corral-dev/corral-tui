@@ -6,6 +6,22 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.30
+
+### English
+
+- The CLI and terminal UI hide coding agents that are not installed on this host. Connected clients use that same list when filtering or starting sessions.
+- Sending input from a remote client now resumes a stopped session before delivering the input.
+- The terminal UI now relaunches more reliably after an update and restores the previous binary if installation fails.
+- Refined Smart Session List spacing so groups are easier to scan and session rows stay compact.
+
+### 简体中文
+
+- 命令行和终端界面隐藏当前主机上未安装的编程助手。已连接的客户端也使用这份列表筛选和新建会话。
+- 从远程客户端向已停止的会话发送输入时，主机会先恢复会话，再投递输入。
+- 终端界面更新后能更可靠地重启，安装失败时会恢复上一版程序。
+- 调整智能会话列表的间距，让分组更清晰，会话行保持紧凑。
+
 ## 1.0.29
 
 ### English

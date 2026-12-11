@@ -306,6 +306,8 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
         None
     };
 
+    let runtimes = corral_core::control::installed_runtime_descriptors();
+    let visible = |runtime: &str| runtimes.iter().any(|r| r.id == runtime);
     let now = corral_core::attention::now_unix_f64();
     let mut snap = load_cached_or_fresh_snapshot(200);
     corral_core::scanner::reconcile_live_hosted_overlay(&mut snap, &hosted, now);
@@ -328,7 +330,7 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
             }
             if let Some(s) = search_svc.find_existing_snapshot_session(pk) {
                 let short_key = format!("{}:{}", s.source, s.short_id);
-                if is_active_runtime(&s.source) && !is_session_tombstoned(&s.key(), &short_key) {
+                if visible(&s.source) && !is_session_tombstoned(&s.key(), &short_key) {
                     present.insert(s.key());
                     snap.sessions.entry(s.source.clone()).or_default().push(s);
                 }
@@ -347,7 +349,7 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
             .sessions
             .values()
             .flatten()
-            .filter(|s| is_active_runtime(&s.source))
+            .filter(|s| visible(&s.source))
             .cloned()
             .collect();
         corral_core::search_index::global_search_service().complete_catalog_with_overlay(&overlay)
@@ -358,7 +360,7 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
     let mut all_rows: Vec<&corral_core::snapshot::SnapshotSession> =
         if let Some(ref full) = catalog_owned {
             full.iter()
-                .filter(|s| is_active_runtime(&s.source))
+                .filter(|s| visible(&s.source))
                 .filter(|s| {
                     let short_key = format!("{}:{}", s.source, s.short_id);
                     !is_session_tombstoned(&s.key(), &short_key)
@@ -369,7 +371,7 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
             snap.sessions
                 .values()
                 .flatten()
-                .filter(|s| is_active_runtime(&s.source))
+                .filter(|s| visible(&s.source))
                 .filter(|s| {
                     let short_key = format!("{}:{}", s.source, s.short_id);
                     !is_session_tombstoned(&s.key(), &short_key)
@@ -523,6 +525,7 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
         );
         let found_payloads: Vec<Value> = found_sessions
             .iter()
+            .filter(|s| visible(&s.source))
             .map(|s| {
                 session_wire_payload(
                     s,
@@ -539,6 +542,9 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
     }
 
     let mut sig_hasher = DefaultHasher::new();
+    for rt in &runtimes {
+        rt.id.hash(&mut sig_hasher);
+    }
     total.hash(&mut sig_hasher);
     layout.revision.hash(&mut sig_hasher);
     for (old_k, new_k) in &aliases {
@@ -635,6 +641,7 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
             "sessions": items,
         })
     };
+    out["runtimes"] = json!(runtimes);
     if let Some(rs) = retained_sessions {
         out["retained_sessions"] = json!(rs);
     }

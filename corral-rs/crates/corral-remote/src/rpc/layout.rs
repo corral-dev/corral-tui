@@ -5,11 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::{json, Value};
 
 use crate::protocol::{err_response, ok_response};
-use crate::rpc::{
-    active_runtime_descriptors, load_cached_or_fresh_snapshot, project_label_for_cwd,
-};
-use crate::rpc_helpers::is_active_runtime;
+use crate::rpc::{load_cached_or_fresh_snapshot, project_label_for_cwd};
 use crate::worker::RpcContext;
+use corral_core::control::{detect_installed_runtimes, installed_runtime_descriptors};
 
 fn load_group_updated_at_map(db_path: &std::path::Path) -> HashMap<String, f64> {
     let mut map = HashMap::new();
@@ -97,7 +95,7 @@ pub fn handle_layout_rpc(
 ) -> Value {
     match method {
         "runtimes.list" => {
-            let runtimes = active_runtime_descriptors();
+            let runtimes = installed_runtime_descriptors();
             ok_response(req_id, json!({ "runtimes": runtimes }))
         }
         "runs.list" => {
@@ -106,13 +104,14 @@ pub fn handle_layout_rpc(
             ok_response(req_id, json!({ "runs": items }))
         }
         "projects.list" => {
+            let installed = detect_installed_runtimes();
             let snap = load_cached_or_fresh_snapshot(200);
             let mut by_cwd: BTreeMap<String, (usize, f64)> = BTreeMap::new();
             for s in snap
                 .sessions
                 .values()
                 .flatten()
-                .filter(|s| is_active_runtime(&s.source))
+                .filter(|s| installed.get(&s.source) == Some(&true))
             {
                 let cwd = s.cwd.trim();
                 if cwd.is_empty() {

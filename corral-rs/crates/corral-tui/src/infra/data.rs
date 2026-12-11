@@ -1033,14 +1033,16 @@ impl SidebarLayoutDb {
 pub fn load_recent_combos(
     sessions: &HashMap<String, SessionItem>,
     order: &[String],
+    is_installed: impl Fn(&str) -> bool,
 ) -> Vec<RecentCombo> {
-    load_recent_combos_from(&quick_start_path(), sessions, order)
+    load_recent_combos_from(&quick_start_path(), sessions, order, is_installed)
 }
 
 pub fn load_recent_combos_from(
     path: &Path,
     sessions: &HashMap<String, SessionItem>,
     order: &[String],
+    is_installed: impl Fn(&str) -> bool,
 ) -> Vec<RecentCombo> {
     let mut combos = Vec::new();
     let mut dismissed: HashSet<(String, String)> = HashSet::new();
@@ -1051,7 +1053,7 @@ pub fn load_recent_combos_from(
             for row in rows {
                 let rt = row.get("runtime_id").and_then(|v| v.as_str()).unwrap_or("");
                 let cwd = row.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-                if !ACTIVE_RUNTIMES.contains(&rt) || !cwd.starts_with('/') {
+                if !is_installed(rt) || !cwd.starts_with('/') {
                     continue;
                 }
                 if row.get("removed").and_then(|v| v.as_bool()) == Some(true) {
@@ -1084,7 +1086,7 @@ pub fn load_recent_combos_from(
         let Some(s) = sessions.get(sk) else {
             continue;
         };
-        if !s.cwd.starts_with('/') {
+        if !is_installed(&s.runtime) || !s.cwd.starts_with('/') {
             continue;
         }
         let key = (s.runtime.clone(), s.cwd.clone());
@@ -2168,12 +2170,12 @@ mod tests {
         let path = temp_path("combos.json");
         let (ws, _, _) = build_demo_workspace();
         update_recent_combo_at(&path, "claude", "/Users/dev/webapp", "webapp", false).unwrap();
-        let before = load_recent_combos_from(&path, &ws.sessions, &ws.order);
+        let before = load_recent_combos_from(&path, &ws.sessions, &ws.order, |_| true);
         assert_eq!(before[0].runtime_id, "claude");
         assert_eq!(before[0].cwd, "/Users/dev/webapp");
 
         update_recent_combo_at(&path, "claude", "/Users/dev/webapp", "webapp", true).unwrap();
-        let after = load_recent_combos_from(&path, &ws.sessions, &ws.order);
+        let after = load_recent_combos_from(&path, &ws.sessions, &ws.order, |_| true);
         assert!(!after
             .iter()
             .any(|c| c.runtime_id == "claude" && c.cwd == "/Users/dev/webapp"));

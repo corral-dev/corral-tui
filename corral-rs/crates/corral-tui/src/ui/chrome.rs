@@ -3,7 +3,6 @@
 
 use crate::app::state::{AppState, FooterAction};
 use crate::core::theme::runtime_display_name;
-use crate::infra::data::ACTIVE_RUNTIMES;
 use crate::ui::{draw_str, fill_row, truncate_ellipsis, CellStyle};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -39,11 +38,9 @@ pub fn render_top_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let mut chip_count = 0usize;
     chips[chip_count] = ("shell", lang.terminal_label());
     chip_count += 1;
-    for rt in ACTIVE_RUNTIMES {
-        if *app.installed_runtimes.get(*rt).unwrap_or(&true) && chip_count < chips.len() {
-            chips[chip_count] = (*rt, runtime_display_name(rt));
-            chip_count += 1;
-        }
+    for rt in app.installed_runtime_ids() {
+        chips[chip_count] = (rt, runtime_display_name(rt));
+        chip_count += 1;
     }
     let chips_slice = &chips[..chip_count];
 

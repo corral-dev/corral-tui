@@ -2,7 +2,9 @@
 //! `session.copy`, `session.handoff`, `session.stop`, `session.delete`, `session.export`,
 //! `session.interrupt`), input delivery (`input.*`), and bounded media reads (`media.*`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -193,26 +195,155 @@ fn spawn_hosted_tmux(
     Ok(tmux_name)
 }
 
-pub(crate) fn auto_resume_hosted_session(
+/// Maximum time `input.*` waits for a freshly auto-resumed pane's TUI to
+/// finish drawing its startup banner before injecting text (leaves comfortable
+/// headroom inside the Apple client's 20-second RPC timeout).
+const RESUME_INPUT_SETTLE_MAX_WAIT: Duration = Duration::from_secs(12);
+const RESUME_INPUT_SETTLE_POLL: Duration = Duration::from_millis(250);
+const RESUME_INPUT_SETTLE_STABLE_POLLS: usize = 4;
+
+fn per_key_resume_lock(canonical_key: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    guard
+        .entry(canonical_key.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Waits for a freshly auto-resumed tmux pane to finish printing its startup
+/// banner and settle (unchanged non-empty screen for ~1 s, bounded by
+/// `max_wait`) so the first pasted message or Enter key is not swallowed while
+/// the assistant is still initializing (`REMOTE_KNOWLEDGE_BASE.md` /
+/// `MOBILE_REMOTE_DATA_PLANE_DESIGN.md` §11).
+///
+/// Fails fast if the resumed pane exits before becoming ready. If `max_wait`
+/// expires while the pane is still alive (e.g. a live spinner or clock),
+/// returns `Ok(())` so delivery proceeds without error.
+fn wait_for_resumed_pane_ready(pane: &str, max_wait: Duration) -> Result<(), String> {
+    let socket = corral_core::paths::socket_for_session_name(pane);
+    wait_for_resumed_pane_ready_on_socket(&socket, pane, max_wait, RESUME_INPUT_SETTLE_POLL)
+}
+
+fn wait_for_resumed_pane_ready_on_socket(
+    socket: &str,
+    pane: &str,
+    max_wait: Duration,
+    poll_interval: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + max_wait;
+    let mut last_screen: Option<String> = None;
+    let mut stable_polls: usize = 0;
+
+    while Instant::now() < deadline {
+        let out = std::process::Command::new(tmux_bin())
+            .args([
+                "-L",
+                socket,
+                "list-panes",
+                "-t",
+                pane,
+                "-F",
+                "#{pane_dead} #{pane_dead_status}",
+            ])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let first = text.lines().next().unwrap_or("").trim();
+                let mut parts = first.split_whitespace();
+                let dead = parts.next().unwrap_or("0") == "1";
+                let code = parts.next().unwrap_or("0");
+                if dead {
+                    return Err(format!(
+                        "resumed session exited before becoming ready (code {code})"
+                    ));
+                }
+            }
+            Ok(_) => {
+                return Err("resumed session exited before becoming ready".to_string());
+            }
+            Err(e) => {
+                return Err(format!("failed checking resumed session liveness: {e}"));
+            }
+        }
+
+        let cap = std::process::Command::new(tmux_bin())
+            .args(["-L", socket, "capture-pane", "-p", "-t", pane])
+            .output()
+            .ok()
+            .filter(|c| c.status.success())
+            .map(|c| String::from_utf8_lossy(&c.stdout).trim().to_string())
+            .unwrap_or_default();
+
+        if !cap.is_empty() {
+            if last_screen.as_deref() == Some(cap.as_str()) {
+                stable_polls += 1;
+                if stable_polls >= RESUME_INPUT_SETTLE_STABLE_POLLS {
+                    return Ok(());
+                }
+            } else {
+                last_screen = Some(cap);
+                stable_polls = 0;
+            }
+        } else {
+            last_screen = None;
+            stable_polls = 0;
+        }
+
+        std::thread::sleep(poll_interval);
+    }
+
+    Ok(())
+}
+
+/// Ensures `key` has a live hosted tmux pane, auto-resuming a stopped session
+/// when possible. Returns `(pane_name, resumed_now)` where `resumed_now` is
+/// `true` only when this call freshly spawned the tmux pane.
+fn ensure_hosted_pane_for_input(
     key: &str,
     ctx: Option<&RpcContext>,
     theme: Option<&[u8]>,
-) -> Result<String, String> {
+) -> Result<(String, bool), (&'static str, String)> {
     if let Some(existing) = find_hosted_pane_for_key(key) {
-        return Ok(existing);
+        return Ok((existing, false));
     }
-    let (runtime, sid) = key
+    if key.starts_with("shell:") {
+        return Err(("not_found", "session is not hosted in tmux".to_string()));
+    }
+    let canonical = resolve_canonical_session_key(key);
+    let key_lock = per_key_resume_lock(&canonical);
+    let _guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if let Some(existing) =
+        find_hosted_pane_for_key(key).or_else(|| find_hosted_pane_for_key(&canonical))
+    {
+        return Ok((existing, false));
+    }
+
+    let (runtime, sid) = canonical
         .split_once(':')
-        .ok_or_else(|| "key must be <runtime>:<id>".to_string())?;
+        .ok_or_else(|| ("usage_error", "key must be <runtime>:<id>".to_string()))?;
     if !is_active_runtime(runtime) {
-        return Err(format!("unsupported or dormant runtime: {runtime}"));
+        return Err((
+            "usage_error",
+            format!("unsupported or dormant runtime: {runtime}"),
+        ));
     }
-    let opts = seshkit_core::parsers::ScanOptions {
-        limit: 500,
-        include_missing_cwd: true,
-        home: corral_core::paths::home_dir(),
-    };
-    let resolved = seshkit_core::commands::resolve_ref(key, &opts).ok();
+    let resolved = corral_core::search_index::global_search_service()
+        .find_session_info(&canonical)
+        .or_else(|| {
+            let opts = seshkit_core::parsers::ScanOptions {
+                limit: 500,
+                include_missing_cwd: true,
+                home: corral_core::paths::home_dir(),
+            };
+            seshkit_core::commands::resolve_ref(&canonical, &opts).ok()
+        });
     let default_home = corral_core::paths::home_dir().display().to_string();
     let cwd = resolved
         .as_ref()
@@ -224,15 +355,26 @@ pub(crate) fn auto_resume_hosted_session(
         .map(|r| r.path.clone())
         .unwrap_or_default();
     let argv = corral_core::control::build_resume_argv(runtime, sid, &path, &cwd)
-        .ok_or_else(|| "cannot build resume argv".to_string())?;
+        .ok_or_else(|| ("unavailable", "cannot build resume argv".to_string()))?;
     let ident: String = sid
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .take(8)
         .collect();
-    let tmux_name = spawn_hosted_tmux(runtime, &ident, &cwd, &argv, theme)?;
+    let tmux_name =
+        spawn_hosted_tmux(runtime, &ident, &cwd, &argv, theme).map_err(|m| ("unavailable", m))?;
     notify_hosted_sessions_mutated(ctx);
-    Ok(tmux_name)
+    Ok((tmux_name, true))
+}
+
+pub(crate) fn auto_resume_hosted_session(
+    key: &str,
+    ctx: Option<&RpcContext>,
+    theme: Option<&[u8]>,
+) -> Result<String, String> {
+    ensure_hosted_pane_for_input(key, ctx, theme)
+        .map(|(pane, _)| pane)
+        .map_err(|(_, msg)| msg)
 }
 
 fn fresh_short_ident() -> String {
@@ -693,7 +835,7 @@ pub fn handle_session_action_rpc(
                     crate::command_receipts::ReceiptBegin::InFlight => {
                         return ok_response(
                             req_id,
-                            json!({ "ok": true, "status": "in_flight", "command_id": cmd_id }),
+                            json!({ "ok": true, "status": "dispatching", "command_id": cmd_id }),
                         );
                     }
                     crate::command_receipts::ReceiptBegin::New => {}
@@ -703,14 +845,37 @@ pub fn handle_session_action_rpc(
                 .get("submit")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let Some(pane) = find_hosted_pane_for_key(key) else {
-                return err_response(req_id, "not_found", "session is not hosted in tmux");
+            let theme = crate::rpc::remember_client_theme(ctx, params);
+            let (pane, resumed) = match ensure_hosted_pane_for_input(key, ctx, theme.as_deref()) {
+                Ok(pair) => pair,
+                Err((code, msg)) => {
+                    if !cmd_id.is_empty() {
+                        crate::command_receipts::global_receipts().fail(cmd_id, code, &msg);
+                    }
+                    return err_response(req_id, code, &msg);
+                }
             };
+            if resumed {
+                if let Err(msg) = wait_for_resumed_pane_ready(&pane, RESUME_INPUT_SETTLE_MAX_WAIT) {
+                    if !cmd_id.is_empty() {
+                        crate::command_receipts::global_receipts().fail(
+                            cmd_id,
+                            "unavailable",
+                            &msg,
+                        );
+                    }
+                    return err_response(req_id, "unavailable", &msg);
+                }
+            }
+            let canonical = crate::rpc::resolve_canonical_session_key(key);
+            let runtime = canonical
+                .split_once(':')
+                .map(|(rt, _)| rt)
+                .unwrap_or_else(|| key.split_once(':').map(|(rt, _)| rt).unwrap_or(""));
             let backend = corral_core::control::bound_asc_backend(&pane);
-            match backend.submit_text(&pane, text, submit) {
+            match backend.submit_text_verified(&pane, text, runtime, submit) {
                 Ok(()) => {
                     if submit {
-                        let canonical = crate::rpc::resolve_canonical_session_key(key);
                         if let Some((rt, sid)) = canonical.split_once(':') {
                             let now = corral_core::attention::now_unix_f64();
                             let _ = corral_core::attention::mark_turn_submitted(
@@ -741,7 +906,18 @@ pub fn handle_session_action_rpc(
                     }
                     ok_response(req_id, payload)
                 }
-                Err(e) => err_response(req_id, &e.code, &e.message),
+                Err(e) => {
+                    if !cmd_id.is_empty() {
+                        if e.code == "uncertain_delivery" {
+                            crate::command_receipts::global_receipts()
+                                .mark_uncertain(cmd_id, &e.code, &e.message);
+                        } else {
+                            crate::command_receipts::global_receipts()
+                                .fail(cmd_id, &e.code, &e.message);
+                        }
+                    }
+                    err_response(req_id, &e.code, &e.message)
+                }
             }
         }
         "input.keys" => {
@@ -761,9 +937,16 @@ pub fn handle_session_action_rpc(
             if keys.is_empty() {
                 return err_response(req_id, "usage_error", "keys array must be non-empty");
             }
-            let Some(pane) = find_hosted_pane_for_key(key) else {
-                return err_response(req_id, "not_found", "session is not hosted in tmux");
+            let theme = crate::rpc::remember_client_theme(ctx, params);
+            let (pane, resumed) = match ensure_hosted_pane_for_input(key, ctx, theme.as_deref()) {
+                Ok(pair) => pair,
+                Err((code, msg)) => return err_response(req_id, code, &msg),
             };
+            if resumed {
+                if let Err(msg) = wait_for_resumed_pane_ready(&pane, RESUME_INPUT_SETTLE_MAX_WAIT) {
+                    return err_response(req_id, "unavailable", &msg);
+                }
+            }
             let backend = corral_core::control::bound_asc_backend(&pane);
             let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
             match backend.send_keys(&pane, &refs) {
@@ -854,9 +1037,6 @@ pub fn handle_session_action_rpc(
             };
             let Ok(chunk_bytes) = BASE64_STD.decode(b64) else {
                 return err_response(req_id, "usage_error", "invalid base64 data");
-            };
-            let Some(pane) = find_hosted_pane_for_key(key) else {
-                return err_response(req_id, "not_found", "session is not hosted in tmux");
             };
             let default_name = if method == "input.image" {
                 "image.jpg"
@@ -963,10 +1143,33 @@ pub fn handle_session_action_rpc(
                     crate::command_receipts::ReceiptBegin::InFlight => {
                         return ok_response(
                             req_id,
-                            json!({ "ok": true, "status": "in_flight", "command_id": cmd_id }),
+                            json!({ "ok": true, "status": "dispatching", "command_id": cmd_id }),
                         );
                     }
                     crate::command_receipts::ReceiptBegin::New => {}
+                }
+            }
+
+            let theme = crate::rpc::remember_client_theme(ctx, params);
+            let (pane, resumed) = match ensure_hosted_pane_for_input(key, ctx, theme.as_deref()) {
+                Ok(pair) => pair,
+                Err((code, msg)) => {
+                    if method == "input.file" && !cmd_id.is_empty() {
+                        crate::command_receipts::global_receipts().fail(cmd_id, code, &msg);
+                    }
+                    return err_response(req_id, code, &msg);
+                }
+            };
+            if resumed {
+                if let Err(msg) = wait_for_resumed_pane_ready(&pane, RESUME_INPUT_SETTLE_MAX_WAIT) {
+                    if method == "input.file" && !cmd_id.is_empty() {
+                        crate::command_receipts::global_receipts().fail(
+                            cmd_id,
+                            "unavailable",
+                            &msg,
+                        );
+                    }
+                    return err_response(req_id, "unavailable", &msg);
                 }
             }
 
@@ -1058,7 +1261,7 @@ pub fn handle_session_action_rpc(
                             req_id,
                             json!({
                                 "ok": true,
-                                "status": "in_flight",
+                                "status": "dispatching",
                                 "command_id": client_req_id,
                             }),
                         );
@@ -1145,6 +1348,9 @@ pub fn handle_session_action_rpc(
                     &format!("unsupported or dormant runtime: {runtime}"),
                 );
             }
+            let canonical = resolve_canonical_session_key(key);
+            let key_lock = per_key_resume_lock(&canonical);
+            let _resume_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
             if method == "session.restart" {
                 if let Some(pane) = find_hosted_pane_for_key(key) {
                     let socket = corral_core::paths::socket_for_session_name(&pane);
@@ -1625,5 +1831,149 @@ mod tests {
         );
         assert_eq!(resp["ok"], false);
         assert_eq!(resp["e"]["code"], "usage_error");
+    }
+
+    #[test]
+    fn input_text_unhosted_shell_returns_not_found_and_fails_receipt() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cmd_id = format!("test-shell-unhosted-{nanos}");
+        let resp = handle_session_action_rpc(
+            json!(1),
+            "input.text",
+            &json!({
+                "key": "shell:nonexistent-pane",
+                "text": "hello",
+                "command_id": cmd_id,
+            }),
+            None,
+        );
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["e"]["code"], "not_found");
+        assert_eq!(
+            crate::command_receipts::global_receipts().status(&cmd_id)["status"],
+            "rejected"
+        );
+    }
+
+    #[test]
+    fn input_text_unhosted_dormant_runtime_rejects_and_fails_receipt() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cmd_id = format!("test-dormant-unhosted-{nanos}");
+        let resp = handle_session_action_rpc(
+            json!(2),
+            "input.text",
+            &json!({
+                "key": "kimi:deadbeef",
+                "text": "hello",
+                "command_id": cmd_id,
+            }),
+            None,
+        );
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["e"]["code"], "usage_error");
+        assert_eq!(
+            crate::command_receipts::global_receipts().status(&cmd_id)["status"],
+            "rejected"
+        );
+    }
+
+    #[test]
+    fn wait_for_resumed_pane_ready_waits_for_startup_and_fails_on_early_exit() {
+        if std::process::Command::new(tmux_bin())
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let socket = format!("corral-test-settle-{nanos}");
+        let pane_ok = "pane-settle-ok";
+        let pane_dead = "pane-settle-dead";
+
+        // 1. Pane that prints startup output, updates after 150ms, then settles.
+        let status = std::process::Command::new(tmux_bin())
+            .args([
+                "-L",
+                &socket,
+                "new-session",
+                "-d",
+                "-s",
+                pane_ok,
+                "sh",
+                "-c",
+                "echo booting; sleep 0.15; echo ready-prompt; sleep 5",
+            ])
+            .status()
+            .expect("spawn tmux ok pane");
+        assert!(status.success());
+
+        let settled = wait_for_resumed_pane_ready_on_socket(
+            &socket,
+            pane_ok,
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+        );
+        assert!(settled.is_ok(), "expected settled ok, got {settled:?}");
+        let cap = std::process::Command::new(tmux_bin())
+            .args(["-L", &socket, "capture-pane", "-p", "-t", pane_ok])
+            .output()
+            .expect("capture ok pane");
+        let screen = String::from_utf8_lossy(&cap.stdout);
+        assert!(
+            screen.contains("ready-prompt"),
+            "expected ready-prompt before settling, got: {screen:?}"
+        );
+
+        // 2. Pane that exits immediately with non-zero status.
+        let status = std::process::Command::new(tmux_bin())
+            .args([
+                "-L",
+                &socket,
+                "new-session",
+                "-d",
+                "-s",
+                pane_dead,
+                "sh",
+                "-c",
+                "exit 1",
+            ])
+            .status()
+            .expect("spawn tmux dead pane");
+        assert!(status.success());
+        let _ = std::process::Command::new(tmux_bin())
+            .args([
+                "-L",
+                &socket,
+                "set-option",
+                "-p",
+                "-t",
+                pane_dead,
+                "remain-on-exit",
+                "on",
+            ])
+            .status();
+        std::thread::sleep(Duration::from_millis(120));
+
+        let err = wait_for_resumed_pane_ready_on_socket(
+            &socket,
+            pane_dead,
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+        );
+        assert!(err.is_err(), "expected error on dead pane, got {err:?}");
+
+        let _ = std::process::Command::new(tmux_bin())
+            .args(["-L", &socket, "kill-server"])
+            .status();
     }
 }

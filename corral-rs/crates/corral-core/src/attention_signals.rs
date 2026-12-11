@@ -989,10 +989,10 @@ fn compact_codex_entry(entry: &Value) -> Option<Value> {
         let item = payload.get("item").and_then(Value::as_object)?;
         if item.get("type").and_then(Value::as_str) != Some("AgentMessage")
             || item.get("delivery").and_then(Value::as_str) != Some("async")
-            || !item
+            || item
                 .get("questions")
                 .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
+                .is_none_or(Vec::is_empty)
         {
             return None;
         }

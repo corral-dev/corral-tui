@@ -25,7 +25,6 @@ pub enum ActionChoice {
     NewFromHistory {
         runtime: String,
         same_assistant: bool,
-        available: bool,
     },
 }
 
@@ -33,11 +32,10 @@ impl ActionChoice {
     pub fn is_selectable(&self) -> bool {
         match self {
             Self::Header(_) => false,
-            Self::ExportJsonl | Self::DeleteSession => true,
+            Self::ExportJsonl | Self::DeleteSession | Self::NewFromHistory { .. } => true,
             Self::CopySession { available, .. }
             | Self::RestartSession { available, .. }
-            | Self::CopyCorralId { available, .. }
-            | Self::NewFromHistory { available, .. } => *available,
+            | Self::CopyCorralId { available, .. } => *available,
         }
     }
 }
@@ -205,6 +203,7 @@ pub struct NewSessionModalState {
     pub project_filter: String,
     pub projects: Vec<(String, String)>, // (label, cwd)
     pub project_cursor: usize,
+    pub runtimes: Vec<&'static str>,
     pub runtime_cursor: usize,
     pub column: u8, // 0 = filter/projects, 1 = runtimes
     pub custom_dir_mode: bool,

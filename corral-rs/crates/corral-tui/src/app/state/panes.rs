@@ -97,7 +97,7 @@ impl AppState {
 
     pub fn try_restore_startup_layout(&mut self) -> bool {
         let focus = self.data.last_focus_key.clone();
-        if !focus.is_empty() && self.data.sessions.get(&focus).is_some_and(|s| s.live) {
+        if !focus.is_empty() && self.lookup_session(&focus).is_some_and(|s| s.live) {
             self.open_session_or_group(&focus, false);
             return !self.panes.is_empty();
         }
@@ -110,9 +110,7 @@ impl AppState {
         if !last_proj.is_empty() {
             let candidate = self.data.groups.iter().find_map(|g| {
                 g.members.iter().find(|mk| {
-                    self.data
-                        .sessions
-                        .get(mk.as_str())
+                    self.lookup_session(mk)
                         .is_some_and(|s| s.live && s.cwd.trim().trim_end_matches('/') == last_proj)
                 })
             });
@@ -277,7 +275,7 @@ impl AppState {
     }
 
     pub fn open_single_pane(&mut self, key: &str, focus_live: bool) {
-        let Some(s) = self.data.sessions.get(key) else {
+        let Some(s) = self.lookup_session(key) else {
             return;
         };
         let tmux_name = s.hosted_tmux_name.clone();
@@ -316,7 +314,7 @@ impl AppState {
     ) {
         let target_keys: Vec<String> = member_keys
             .iter()
-            .filter(|k| self.data.sessions.contains_key(k.as_str()))
+            .filter(|k| self.lookup_session(k).is_some())
             .take(MAX_PANES)
             .cloned()
             .collect();
@@ -565,7 +563,7 @@ mod tests {
             HashMap::new(),
             None,
             0.0,
-            HashMap::new(),
+            HashMap::from([("claude".into(), true)]),
             false,
             false,
         );
@@ -644,7 +642,7 @@ mod tests {
             HashMap::new(),
             None,
             0.0,
-            HashMap::new(),
+            HashMap::from([("claude".into(), true)]),
             false,
             false,
         );

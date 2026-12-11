@@ -32,7 +32,12 @@ pub fn render_right_area(frame: &mut Frame, area: Rect, app: &mut AppState) {
     if app.panes.is_empty() {
         fill_rect(frame.buffer_mut(), body, pal.foreground, pal.background);
         let right_edge = body.x.saturating_add(body.width);
-        let msg = if app.data.order.is_empty() {
+        let msg = if !app
+            .data
+            .order
+            .iter()
+            .any(|key| app.lookup_session(key).is_some())
+        {
             app.lang.empty_no_sessions()
         } else {
             app.lang.empty_pick_session()

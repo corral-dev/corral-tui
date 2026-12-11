@@ -161,7 +161,8 @@ async fn run_bulk_lane_once(
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
-                        if bulk_sink.send(Message::Pong(p)).await.is_err() {
+                        let pong = bulk_sink.send(Message::Pong(p)).await;
+                        if pong.is_err() {
                             break;
                         }
                     }

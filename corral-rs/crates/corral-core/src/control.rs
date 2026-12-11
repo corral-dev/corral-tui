@@ -324,8 +324,8 @@ fn runtime_binary_available(id: &str) -> bool {
     }
 }
 
-/// Returns the ordered list of agent runtimes with display names and live availability,
-/// matching the wire schema expected by `Corral.app` (`hello.runtimes` and `runtimes.list`).
+/// Returns product-supported runtimes and their availability, including missing runtimes
+/// for diagnostics. User-facing catalogs use `installed_runtime_descriptors`.
 pub fn list_runtime_descriptors() -> Vec<RuntimeDescriptor> {
     let mut by_id: HashMap<String, bool> = seshctl_core::runtime::describe_runtimes()
         .into_iter()
@@ -334,31 +334,32 @@ pub fn list_runtime_descriptors() -> Vec<RuntimeDescriptor> {
             (rt.id, avail)
         })
         .collect();
-    // Kimi is dormant per product boundary: never expose in user-facing descriptor lists.
-    by_id.remove("kimi");
+    crate::scanner::ACTIVE_RUNTIMES
+        .iter()
+        .map(|&id| RuntimeDescriptor {
+            id: id.to_string(),
+            name: runtime_display_name(id).to_string(),
+            available: by_id
+                .remove(id)
+                .unwrap_or_else(|| runtime_binary_available(id)),
+        })
+        .collect()
+}
 
-    let preferred_order = ["claude", "codex", "cursor", "opencode", "pi", "antigravity"];
-    let mut out = Vec::new();
-    for id in preferred_order {
-        if let Some(avail) = by_id.remove(id) {
-            out.push(RuntimeDescriptor {
-                id: id.to_string(),
-                name: runtime_display_name(id).to_string(),
-                available: avail,
-            });
-        }
-    }
-    let mut extras: Vec<_> = by_id.into_iter().collect();
-    extras.sort_by(|a, b| a.0.cmp(&b.0));
-    for (id, avail) in extras {
-        let name = id.clone();
-        out.push(RuntimeDescriptor {
-            id,
-            name,
-            available: avail,
-        });
-    }
-    out
+pub fn installed_runtime_descriptors() -> Vec<RuntimeDescriptor> {
+    list_runtime_descriptors()
+        .into_iter()
+        .filter(|rt| rt.available)
+        .collect()
+}
+
+pub fn installed_runtime_ids(
+    installed: &HashMap<String, bool>,
+) -> impl Iterator<Item = &'static str> + '_ {
+    crate::scanner::ACTIVE_RUNTIMES
+        .iter()
+        .copied()
+        .filter(|id| installed.get(*id).copied().unwrap_or(false))
 }
 
 pub fn detect_installed_runtimes() -> HashMap<String, bool> {

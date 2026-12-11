@@ -62,12 +62,21 @@ pub fn head_truncate_path(path: &str, max_width: usize) -> String {
 }
 
 impl AppState {
+    pub fn installed_runtime_ids(&self) -> impl Iterator<Item = &'static str> + '_ {
+        corral_core::control::installed_runtime_ids(&self.installed_runtimes)
+    }
+
+    pub fn runtime_is_visible(&self, runtime: &str) -> bool {
+        runtime == "shell" || self.installed_runtimes.get(runtime) == Some(&true)
+    }
+
     pub fn lookup_session(&self, key: &str) -> Option<&SessionItem> {
         self.data
             .sessions
             .get(key)
             .or_else(|| self.extra_search_sessions.get(key))
             .or_else(|| self.smart_fallback_sessions.get(key))
+            .filter(|s| self.runtime_is_visible(&s.runtime))
     }
 
     pub fn session_matches_project_filter(&self, s: &SessionItem) -> bool {
@@ -98,7 +107,7 @@ impl AppState {
                 if self.tombstones.contains(key) {
                     continue;
                 }
-                let Some(s) = self.data.sessions.get(key) else {
+                let Some(s) = self.lookup_session(key) else {
                     continue;
                 };
                 if !self.runtime_filters.is_empty() && !self.runtime_filters.contains(&s.runtime) {
@@ -179,7 +188,7 @@ impl AppState {
         let mut raw: Vec<(String, String)> = Vec::new();
         let mut label_counts: HashMap<String, usize> = HashMap::new();
         for key in &self.data.order {
-            if let Some(s) = self.data.sessions.get(key) {
+            if let Some(s) = self.lookup_session(key) {
                 let canon = canonical_project_cwd(&s.cwd);
                 let id_key = if !canon.is_empty() {
                     canon.clone()
@@ -254,7 +263,7 @@ impl AppState {
             }
         }
         for key in &self.data.order {
-            if let Some(s) = self.data.sessions.get(key) {
+            if let Some(s) = self.lookup_session(key) {
                 let canon = canonical_project_cwd(&s.cwd);
                 if canon.starts_with('/') && seen.insert(canon.clone()) {
                     out.push((s.project_label.clone(), canon));
@@ -747,7 +756,7 @@ impl AppState {
             if self.tombstones.contains(key) {
                 continue;
             }
-            let Some(s) = self.data.sessions.get(key) else {
+            let Some(s) = self.lookup_session(key) else {
                 continue;
             };
             if !self.runtime_filters.is_empty() && !self.runtime_filters.contains(&s.runtime) {
@@ -795,8 +804,9 @@ impl AppState {
                         out.push(m.key.clone());
                     } else if allow_fallback {
                         let fb = m.to_fallback_session_item();
-                        if !self.runtime_filters.is_empty()
-                            && !self.runtime_filters.contains(&fb.runtime)
+                        if !self.runtime_is_visible(&fb.runtime)
+                            || (!self.runtime_filters.is_empty()
+                                && !self.runtime_filters.contains(&fb.runtime))
                         {
                             continue;
                         }
@@ -935,7 +945,7 @@ impl AppState {
             Vec::with_capacity(sections.len());
         let mut group_ord = 0usize;
 
-        for sec in sections {
+        for (sec_idx, sec) in sections.into_iter().enumerate() {
             let count = sec.keys.len();
             total_visible += count;
 
@@ -959,6 +969,9 @@ impl AppState {
                     .unwrap_or(default_collapsed)
             };
 
+            if sec_idx > 0 {
+                rows.push(SidebarRow::Spacer);
+            }
             let first_row = rows.len();
             rows.push(SidebarRow::SmartSectionHeader {
                 section_id: sec.id.clone(),
@@ -978,6 +991,9 @@ impl AppState {
                 } else {
                     SMART_GROUP_PREVIEW_LIMIT
                 };
+                if display_count > 0 {
+                    rows.push(SidebarRow::Spacer);
+                }
                 for (idx, key) in sec.keys.iter().take(display_count).enumerate() {
                     let stripe = (display_count - 1 - idx) % 2 == 1;
                     rows.push(SidebarRow::SessionCard {

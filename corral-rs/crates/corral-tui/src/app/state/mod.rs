@@ -16,7 +16,7 @@ use crate::core::theme::{Palette, ThemeMode};
 use crate::core::vt::VtScreen;
 use crate::infra::data::{
     load_recent_combos, now_epoch, recent_day_bounds, AttentionDot, ConversationMessage,
-    QuickFilterMode, SessionItem, SplitGroup, WorkspaceData, ACTIVE_RUNTIMES,
+    QuickFilterMode, SessionItem, SplitGroup, WorkspaceData,
 };
 use crate::infra::smartlist::{is_smartlist_available, SmartListSnapshot};
 use crate::infra::tmux::PaneState;
@@ -77,6 +77,7 @@ pub enum SidebarRow {
         hidden_count: usize,
         expanded: bool,
     },
+    Spacer,
 }
 
 impl SidebarRow {
@@ -84,13 +85,14 @@ impl SidebarRow {
         match self {
             Self::Separator { .. }
             | Self::SmartSectionHeader { .. }
-            | Self::SmartShowMore { .. } => 1,
+            | Self::SmartShowMore { .. }
+            | Self::Spacer => 1,
             Self::GroupCard { .. } | Self::SessionCard { .. } | Self::OlderStack { .. } => 3,
         }
     }
 
     pub fn is_selectable(&self) -> bool {
-        !matches!(self, Self::Separator { .. })
+        !matches!(self, Self::Separator { .. } | Self::Spacer)
     }
 }
 
@@ -1036,21 +1038,18 @@ impl AppState {
             Action::SidebarCatalogResults {
                 query,
                 extra_sessions,
-            } => {
-                if self.filter_query.trim() == query.trim() {
-                    self.extra_search_sessions.clear();
-                    self.extra_search_order.clear();
-                    for s in extra_sessions {
-                        if !self.data.sessions.contains_key(&s.key)
-                            && !self.tombstones.contains(&s.key)
-                        {
-                            self.extra_search_order.push(s.key.clone());
-                            self.extra_search_sessions.insert(s.key.clone(), s);
-                        }
+            } if self.filter_query.trim() == query.trim() => {
+                self.extra_search_sessions.clear();
+                self.extra_search_order.clear();
+                for s in extra_sessions {
+                    if !self.data.sessions.contains_key(&s.key) && !self.tombstones.contains(&s.key)
+                    {
+                        self.extra_search_order.push(s.key.clone());
+                        self.extra_search_sessions.insert(s.key.clone(), s);
                     }
-                    self.rebuild_rows(None);
-                    self.dirty = true;
                 }
+                self.rebuild_rows(None);
+                self.dirty = true;
             }
             Action::DeleteFailed { sessions, error } => {
                 for s in sessions {
@@ -1128,23 +1127,27 @@ impl AppState {
                 self.smart_error = Some(msg);
                 self.dirty = true;
             }
-            Action::SmartListAvailability(avail) => {
-                if avail != self.smart_available {
-                    self.smart_available = avail;
-                    if !avail {
-                        self.smart_loading = false;
-                        self.smart_refreshing = false;
-                        self.smart_error = None;
-                        effects.push(Effect::DeactivateSmartList);
-                    } else if self.smart_enabled {
-                        self.smart_loading = self.smart_snapshot.is_none();
-                        effects.push(Effect::ActivateSmartList);
-                    }
-                    self.rebuild_rows(None);
-                    self.dirty = true;
+            Action::SmartListAvailability(avail) if avail != self.smart_available => {
+                self.smart_available = avail;
+                if !avail {
+                    self.smart_loading = false;
+                    self.smart_refreshing = false;
+                    self.smart_error = None;
+                    effects.push(Effect::DeactivateSmartList);
+                } else if self.smart_enabled {
+                    self.smart_loading = self.smart_snapshot.is_none();
+                    effects.push(Effect::ActivateSmartList);
                 }
+                self.rebuild_rows(None);
+                self.dirty = true;
             }
             Action::UpdateChecked(offer) => {
+                if let Some(ref next) = offer {
+                    let prev_ver = self.update_offer.as_ref().map(|o| o.latest.as_str());
+                    if prev_ver != Some(next.latest.as_str()) {
+                        self.update_dismissed = false;
+                    }
+                }
                 self.update_offer = offer;
                 self.dirty = true;
             }

@@ -10,8 +10,9 @@ use crate::message_cache::global_message_cache;
 use crate::protocol::{err_response, ok_response, ChannelId};
 use crate::rpc::session_list::session_wire_payload;
 use crate::rpc::{cached_hosted_tmux_sessions, load_cached_or_fresh_snapshot};
-use crate::rpc_helpers::{is_active_runtime, load_cached_titles};
+use crate::rpc_helpers::load_cached_titles;
 use crate::worker::RpcContext;
+use corral_core::control::{detect_installed_runtimes, installed_runtime_ids};
 
 const MAX_CONCURRENT_FULLTEXT_SEARCHES: usize = 4;
 
@@ -80,11 +81,11 @@ pub fn handle_search_rpc(
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
                 .unwrap_or(30);
-            let hits = corral_core::search::search_sessions(q, None, limit);
-            let active_hits: Vec<_> = hits
-                .into_iter()
-                .filter(|h| is_active_runtime(&h.runtime))
+            let installed = detect_installed_runtimes();
+            let runtimes = installed_runtime_ids(&installed)
+                .map(str::to_string)
                 .collect();
+            let hits = corral_core::search::search_sessions(q, Some(runtimes), limit);
             let list_payload = crate::rpc::session_list::build_sessions_list_payload(
                 &json!({ "q": q, "limit": limit }),
             );
@@ -94,7 +95,7 @@ pub fn handle_search_rpc(
                 .unwrap_or_else(|| json!([]));
             Some(ok_response(
                 req_id,
-                json!({ "hits": active_hits, "sessions": sessions }),
+                json!({ "hits": hits, "sessions": sessions }),
             ))
         }
         "search.fulltext" => Some(handle_search_fulltext(req_id, params, ctx)),
@@ -122,7 +123,7 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
         .and_then(Value::as_u64)
         .map(|n| (n as usize).clamp(1, 20))
         .unwrap_or(5);
-    let runtime_filter: Option<Vec<String>> = params
+    let requested_runtimes: Option<Vec<String>> = params
         .get("runtime")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
@@ -148,6 +149,15 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
         return err_response(req_id, "unavailable", "Search busy, retry shortly");
     };
 
+    let installed = detect_installed_runtimes();
+    let runtime_filter: Vec<String> = installed_runtime_ids(&installed)
+        .filter(|rt| {
+            requested_runtimes
+                .as_ref()
+                .is_none_or(|rts| rts.iter().any(|r| r == rt))
+        })
+        .map(str::to_string)
+        .collect();
     let now = corral_core::attention::now_unix_f64();
     let mut sidebar_snap = load_cached_or_fresh_snapshot(200);
     let hosted = cached_hosted_tmux_sessions(false);
@@ -156,7 +166,7 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
         .sessions
         .values()
         .flatten()
-        .filter(|s| is_active_runtime(&s.source))
+        .filter(|s| runtime_filter.contains(&s.source))
         .cloned()
         .collect();
 
@@ -170,7 +180,7 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
     let outcome = if svc.is_started() {
         match svc.query_fulltext_page(
             q,
-            runtime_filter.as_deref(),
+            Some(&runtime_filter),
             offset,
             top,
             max_lines,
@@ -212,7 +222,7 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
             snap.search_page(
                 &overlay_sessions,
                 q,
-                runtime_filter.as_deref(),
+                Some(&runtime_filter),
                 offset,
                 top,
                 max_lines,
@@ -223,11 +233,6 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
                 HashMap::with_capacity(overlay_sessions.len());
             let candidates: Vec<corral_core::search::FulltextCandidate> = overlay_sessions
                 .into_iter()
-                .filter(|s| {
-                    runtime_filter
-                        .as_ref()
-                        .is_none_or(|rts| rts.iter().any(|r| r == &s.source))
-                })
                 .map(|s| {
                     let key = s.key();
                     let title = titles_map
@@ -281,7 +286,6 @@ fn handle_search_fulltext(req_id: Value, params: &Value, ctx: Option<&RpcContext
     let matches: Vec<Value> = outcome
         .matches
         .into_iter()
-        .filter(|(_, h)| is_active_runtime(&h.runtime))
         .map(|(sess, h)| {
             let summary = session_wire_payload(
                 &sess,
