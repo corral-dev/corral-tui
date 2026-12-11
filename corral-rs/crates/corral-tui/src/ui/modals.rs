@@ -6,7 +6,7 @@ use crate::app::modal::{
 use crate::app::state::sidebar::head_truncate_path;
 use crate::app::state::{filtered_projects, AppState};
 use crate::core::theme::{runtime_color, runtime_display_name, runtime_label_style};
-use crate::infra::data::{format_relative_time_lang, now_epoch, ACTIVE_RUNTIMES};
+use crate::infra::data::{format_relative_time_lang, now_epoch};
 use crate::ui::{fill_rect, fit_cell, highlighted_spans, truncate_ellipsis};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -802,14 +802,13 @@ fn render_new_session_modal(
                 }),
         ),
     ])];
-    for (i, rt) in ACTIVE_RUNTIMES.iter().enumerate() {
+    for (i, rt) in ns.runtimes.iter().enumerate() {
         let row_y = cols[1].y + 1 + i as u16;
         if row_y < cols[1].y + cols[1].height {
             app.hits
                 .ns_rt_rects
                 .push((Rect::new(cols[1].x, row_y, cols[1].width, 1), i));
         }
-        let avail = *app.installed_runtimes.get(*rt).unwrap_or(&true);
         let is_selected = i == ns.runtime_cursor;
         let is_focused = is_selected && right_active;
         let bg = if is_focused {
@@ -826,16 +825,10 @@ fn render_new_session_modal(
         } else {
             "  "
         };
-        let suffix = if avail { "" } else { " (not installed)" };
-        let st = if avail {
-            let mut base = runtime_label_style(rt, pal.is_dark).bg(bg);
-            if is_selected {
-                base = base.add_modifier(Modifier::BOLD);
-            }
-            base
-        } else {
-            Style::default().fg(pal.muted).bg(bg)
-        };
+        let mut st = runtime_label_style(rt, pal.is_dark).bg(bg);
+        if is_selected {
+            st = st.add_modifier(Modifier::BOLD);
+        }
         let name = runtime_display_name(rt);
         let tail_avail = right_w.saturating_sub(1 + 2 + name.width());
         right_lines.push(Line::from(vec![
@@ -848,16 +841,7 @@ fn render_new_session_modal(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(name, st),
-            Span::styled(
-                fit_cell(&truncate_ellipsis(suffix, tail_avail), tail_avail),
-                Style::default()
-                    .fg(if is_focused {
-                        pal.foreground
-                    } else {
-                        pal.muted
-                    })
-                    .bg(bg),
-            ),
+            Span::styled(" ".repeat(tail_avail), Style::default().bg(bg)),
         ]));
     }
     while right_lines.len() < cols[1].height as usize {
@@ -965,7 +949,7 @@ fn render_actions_modal(
                 let desc = if *available {
                     "fork with same assistant"
                 } else {
-                    unavailable_text.as_deref().unwrap_or("not installed")
+                    unavailable_text.as_deref().unwrap_or("unavailable")
                 };
                 let fg = if *available {
                     pal.foreground
@@ -1041,21 +1025,14 @@ fn render_actions_modal(
             ActionChoice::NewFromHistory {
                 runtime,
                 same_assistant,
-                available,
             } => {
                 let rt_name = runtime_display_name(runtime);
-                let note = if !*available {
-                    "not installed"
-                } else if *same_assistant {
+                let note = if *same_assistant {
                     "same assistant"
                 } else {
                     ""
                 };
-                let st = if *available {
-                    runtime_label_style(runtime, pal.is_dark).bg(bg)
-                } else {
-                    Style::default().fg(pal.muted).bg(bg)
-                };
+                let st = runtime_label_style(runtime, pal.is_dark).bg(bg);
                 let pad = inner_w.saturating_sub(2 + rt_name.width() + note.width() + 1);
                 lines.push(Line::from(vec![
                     Span::styled(rail, Style::default().fg(pal.primary).bg(bg)),

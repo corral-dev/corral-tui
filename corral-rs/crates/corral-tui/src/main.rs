@@ -165,7 +165,14 @@ async fn main() -> Result<()> {
             None,
         )
     };
-    let installed = tmux::detect_installed_runtimes();
+    let installed = if args.demo {
+        data::ACTIVE_RUNTIMES
+            .iter()
+            .map(|&rt| (rt.to_string(), true))
+            .collect()
+    } else {
+        tmux::detect_installed_runtimes()
+    };
     let startup_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let palette = Palette::for_mode(detected_theme);
     let mut app = AppState::new(
@@ -1083,7 +1090,7 @@ async fn run_event_loop(
                         .order
                         .iter()
                         .filter(|k| !app.tombstones.contains(*k))
-                        .filter_map(|k| app.data.sessions.get(k))
+                        .filter_map(|k| app.lookup_session(k))
                         .map(|s| corral_core::search::FulltextCandidate {
                             key: s.key.clone(),
                             runtime: s.runtime.clone(),
@@ -1106,6 +1113,7 @@ async fn run_event_loop(
                         .collect();
                     let existing_keys: HashSet<String> =
                         app.data.sessions.keys().cloned().collect();
+                    let runtimes: Vec<_> = app.installed_runtime_ids().map(str::to_string).collect();
                     let tx_s = action_tx.clone();
                     tokio::task::spawn_blocking(move || {
                         let svc = corral_core::search_index::global_search_service();
@@ -1119,7 +1127,7 @@ async fn run_event_loop(
                             let outcome = snap.search_page(
                                 &snap.catalog,
                                 &query,
-                                None,
+                                Some(&runtimes),
                                 0,
                                 50,
                                 3,
@@ -2033,6 +2041,7 @@ fn execute_effects(
                 let existing_keys: HashSet<String> = app.data.sessions.keys().cloned().collect();
                 let tx_s = tx.clone();
                 let cancel = ctx.active_search_cancel.clone();
+                let runtimes: Vec<_> = app.installed_runtime_ids().map(str::to_string).collect();
                 tokio::task::spawn_blocking(move || {
                     let svc = corral_core::search_index::global_search_service();
                     if !svc.is_ready() || cancel.load(Ordering::Relaxed) {
@@ -2052,8 +2061,15 @@ fn execute_effects(
                     } else {
                         None
                     };
-                    let outcome =
-                        snap.search_page(&snap.catalog, &query, None, offset, 50, 3, &titles_map);
+                    let outcome = snap.search_page(
+                        &snap.catalog,
+                        &query,
+                        Some(&runtimes),
+                        offset,
+                        50,
+                        3,
+                        &titles_map,
+                    );
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
@@ -2096,6 +2112,7 @@ fn execute_effects(
                 let tx_c = tx.clone();
                 let existing: HashSet<String> = app.data.sessions.keys().cloned().collect();
                 let tombs = app.tombstones.clone();
+                let installed = app.installed_runtimes.clone();
                 tokio::task::spawn_blocking(move || {
                     let svc = corral_core::search_index::global_search_service();
                     let Some(catalog) = svc.complete_catalog_with_overlay(&[]) else {
@@ -2112,7 +2129,10 @@ fn execute_effects(
                     let mut extra_sessions = Vec::new();
                     for s in &catalog {
                         let key = s.key();
-                        if existing.contains(&key) || tombs.contains(&key) {
+                        if installed.get(&s.source) != Some(&true)
+                            || existing.contains(&key)
+                            || tombs.contains(&key)
+                        {
                             continue;
                         }
                         let hay = format!(
@@ -3006,7 +3026,6 @@ mod tests {
                 crate::app::modal::ActionChoice::NewFromHistory {
                     runtime,
                     same_assistant: false,
-                    available: true,
                 } if runtime == "codex"
             ));
             assert!(choices.iter().any(|c| matches!(
@@ -3749,9 +3768,33 @@ mod tests {
     }
 
     #[test]
-    fn ux_p1_new_session_blocks_uninstalled_runtime_and_sets_cursor() {
+    fn runtime_surfaces_hide_uninstalled_agents_and_keep_the_cursor() {
         let mut app = make_demo_app();
+        app.installed_runtimes
+            .retain(|rt, _| matches!(rt.as_str(), "claude" | "pi"));
         app.installed_runtimes.insert("pi".into(), false);
+        app.rebuild_rows(None);
+        assert_eq!(app.agent_picker_items(), ["claude"]);
+        assert_eq!(
+            app.new_pane_menu_items()
+                .iter()
+                .map(|p| p.0)
+                .collect::<Vec<_>>(),
+            ["shell", "claude"]
+        );
+        assert!(app.data.sessions.values().any(|s| s.runtime != "claude"));
+        assert!(app
+            .visible_session_keys()
+            .iter()
+            .all(|k| k.starts_with("claude:") || k.starts_with("shell:")));
+        app.open_actions_modal();
+        assert!(
+            matches!(app.top_modal(), Some(Modal::Actions { choices, .. }) if choices.iter().filter_map(|c| match c {
+            crate::app::modal::ActionChoice::NewFromHistory { runtime, .. } => Some(runtime.as_str()),
+            _ => None,
+        }).eq(["claude"]))
+        );
+        app.update(key(KeyCode::Esc, KeyModifiers::NONE));
         app.update(key(KeyCode::Char('n'), KeyModifiers::CONTROL));
 
         let backend = TestBackend::new(120, 36);
@@ -3765,17 +3808,20 @@ mod tests {
             "NewSession Filter input must expose hardware cursor"
         );
 
-        // Move to Assistant column -> Pi (index 4) -> Enter must keep modal open with error
         app.update(key(KeyCode::Right, KeyModifiers::NONE));
-        for _ in 0..4 {
-            app.update(key(KeyCode::Down, KeyModifiers::NONE));
-        }
-        let eff = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(eff.is_empty(), "must not spawn uninstalled runtime");
-        assert!(matches!(
-            app.top_modal(),
-            Some(Modal::NewSession(ns)) if ns.error_msg.as_deref().is_some_and(|e| e.contains("not installed"))
-        ));
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.hits.ns_rt_rects.len(), 1);
+        assert!(matches!(app.top_modal(), Some(Modal::NewSession(ns))
+            if ns.runtimes == ["claude"] && ns.runtime_cursor == 0
+            && ns.quick_starts.iter().all(|c| c.runtime_id == "claude")));
+
+        app.update(key(KeyCode::Esc, KeyModifiers::NONE));
+        app.installed_runtimes.clear();
+        app.open_new_session_modal();
+        app.update(key(KeyCode::Right, KeyModifiers::NONE));
+        let effects = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(effects.is_empty());
+        assert!(matches!(app.top_modal(), Some(Modal::NewSession(ns)) if ns.runtimes.is_empty()));
     }
 
     #[test]
@@ -4222,7 +4268,7 @@ mod tests {
             convs,
             None,
             0.0,
-            HashMap::new(),
+            HashMap::from([("antigravity".into(), true)]),
             false,
             false,
         );
@@ -4355,7 +4401,7 @@ mod tests {
             HashMap::new(),
             None,
             0.0,
-            HashMap::new(),
+            HashMap::from([("codex".into(), true)]),
             false,
             false,
         );
@@ -4456,7 +4502,7 @@ mod tests {
             convs,
             None,
             0.0,
-            HashMap::new(),
+            HashMap::from([("claude".into(), true)]),
             false,
             false,
         );
@@ -4758,7 +4804,7 @@ mod tests {
         let mut app = make_demo_app();
         app.update(Action::UpdateChecked(Some(infra::updater::UpdateOffer {
             latest: "9.9.9".into(),
-            channel: "homebrew".into(),
+            channel: "brew".into(),
             ready: false,
         })));
         let backend = TestBackend::new(120, 30);
@@ -4776,7 +4822,7 @@ mod tests {
         assert!(close_r.width >= 2);
         assert!(toast_r.width > close_r.width);
 
-        // Clicking the toast body emits UpgradeAndRestart.
+        // Clicking the toast body emits UpgradeAndRestart with canonical "brew" channel.
         let upgrade_eff = app.update(Action::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: toast_r.x + 1,
@@ -4786,7 +4832,7 @@ mod tests {
         assert!(upgrade_eff.iter().any(|e| matches!(
             e,
             Effect::UpgradeAndRestart { version, channel }
-                if version == "9.9.9" && channel == "homebrew"
+                if version == "9.9.9" && channel == "brew"
         )));
 
         // Clicking the close button dismisses the toast.
@@ -4800,6 +4846,39 @@ mod tests {
         assert!(eff
             .iter()
             .any(|e| matches!(e, Effect::DismissUpdate(v) if v == "9.9.9")));
+
+        // Background staging finishing for the same dismissed version must NOT pop toast back up.
+        app.update(Action::UpdateChecked(Some(infra::updater::UpdateOffer {
+            latest: "9.9.9".into(),
+            channel: "brew".into(),
+            ready: true,
+        })));
+        assert!(app.update_dismissed);
+
+        // Discovering a newer version later MUST reset dismiss state and show the new toast.
+        app.update(Action::UpdateChecked(Some(infra::updater::UpdateOffer {
+            latest: "9.9.10".into(),
+            channel: "script".into(),
+            ready: true,
+        })));
+        assert!(!app.update_dismissed);
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let new_toast_r = app.hits.update_toast_rect;
+        assert!(new_toast_r.width > 0);
+        let upgrade_eff2 = app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: new_toast_r.x + 1,
+            row: new_toast_r.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(upgrade_eff2.iter().any(|e| matches!(
+            e,
+            Effect::UpgradeAndRestart { version, channel }
+                if version == "9.9.10" && channel == "script"
+        )));
     }
 
     #[test]
@@ -5093,11 +5172,28 @@ mod tests {
             })
             .expect("expected SmartShowMore(2) row for 5-member group");
 
-        // Render and verify SmartShowMore expands on Space
+        // Render and verify SmartShowMore expands on Space, breathing spacers exist,
+        // and every smart group header renders with green (`pal.primary`) foreground
         term.draw(|f| {
             ui::render(f, &mut app);
         })
         .unwrap();
+        assert!(
+            app.rows.iter().any(|r| matches!(r, SidebarRow::Spacer)),
+            "smart list must include breathing spacer rows between headers, cards, and groups"
+        );
+        for &(rect, row_idx) in &app.hits.list_row_rects {
+            if matches!(
+                app.rows.get(row_idx),
+                Some(SidebarRow::SmartSectionHeader { .. })
+            ) {
+                let title_cell = term.backend().buffer().cell((rect.x + 3, rect.y)).unwrap();
+                assert_eq!(
+                    title_cell.fg, app.palette.primary,
+                    "smart section header title must use green primary color"
+                );
+            }
+        }
         app.selected_row = show_more_idx;
         app.base_focus = BaseFocus::Sidebar;
         app.update(Action::Key(KeyEvent::new(
@@ -5136,17 +5232,17 @@ mod tests {
             |r| matches!(r, SidebarRow::SessionCard { session_key, .. } if session_key == &keys[5])
         ));
 
-        // Right-click Smart chip triggers forced refresh
+        // Right-click Smart chip does NOT trigger manual refresh
         let ref_effects = app.update(Action::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Right),
             column: fx,
             row: fy,
             modifiers: KeyModifiers::NONE,
         }));
-        assert!(app.smart_refreshing);
-        assert!(ref_effects
+        assert!(!app.smart_refreshing);
+        assert!(!ref_effects
             .iter()
-            .any(|e| matches!(e, Effect::RefreshSmartList { force: true })));
+            .any(|e| matches!(e, Effect::RefreshSmartList { .. })));
 
         // Error banner renders and clicking it retries refresh
         app.update(Action::SmartListError("gateway timeout".into()));

@@ -52,7 +52,7 @@ impl AppState {
                 if self.tombstones.contains(key) {
                     continue;
                 }
-                let Some(s) = self.data.sessions.get(key) else {
+                let Some(s) = self.lookup_session(key) else {
                     continue;
                 };
                 let default_excerpt = if !s.last_user_msg.is_empty() {
@@ -81,7 +81,12 @@ impl AppState {
                     total_hits: 0,
                 });
             }
-            total_matched = self.data.order.len();
+            total_matched = self
+                .data
+                .order
+                .iter()
+                .filter(|key| !self.tombstones.contains(*key) && self.lookup_session(key).is_some())
+                .count();
         } else {
             let fq = FuzzyQuery::new(q);
             let terms: Vec<String> = q
@@ -94,7 +99,7 @@ impl AppState {
                 if self.tombstones.contains(key) {
                     continue;
                 }
-                let Some(s) = self.data.sessions.get(key) else {
+                let Some(s) = self.lookup_session(key) else {
                     continue;
                 };
                 let default_excerpt = || {
@@ -299,7 +304,10 @@ impl AppState {
     }
 
     pub fn open_new_session_modal(&mut self) {
-        let quick_starts = load_recent_combos(&self.data.sessions, &self.data.order);
+        let runtimes: Vec<_> = self.installed_runtime_ids().collect();
+        let quick_starts = load_recent_combos(&self.data.sessions, &self.data.order, |rt| {
+            runtimes.contains(&rt)
+        });
         let projects = self.all_project_pairs();
         let preferred_cwd = self
             .current_project_cwd()
@@ -312,10 +320,8 @@ impl AppState {
             project_filter: self.filter_query.clone(),
             projects,
             project_cursor: 0,
-            runtime_cursor: ACTIVE_RUNTIMES
-                .iter()
-                .position(|rt| *self.installed_runtimes.get(*rt).unwrap_or(&true))
-                .unwrap_or(0),
+            runtimes,
+            runtime_cursor: 0,
             column: 0,
             custom_dir_mode: false,
             custom_dir_input: String::new(),
@@ -350,33 +356,17 @@ impl AppState {
             .collect()
     }
 
-    /// Pruned runtime list for `AgentPicker`: installed, present in sessions, or active in filter.
     pub fn agent_picker_items(&self) -> Vec<&'static str> {
-        let present: HashSet<&str> = self
-            .data
-            .sessions
-            .values()
-            .map(|s| s.runtime.as_str())
-            .collect();
-        ACTIVE_RUNTIMES
-            .iter()
-            .copied()
-            .filter(|rt| {
-                *self.installed_runtimes.get(*rt).unwrap_or(&false)
-                    || present.contains(*rt)
-                    || self.runtime_filters.contains(*rt)
-            })
-            .collect()
+        self.installed_runtime_ids().collect()
     }
 
     pub fn new_pane_menu_items(&self) -> Vec<(&'static str, &'static str)> {
-        let mut items = vec![("shell", self.lang.terminal_label())];
-        for &rt in ACTIVE_RUNTIMES {
-            if *self.installed_runtimes.get(rt).unwrap_or(&true) {
-                items.push((rt, crate::core::theme::runtime_display_name(rt)));
-            }
-        }
-        items
+        std::iter::once(("shell", self.lang.terminal_label()))
+            .chain(
+                self.installed_runtime_ids()
+                    .map(|rt| (rt, crate::core::theme::runtime_display_name(rt))),
+            )
+            .collect()
     }
 
     pub fn current_or_fallback_cwd(&self) -> Option<String> {
@@ -407,15 +397,7 @@ impl AppState {
             s.runtime.as_str(),
             "claude" | "codex" | "pi" | "opencode" | "cursor"
         );
-        let source_installed = *self.installed_runtimes.get(&s.runtime).unwrap_or(&true);
-        let copy_avail = !is_shell && fork_supported && source_installed;
-        let copy_unavailable = if copy_avail {
-            None
-        } else if !fork_supported {
-            Some("not supported".to_string())
-        } else {
-            Some("not installed".to_string())
-        };
+        let copy_avail = !is_shell && fork_supported;
         let restart_avail = s.hosted_tmux_name.is_some() && !is_shell;
         let corral_id = derive_corral_id(&s.runtime, &s.id);
         let corral_id_avail = !corral_id.is_empty();
@@ -425,7 +407,7 @@ impl AppState {
             ActionChoice::ExportJsonl,
             ActionChoice::CopySession {
                 available: copy_avail,
-                unavailable_text: copy_unavailable,
+                unavailable_text: (!copy_avail).then(|| "not supported".to_string()),
             },
             ActionChoice::RestartSession {
                 available: restart_avail,
@@ -447,15 +429,16 @@ impl AppState {
                 },
             },
             ActionChoice::DeleteSession,
-            ActionChoice::Header("New session from this history".to_string()),
         ];
-        for rt in ACTIVE_RUNTIMES {
-            let avail = *self.installed_runtimes.get(*rt).unwrap_or(&true);
-            choices.push(ActionChoice::NewFromHistory {
-                runtime: (*rt).to_string(),
-                same_assistant: *rt == s.runtime,
-                available: avail,
-            });
+        let runtimes: Vec<_> = self.installed_runtime_ids().collect();
+        if !runtimes.is_empty() {
+            choices.push(ActionChoice::Header(
+                "New session from this history".to_string(),
+            ));
+            choices.extend(runtimes.into_iter().map(|rt| ActionChoice::NewFromHistory {
+                runtime: rt.to_string(),
+                same_assistant: rt == s.runtime,
+            }));
         }
         let cursor = choices
             .iter()
@@ -464,7 +447,6 @@ impl AppState {
                     c,
                     ActionChoice::NewFromHistory {
                         same_assistant: false,
-                        available: true,
                         ..
                     }
                 )
@@ -475,7 +457,6 @@ impl AppState {
                         c,
                         ActionChoice::NewFromHistory {
                             same_assistant: true,
-                            available: true,
                             ..
                         }
                     )

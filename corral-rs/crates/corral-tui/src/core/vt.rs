@@ -672,10 +672,8 @@ impl VtScreen {
                 let enable = final_byte == b'h';
                 for part in priv_rest.split(|&b| b == b';') {
                     match parse_usize_ascii(part) {
-                        7 => {
-                            if !self.clip_overflow {
-                                self.auto_wrap = enable;
-                            }
+                        7 if !self.clip_overflow => {
+                            self.auto_wrap = enable;
                         }
                         25 => self.cursor_visible = enable,
                         2026 => {
@@ -831,27 +829,23 @@ impl VtScreen {
             }
             b'S' => self.scroll_up(p0(1)),
             b'T' => self.scroll_down(p0(1)),
-            b'L' => {
-                if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom {
-                    let n = p0(1);
-                    let old_top = self.scroll_top;
-                    self.scroll_top = self.cursor_y;
-                    self.scroll_down(n);
-                    self.scroll_top = old_top;
-                    self.cursor_x = 0;
-                    self.wrap_pending = false;
-                }
+            b'L' if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom => {
+                let n = p0(1);
+                let old_top = self.scroll_top;
+                self.scroll_top = self.cursor_y;
+                self.scroll_down(n);
+                self.scroll_top = old_top;
+                self.cursor_x = 0;
+                self.wrap_pending = false;
             }
-            b'M' => {
-                if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom {
-                    let n = p0(1);
-                    let old_top = self.scroll_top;
-                    self.scroll_top = self.cursor_y;
-                    self.scroll_up(n);
-                    self.scroll_top = old_top;
-                    self.cursor_x = 0;
-                    self.wrap_pending = false;
-                }
+            b'M' if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom => {
+                let n = p0(1);
+                let old_top = self.scroll_top;
+                self.scroll_top = self.cursor_y;
+                self.scroll_up(n);
+                self.scroll_top = old_top;
+                self.cursor_x = 0;
+                self.wrap_pending = false;
             }
             b'P' => {
                 let n = p0(1).min(self.width - self.cursor_x);

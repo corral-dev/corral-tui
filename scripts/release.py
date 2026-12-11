@@ -695,10 +695,9 @@ def start(args, rehearse: bool) -> dict:
             phases[name] = {"lane": lane, "status": "skipped" if skip else "pending"}
     state = {"id": release_id, "mode": "rehearsal" if rehearse else "release", "workspace": str(workspace),
              "created": time.time(), "status": "running", "components": selected, "versions": versions,
+             "ios_upload_only": getattr(args, "ios_upload_only", False),
              "commits": clones, "phases": phases, "results": {}}
     write_state(workspace, state)
-    if not rehearse:
-        taskboard(release_id, f"进行中: {', '.join(selected)}")
     spawn_drivers(workspace, lanes_of(state))
     return status_view(read_state(workspace))
 
@@ -782,23 +781,6 @@ def spawn_drivers(workspace: Path, lanes: list[str]) -> None:
             state["driver_spawned"][lane] = time.time()
         state.update(status="running", finished=None)
         write_state(workspace, state)
-
-
-def taskboard(release_id: str, status: str | None) -> None:
-    """Own one row per repository TASKBOARD; remove it when the release completes."""
-    row_prefix = f"| Release {release_id} (release.py) |"
-    for repo in (CLI, APPLE):
-        path = repo / "TASKBOARD.md"
-        if not path.exists():
-            continue
-        lines = [line for line in path.read_text().splitlines(keepends=True) if not line.startswith(row_prefix)]
-        if status:
-            stamp = time.strftime("%Y-%m-%d %H:%M")
-            row = f"{row_prefix} {status} | release.py pinned clones, release files and publication | " \
-                  f"{stamp} | {stamp} | Workspace ~/.config/corral/development/releases/{release_id} |\n"
-            index = next((i + 1 for i, line in enumerate(lines) if line.startswith("|---")), len(lines))
-            lines.insert(index, row)
-        path.write_text("".join(lines))
 
 
 # ---------- driver ----------
@@ -1134,14 +1116,13 @@ def ios_app(ctx: Context) -> Path:
 
 def phase_ios_deliver(ctx: Context) -> str:
     device = ctx.config.get("ios_device")
-    notes = (ctx.workspace / "apple-notes.md").read_text()
-    summary = next((line[2:].strip() for line in notes.splitlines() if line.startswith("- ")), "")[:200]
-    argv = ["ios-deliver", "--json", "run", str(ios_app(ctx)), "--notes", summary, "--wait"]
-    if device:
+    notes = (ctx.workspace / "apple-notes.md").read_text(encoding="utf-8").strip()
+    argv = ["ios-deliver", "--json", "run", str(ios_app(ctx)), "--notes", notes, "--wait"]
+    if device and not ctx.state.get("ios_upload_only"):
         argv[4:4] = ["--device", device, "--mode", "both"]
     else:
         argv[4:4] = ["--mode", "upload"]
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=3600)
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=3600, check=False)
     ctx.log("ios.deliver").write_text(result.stdout + result.stderr)
     data = (json.loads(result.stdout.splitlines()[-1]) if result.stdout.strip() else {}).get("data") or {}
     uploaded = data.get("release_id") and not data.get("upload_error")
@@ -1340,8 +1321,6 @@ def finish_if_done(workspace: Path, finished_lane: str) -> None:
         open_phases = [n for n, p in state["phases"].items() if p["status"] not in {"succeeded", "skipped"}]
         state.update(status="failed" if open_phases else "succeeded", finished=time.time())
         write_state(workspace, state)
-    if state["mode"] == "release":
-        taskboard(state["id"], f"失败: {', '.join(open_phases)}; resume" if open_phases else None)
 
 
 def refresh(workspace: Path, repo_name: str) -> None:
@@ -1470,6 +1449,9 @@ def parser() -> argparse.ArgumentParser:
         s = sub.add_parser(name)
         s.add_argument("--components", help="Comma-separated subset of cli,mac,ios (default: plan recommendation)")
         s.add_argument("--bump", choices=["patch", "minor", "major"])
+        if name == "start":
+            s.add_argument("--ios-upload-only", action="store_true",
+                           help="Use AppShelf without directly installing and launching on the iPhone")
     for name in ("wait", "status", "resume", "summary"):
         s = sub.add_parser(name)
         s.add_argument("--release", help="Release id (default: latest)")
@@ -1521,8 +1503,6 @@ def main(argv: list[str] | None = None) -> int:
                     write_state(workspace, state)
                 if not stopped:
                     raise Failure("nothing to resume: every unfinished lane is still running", hint="wait")
-                if state["mode"] == "release":
-                    taskboard(state["id"], f"进行中: {', '.join(state['components'])}")
                 spawn_drivers(workspace, stopped)
                 data = status_view(read_state(workspace))
     except Failure as failure:

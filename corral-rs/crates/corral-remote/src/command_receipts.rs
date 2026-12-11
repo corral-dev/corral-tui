@@ -92,7 +92,7 @@ impl CommandReceipts {
             return ReceiptBegin::New;
         };
         if let Some(existing) = map.get(cid) {
-            if existing.status == "in_flight" {
+            if existing.status == "dispatching" || existing.status == "in_flight" {
                 return ReceiptBegin::InFlight;
             }
             if let Some(val) = &existing.result {
@@ -111,7 +111,7 @@ impl CommandReceipts {
                 command_id: cid.to_string(),
                 method: method.to_string(),
                 key: key.to_string(),
-                status: "in_flight".to_string(),
+                status: "dispatching".to_string(),
                 detail: None,
                 result: None,
                 updated_at: now_unix(),
@@ -158,6 +158,14 @@ impl CommandReceipts {
     }
 
     pub fn fail(&self, command_id: &str, code: &str, msg: &str) {
+        self.record_terminal_error(command_id, "rejected", code, msg);
+    }
+
+    pub fn mark_uncertain(&self, command_id: &str, code: &str, msg: &str) {
+        self.record_terminal_error(command_id, "unknown", code, msg);
+    }
+
+    fn record_terminal_error(&self, command_id: &str, status: &str, code: &str, msg: &str) {
         let cid = command_id.trim();
         if cid.is_empty() {
             return;
@@ -171,7 +179,7 @@ impl CommandReceipts {
             msg.to_string()
         };
         if let Some(rec) = map.get_mut(cid) {
-            rec.status = "rejected".to_string();
+            rec.status = status.to_string();
             rec.detail = Some(detail);
             rec.updated_at = now_unix();
         }
@@ -231,6 +239,7 @@ mod tests {
             store.begin("cmd-1", "input.text", "claude:a"),
             ReceiptBegin::New
         ));
+        assert_eq!(store.status("cmd-1")["status"], "dispatching");
         assert!(matches!(
             store.begin("cmd-1", "input.text", "claude:a"),
             ReceiptBegin::InFlight
@@ -241,6 +250,18 @@ mod tests {
             ReceiptBegin::Duplicate(v) => assert_eq!(v["status"], "delivered"),
             other => panic!("expected duplicate, got {other:?}"),
         }
+        assert!(matches!(
+            store.begin("cmd-2", "input.text", "claude:a"),
+            ReceiptBegin::New
+        ));
+        store.fail("cmd-2", "unavailable", "boom");
+        assert_eq!(store.status("cmd-2")["status"], "rejected");
+        assert!(matches!(
+            store.begin("cmd-3", "input.text", "claude:a"),
+            ReceiptBegin::New
+        ));
+        store.mark_uncertain("cmd-3", "uncertain_delivery", "pane exited");
+        assert_eq!(store.status("cmd-3")["status"], "unknown");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

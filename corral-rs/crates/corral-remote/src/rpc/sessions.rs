@@ -30,6 +30,10 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
         .and_then(Value::as_u64)
         .map(|n| n as usize);
     let client_generation = params.get("generation").and_then(Value::as_u64);
+    let text_only = params
+        .get("text_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let canonical = crate::rpc::resolve_canonical_session_key(key);
     let cache = global_message_cache();
@@ -46,24 +50,37 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
         .unwrap_or(0);
     let generation = resolve_session_generation(&canonical, all_msgs);
 
+    let filtered_text_msgs = if text_only {
+        Some(project_text_only_messages(all_msgs))
+    } else {
+        None
+    };
+    let source_msgs: &[Value] = filtered_text_msgs.as_deref().unwrap_or(all_msgs);
+
     // Strict replay contract (matching legacy sessions.py::_try_replay):
     // Only replay when client_generation matches AND after_seq is contiguous within
     // the current sequence space; otherwise fall back to `tail`.
-    let can_replay = match (after_seq, client_generation) {
-        (Some(after), Some(cgen)) if cgen == generation && (after as u64) <= full_newest_seq => {
-            let newer_count = all_msgs
-                .iter()
-                .filter(|m| m.get("seq").and_then(Value::as_u64).unwrap_or(0) > after as u64)
-                .count();
-            let first_ok = all_msgs
-                .iter()
-                .find(|m| m.get("seq").and_then(Value::as_u64).unwrap_or(0) > after as u64)
-                .and_then(|m| m.get("seq").and_then(Value::as_u64))
-                .map(|s| s == (after as u64) + 1)
-                .unwrap_or(true);
-            first_ok && newer_count <= limit
+    let can_replay = if text_only {
+        false
+    } else {
+        match (after_seq, client_generation) {
+            (Some(after), Some(cgen))
+                if cgen == generation && (after as u64) <= full_newest_seq =>
+            {
+                let newer_count = all_msgs
+                    .iter()
+                    .filter(|m| m.get("seq").and_then(Value::as_u64).unwrap_or(0) > after as u64)
+                    .count();
+                let first_ok = all_msgs
+                    .iter()
+                    .find(|m| m.get("seq").and_then(Value::as_u64).unwrap_or(0) > after as u64)
+                    .and_then(|m| m.get("seq").and_then(Value::as_u64))
+                    .map(|s| s == (after as u64) + 1)
+                    .unwrap_or(true);
+                first_ok && newer_count <= limit
+            }
+            _ => false,
         }
-        _ => false,
     };
 
     let (page, has_more, resume_mode, oldest_seq, newest_seq) = if can_replay {
@@ -85,7 +102,7 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
             .unwrap_or(after);
         (newer, false, "replay", oldest, newest)
     } else if let Some(before) = before_seq {
-        let filtered: Vec<Value> = all_msgs
+        let filtered: Vec<Value> = source_msgs
             .iter()
             .filter(|m| m.get("seq").and_then(Value::as_u64).unwrap_or(0) < before as u64)
             .cloned()
@@ -108,11 +125,11 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
             .unwrap_or(0);
         (page, has_more, "tail", oldest, newest)
     } else {
-        let has_more = all_msgs.len() > limit;
-        let page = if all_msgs.len() > limit {
-            all_msgs[all_msgs.len() - limit..].to_vec()
+        let has_more = source_msgs.len() > limit;
+        let page = if source_msgs.len() > limit {
+            source_msgs[source_msgs.len() - limit..].to_vec()
         } else {
-            all_msgs.to_vec()
+            source_msgs.to_vec()
         };
         let oldest = page
             .first()
@@ -862,6 +879,33 @@ pub(crate) fn build_user_prompts_rows(msgs: &[Value]) -> (Vec<Value>, usize) {
     (rows, total)
 }
 
+/// Filters rich messages down to text-bearing human user prompts and assistant
+/// prose replies, stripping `tools` payloads so hover/digest previews are not
+/// diluted by tool-only assistant steps.
+pub(crate) fn project_text_only_messages(msgs: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for m in msgs {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        let text = m.get("text").and_then(Value::as_str).unwrap_or("");
+        let keep = if role.eq_ignore_ascii_case("user") {
+            corral_core::prompts::is_human_user_prompt(role, text)
+        } else if role.eq_ignore_ascii_case("assistant") {
+            !text.trim().is_empty()
+        } else {
+            false
+        };
+        if !keep {
+            continue;
+        }
+        if let Some(obj) = m.as_object() {
+            let mut stripped = obj.clone();
+            stripped.remove("tools");
+            out.push(Value::Object(stripped));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,6 +972,46 @@ mod tests {
             assert_eq!(row["role"], "user");
             assert!(
                 row["text"].as_str().unwrap().chars().count() <= USER_PROMPT_SHORT_TEXT_LIMIT + 1
+            );
+        }
+    }
+
+    #[test]
+    fn text_only_projection_skips_tool_only_and_injected_messages_and_strips_tools() {
+        let mut msgs = vec![
+            json!({ "seq": 1, "role": "user", "text": "Fix arrow alignment", "ts": 1.0 }),
+            json!({ "seq": 2, "role": "assistant", "text": "", "tools": [{"id": "t1", "name": "bash"}], "ts": 2.0 }),
+            json!({ "seq": 3, "role": "assistant", "text": "Fixed alignment.", "tools": [{"id": "t2", "name": "edit"}], "ts": 3.0 }),
+            json!({ "seq": 4, "role": "user", "text": "<system-reminder>injected</system-reminder>", "ts": 4.0 }),
+            json!({ "seq": 5, "role": "user", "text": "Divider shrinks on hover", "ts": 5.0 }),
+        ];
+        // Simulate 25 tool-only assistant turns after the latest user prompt
+        for i in 6..=30 {
+            msgs.push(json!({
+                "seq": i,
+                "role": "assistant",
+                "text": "   ",
+                "tools": [{"id": format!("t{i}"), "name": "bash"}],
+                "ts": i as f64,
+            }));
+        }
+        msgs.push(json!({
+            "seq": 31,
+            "role": "assistant",
+            "text": "Divider now stays full width.",
+            "ts": 31.0,
+        }));
+
+        let filtered = project_text_only_messages(&msgs);
+        let seqs: Vec<i64> = filtered
+            .iter()
+            .filter_map(|m| m.get("seq").and_then(Value::as_i64))
+            .collect();
+        assert_eq!(seqs, vec![1, 3, 5, 31]);
+        for row in &filtered {
+            assert!(
+                row.get("tools").is_none(),
+                "tools must be omitted in text_only mode"
             );
         }
     }

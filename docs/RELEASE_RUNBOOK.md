@@ -63,6 +63,10 @@ python3 cli/scripts/release.py summary                 # links and limits for th
 python3 cli/scripts/release.py rehearse --components mac,ios   # non-publishing phases only
 ```
 
+When the iPhone screen cannot be checked before a direct install and launch, use
+`start --ios-upload-only`. This keeps the AppShelf delivery and MDM readback without
+attempting to foreground Corral on the phone. The choice is saved for `resume`.
+
 `--bump minor|major` overrides the patch step. A `Release: minor` or `Release: major` line
 under `## Unreleased` has the same effect. `Release: hold <reason>` keeps the component out
 of the default scope. `start` runs a fast preflight (`gh auth`, `linux_host` SSH, export recipe,
@@ -74,17 +78,17 @@ Developer ID identity) before cloning or bumping versions.
 `### English` and `### 简体中文` with user-visible changes. When `plan` reports
 `notes: missing`, write the notes from the listed commit subjects, commit only the changelog,
 and rerun `plan`. `start` turns the section into the version heading for publication.
-Current limitation: the iOS driver passes only the first bullet, truncated to 200 characters,
-to `ios-deliver`, rather than the complete bilingual body. The changelog retains both
-languages, but this does not establish bilingual notes on AppShelf. Follow-up: preserve the
-complete English/Chinese notes through the upload and verify the returned Notes field;
-the [shared AppShelf guide](~/.config/agentsync/docs/APPSHELF_INSTALL_SHELF_GUIDE.md) owns
-multipart text-field caveats. This limitation does not relax the bilingual release requirement.
+The iPhone driver passes the complete bilingual body to `ios-deliver`. Verify the uploaded
+`app.Notes` in the saved delivery receipt against `apple-notes.md` in the release workspace.
+Until the shared uploader uses literal multipart fields, keep ASCII semicolons out of the
+body (see the [shared AppShelf guide](~/.config/agentsync/docs/APPSHELF_INSTALL_SHELF_GUIDE.md)).
 
 ## Phases
 
 `start` commits only the version files and changelogs, clones each repository at that commit
 into `~/.config/corral/development/releases/<id>/`, and runs one detached driver per lane.
+Release progress lives in the workspace state and is read via `status` or `wait`; release
+commands do not update repository taskboards.
 Each phase runs through `agent_workflow.py`, so the machine-wide resource locks shared with other
 agents apply, and a busy resource is awaited rather than failed:
 

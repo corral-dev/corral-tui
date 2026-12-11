@@ -99,7 +99,12 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     };
     fill_row(buf, x0, y_filter, w, pal.foreground, input_bg);
 
-    let total = app.data.order.len();
+    let total = app
+        .data
+        .order
+        .iter()
+        .filter(|key| app.lookup_session(key).is_some())
+        .count();
     let visible = app.visible_session_count;
     let mut count_buf = [0u8; 32];
     let mut count_writer = StackStr::new(&mut count_buf);
@@ -503,11 +508,13 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
             SidebarRow::Separator { label } => {
                 draw_section_divider_row(buf, x0, render_y, w, right_edge, label, &pal);
             }
+            SidebarRow::Spacer => {
+                fill_row(buf, x0, render_y, w, pal.foreground, pal.surface);
+            }
             SidebarRow::SmartSectionHeader {
                 title,
                 count,
                 collapsed,
-                is_staging,
                 ..
             } => {
                 let bg = if is_selected {
@@ -515,7 +522,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 } else {
                     pal.surface
                 };
-                fill_row(buf, x0, render_y, w, pal.foreground, bg);
+                fill_row(buf, x0, render_y, w, pal.primary, bg);
                 let rail = if is_selected { "▎" } else { " " };
                 let rail_st =
                     CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg);
@@ -524,18 +531,13 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 let count_w = count_txt.width() as u16;
                 let count_x = right_edge.saturating_sub(count_w);
                 let mut hx = draw_str(buf, x0, render_y, right_edge, rail, rail_st);
-                let title_fg = if *is_staging {
-                    pal.primary
-                } else {
-                    pal.foreground
-                };
                 hx = draw_str(
                     buf,
                     hx,
                     render_y,
                     count_x,
                     arrow,
-                    CellStyle::plain(pal.muted, bg),
+                    CellStyle::plain(pal.primary, bg),
                 );
                 let title_max = count_x.saturating_sub(hx) as usize;
                 let shown = truncate_ellipsis(title, title_max);
@@ -545,7 +547,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
                     render_y,
                     count_x,
                     &shown,
-                    CellStyle::bold(title_fg, bg),
+                    CellStyle::bold(pal.primary, bg),
                 );
                 if hx + 2 < count_x {
                     let rule_start = hx + 1;
@@ -566,7 +568,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
                     render_y,
                     right_edge,
                     &count_txt,
-                    CellStyle::plain(pal.muted, bg),
+                    CellStyle::plain(pal.primary, bg),
                 );
             }
             SidebarRow::SmartShowMore {

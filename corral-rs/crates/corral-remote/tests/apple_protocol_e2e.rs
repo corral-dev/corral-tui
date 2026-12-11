@@ -62,17 +62,15 @@ fn apple_protocol_full_lifecycle_e2e() {
         !hello_rt_ids.contains("kimi"),
         "dormant kimi runtime must not be exposed"
     );
-    for expected in ["claude", "codex", "cursor", "opencode", "pi", "antigravity"] {
-        assert!(
-            hello_rt_ids.contains(expected),
-            "missing runtime {expected} in hello.runtimes: {hello_rt_ids:?}"
-        );
-    }
+    let installed = corral_core::control::detect_installed_runtimes();
+    let expected: HashSet<_> = corral_core::control::installed_runtime_ids(&installed).collect();
+    assert_eq!(hello_rt_ids, expected);
+    assert!(hello_runtimes.iter().all(|r| r["available"] == true));
 
     // 2. runtimes.list
     let rts_resp = call("runtimes.list", json!({}));
     let rts = rts_resp["runtimes"].as_array().expect("runtimes array");
-    assert_eq!(rts.len(), hello_runtimes.len());
+    assert_eq!(rts, hello_runtimes);
     for rt in rts {
         assert!(rt["id"].is_string());
         assert!(rt["name"].is_string());
@@ -92,11 +90,12 @@ fn apple_protocol_full_lifecycle_e2e() {
         assert!(first["mtime"].is_f64());
     }
 
-    // 4. sessions.watch (default window) — must represent all active runtimes
+    // 4. sessions.watch (default window) — must omit uninstalled runtimes
     let list_resp = call("sessions.watch", json!({}));
     assert_eq!(list_resp["unchanged"], false);
     assert!(list_resp["version"].is_string());
     assert!(list_resp["aliases"].is_object());
+    assert_eq!(list_resp["runtimes"], hello["runtimes"]);
     let sessions = list_resp["sessions"].as_array().expect("sessions array");
     let present_rts: HashSet<&str> = sessions
         .iter()
@@ -108,6 +107,7 @@ fn apple_protocol_full_lifecycle_e2e() {
         list_resp["total"],
         present_rts
     );
+    assert!(present_rts.is_subset(&expected));
     // Clean CI runners have no pre-existing agent sessions in $HOME; validate shape when present.
     for s in sessions.iter().take(10) {
         assert!(s["key"].is_string());
@@ -512,6 +512,29 @@ fn apple_protocol_messages_pagination_cache_hit_and_invalidation() {
     }
     let (h3, m3) = cache.stats();
     assert!(h3 > h2, "userPrompts should reuse cached messages");
+
+    // `session.messages` with `text_only: true` also hits the cache and strips tools
+    let text_page = call(
+        "session.messages",
+        json!({ "key": first_key, "limit": 20, "text_only": true }),
+    );
+    let (h3b, _m3b) = cache.stats();
+    assert!(h3b > h3, "text_only session.messages should hit LRU cache");
+    for msg in text_page["messages"].as_array().expect("messages array") {
+        let role = msg["role"].as_str().unwrap_or("");
+        assert!(
+            role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("assistant"),
+            "text_only should only return user/assistant messages"
+        );
+        assert!(
+            msg["text"].as_str().is_some_and(|t| !t.trim().is_empty()),
+            "text_only should skip empty/tool-only messages"
+        );
+        assert!(
+            msg.get("tools").is_none(),
+            "text_only should omit tools payloads"
+        );
+    }
 
     // Invalidating the session forces a fresh load on next request
     cache.invalidate_session(first_key);

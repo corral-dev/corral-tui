@@ -895,7 +895,7 @@ pub fn cmd_on(
 ) -> Result<(), CliError> {
     if let Some(ref url) = relay_url {
         let trimmed = url.trim();
-        if !trimmed.starts_with("wss://") && !(insecure_relay && trimmed.starts_with("ws://")) {
+        if !(trimmed.starts_with("wss://") || (insecure_relay && trimmed.starts_with("ws://"))) {
             return Err(CliError::usage(
                 "Relay URL must use wss:// (or pass --insecure-relay for ws://)",
             ));

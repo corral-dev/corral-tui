@@ -741,12 +741,12 @@ def _dispatch_parsed(
                     f"{t['id']}\t{t['kind']}\t{t.get('runtime') or '-'}\t{t.get('model') or 'default'}\t"
                     f"{t.get('family') or '-'}\t{t['supports_model_override']}\t{t['auth_hint']}"
                 )
+        data["runtimes"] = [rt for rt in data["runtimes"] if rt["available"]]
         human_lines = [f"Scanned {len(data['runtimes'])} runtimes ({data['targets_discovered']} targets discovered):"]
         for rt in data["runtimes"]:
-            mark = "✓" if rt["available"] else "✗"
             ver = rt.get("cli_version") or ""
             human_lines.append(
-                f"  {mark} {rt['runtime']:<12} models={rt['models_found']} "
+                f"  ✓ {rt['runtime']:<12} models={rt['models_found']} "
                 f"override={rt['supports_model_override']} {ver}"
             )
         return ok_envelope(data, meta={"dry_run": args.dry_run}), tsv, "\n".join(human_lines)

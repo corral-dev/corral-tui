@@ -290,10 +290,8 @@ impl AppState {
                 KeyCode::Up => self.move_selection(-1),
                 KeyCode::Down => self.move_selection(1),
                 KeyCode::Char('/') => self.base_focus = BaseFocus::FilterInput,
-                KeyCode::Esc => {
-                    if !self.multi_selected.is_empty() {
-                        self.multi_selected.clear();
-                    }
+                KeyCode::Esc if !self.multi_selected.is_empty() => {
+                    self.multi_selected.clear();
                 }
                 KeyCode::Char(' ') => match self.rows.get(self.selected_row).cloned() {
                     Some(SidebarRow::OlderStack { .. }) => {
@@ -780,7 +778,7 @@ impl AppState {
                                 if ns.project_cursor + 1 < max_n {
                                     ns.project_cursor += 1;
                                 }
-                            } else if ns.runtime_cursor + 1 < ACTIVE_RUNTIMES.len() {
+                            } else if ns.runtime_cursor + 1 < ns.runtimes.len() {
                                 ns.runtime_cursor += 1;
                             }
                         }
@@ -788,18 +786,7 @@ impl AppState {
                             ns.error_msg = None;
                             if let Some(qi) = ns.quick_cursor {
                                 if let Some(combo) = ns.quick_starts.get(qi).cloned() {
-                                    let avail = *self
-                                        .installed_runtimes
-                                        .get(&combo.runtime_id)
-                                        .unwrap_or(&true);
-                                    if !avail {
-                                        ns.error_msg = Some(format!(
-                                            "{} is not installed",
-                                            crate::core::theme::runtime_display_name(
-                                                &combo.runtime_id
-                                            )
-                                        ));
-                                    } else if !Path::new(&combo.cwd).is_dir() {
+                                    if !Path::new(&combo.cwd).is_dir() {
                                         ns.error_msg =
                                             Some(format!("Directory not found: {}", combo.cwd));
                                     } else {
@@ -827,23 +814,19 @@ impl AppState {
                                 } else {
                                     ns.column = 1;
                                 }
-                            } else {
+                            } else if let Some(&rt) = ns.runtimes.get(ns.runtime_cursor) {
                                 let filtered = filtered_projects(ns);
-                                let rt = ACTIVE_RUNTIMES[ns.runtime_cursor].to_string();
-                                let avail = *self.installed_runtimes.get(&rt).unwrap_or(&true);
-                                if !avail {
-                                    ns.error_msg = Some(format!(
-                                        "{} is not installed",
-                                        crate::core::theme::runtime_display_name(&rt)
-                                    ));
-                                } else if let Some((_, cwd)) =
-                                    filtered.get(ns.project_cursor).cloned()
-                                {
+                                if let Some((_, cwd)) = filtered.get(ns.project_cursor).cloned() {
                                     if !Path::new(&cwd).is_dir() {
                                         ns.error_msg = Some(format!("Directory not found: {cwd}"));
                                     } else {
                                         keep_modal = false;
-                                        self.spawn_hosted_effect(rt, cwd, false, effects);
+                                        self.spawn_hosted_effect(
+                                            rt.to_string(),
+                                            cwd,
+                                            false,
+                                            effects,
+                                        );
                                     }
                                 } else {
                                     ns.error_msg =
@@ -982,10 +965,8 @@ impl AppState {
                 } else {
                     match key.code {
                         KeyCode::Up | KeyCode::Char('k') => *cursor = cursor.saturating_sub(1),
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            if *cursor + 1 < rows.len() {
-                                *cursor += 1;
-                            }
+                        KeyCode::Down | KeyCode::Char('j') if *cursor + 1 < rows.len() => {
+                            *cursor += 1;
                         }
                         KeyCode::Char(' ') | KeyCode::Enter => {
                             if let Some(row) = rows.get(*cursor) {
@@ -1061,10 +1042,8 @@ impl AppState {
                 let items = self.agent_picker_items();
                 match key.code {
                     KeyCode::Up => *cursor = cursor.saturating_sub(1),
-                    KeyCode::Down => {
-                        if *cursor < items.len() {
-                            *cursor += 1;
-                        }
+                    KeyCode::Down if *cursor < items.len() => {
+                        *cursor += 1;
                     }
                     KeyCode::Char(' ') | KeyCode::Enter => {
                         if *cursor == 0 {
@@ -1087,10 +1066,8 @@ impl AppState {
                 let proj_len = projects.len();
                 match key.code {
                     KeyCode::Up => *cursor = cursor.saturating_sub(1),
-                    KeyCode::Down => {
-                        if *cursor < proj_len {
-                            *cursor += 1;
-                        }
+                    KeyCode::Down if *cursor < proj_len => {
+                        *cursor += 1;
                     }
                     KeyCode::Char('u') | KeyCode::Char('U') if ctrl => {
                         query.clear();
@@ -1124,10 +1101,8 @@ impl AppState {
                 let items = self.new_pane_menu_items();
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => *cursor = cursor.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if *cursor + 1 < items.len() {
-                            *cursor += 1;
-                        }
+                    KeyCode::Down | KeyCode::Char('j') if *cursor + 1 < items.len() => {
+                        *cursor += 1;
                     }
                     KeyCode::Enter => {
                         keep_modal = false;
@@ -1150,10 +1125,8 @@ impl AppState {
                 const SETTINGS_COUNT: usize = 2;
                 match key.code {
                     KeyCode::Up => *cursor = cursor.saturating_sub(1),
-                    KeyCode::Down => {
-                        if *cursor + 1 < SETTINGS_COUNT {
-                            *cursor += 1;
-                        }
+                    KeyCode::Down if *cursor + 1 < SETTINGS_COUNT => {
+                        *cursor += 1;
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => match *cursor {
                         0 => self.toggle_theme(effects),
@@ -1252,22 +1225,6 @@ impl AppState {
                                     None
                                 };
                                 if let Some(c) = combo {
-                                    let avail = *self
-                                        .installed_runtimes
-                                        .get(&c.runtime_id)
-                                        .unwrap_or(&true);
-                                    if !avail {
-                                        if let Some(Modal::NewSession(ns)) = self.modals.last_mut()
-                                        {
-                                            ns.error_msg = Some(format!(
-                                                "{} is not installed",
-                                                crate::core::theme::runtime_display_name(
-                                                    &c.runtime_id
-                                                )
-                                            ));
-                                        }
-                                        return true;
-                                    }
                                     if !Path::new(&c.cwd).is_dir() {
                                         if let Some(Modal::NewSession(ns)) = self.modals.last_mut()
                                         {
@@ -1307,21 +1264,11 @@ impl AppState {
                         }
                         for &(r, ri) in &self.hits.ns_rt_rects.clone() {
                             if hit(r, x, y) {
-                                let rt_opt = ACTIVE_RUNTIMES.get(ri).copied();
+                                let rt_opt = match self.modals.last() {
+                                    Some(Modal::NewSession(ns)) => ns.runtimes.get(ri).copied(),
+                                    _ => None,
+                                };
                                 if let Some(rt) = rt_opt {
-                                    let avail = *self.installed_runtimes.get(rt).unwrap_or(&true);
-                                    if !avail {
-                                        if let Some(Modal::NewSession(ns)) = self.modals.last_mut()
-                                        {
-                                            ns.runtime_cursor = ri;
-                                            ns.column = 1;
-                                            ns.error_msg = Some(format!(
-                                                "{} is not installed",
-                                                crate::core::theme::runtime_display_name(rt)
-                                            ));
-                                        }
-                                        return true;
-                                    }
                                     let cwd_opt =
                                         if let Some(Modal::NewSession(ns)) = self.modals.last() {
                                             filtered_projects(ns)
@@ -1791,7 +1738,7 @@ impl AppState {
                                         .is_some_and(|s| s.hosted_tmux_name.is_some());
                                     self.open_session_or_group(&session_key, is_live);
                                 }
-                                SidebarRow::Separator { .. } => {}
+                                SidebarRow::Separator { .. } | SidebarRow::Spacer => {}
                             }
                         }
                         return true;
@@ -1910,16 +1857,6 @@ impl AppState {
             MouseEventKind::Down(btn @ (MouseButton::Middle | MouseButton::Right))
             | MouseEventKind::Up(btn @ (MouseButton::Middle | MouseButton::Right))
             | MouseEventKind::Drag(btn @ (MouseButton::Middle | MouseButton::Right)) => {
-                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right))
-                    && self.modals.is_empty()
-                    && self.smart_available
-                    && self.smart_enabled
-                    && hit(self.hits.focus_chip_rect, x, y)
-                {
-                    self.trigger_smart_refresh(true, effects);
-                    self.status_toast = Some(self.lang.smart_refreshing().to_string());
-                    return true;
-                }
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right))
                     && matches!(self.modals.last(), Some(Modal::NewSession(_)))
                 {

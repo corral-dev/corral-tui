@@ -45,6 +45,22 @@ pub fn update_state_path() -> PathBuf {
     cache_dir().join("update.json")
 }
 
+pub fn last_update_error_path() -> PathBuf {
+    cache_dir().join("last-update-error.txt")
+}
+
+pub fn record_update_error(message: &str) {
+    let path = last_update_error_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, format!("{message}\n"));
+}
+
+pub fn clear_update_error() {
+    let _ = std::fs::remove_file(last_update_error_path());
+}
+
 pub fn staging_root_dir() -> PathBuf {
     cache_dir().join(STAGING_DIR_NAME)
 }
@@ -100,7 +116,8 @@ pub fn is_dismissed_today_at(path: &Path, version: &str, day: &str) -> bool {
     let Ok(st) = serde_json::from_str::<DismissState>(&raw) else {
         return false;
     };
-    !version.is_empty() && st.dismissed_version == version && st.dismissed_day == day
+    let norm = normalize_version(version);
+    !norm.is_empty() && st.dismissed_version == norm && st.dismissed_day == day
 }
 
 pub fn mark_dismissed_at(path: &Path, version: &str, day: &str) {
@@ -572,6 +589,12 @@ pub fn cleanup_stale_old_binaries() {
 }
 
 fn release_latest_web_url() -> String {
+    if let Ok(url) = std::env::var("CORRAL_RELEASE_LATEST_URL") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     format!("https://github.com/{}/releases/latest", release_repo())
 }
 
@@ -696,12 +719,20 @@ where
     let channel = offer.channel.clone();
     on_offer(Some(offer));
 
-    if should_stage && stage_update_blocking(&latest).is_ok() {
-        on_offer(Some(UpdateOffer {
-            latest,
-            channel,
-            ready: true,
-        }));
+    if should_stage {
+        match stage_update_blocking(&latest) {
+            Ok(_) => {
+                clear_update_error();
+                on_offer(Some(UpdateOffer {
+                    latest,
+                    channel,
+                    ready: true,
+                }));
+            }
+            Err(err) => {
+                record_update_error(&format!("background staging v{latest} failed: {err}"));
+            }
+        }
     }
 }
 
@@ -823,13 +854,48 @@ pub fn apply_staged_dir(staged_dir: &Path, target_exe: &Path) -> Result<Vec<Path
     } else {
         let tui_src = find_file_in_dir(staged_dir, "corral-tui-rs")
             .ok_or_else(|| "staged update is missing corral-tui-rs".to_string())?;
-        let tui_dst = install_dir.join("corral-tui-rs");
-        replace_file_safely(&tui_src, &tui_dst, true)?;
-        installed.push(tui_dst);
+        let cli_src = find_file_in_dir(staged_dir, "corral-rs");
 
-        if let Some(cli_src) = find_file_in_dir(staged_dir, "corral-rs") {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        let tui_dst = install_dir.join("corral-tui-rs");
+        let tui_backup = if tui_dst.exists() {
+            let bak = install_dir.join(format!("corral-tui-rs.bak.{pid}.{nanos}"));
+            std::fs::copy(&tui_dst, &bak).map_err(|e| {
+                format!(
+                    "failed to back up {} -> {}: {e}",
+                    tui_dst.display(),
+                    bak.display()
+                )
+            })?;
+            Some(bak)
+        } else {
+            None
+        };
+
+        if let Err(err) = replace_file_safely(&tui_src, &tui_dst, true) {
+            if let Some(bak) = tui_backup {
+                let _ = std::fs::remove_file(&bak);
+            }
+            return Err(err);
+        }
+        installed.push(tui_dst.clone());
+
+        if let Some(cli_src) = cli_src {
             let cli_dst = install_dir.join("corral-rs");
-            replace_file_safely(&cli_src, &cli_dst, true)?;
+            if let Err(err) = replace_file_safely(&cli_src, &cli_dst, true) {
+                // Roll back corral-tui-rs so TUI and CLI do not drift across versions.
+                if let Some(bak) = tui_backup {
+                    let _ = std::fs::rename(&bak, &tui_dst);
+                } else {
+                    let _ = std::fs::remove_file(&tui_dst);
+                }
+                return Err(err);
+            }
             installed.push(cli_dst);
 
             #[cfg(unix)]
@@ -838,6 +904,10 @@ pub fn apply_staged_dir(staged_dir: &Path, target_exe: &Path) -> Result<Vec<Path
                 let _ = std::fs::remove_file(&link_dst);
                 let _ = std::os::unix::fs::symlink("corral-rs", &link_dst);
             }
+        }
+
+        if let Some(bak) = tui_backup {
+            let _ = std::fs::remove_file(&bak);
         }
     }
 
@@ -874,7 +944,44 @@ fn run_brew_upgrade(version: &str, install_dir: Option<&Path>) -> Result<(), Str
     Ok(())
 }
 
-fn perform_upgrade(plan: &UpgradeRestartPlan, target_exe: &Path) -> Result<(), String> {
+/// Resolve the executable path to relaunch after a successful upgrade.
+///
+/// For Homebrew installs, `std::env::current_exe()` on macOS/Linux resolves symlinks into the
+/// versioned Cellar directory (e.g. `/opt/homebrew/Cellar/corral/1.0.25/bin/corral-tui-rs`).
+/// After `brew upgrade`, that old Cellar path still points to the old version (or was cleaned up),
+/// so we resolve back to `<prefix>/bin/<name>` or `<prefix>/opt/<formula>/bin/<name>`.
+pub fn resolve_relaunch_exe(plan: &UpgradeRestartPlan, original_exe: &Path) -> PathBuf {
+    if plan.channel == "brew" {
+        let components: Vec<std::path::Component<'_>> = original_exe.components().collect();
+        for i in 0..components.len() {
+            let is_cellar = matches!(
+                components[i],
+                std::path::Component::Normal(os) if os.to_string_lossy().eq_ignore_ascii_case("cellar")
+            );
+            // Expect: <prefix>/Cellar/<formula>/<version>/bin/<bin_name>
+            if is_cellar && i + 4 < components.len() {
+                let mut prefix = PathBuf::new();
+                for c in &components[..i] {
+                    prefix.push(c.as_os_str());
+                }
+                let formula = components[i + 1].as_os_str();
+                let bin_name = components[components.len() - 1].as_os_str();
+
+                let linked_bin = prefix.join("bin").join(bin_name);
+                if linked_bin.exists() {
+                    return linked_bin;
+                }
+                let opt_bin = prefix.join("opt").join(formula).join("bin").join(bin_name);
+                if opt_bin.exists() {
+                    return opt_bin;
+                }
+            }
+        }
+    }
+    original_exe.to_path_buf()
+}
+
+pub fn perform_upgrade(plan: &UpgradeRestartPlan, target_exe: &Path) -> Result<(), String> {
     let ver = normalize_version(&plan.version);
     if plan.channel == "brew" {
         eprintln!("[corral] Upgrading to v{ver} via Homebrew...");
@@ -897,25 +1004,26 @@ fn perform_upgrade(plan: &UpgradeRestartPlan, target_exe: &Path) -> Result<(), S
     Ok(())
 }
 
-pub fn execute_upgrade_and_restart(plan: &UpgradeRestartPlan) {
-    // Capture the original executable path BEFORE any Windows in-place rename.
-    let target_exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("[corral] Upgrade aborted: cannot resolve current executable path: {e}");
-            return;
-        }
-    };
+pub fn execute_upgrade_and_restart_for_exe(
+    plan: &UpgradeRestartPlan,
+    target_exe: &Path,
+    args: &[String],
+) {
     let ver = normalize_version(&plan.version);
-    let args: Vec<String> = std::env::args().skip(1).collect();
-
-    match perform_upgrade(plan, &target_exe) {
+    match perform_upgrade(plan, target_exe) {
         Ok(()) => {
+            clear_update_error();
+            let relaunch_target = resolve_relaunch_exe(plan, target_exe);
             eprintln!("[corral] Upgraded to v{ver}. Restarting...");
-            relaunch_exe(&target_exe, &args);
+            relaunch_exe(&relaunch_target, args);
         }
         Err(err) => {
+            record_update_error(&format!("upgrade to v{ver} failed: {err}"));
             eprintln!("[corral] Upgrade to v{ver} failed: {err}");
+            eprintln!(
+                "[corral] Error details saved to {}",
+                last_update_error_path().display()
+            );
             #[cfg(windows)]
             eprintln!(
                 "[corral] Manual upgrade: irm https://raw.githubusercontent.com/{}/main/install.ps1 | iex",
@@ -926,10 +1034,27 @@ pub fn execute_upgrade_and_restart(plan: &UpgradeRestartPlan) {
                 "[corral] Manual upgrade: curl -fsSL https://raw.githubusercontent.com/{}/main/install.sh | bash",
                 release_repo()
             );
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            relaunch_exe(&target_exe, &args);
+            let skip_pause = std::env::var("CORRAL_UPDATE_NO_PAUSE")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+            if !skip_pause {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            relaunch_exe(target_exe, args);
         }
     }
+}
+
+pub fn execute_upgrade_and_restart(plan: &UpgradeRestartPlan) {
+    // Capture the original executable path BEFORE any Windows in-place rename.
+    let target_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[corral] Upgrade aborted: cannot resolve current executable path: {e}");
+            return;
+        }
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    execute_upgrade_and_restart_for_exe(plan, &target_exe, &args);
 }
 
 fn relaunch_exe(target_exe: &Path, args: &[String]) {

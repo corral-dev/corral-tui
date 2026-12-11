@@ -12,7 +12,8 @@ use corral_core::attention::{
     AttentionRow,
 };
 use corral_core::control::{
-    build_resume_argv, detect_installed_runtimes, load_active_runs, DelegatedRunInfo,
+    build_resume_argv, detect_installed_runtimes, installed_runtime_ids, load_active_runs,
+    DelegatedRunInfo,
 };
 use corral_core::corral_id::{derive_corral_id, equivalent_session_refs, normalize_corral_id};
 use corral_core::handoff::prepare_handoff;
@@ -580,6 +581,14 @@ fn same_project_dir(session_cwd: &str, here: &Path) -> bool {
     sc == hc || sc.starts_with(&hc) || hc.starts_with(&sc)
 }
 
+fn installed_runtime_filter(requested: Option<&str>) -> Vec<String> {
+    let installed = detect_installed_runtimes();
+    installed_runtime_ids(&installed)
+        .filter(|rt| requested.is_none_or(|list| list.split(',').any(|word| word.trim() == *rt)))
+        .map(str::to_string)
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_peers(
     project: Option<String>,
@@ -593,13 +602,7 @@ pub fn cmd_peers(
     compact: bool,
 ) -> Result<(), CliError> {
     let fmt = resolve_format(format.as_deref(), as_json, compact, &["tsv", "text"])?;
-    let runtimes_filter = runtime.map(|r| {
-        r.split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
-    });
+    let runtimes_filter = Some(installed_runtime_filter(runtime.as_deref()));
     let cfg = ScanConfig {
         limit_per_runtime: limit.max(200),
         runtimes_filter,
@@ -819,13 +822,7 @@ pub fn cmd_list(
             return Err(CliError::usage("--since is later than --until"));
         }
     }
-    let runtimes_filter = runtime.as_ref().map(|r| {
-        r.split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
-    });
+    let runtimes_filter = Some(installed_runtime_filter(runtime.as_deref()));
     let scan_depth = limit.max(top.unwrap_or(20));
     let cfg = ScanConfig {
         limit_per_runtime: scan_depth,
@@ -1084,13 +1081,7 @@ pub fn cmd_search(
             return Err(CliError::usage("--since is later than --until"));
         }
     }
-    let runtimes_filter = runtime.as_ref().map(|r| {
-        r.split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
-    });
+    let runtimes_filter = Some(installed_runtime_filter(runtime.as_deref()));
     let scan_depth = limit.max(top.unwrap_or(20));
     let cfg = ScanConfig {
         limit_per_runtime: scan_depth,

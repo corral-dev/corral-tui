@@ -2331,8 +2331,15 @@ fn dispatch_command(command: Commands) -> Result<()> {
                             let attention_map = corral_core::attention::load_attention_map(
                                 &corral_core::paths::attention_db_path(),
                             );
+                            let installed = detect_installed_runtimes();
+                            let visible = |rt: &str| installed.get(rt) == Some(&true);
+                            let filtered_snapshot = snap.sessions.keys().any(|rt| !visible(rt)).then(|| {
+                                let mut filtered = snap.clone();
+                                filtered.sessions.retain(|rt, _| visible(rt));
+                                filtered
+                            });
                             let (_, local_events) = pe.on_snapshot_with_attention(
-                                snap,
+                                filtered_snapshot.as_ref().unwrap_or(snap),
                                 &attention_map,
                                 &devices,
                                 push_now_unix_f64(),

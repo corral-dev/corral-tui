@@ -25,7 +25,6 @@ use crate::config::{
 };
 use crate::plugin_rpc::global_plugin_rpc_manager;
 use crate::protocol::{err_response, ok_response};
-use crate::rpc_helpers::is_active_runtime;
 use crate::status::build_local_hints;
 use crate::terminal::find_shell_pane_for_key;
 use crate::worker::RpcContext;
@@ -286,13 +285,6 @@ pub fn resolve_session_generation(key: &str, messages: &[Value]) -> u64 {
     entry.generation
 }
 
-pub(crate) fn active_runtime_descriptors() -> Vec<corral_core::control::RuntimeDescriptor> {
-    corral_core::control::list_runtime_descriptors()
-        .into_iter()
-        .filter(|r| is_active_runtime(&r.id))
-        .collect()
-}
-
 pub fn dispatch_rpc(msg: &Value, version: &str) -> Value {
     dispatch_rpc_with_context(msg, version, None)
 }
@@ -430,7 +422,7 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
     let pairing_open = has_open_pairing_window(&dir);
     let is_paired = ctx.map(|c| c.paired).unwrap_or(true);
     let runtimes = if is_paired {
-        active_runtime_descriptors()
+        corral_core::control::installed_runtime_descriptors()
     } else {
         Vec::new()
     };
