@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use corral_core::a2a::read_a2a_pause_state;
-use corral_core::control::{bound_asc_backend, build_resume_argv};
+use corral_core::control::{bound_asc_backend, prepare_resume_argv};
 use corral_core::identity::hosted_identity_bindings;
 use corral_core::paths::{
     control_root, home_dir, pane_lock_path, sidebar_snapshot_path, socket_for_session_name,
@@ -38,6 +38,7 @@ const SUPERVISOR_CONFIRM_SECS: f64 = 2.0;
 pub fn make_keepalive_controller() -> LocalController {
     let mut ctrl = LocalController::new(Some(control_root()), Some("default"));
     ctrl.auto_approve = true;
+    ctrl.marker_namespace = "Corral".to_string();
     let socket = socket_for_session_name("corral-keepalive");
     let mut binding = ServerBinding::new(socket);
     binding.call_timeout_secs = 1.5;
@@ -202,25 +203,23 @@ pub fn spawn_supervisor(root: &Path, run_id: &str) -> bool {
     supervisor_is_alive(root, run_id)
 }
 
-fn find_or_host_pane(
+fn find_existing_hosted_pane(
     runtime: &str,
     session_id: &str,
-    history_path: &str,
-    cwd: &str,
     session_ref: &str,
     ctrl: &LocalController,
-) -> Result<String, String> {
+) -> Option<String> {
     if let Ok(row) = ctrl.sessions().get(session_ref) {
         if let Some(ref pane) = row.pane {
             let backend = bound_asc_backend(pane);
             if backend.live_owned(pane) {
-                return Ok(pane.clone());
+                return Some(pane.clone());
             }
         }
     }
     let hosted = list_hosted_tmux_sessions();
     let cached_snap = SidebarSnapshot::read_from(&sidebar_snapshot_path()).ok();
-    if let Some(pane) = hosted
+    hosted
         .iter()
         .find(|h| {
             h.runtime == runtime && (h.ident == session_id || session_id.starts_with(&h.ident))
@@ -234,15 +233,186 @@ fn find_or_host_pane(
                 cached_snap.as_ref(),
             )
         })
+}
+
+fn is_run_acp_eligible(runtime: &str) -> bool {
+    if let Ok(raw) = std::env::var("CORRAL_RUN_ACP") {
+        let lower = raw.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+    }
+    seshctl_core::acp_runtime_spec(runtime).is_some_and(|s| s.enabled && s.supports_silent_resume)
+        && seshctl_core::acp_runtime_available(runtime)
+}
+
+struct AcpRunTarget<'a> {
+    run_id: &'a str,
+    runtime: &'a str,
+    native_id: &'a str,
+    cwd: &'a str,
+    prompt_text: &'a str,
+}
+
+/// Attempts to execute a queued run for an unhosted session directly over ACP
+/// stdio (streaming chunks to `live-stream.sock` and checking `interrupt` rows).
+/// Returns `Ok(true)` if ACP handled the run to settlement, `Ok(false)` if ACP
+/// setup failed before dispatch so the caller should fall back to tmux.
+fn try_execute_run_via_acp(
+    root: &Path,
+    store: &RunStore,
+    target: &AcpRunTarget<'_>,
+    settled_msgs: &mut HashSet<String>,
+) -> Result<bool, CliError> {
+    let AcpRunTarget {
+        run_id,
+        runtime,
+        native_id,
+        cwd,
+        prompt_text,
+    } = *target;
+    let effective_cwd = if !cwd.is_empty() && Path::new(cwd).is_dir() {
+        cwd.to_string()
+    } else {
+        home_dir().display().to_string()
+    };
+    let Ok(argv) = seshctl_core::acp_command_for_runtime_with_options(runtime, true) else {
+        return Ok(false);
+    };
+    let Ok(mut proc) = seshctl_core::AcpClientProcess::spawn(runtime, &argv, &effective_cwd) else {
+        return Ok(false);
+    };
+    let Ok(init_result) = proc.initialize(Duration::from_secs(15)) else {
+        return Ok(false);
+    };
+    if proc
+        .session_resume_exact(
+            native_id,
+            &effective_cwd,
+            &[],
+            &init_result,
+            Duration::from_secs(15),
+        )
+        .is_err()
     {
+        return Ok(false);
+    }
+
+    let mut patch = Map::new();
+    patch.insert("delivery".into(), Value::String("input_submitted".into()));
+    patch.insert("execution".into(), Value::String("running".into()));
+    patch.insert("host".into(), Value::String(format!("acp:{runtime}")));
+    let _ = store.update(run_id, &patch, None, None, false, None);
+
+    let sock_path = std::env::var(seshctl_core::LIVE_STREAM_SOCKET_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            corral_core::codex_proxy::live_stream_socket_path()
+                .to_string_lossy()
+                .into_owned()
+        });
+    let mut emitter =
+        seshctl_core::AcpLiveStreamEmitter::with_socket(runtime, native_id, Some(sock_path));
+
+    let wired = wire_prompt(run_id, "initial", prompt_text, "Corral");
+    let prompt_blocks = vec![json!({ "type": "text", "text": wired })];
+    let mut last_poll = Instant::now();
+    let mut interrupt_msg_id: Option<String> = None;
+
+    let outcome = proc.session_prompt(
+        native_id,
+        &prompt_blocks,
+        true,
+        |chunk| emitter.emit_chunk(run_id, chunk),
+        || {
+            if last_poll.elapsed() < Duration::from_millis(250) {
+                return false;
+            }
+            last_poll = Instant::now();
+            upsert_supervisor_row(root, run_id);
+            for (msg_id, _actor, body) in fetch_queued_messages(root, run_id) {
+                if body.get("action").and_then(Value::as_str) == Some("interrupt") {
+                    mark_message_state(root, &msg_id, "applied", Some("ACP session/cancel sent"));
+                    interrupt_msg_id = Some(msg_id);
+                    return true;
+                }
+            }
+            false
+        },
+        Duration::from_secs(1800),
+    );
+
+    if let Some(mid) = interrupt_msg_id {
+        settled_msgs.insert(mid);
+    }
+
+    match outcome {
+        Ok(res) if res.cancelled => {
+            emitter.emit_turn_completed(run_id, "cancelled");
+            let mut patch = Map::new();
+            patch.insert("execution".into(), Value::String("interrupted".into()));
+            patch.insert("delivery".into(), Value::String("native_recorded".into()));
+            patch.insert(
+                "result".into(),
+                json!({
+                    "final_response": res.final_response,
+                    "stop_reason": res.stop_reason,
+                    "evidence": "acp",
+                }),
+            );
+            let _ = store.update(run_id, &patch, None, None, false, Some(settled_msgs));
+        }
+        Ok(res) => {
+            emitter.emit_turn_completed(run_id, &res.stop_reason);
+            let mut patch = Map::new();
+            patch.insert("execution".into(), Value::String("completed".into()));
+            patch.insert("delivery".into(), Value::String("native_recorded".into()));
+            patch.insert(
+                "result".into(),
+                json!({
+                    "final_response": res.final_response,
+                    "stop_reason": res.stop_reason,
+                    "evidence": "acp",
+                }),
+            );
+            let _ = store.update(run_id, &patch, None, None, false, Some(settled_msgs));
+        }
+        Err(err) => {
+            emitter.emit_error(run_id, &err.message);
+            let mut patch = Map::new();
+            patch.insert("execution".into(), Value::String("failed".into()));
+            patch.insert(
+                "error".into(),
+                json!({ "code": err.code, "message": err.message }),
+            );
+            let _ = store.update(run_id, &patch, None, None, false, Some(settled_msgs));
+        }
+    }
+
+    Ok(true)
+}
+
+fn find_or_host_pane(
+    runtime: &str,
+    session_id: &str,
+    history_path: &str,
+    cwd: &str,
+    session_ref: &str,
+    ctrl: &LocalController,
+) -> Result<String, String> {
+    if let Some(pane) = find_existing_hosted_pane(runtime, session_id, session_ref, ctrl) {
         return Ok(pane);
     }
 
-    let Some(argv) = build_resume_argv(runtime, session_id, history_path, cwd) else {
-        return Err(format!(
-            "cannot build resume argv for {runtime}:{session_id}"
-        ));
-    };
+    let mut argv = prepare_resume_argv(runtime, session_id, history_path, cwd)
+        .map_err(|error| error.message)?;
+    for arg in seshctl_core::runtime::owned_terminal_args(runtime) {
+        if !argv.contains(&arg) {
+            argv.push(arg);
+        }
+    }
     let pane_probe = format!(
         "corral-{runtime}-{}",
         session_id.chars().take(8).collect::<String>()
@@ -266,7 +436,6 @@ fn find_or_host_pane(
             Some(&ident),
         )
         .map_err(|e| e.message)?;
-    std::thread::sleep(Duration::from_millis(600));
     Ok(pane)
 }
 
@@ -520,6 +689,33 @@ fn supervise_run(
         .map(|(_, id)| id.to_string())
         .unwrap_or_default();
 
+    // Fast path: if this run is queued for an unhosted session whose runtime
+    // supports silent ACP resume (e.g. Antigravity, OpenCode, or installed
+    // codex-acp/claude-agent-acp), execute over ACP directly with live token
+    // streaming instead of booting a tmux PTY. Falls back to tmux on setup error.
+    if record.get("execution").and_then(Value::as_str) == Some("queued")
+        && !native_id.is_empty()
+        && !session_ref.starts_with("ses_")
+        && is_run_acp_eligible(&runtime)
+        && find_existing_hosted_pane(&runtime, &native_id, &session_ref, ctrl).is_none()
+    {
+        let prompt_text = spec
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let acp_target = AcpRunTarget {
+            run_id,
+            runtime: &runtime,
+            native_id: &native_id,
+            cwd: &cwd,
+            prompt_text: &prompt_text,
+        };
+        if try_execute_run_via_acp(root, store, &acp_target, &mut settled_msgs)? {
+            return Ok(());
+        }
+    }
+
     let pane = match find_or_host_pane(
         &runtime,
         &native_id,
@@ -626,7 +822,9 @@ fn supervise_run(
                 "steer" => {
                     let text = body.get("prompt").and_then(Value::as_str).unwrap_or("");
                     let wired = wire_prompt(run_id, &msg_id, text, "Corral");
-                    match backend.submit_text_verified(&pane, &wired, &runtime, true) {
+                    match corral_core::control::steering::steer(
+                        &backend, &pane, &runtime, &native_id, &wired,
+                    ) {
                         Ok(()) => {
                             mark_message_state(root, &msg_id, "applied", Some("message delivered"));
                             settled_msgs.insert(msg_id);

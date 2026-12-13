@@ -114,7 +114,14 @@ fn w5_01_rpc_contracts_cover_kimi_hiding_screen_resize_refusal_and_unknown_metho
     let hello = rpc("hello", json!({ "name": "RegressionSuite" }));
     assert_eq!(hello["ok"], true);
     let rts = hello["d"]["runtimes"].as_array().unwrap();
-    assert_eq!(rts.len(), 6);
+    // `hello.runtimes` filters to host-installed active runtimes (0..=6) and never exposes dormant `kimi`.
+    assert!(rts.len() <= 6);
+    assert!(rts.iter().all(|r| {
+        matches!(
+            r["id"].as_str(),
+            Some("claude" | "codex" | "opencode" | "cursor" | "pi" | "antigravity")
+        )
+    }));
     assert!(rts.iter().all(|r| r["id"] != "kimi"));
 
     let kimi_new = rpc("session.new", json!({ "runtime": "kimi", "cwd": "/tmp" }));

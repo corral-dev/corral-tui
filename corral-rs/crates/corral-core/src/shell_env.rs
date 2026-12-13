@@ -115,7 +115,7 @@ pub fn probe_command(shell_path: &str) -> String {
     }
 }
 
-fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
+pub(crate) fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

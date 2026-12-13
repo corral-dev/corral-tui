@@ -858,6 +858,78 @@ pub fn ensure_pi_extension_installed() -> Result<PathBuf> {
     ensure_pi_extension_installed_in(None)
 }
 
+fn resolve_corral_exe_for_proxy() -> Option<PathBuf> {
+    if std::env::var("CORRAL_DISABLE_CODEX_PROXY")
+        .ok()
+        .is_some_and(|v| v.trim() == "1")
+    {
+        return None;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == "corral" || name == "corral.exe" {
+            return Some(exe);
+        }
+        if name == "corral-tui" || name == "corral-tui.exe" {
+            let sibling_name = if cfg!(windows) {
+                "corral.exe"
+            } else {
+                "corral"
+            };
+            let sibling = exe.with_file_name(sibling_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(found) = crate::shell_env::which("corral") {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn is_interactive_codex_argv(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first);
+    if bin != "codex" && bin != "codex.exe" {
+        return false;
+    }
+    // Skip non-TUI subcommands that do not speak `--remote` app-server WebSocket.
+    if let Some(sub) = argv.get(1).map(String::as_str) {
+        if matches!(
+            sub,
+            "exec"
+                | "app-server"
+                | "login"
+                | "logout"
+                | "mcp"
+                | "mcp-server"
+                | "completion"
+                | "sandbox"
+                | "debug"
+                | "apply"
+                | "cloud"
+                | "features"
+                | "help"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn hosted_identity_bindings(
     runtime: &str,
     argv: &[String],
@@ -866,7 +938,19 @@ pub fn hosted_identity_bindings(
 ) -> (Vec<String>, Vec<String>) {
     match runtime {
         "claude" => (bind_claude_hosted_ident(argv, ident), Vec::new()),
-        "codex" => (argv.to_vec(), codex_claim_env_pairs(ident)),
+        "codex" => {
+            let env_pairs = codex_claim_env_pairs(ident);
+            let wrapped = if is_interactive_codex_argv(argv) {
+                if let Some(corral_bin) = resolve_corral_exe_for_proxy() {
+                    crate::codex_proxy::wrap_codex_proxy_argv(&corral_bin, argv)
+                } else {
+                    argv.to_vec()
+                }
+            } else {
+                argv.to_vec()
+            };
+            (wrapped, env_pairs)
+        }
         "opencode" => bind_opencode_hosted_ident_in(&opencode_claims_dir(), argv, cwd, ident),
         "pi" => {
             let _ = ensure_pi_extension_installed();

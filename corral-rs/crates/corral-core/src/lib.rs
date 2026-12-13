@@ -36,6 +36,8 @@ pub mod layout;
 pub mod paths;
 pub mod plugins;
 pub mod prompts;
+#[cfg(feature = "recall")]
+pub mod recall;
 pub mod scanner;
 pub mod schedprio;
 pub mod search;

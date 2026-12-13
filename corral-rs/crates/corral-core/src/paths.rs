@@ -193,6 +193,18 @@ pub fn search_index_db_path() -> PathBuf {
     cache_dir().join("search-index.sqlite3")
 }
 
+pub fn agent_search_db_path() -> PathBuf {
+    cache_dir().join("agent-search-v1.sqlite3")
+}
+
+pub fn models_cache_dir() -> PathBuf {
+    cache_dir().join("models")
+}
+
+pub fn recall_config_path() -> PathBuf {
+    config_dir().join("recall.json")
+}
+
 pub fn titles_path() -> PathBuf {
     cache_dir().join("titles.json")
 }

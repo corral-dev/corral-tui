@@ -457,6 +457,156 @@ impl LayoutStore {
         Ok(self.read_snapshot())
     }
 
+    /// Promotes a provisional session key to its canonical key across split groups,
+    /// focus pointers, pins, and `last_focus_key`. Returns `Ok(true)` if any row changed.
+    pub fn migrate_session_key(&self, old_key: &str, new_key: &str) -> Result<bool> {
+        if old_key.is_empty() || new_key.is_empty() || old_key == new_key || !self.path.exists() {
+            return Ok(false);
+        }
+        // Fast read-only probe so daemon ticks avoid opening a write transaction on no-ops.
+        if let Ok(ro) = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            let _ = ro.busy_timeout(Duration::from_millis(500));
+            let has_ref: bool = ro
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM split_group_member WHERE session_key = ?1
+                        UNION ALL
+                        SELECT 1 FROM split_group WHERE focus_key = ?1
+                        UNION ALL
+                        SELECT 1 FROM pinned_session WHERE session_key = ?1
+                        UNION ALL
+                        SELECT 1 FROM layout_meta WHERE key = 'last_focus_key' AND value = ?1
+                    )",
+                    params![old_key],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            if !has_ref {
+                return Ok(false);
+            }
+        }
+
+        let conn = self.open_rw()?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut changed = false;
+
+        let old_groups: Vec<String> = conn
+            .prepare("SELECT DISTINCT group_id FROM split_group_member WHERE session_key = ?1")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![old_key], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+
+        let new_existing_group: Option<String> = conn
+            .query_row(
+                "SELECT group_id FROM split_group_member WHERE session_key = ?1 LIMIT 1",
+                params![new_key],
+                |r| r.get::<_, String>(0),
+            )
+            .ok();
+
+        for gid in old_groups {
+            let members: Vec<String> = conn
+                .prepare(
+                    "SELECT session_key FROM split_group_member WHERE group_id = ?1 ORDER BY position ASC",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map(params![gid], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            let new_lives_elsewhere = new_existing_group
+                .as_deref()
+                .is_some_and(|other| other != gid.as_str());
+
+            let mut updated: Vec<String> = Vec::with_capacity(members.len());
+            for m in members {
+                let candidate = if m == old_key {
+                    if new_lives_elsewhere {
+                        continue;
+                    }
+                    new_key.to_string()
+                } else {
+                    m
+                };
+                if !updated.contains(&candidate) {
+                    updated.push(candidate);
+                }
+            }
+
+            conn.execute(
+                "DELETE FROM split_group_member WHERE group_id = ?1",
+                params![gid],
+            )?;
+            if updated.len() < 2 {
+                conn.execute("DELETE FROM split_group WHERE group_id = ?1", params![gid])?;
+            } else {
+                for (pos, mk) in updated.iter().enumerate() {
+                    conn.execute(
+                        "INSERT INTO split_group_member(group_id, position, session_key) VALUES(?1, ?2, ?3)",
+                        params![gid, pos as i64, mk],
+                    )?;
+                }
+                let next_focus = if new_lives_elsewhere {
+                    updated.first().map(String::as_str)
+                } else {
+                    Some(new_key)
+                };
+                conn.execute(
+                    "UPDATE split_group SET focus_key = ?1, updated_at = ?2 WHERE group_id = ?3 AND focus_key = ?4",
+                    params![next_focus, now_epoch(), gid, old_key],
+                )?;
+            }
+            changed = true;
+        }
+
+        let focus_rows = conn.execute(
+            "UPDATE split_group SET focus_key = ?1 WHERE focus_key = ?2",
+            params![new_key, old_key],
+        )?;
+        if focus_rows > 0 {
+            changed = true;
+        }
+
+        if let Ok(pinned_at) = conn.query_row(
+            "SELECT pinned_at FROM pinned_session WHERE session_key = ?1",
+            params![old_key],
+            |r| r.get::<_, f64>(0),
+        ) {
+            conn.execute(
+                "INSERT INTO pinned_session(session_key, pinned_at) VALUES(?1, ?2)
+                 ON CONFLICT(session_key) DO UPDATE SET pinned_at = MIN(pinned_session.pinned_at, excluded.pinned_at)",
+                params![new_key, pinned_at],
+            )?;
+            conn.execute(
+                "DELETE FROM pinned_session WHERE session_key = ?1",
+                params![old_key],
+            )?;
+            changed = true;
+        }
+
+        let meta_rows = conn.execute(
+            "UPDATE layout_meta SET value = ?1 WHERE key = 'last_focus_key' AND value = ?2",
+            params![new_key, old_key],
+        )?;
+        if meta_rows > 0 {
+            changed = true;
+        }
+
+        if changed {
+            Self::bump_revision(&conn);
+        }
+        conn.execute_batch("COMMIT;")?;
+        Ok(changed)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -496,6 +646,75 @@ mod tests {
 
         let s4 = store.remove_session("claude:b").unwrap();
         assert!(s4.groups.is_empty());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn layout_store_migrates_provisional_key_in_groups_pins_and_focus() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("corral-layout-migrate-test-{nanos}.sqlite3"));
+        let store = LayoutStore::new(path.clone());
+
+        // No-op before DB exists should not create or bump revision.
+        assert!(!store
+            .migrate_session_key("antigravity:b84a0c20", "antigravity:e55cc566")
+            .unwrap());
+
+        store
+            .set_split_group(
+                "/tmp/corral",
+                &["pi:802a3c0f".into(), "antigravity:b84a0c20".into()],
+                Some("antigravity:b84a0c20"),
+            )
+            .unwrap();
+        store.toggle_pin_session("antigravity:b84a0c20").unwrap();
+        let rev_before = store.read_snapshot().revision;
+
+        // Unrelated key migration must be a no-op without bumping revision.
+        assert!(!store
+            .migrate_session_key("antigravity:other", "antigravity:canon")
+            .unwrap());
+        assert_eq!(store.read_snapshot().revision, rev_before);
+
+        // Real provisional -> canonical promotion rewrites member, focus, and pin atomically.
+        assert!(store
+            .migrate_session_key(
+                "antigravity:b84a0c20",
+                "antigravity:e55cc566-df59-47bc-9c3d-6efb6587d343"
+            )
+            .unwrap());
+
+        let snap = store.read_snapshot();
+        assert_eq!(snap.revision, rev_before + 1);
+        assert_eq!(snap.groups.len(), 1);
+        assert_eq!(
+            snap.groups[0].members,
+            vec![
+                "pi:802a3c0f".to_string(),
+                "antigravity:e55cc566-df59-47bc-9c3d-6efb6587d343".to_string()
+            ]
+        );
+        assert_eq!(
+            snap.groups[0].focus_key.as_deref(),
+            Some("antigravity:e55cc566-df59-47bc-9c3d-6efb6587d343")
+        );
+        assert!(!snap.pinned_sessions.contains_key("antigravity:b84a0c20"));
+        assert!(snap
+            .pinned_sessions
+            .contains_key("antigravity:e55cc566-df59-47bc-9c3d-6efb6587d343"));
+
+        // Second call is idempotent no-op.
+        assert!(!store
+            .migrate_session_key(
+                "antigravity:b84a0c20",
+                "antigravity:e55cc566-df59-47bc-9c3d-6efb6587d343"
+            )
+            .unwrap());
+        assert_eq!(store.read_snapshot().revision, rev_before + 1);
 
         let _ = std::fs::remove_file(path);
     }

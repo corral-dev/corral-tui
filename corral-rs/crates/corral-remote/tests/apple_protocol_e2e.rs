@@ -644,3 +644,208 @@ fn apple_protocol_media_image_and_file_dispatch() {
         }
     }
 }
+
+#[test]
+#[ignore = "live 6-runtime tmux/CLI E2E; run explicitly with --ignored"]
+fn apple_protocol_all_runtimes_new_session_model_switch_and_send() {
+    let _cache_guard = live_session_cache();
+
+    struct PaneGuard(String);
+    impl Drop for PaneGuard {
+        fn drop(&mut self) {
+            let socket = corral_core::paths::socket_for_session_name(&self.0);
+            let _ = std::process::Command::new("tmux")
+                .args(["-L", &socket, "kill-session", "-t", &self.0])
+                .status();
+        }
+    }
+
+    let cases: &[(&str, &str, bool)] = &[
+        ("pi", "pi", true),
+        ("antigravity", "agy", true),
+        ("codex", "codex", true),
+        ("claude", "claude", true),
+        ("cursor", "agent", true),
+        ("opencode", "opencode", false),
+    ];
+
+    let trusted_cwd = corral_core::paths::home_dir().join("Codes").join("Corral");
+    let test_cwd = if trusted_cwd.is_dir() {
+        trusted_cwd.display().to_string()
+    } else {
+        std::env::temp_dir().display().to_string()
+    };
+
+    let mut failures: Vec<String> = Vec::new();
+    for &(rt, bin, expects_switch) in cases {
+        let installed = std::process::Command::new("which")
+            .arg(bin)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !installed {
+            println!("SKIP {rt}: binary `{bin}` not installed");
+            continue;
+        }
+
+        let t0 = std::time::Instant::now();
+        let created = call(
+            "session.new",
+            json!({
+                "runtime": rt,
+                "cwd": test_cwd,
+            }),
+        );
+        let new_ms = t0.elapsed().as_millis();
+        let key = created["session"]["key"]
+            .as_str()
+            .expect("created session key")
+            .to_string();
+        let pane = created["session"]["keepalive_name"]
+            .as_str()
+            .expect("created keepalive_name")
+            .to_string();
+        let _guard = PaneGuard(pane.clone());
+
+        let t_watch = std::time::Instant::now();
+        let watch = call("session.watch", json!({ "key": key }));
+        let watch_ms = t_watch.elapsed().as_millis();
+        assert!(
+            watch["model_catalog"].is_object(),
+            "{rt}: new session.watch must include model_catalog"
+        );
+
+        let t_models = std::time::Instant::now();
+        let catalog = call("session.models", json!({ "key": key }));
+        let models_ms = t_models.elapsed().as_millis();
+        let models = catalog["models"].as_array().cloned().unwrap_or_default();
+
+        let mut set_ms: Option<u128> = None;
+        if expects_switch {
+            if rt == "cursor" && models.is_empty() {
+                println!(
+                    "INFO {rt:11} | new={new_ms:4}ms | watch={watch_ms:3}ms | models={models_ms:4}ms ( 0, cursor CLI not authenticated; default={:?})",
+                    catalog["current_model"].as_str()
+                );
+                continue;
+            }
+            assert_eq!(
+                catalog["can_switch_model"], true,
+                "{rt}: expected can_switch_model=true, got {catalog}"
+            );
+            assert!(
+                models.len() > 1,
+                "{rt}: expected >1 models, got {}",
+                models.len()
+            );
+            let cur_m = catalog["current_model"].as_str().unwrap_or("");
+            let target = models
+                .iter()
+                .find(|m| {
+                    m["id"].as_str() != Some(cur_m)
+                        && m["efforts"].as_array().is_some_and(|e| !e.is_empty())
+                })
+                .or_else(|| models.iter().find(|m| m["id"].as_str() != Some(cur_m)))
+                .or_else(|| models.first())
+                .expect("at least one model");
+            let target_id = target["id"].as_str().unwrap();
+            let target_effort = target["efforts"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|v| v.as_str() == Some("high"))
+                        .or_else(|| arr.first())
+                })
+                .and_then(Value::as_str);
+
+            let mut set_params = json!({
+                "key": key,
+                "model": target_id,
+            });
+            if let Some(eff) = target_effort {
+                set_params["effort"] = json!(eff);
+            }
+            let t_set = std::time::Instant::now();
+            let switched = call("session.setModel", set_params);
+            set_ms = Some(t_set.elapsed().as_millis());
+            assert_eq!(switched["ok"], true, "{rt}: setModel failed: {switched}");
+            assert_eq!(switched["model"].as_str(), Some(target_id));
+            if let Some(eff) = target_effort {
+                assert_eq!(switched["reasoning_level"].as_str(), Some(eff));
+            }
+        } else {
+            assert_eq!(
+                catalog["can_switch_model"], false,
+                "{rt}: expected can_switch_model=false"
+            );
+        }
+
+        let t_send = std::time::Instant::now();
+        let sent_resp = dispatch_rpc(
+            &json!({
+                "t": "req",
+                "id": 1,
+                "m": "input.text",
+                "p": {
+                    "key": key,
+                    "text": "hello",
+                    "submit": true,
+                },
+            }),
+            "0.1.0",
+        );
+        let send_ms = t_send.elapsed().as_millis();
+        let socket = corral_core::paths::socket_for_session_name(&pane);
+        let cap = std::process::Command::new("tmux")
+            .args([
+                "-L",
+                &socket,
+                "capture-pane",
+                "-p",
+                "-t",
+                &pane,
+                "-S",
+                "-40",
+            ])
+            .output()
+            .expect("capture-pane");
+        let screen = String::from_utf8_lossy(&cap.stdout);
+        if sent_resp["ok"] != true || sent_resp["d"]["status"] != "delivered" {
+            let msg = format!(
+                "FAIL {rt:11} | new={new_ms:4}ms | watch={watch_ms:3}ms | models={models_ms:4}ms ({:2}) | setModel={:>6} | send={send_ms:4}ms | err={} | screen_tail={:?}",
+                models.len(),
+                set_ms
+                    .map(|m| format!("{m}ms"))
+                    .unwrap_or_else(|| "n/a".into()),
+                sent_resp["e"]["message"].as_str().unwrap_or("unknown"),
+                screen
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .rev()
+                    .take(5)
+                    .collect::<Vec<_>>()
+            );
+            println!("{msg}");
+            failures.push(msg);
+            continue;
+        }
+        assert!(
+            !screen.contains("No matching models") && !screen.contains("Scope: all | scoped"),
+            "{rt}: pane stuck in modal:\n{screen}"
+        );
+
+        println!(
+            "PASS {rt:11} | new={new_ms:4}ms | watch={watch_ms:3}ms | models={models_ms:4}ms ({:2}) | setModel={:>6} | send={send_ms:4}ms",
+            models.len(),
+            set_ms
+                .map(|m| format!("{m}ms"))
+                .unwrap_or_else(|| "n/a".into())
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "runtime E2E failures:\n{}",
+        failures.join("\n")
+    );
+}

@@ -6,6 +6,7 @@ mod describe_catalog;
 mod envelope;
 mod plugins_cli;
 mod queries;
+mod recall;
 mod remote_cli;
 mod runs;
 mod supervisor;
@@ -29,7 +30,7 @@ use corral_core::plugins::{dispatch_plugin_cli, resolve_command_plugin};
 use corral_core::scanner::{list_hosted_tmux_sessions, scan_sidebar_snapshot, ScanConfig};
 use corral_daemon::push::{now_unix_f64 as push_now_unix_f64, PushDevice, PushEngine, PushReceipt};
 use corral_daemon::reclaim::{reclaim_hosted_sessions, ReclaimConfig};
-use corral_daemon::{run_loop, run_loop_with_hook, run_once, DaemonConfig};
+use corral_daemon::{run_loop, run_loop_with_artifacts_hook, run_once, DaemonConfig};
 use corral_remote::config::{
     ensure_initialized_state, load_state_from, paired_device_public_keys, remote_dir,
 };
@@ -260,6 +261,57 @@ struct SearchArgs {
     compact: bool,
     #[arg(long)]
     fields: Option<String>,
+}
+
+#[derive(Args)]
+struct RecallArgs {
+    /// Natural-language or keyword query (or `index` / `status`)
+    query: Vec<String>,
+    /// Build or incrementally update the local recall index
+    #[arg(long)]
+    index: bool,
+    /// Show recall index statistics
+    #[arg(long)]
+    status: bool,
+    /// Skip local vector embedding during indexing (FTS5 BM25 only)
+    #[arg(long)]
+    lexical_only: bool,
+    /// Force full rebuild when indexing
+    #[arg(long)]
+    force: bool,
+    /// Never download model weights during indexing (strictly offline)
+    #[arg(long)]
+    no_download: bool,
+    /// Search mode: hybrid (default), lexical, or semantic
+    #[arg(long)]
+    mode: Option<String>,
+    /// Maximum number of sessions to return
+    #[arg(short = 'n', long = "top", default_value_t = 8)]
+    top: usize,
+    /// Maximum matched chunks per session
+    #[arg(long, default_value_t = 2)]
+    chunks: usize,
+    /// Filter by runtime (claude, codex, opencode, cursor, pi, antigravity)
+    #[arg(long)]
+    runtime: Option<String>,
+    /// Filter by project path substring
+    #[arg(long)]
+    project: Option<String>,
+    /// Filter sessions updated since (e.g. 7d, 2026-12-01)
+    #[arg(long)]
+    since: Option<String>,
+    /// Filter sessions updated until
+    #[arg(long)]
+    until: Option<String>,
+    /// Boost chunks with troubleshooting, root-cause, pitfall, or fix signals
+    #[arg(long)]
+    pitfalls: bool,
+    #[arg(long)]
+    format: Option<String>,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    compact: bool,
 }
 
 #[derive(Args)]
@@ -602,6 +654,8 @@ enum Commands {
     List(ListArgs),
     /// Search sessions across titles, paths, and optionally full conversation/activity
     Search(SearchArgs),
+    /// Hybrid semantic + keyword session recall for AI agents (local-first)
+    Recall(RecallArgs),
     /// Show plain-text conversation messages for a session (read-only)
     Show {
         session_ref: String,
@@ -981,6 +1035,9 @@ fn find_tui_binary() -> Option<PathBuf> {
 
 fn launch_tui(args: &[String]) -> Result<()> {
     corral_core::schedprio::boost_interactive();
+    if !args.iter().any(|a| a == "--demo" || a == "--read-only") {
+        let _ = corral_core::plugins::ensure_default_plugins_installed();
+    }
     let Some(bin) = find_tui_binary() else {
         bail!(
             "corral-tui-rs binary not found next to corral, on PATH, or in ~/.local/bin; reinstall via install.sh or build the workspace (`cargo build --release --workspace`)"
@@ -1543,6 +1600,47 @@ fn dispatch_command(command: Commands) -> Result<()> {
                 as_json,
                 compact,
                 fields,
+            );
+            handle_cli_result(res, err_json, compact);
+        }
+        Commands::Recall(RecallArgs {
+            query,
+            index,
+            status,
+            lexical_only,
+            force,
+            no_download,
+            mode,
+            top,
+            chunks,
+            runtime,
+            project,
+            since,
+            until,
+            pitfalls,
+            format,
+            json: as_json,
+            compact,
+        }) => {
+            let err_json = json_errors(format.as_deref(), as_json, compact);
+            let res = recall::cmd_recall(
+                query,
+                index,
+                status,
+                lexical_only,
+                force,
+                no_download,
+                mode,
+                top,
+                chunks,
+                runtime,
+                project,
+                since,
+                until,
+                pitfalls,
+                format,
+                as_json,
+                compact,
             );
             handle_cli_result(res, err_json, compact);
         }
@@ -2151,6 +2249,7 @@ fn dispatch_command(command: Commands) -> Result<()> {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 worker_argv,
                 worker_heartbeat_timeout_secs,
+                discovery_json: None,
             };
             run_gateway_blocking(cfg).map_err(anyhow::Error::msg)?;
         }
@@ -2170,11 +2269,13 @@ fn dispatch_command(command: Commands) -> Result<()> {
             max_idle_secs,
             json: as_json,
         } => {
-            let cfg = ReclaimConfig {
+            let mut cfg = ReclaimConfig {
                 dry_run,
-                max_idle_secs,
                 ..Default::default()
             };
+            if let Some(secs) = max_idle_secs {
+                cfg.max_idle_secs = Some(secs);
+            }
             let report = reclaim_hosted_sessions(&cfg)?;
             if as_json {
                 print_json(&ok_envelope(json!(report), None), false);
@@ -2236,6 +2337,7 @@ fn dispatch_command(command: Commands) -> Result<()> {
             no_daemon,
             no_relay,
         } => {
+            let _ = corral_core::plugins::ensure_default_plugins_installed();
             let dir = remote_dir();
             let (state, id_key, host_ed_key) = ensure_initialized_state(&dir)?;
             let bind_port = port.unwrap_or(if state.local_port > 0 {
@@ -2305,19 +2407,114 @@ fn dispatch_command(command: Commands) -> Result<()> {
                     }
                 });
 
+                // Register live quota snapshot observer so manual UI refreshes also evaluate
+                // Subswap quota-recovery transitions immediately.
+                {
+                    let pe_q = push_engine.clone();
+                    let dir_q = dir.clone();
+                    let tx_q = push_tx.clone();
+                    corral_remote::rpc::plugins::set_quotas_snapshot_observer(Arc::new(move |payload| {
+                        let st = load_state_from(&dir_q);
+                        let devices: Vec<PushDevice> = st
+                            .devices
+                            .iter()
+                            .map(|d| PushDevice {
+                                id: d.id.clone(),
+                                public_key: d.public_key.clone(),
+                                push_token: d.push_token.clone(),
+                                push_env: d.push_env.clone(),
+                                notify_completed: d.notify_completed,
+                                notify_aborted: d.notify_aborted,
+                                notify_transient: d.notify_transient,
+                                notify_quota_recovered: d.notify_quota_recovered,
+                            })
+                            .collect();
+                        let (_, quota_events) = pe_q.on_quotas_snapshot(
+                            payload,
+                            &devices,
+                            push_now_unix_f64(),
+                            |dev, pt| {
+                                let pk = decode_pubkey_32(&dev.public_key)
+                                    .ok_or_else(|| anyhow::anyhow!("invalid device pubkey"))?;
+                                seal_for_device(&id_key, &pk, pt)
+                            },
+                            |frame| {
+                                let body = serde_json::to_vec(&frame)?;
+                                tx_q.send(body)
+                                    .map_err(|e| anyhow::anyhow!("push channel closed: {e}"))
+                            },
+                        );
+                        for ev in quota_events {
+                            let summary = serde_json::json!({
+                                "key": ev.key,
+                                "id": ev.key,
+                                "runtime": ev.runtime,
+                                "title": ev.title,
+                                "cwd": "",
+                                "status": "",
+                                "live": false,
+                                "mtime": ev.ts,
+                                "last_agent": ev.body,
+                                "completion_id": ev.completion_id,
+                            });
+                            corral_remote::push::broadcast_global_sessions_notification(
+                                &ev.kind, summary,
+                            );
+                        }
+                    }));
+                }
+
+                // Periodic Subswap quota-recovery monitor when the `subswap` plugin is enabled.
+                {
+                    let sf_q = stop_flag.clone();
+                    let pe_q = push_engine.clone();
+                    std::thread::spawn(move || {
+                        let mut last_live_probe = 0.0f64;
+                        while !sf_q.load(std::sync::atomic::Ordering::Relaxed) {
+                            if corral_remote::plugin_rpc::global_plugin_rpc_manager()
+                                .has_quotas_plugin()
+                            {
+                                let now = push_now_unix_f64();
+                                let do_live = pe_q.needs_live_quota_refresh(now)
+                                    && (now - last_live_probe) >= 60.0;
+                                if do_live {
+                                    last_live_probe = now;
+                                }
+                                let _ = corral_remote::rpc::plugins::fetch_quotas_snapshot(do_live);
+                            }
+                            for _ in 0..40 {
+                                if sf_q.load(std::sync::atomic::Ordering::Relaxed) {
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(500));
+                            }
+                        }
+                    });
+                }
+
                 let daemon_handle = if !no_daemon {
                     let sf = stop_flag.clone();
                     let pe = push_engine.clone();
                     let dir_push = dir.clone();
                     let tx_push = push_tx.clone();
                     Some(std::thread::spawn(move || {
-                        let _ = run_loop_with_hook(&DaemonConfig::default(), sf, move |snap| {
-                            corral_core::search_index::global_search_service()
-                                .notify_snapshot_updated();
+                        let _ = run_loop_with_artifacts_hook(&DaemonConfig::default(), sf, move |artifacts| {
+                            let snap = &artifacts.snapshot;
+                            if artifacts.stats.snapshot_written
+                                || artifacts.stats.attention_updated > 0
+                            {
+                                // Immediately push updated session list (red dots / live state)
+                                // to all connected LAN + Relay clients without waiting for the
+                                // 1-second SubscriptionHub poll timer.
+                                corral_remote::push::notify_global_sessions_changed();
+                                corral_core::search_index::global_search_service()
+                                    .notify_snapshot_updated();
+                            }
                             let st = load_state_from(&dir_push);
                             let devices: Vec<PushDevice> = st
                                 .devices
                                 .iter()
+                                .filter(|d| !d.push_token.trim().is_empty())
                                 .map(|d| PushDevice {
                                     id: d.id.clone(),
                                     public_key: d.public_key.clone(),
@@ -2326,11 +2523,9 @@ fn dispatch_command(command: Commands) -> Result<()> {
                                     notify_completed: d.notify_completed,
                                     notify_aborted: d.notify_aborted,
                                     notify_transient: d.notify_transient,
+                                    notify_quota_recovered: d.notify_quota_recovered,
                                 })
                                 .collect();
-                            let attention_map = corral_core::attention::load_attention_map(
-                                &corral_core::paths::attention_db_path(),
-                            );
                             let installed = detect_installed_runtimes();
                             let visible = |rt: &str| installed.get(rt) == Some(&true);
                             let filtered_snapshot = snap.sessions.keys().any(|rt| !visible(rt)).then(|| {
@@ -2338,11 +2533,12 @@ fn dispatch_command(command: Commands) -> Result<()> {
                                 filtered.sessions.retain(|rt, _| visible(rt));
                                 filtered
                             });
+                            let now = push_now_unix_f64();
                             let (_, local_events) = pe.on_snapshot_with_attention(
                                 filtered_snapshot.as_ref().unwrap_or(snap),
-                                &attention_map,
+                                &artifacts.attention_map,
                                 &devices,
-                                push_now_unix_f64(),
+                                now,
                                 |dev, pt| {
                                     let pk = decode_pubkey_32(&dev.public_key)
                                         .ok_or_else(|| anyhow::anyhow!("invalid device pubkey"))?;
@@ -2363,8 +2559,11 @@ fn dispatch_command(command: Commands) -> Result<()> {
                                         .and_then(|list| list.iter().find(|s| s.id == sid))
                                     {
                                         let summary =
-                                            corral_remote::rpc::session_list::build_session_summary_payload(
+                                            corral_remote::rpc::session_list::build_session_summary_payload_with(
                                                 sess,
+                                                &artifacts.active_runs,
+                                                &artifacts.attention_map,
+                                                now,
                                             );
                                         corral_remote::push::broadcast_global_sessions_notification(
                                             &ev.kind, summary,
@@ -2378,6 +2577,19 @@ fn dispatch_command(command: Commands) -> Result<()> {
                     None
                 };
 
+                let discovery_pub_hex: String = corral_remote::crypto::public_key_bytes(&id_key)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let discovery_json = serde_json::json!({
+                    "ok": true,
+                    "version": version.clone(),
+                    "host_id": state.host_id.clone(),
+                    "host_name": state.host_name.clone(),
+                    "public_key": discovery_pub_hex,
+                    "relay_url": if !no_relay && state.relay_enabled { state.relay_url.as_str() } else { "" },
+                    "local_port": bind_port,
+                }).to_string();
                 let gw_cfg = GatewayConfig {
                     listen_host: host,
                     local_port: bind_port,
@@ -2385,6 +2597,7 @@ fn dispatch_command(command: Commands) -> Result<()> {
                     version: version.clone(),
                     worker_argv: Vec::new(),
                     worker_heartbeat_timeout_secs: 30,
+                    discovery_json: Some(discovery_json),
                 };
                 let sd_rx_gw = sd_rx.clone();
                 let gw_task = tokio::spawn(async move {
@@ -2394,6 +2607,7 @@ fn dispatch_command(command: Commands) -> Result<()> {
                 });
 
                 let status_tracker = corral_remote::status::RemoteStatusTracker::new();
+                corral_remote::live_stream::start_global_live_stream_service();
                 let allowed_device_keys = paired_device_public_keys(&state);
                 let host_mldsa65_seed = match corral_remote::config::load_or_create_mldsa65_seed_in(&dir) {
                     Ok(seed) => Some(seed),
@@ -2610,6 +2824,7 @@ fn dispatch_command(command: Commands) -> Result<()> {
                 }
                 stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = sd_tx.send(true);
+                corral_remote::live_stream::stop_global_live_stream_service();
                 if let Some(ref mut child) = mdns_child {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -2750,6 +2965,27 @@ fn dispatch_command(command: Commands) -> Result<()> {
                 let code = dispatch_plugin_cli(&entry, &args)?;
                 if code != 0 {
                     std::process::exit(code);
+                }
+            } else if let Some(official) = official_hint_for_command(cmd)
+                .filter(|name| corral_core::plugins::is_default_enabled_official_plugin(name))
+                .filter(|_| resolve_disabled_command(cmd).is_none())
+            {
+                let _ = corral_core::plugins::ensure_default_plugins_installed();
+                if let Some((_name, entry)) = resolve_command_plugin(cmd) {
+                    let code = dispatch_plugin_cli(&entry, &args)?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                } else {
+                    let err = CliError::not_found(format!(
+                        "command '{cmd}' requires official plugin '{official}', which is not installed"
+                    ))
+                    .with_hint(format!(
+                        "Install it via `corral plugin install {official}`."
+                    ))
+                    .with_next(format!("corral plugin install {official}"));
+                    let json_out = args.iter().any(|a| a == "--json" || a == "--compact");
+                    handle_cli_result(Err(err), json_out, false);
                 }
             } else if let Some(path_bin) = resolve_path_plugin(cmd) {
                 let status = Command::new(path_bin).args(&args[1..]).status()?;

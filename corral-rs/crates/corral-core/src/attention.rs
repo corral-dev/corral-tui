@@ -9,20 +9,66 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static DAEMON_WAKE_GEN: AtomicU64 = AtomicU64::new(0);
 static DAEMON_LAST_TICK_SECS: AtomicU64 = AtomicU64::new(0);
+static DAEMON_WAKE_SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
 
-/// Wakes any sleeping `corral-daemon` scan loop immediately after an interactive RPC mutation.
+fn daemon_wake_signal() -> &'static (Mutex<u64>, Condvar) {
+    DAEMON_WAKE_SIGNAL.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+/// Wakes any sleeping `corral-daemon` scan loop immediately after an interactive RPC mutation
+/// or native runtime filesystem write.
 pub fn notify_daemon_wake() {
-    DAEMON_WAKE_GEN.fetch_add(1, Ordering::Release);
+    let next = DAEMON_WAKE_GEN
+        .fetch_add(1, Ordering::Release)
+        .wrapping_add(1);
+    let (lock, cvar) = daemon_wake_signal();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = next;
+    }
+    cvar.notify_all();
 }
 
 /// Returns the current wake counter observed by `corral-daemon` before sleeping.
 pub fn daemon_wake_generation() -> u64 {
     DAEMON_WAKE_GEN.load(Ordering::Acquire)
+}
+
+/// Blocks the calling daemon thread until `daemon_wake_generation() != since_gen` or
+/// `timeout` elapses, waking in sub-millisecond latency without polling sleeps.
+pub fn wait_for_daemon_wake(since_gen: u64, timeout: Duration) -> bool {
+    if DAEMON_WAKE_GEN.load(Ordering::Acquire) != since_gen {
+        return true;
+    }
+    if timeout.is_zero() {
+        return false;
+    }
+    let (lock, cvar) = daemon_wake_signal();
+    let deadline = Instant::now() + timeout;
+    let Ok(mut guard) = lock.lock() else {
+        std::thread::sleep(timeout.min(Duration::from_millis(50)));
+        return DAEMON_WAKE_GEN.load(Ordering::Acquire) != since_gen;
+    };
+    while DAEMON_WAKE_GEN.load(Ordering::Acquire) == since_gen {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok((next_guard, wait_res)) = cvar.wait_timeout(guard, remaining) else {
+            break;
+        };
+        guard = next_guard;
+        if wait_res.timed_out() {
+            break;
+        }
+    }
+    DAEMON_WAKE_GEN.load(Ordering::Acquire) != since_gen
 }
 
 /// Records the wall-clock unix seconds of the most recent completed daemon tick.

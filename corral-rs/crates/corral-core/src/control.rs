@@ -3,6 +3,8 @@
 //! - Host-bound `ServerBinding` `TmuxBackend` sharing Corral's cross-process pane lock.
 //! - Single-source-of-truth runtime discovery and launch/resume argv planning.
 
+pub mod steering;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -83,7 +85,7 @@ fn pid_is_alive(pid: u32) -> bool {
 /// Maximum age (seconds) an unsupervised unsettled run is still considered fresh
 /// before being ignored as orphaned/abandoned so stale rows in `runs.sqlite3` never
 /// permanently poison session status dots or reclaim protection.
-const UNSUPERVISED_RUN_GRACE_SECS: f64 = 120.0;
+pub const UNSUPERVISED_RUN_GRACE_SECS: f64 = 120.0;
 
 fn runs_db_fingerprint_for(dir: &Path) -> (u128, u64, u128, u64) {
     let meta_pair = |name: &str| -> (u128, u64) {
@@ -278,6 +280,90 @@ pub fn load_active_runs_from(root: &Path) -> HashMap<String, DelegatedRunInfo> {
     map
 }
 
+/// Settles orphaned unsettled runs in `runs.sqlite3` whose supervisor PID is no longer
+/// alive and whose `updated_at` (or `created_at`) is older than `grace_secs`.
+/// Returns the number of orphaned runs settled (or eligible when `dry_run` is true).
+pub fn reap_orphaned_runs_in(root: &Path, grace_secs: f64, dry_run: bool) -> usize {
+    let db_path = root.join("runs.sqlite3");
+    if !db_path.is_file() {
+        return 0;
+    }
+    let Ok(store) = seshctl_core::store::RunStore::new(
+        Some(root.to_path_buf()),
+        Some("default"),
+        Some("corral-reclaim"),
+    ) else {
+        return 0;
+    };
+    if !store.exists() {
+        return 0;
+    }
+    let Ok(unsettled) = store.unsettled() else {
+        return 0;
+    };
+    if unsettled.is_empty() {
+        return 0;
+    }
+    let supervisor_pids = load_raw_supervisor_pids(root);
+    let now = crate::attention::now_unix_f64();
+    let effective_grace = grace_secs.max(0.0);
+    let mut reaped = 0usize;
+
+    for run in unsettled {
+        let Some(run_id) = run
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let supervisor_alive = supervisor_pids
+            .get(run_id)
+            .is_some_and(|&pid| pid_is_alive(pid));
+        if supervisor_alive {
+            continue;
+        }
+        let updated_at = run
+            .get("updated_at")
+            .or_else(|| run.get("created_at"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if updated_at > 0.0 && (now - updated_at) <= effective_grace {
+            continue;
+        }
+        if dry_run {
+            reaped += 1;
+            continue;
+        }
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "execution".into(),
+            serde_json::Value::String("interrupted".into()),
+        );
+        fields.insert(
+            "error".into(),
+            serde_json::json!({
+                "code": "orphaned_supervisor",
+                "message": "Supervisor exited before settling run; reaped by Corral reclaim"
+            }),
+        );
+        if store
+            .update(run_id, &fields, Some("corral-reclaim"), None, false, None)
+            .is_ok()
+        {
+            reaped += 1;
+        }
+    }
+
+    if reaped > 0 && !dry_run {
+        if let Some(cache) = RUNS_CACHE.get() {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(root);
+        }
+    }
+    reaped
+}
+
 /// Host-bound `seshctl_core::terminal::TmuxBackend` targeting Corral's existing keepalive
 /// server without adopting or mutating unowned panes.
 pub fn bound_asc_backend(tmux_name: &str) -> seshctl_core::terminal::TmuxBackend {
@@ -327,6 +413,26 @@ fn runtime_binary_available(id: &str) -> bool {
 /// Returns product-supported runtimes and their availability, including missing runtimes
 /// for diagnostics. User-facing catalogs use `installed_runtime_descriptors`.
 pub fn list_runtime_descriptors() -> Vec<RuntimeDescriptor> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    struct CachedRuntimes {
+        path_env: String,
+        fetched_at: Instant,
+        descriptors: Vec<RuntimeDescriptor>,
+    }
+    static CACHE: OnceLock<Mutex<Option<CachedRuntimes>>> = OnceLock::new();
+
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.as_ref() {
+            if hit.path_env == path_env && hit.fetched_at.elapsed() < Duration::from_secs(30) {
+                return hit.descriptors.clone();
+            }
+        }
+    }
+
     let mut by_id: HashMap<String, bool> = seshctl_core::runtime::describe_runtimes()
         .into_iter()
         .map(|rt| {
@@ -334,7 +440,7 @@ pub fn list_runtime_descriptors() -> Vec<RuntimeDescriptor> {
             (rt.id, avail)
         })
         .collect();
-    crate::scanner::ACTIVE_RUNTIMES
+    let descriptors: Vec<RuntimeDescriptor> = crate::scanner::ACTIVE_RUNTIMES
         .iter()
         .map(|&id| RuntimeDescriptor {
             id: id.to_string(),
@@ -343,7 +449,15 @@ pub fn list_runtime_descriptors() -> Vec<RuntimeDescriptor> {
                 .remove(id)
                 .unwrap_or_else(|| runtime_binary_available(id)),
         })
-        .collect()
+        .collect();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedRuntimes {
+            path_env,
+            fetched_at: Instant::now(),
+            descriptors: descriptors.clone(),
+        });
+    }
+    descriptors
 }
 
 pub fn installed_runtime_descriptors() -> Vec<RuntimeDescriptor> {
@@ -482,6 +596,50 @@ pub fn build_resume_argv(
     .map(|p| enrich_runtime_argv(runtime, p.argv))
 }
 
+/// Exact-source preflight for a product-controlled launch, separate from query plans.
+pub fn prepare_resume_argv(
+    runtime: &str,
+    session_id: &str,
+    session_path: &str,
+    cwd: &str,
+) -> Result<Vec<String>, seshctl_core::errors::ControlError> {
+    seshctl_core::history::verify_resume_source(
+        runtime,
+        Some(session_id),
+        Some(session_path),
+        cwd,
+    )?;
+    build_resume_argv(runtime, session_id, session_path, cwd).ok_or_else(|| {
+        seshctl_core::errors::ControlError::usage("Cannot build native resume argv.")
+    })
+}
+
+/// Generate a native fork using SeshCtl and this host's usual launch policy.
+pub fn prepare_fork_argv(
+    runtime: &str,
+    session_id: &str,
+    session_path: &str,
+    cwd: &str,
+    auto_approve: bool,
+) -> Result<Vec<String>, seshctl_core::errors::ControlError> {
+    seshctl_core::history::verify_resume_source(
+        runtime,
+        Some(session_id),
+        Some(session_path),
+        cwd,
+    )?;
+    seshctl_core::runtime::build_fork_plan(
+        runtime,
+        &seshctl_core::runtime::ResumeSessionMapping {
+            id: Some(session_id),
+            path: Some(session_path),
+            cwd: Some(cwd),
+        },
+        auto_approve,
+    )
+    .map(|plan| enrich_runtime_argv(runtime, plan.argv))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,5 +747,74 @@ mod tests {
             vec!["claude".into(), "--settings".into(), "{}".into()],
         );
         assert_eq!(custom.len(), 3);
+    }
+
+    #[test]
+    fn reap_orphaned_runs_settles_expired_unsupervised_and_keeps_fresh() {
+        use serde_json::{Map, Value};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("corral-reap-runs-{nanos}"));
+        let store = seshctl_core::store::RunStore::new(
+            Some(root.clone()),
+            Some("default"),
+            Some("test-actor"),
+        )
+        .unwrap();
+
+        let now = crate::attention::now_unix_f64();
+        let mut stale = Map::new();
+        stale.insert("mode".into(), Value::String("submit".into()));
+        stale.insert("session_ref".into(), Value::String("pi:orphan1".into()));
+        stale.insert("execution".into(), Value::String("queued".into()));
+        stale.insert("delivery".into(), Value::String("accepted".into()));
+        let (stale_rec, _) = store
+            .create(
+                "corral-test",
+                "k-stale",
+                &serde_json::json!({"prompt": "p1"}),
+                &stale,
+            )
+            .unwrap();
+        let stale_id = stale_rec["run_id"].as_str().unwrap().to_string();
+        // Backdate updated_at past grace window directly in SQLite so reaper sees it as expired.
+        {
+            let conn = rusqlite::Connection::open(root.join("runs.sqlite3")).unwrap();
+            conn.execute(
+                "UPDATE runs SET created_at = ?1, data = json_set(data, '$.updated_at', ?1, '$.created_at', ?1) WHERE id = ?2",
+                rusqlite::params![now - 600.0, &stale_id],
+            )
+            .unwrap();
+        }
+
+        let mut fresh = Map::new();
+        fresh.insert("mode".into(), Value::String("submit".into()));
+        fresh.insert("session_ref".into(), Value::String("pi:fresh1".into()));
+        fresh.insert("execution".into(), Value::String("running".into()));
+        fresh.insert("delivery".into(), Value::String("accepted".into()));
+        let (fresh_rec, _) = store
+            .create(
+                "corral-test",
+                "k-fresh",
+                &serde_json::json!({"prompt": "p2"}),
+                &fresh,
+            )
+            .unwrap();
+        let fresh_id = fresh_rec["run_id"].as_str().unwrap().to_string();
+
+        assert_eq!(reap_orphaned_runs_in(&root, 120.0, true), 1);
+        assert_eq!(store.unsettled().unwrap().len(), 2);
+
+        assert_eq!(reap_orphaned_runs_in(&root, 120.0, false), 1);
+        let remaining = store.unsettled().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            remaining[0].get("run_id").and_then(|v| v.as_str()),
+            Some(fresh_id.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -205,24 +205,35 @@ pub(crate) fn session_wire_payload(
     obj
 }
 
+/// Builds a single `SessionSummary` wire payload for a snapshot session using already-loaded
+/// `active_runs` and `attention_map` (avoiding redundant SQLite queries inside daemon hooks).
+pub fn build_session_summary_payload_with(
+    s: &corral_core::snapshot::SnapshotSession,
+    active_runs: &HashMap<String, corral_core::control::DelegatedRunInfo>,
+    attention_map: &HashMap<String, corral_core::attention::AttentionRow>,
+    now: f64,
+) -> Value {
+    let layout = corral_core::layout::LayoutStore::default_store().read_snapshot();
+    let titles_map = load_cached_titles();
+    session_wire_payload(
+        s,
+        &layout.pinned_sessions,
+        active_runs,
+        attention_map,
+        &titles_map,
+        now,
+    )
+}
+
 /// Builds a single `SessionSummary` wire payload for a snapshot session using current
 /// layout pins, active runs, attention DB, and titles cache. Used for `kind: "notification"`
 /// and `kind: "metadata"` Server Push events.
 pub fn build_session_summary_payload(s: &corral_core::snapshot::SnapshotSession) -> Value {
-    let layout = corral_core::layout::LayoutStore::default_store().read_snapshot();
     let active_runs = corral_core::control::load_active_runs();
     let attention_map =
         corral_core::attention::load_attention_map(&corral_core::paths::attention_db_path());
-    let titles_map = load_cached_titles();
     let now = corral_core::attention::now_unix_f64();
-    session_wire_payload(
-        s,
-        &layout.pinned_sessions,
-        &active_runs,
-        &attention_map,
-        &titles_map,
-        now,
-    )
+    build_session_summary_payload_with(s, &active_runs, &attention_map, now)
 }
 
 /// Looks up a single session by key in the cached snapshot and builds its `SessionSummary`

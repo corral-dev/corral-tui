@@ -15,6 +15,60 @@ SPLIT_PERSIST_CHECKS = 2
 SPLIT_PERSIST_SECONDS = 30 * 60.0
 SPLIT_COOLDOWN_BYPASS_DELTA = 4
 COLLAPSE_TRIGGER_COUNT = 4
+FALLBACK_ORDER_BUCKET = "__fallback__"
+_GENERIC_PATH_NAMES = frozenset({"", "/", "~", "codes", "code", "projects", "work", "workspace", "desktop", "documents", "downloads", "tmp"})
+
+
+def _normalize_project_cwd(raw_cwd: Any) -> str:
+    text = str(raw_cwd or "").strip().rstrip("/")
+    if not text or text in {"~", "/"}:
+        return ""
+    tail = text.rsplit("/", 1)[-1].lower()
+    if tail in _GENERIC_PATH_NAMES:
+        return ""
+    # Require at least 3 path segments (/Users/x/repo or ~/Codes/repo) so root/home paths never match.
+    parts = [p for p in text.split("/") if p]
+    if len(parts) < 3:
+        return ""
+    return text
+
+
+def _is_group_in_split_cooldown(grp: dict[str, Any], active_count: int, *, now: float) -> bool:
+    last_collapse = float(grp.get("last_collapse_at") or 0.0)
+    if last_collapse > 0.0 and (now - last_collapse) < HYSTERESIS_COOLDOWN_SECONDS:
+        return True
+    cooldown_until = float(grp.get("split_cooldown_until") or 0.0)
+    checked_count = int(grp.get("split_checked_count") or 0)
+    if now < cooldown_until and active_count < (checked_count + SPLIT_COOLDOWN_BYPASS_DELTA):
+        return True
+    return False
+
+
+def has_pending_split_streak(
+    state: dict[str, Any],
+    active_counts: dict[str, int] | None = None,
+    *,
+    now: float,
+) -> bool:
+    """True only when a tracked split streak still needs another check and is not in cooldown."""
+    streaks = state.get("split_streaks") or {}
+    if not streaks:
+        return False
+    groups = state.get("groups") or {}
+    for gid, rec in streaks.items():
+        if not isinstance(rec, dict):
+            continue
+        grp = groups.get(gid)
+        if not isinstance(grp, dict) or grp.get("status") != "active" or grp.get("parent_domain_id"):
+            continue
+        count = active_counts.get(gid, SPLIT_TRIGGER_COUNT) if active_counts is not None else SPLIT_TRIGGER_COUNT
+        if count < SPLIT_TRIGGER_COUNT or _is_group_in_split_cooldown(grp, count, now=now):
+            continue
+        checks = int(rec.get("checks") or 0)
+        elapsed = float(now) - float(rec.get("first_seen_at") or now)
+        if checks < SPLIT_PERSIST_CHECKS and elapsed < SPLIT_PERSIST_SECONDS:
+            return True
+    return False
 
 
 def new_group_id(prefix: str = "grp") -> str:
@@ -113,33 +167,43 @@ def update_split_streaks(
     *,
     now: float,
 ) -> None:
-    """Track consecutive overflow checks and start timestamps per root group."""
+    """Track consecutive overflow checks per root group without churning state while in cooldown."""
     streaks = state.setdefault("split_streaks", {})
     groups = state.get("groups") or {}
     for gid in list(streaks.keys()):
+        grp = groups.get(gid)
+        count = active_counts.get(gid, 0)
+        if (
+            not isinstance(grp, dict)
+            or grp.get("status") != "active"
+            or grp.get("parent_domain_id")
+            or count < SPLIT_TRIGGER_COUNT
+            or _is_group_in_split_cooldown(grp, count, now=now)
+        ):
+            streaks.pop(gid, None)
+    for gid, count in active_counts.items():
         grp = groups.get(gid)
         if (
             not isinstance(grp, dict)
             or grp.get("status") != "active"
             or grp.get("parent_domain_id")
-            or active_counts.get(gid, 0) < SPLIT_TRIGGER_COUNT
+            or count < SPLIT_TRIGGER_COUNT
+            or _is_group_in_split_cooldown(grp, count, now=now)
         ):
-            streaks.pop(gid, None)
-    for gid, count in active_counts.items():
-        grp = groups.get(gid)
-        if not isinstance(grp, dict) or grp.get("status") != "active" or grp.get("parent_domain_id"):
             continue
-        if count >= SPLIT_TRIGGER_COUNT:
-            rec = streaks.get(gid)
-            if isinstance(rec, dict):
-                rec["checks"] = int(rec.get("checks") or 0) + 1
+        rec = streaks.get(gid)
+        if isinstance(rec, dict):
+            prev_checks = int(rec.get("checks") or 0)
+            # Cap checks at SPLIT_PERSIST_CHECKS so steady-state polls never churn groups.json.
+            if prev_checks < SPLIT_PERSIST_CHECKS:
+                rec["checks"] = prev_checks + 1
                 rec["last_seen_at"] = float(now)
-            else:
-                streaks[gid] = {
-                    "first_seen_at": float(now),
-                    "last_seen_at": float(now),
-                    "checks": 1,
-                }
+        else:
+            streaks[gid] = {
+                "first_seen_at": float(now),
+                "last_seen_at": float(now),
+                "checks": 1,
+            }
 
 
 def should_split_group(
@@ -267,6 +331,20 @@ def apply_split(
     parent["split_checked_count"] = 0
     parent["split_cooldown_until"] = 0.0
     (state.get("split_streaks") or {}).pop(parent_id, None)
+
+    # Preserve spatial constancy: replace parent in place in group_order and carry member ranks.
+    group_order = list(state.get("group_order") or [])
+    if parent_id in group_order:
+        idx = group_order.index(parent_id)
+        group_order[idx : idx + 1] = list(child_ids)
+        state["group_order"] = group_order
+    member_order = state.setdefault("member_order", {})
+    parent_members = list(member_order.pop(parent_id, []) or [])
+    parent_rank = {k: i for i, k in enumerate(parent_members)}
+    for cid, sg in zip(child_ids, sub_groups):
+        skeys = list(sg.get("session_keys") or [])
+        skeys.sort(key=lambda k: (0 if k in parent_rank else 1, parent_rank.get(k, 0)))
+        member_order[cid] = skeys
     return child_ids
 
 
@@ -326,6 +404,30 @@ def evaluate_collapses(
             if resolve_redirect(str(asn.get("group_id") or ""), redirects) == pid and asn.get("group_id") in child_set:
                 asn["group_id"] = pid
 
+        # Preserve spatial constancy: parent takes the earliest child slot in group_order.
+        group_order = list(state.get("group_order") or [])
+        first_idx: int | None = None
+        next_order: list[str] = []
+        for gid in group_order:
+            if gid in child_set or gid == pid:
+                if first_idx is None:
+                    first_idx = len(next_order)
+                    next_order.append(pid)
+            else:
+                next_order.append(gid)
+        if first_idx is not None:
+            state["group_order"] = next_order
+        member_order = state.setdefault("member_order", {})
+        merged_members: list[str] = []
+        seen_m: set[str] = set()
+        for cid in children:
+            for skey in member_order.pop(cid, []) or []:
+                if skey not in seen_m:
+                    seen_m.add(skey)
+                    merged_members.append(skey)
+        if merged_members:
+            member_order[pid] = merged_members
+
         collapsed_parents.append(pid)
 
     return collapsed_parents
@@ -376,6 +478,110 @@ def sync_dormant_statuses(
     return {"demoted": demoted, "gc_removed": gc_removed}
 
 
+def sync_stable_order(
+    state: dict[str, Any],
+    active_sessions: list[dict[str, Any]],
+    *,
+    rebase: bool = False,
+    now: float | None = None,
+) -> None:
+    """Persist host-authoritative spatial-constancy ordering in ``group_order`` & ``member_order``.
+
+    Existing active groups and members keep their exact relative slots across polls and reconnects.
+    Genuinely new groups and newly assigned members insert at index 0 (newest first).
+    Pass ``rebase=True`` (explicit manual refresh or cold-start bootstrap) to re-sort by recency.
+    """
+    groups_map = state.get("groups") or {}
+    if not active_sessions and not groups_map:
+        return
+    redirects = state.get("group_redirects") or {}
+    assignments = state.get("assignments") or {}
+    unassigned_since = state.get("unassigned_since") or {}
+    has_any_groups = any(
+        isinstance(g, dict) and g.get("status") in {"active", "dormant"} and not g.get("split_children")
+        for g in groups_map.values()
+    )
+
+    bucket_members: dict[str, list[dict[str, Any]]] = {}
+    for sess in active_sessions:
+        if sess.get("is_staging_new"):
+            continue
+        skey = sess["key"]
+        asn = assignments.get(skey)
+        gid = ""
+        if isinstance(asn, dict) and asn.get("group_id"):
+            gid = resolve_redirect(str(asn["group_id"]), redirects)
+        grp = groups_map.get(gid) if gid else None
+        if isinstance(grp, dict) and grp.get("status") in {"active", "dormant"} and not grp.get("split_children"):
+            bucket_members.setdefault(gid, []).append(sess)
+        elif has_any_groups and not (state.get("failure_state") or {}).get("reason") and skey not in unassigned_since and sess.get("live"):
+            continue
+        else:
+            bucket_members.setdefault(FALLBACK_ORDER_BUCKET, []).append(sess)
+
+    active_gids = [gid for gid in bucket_members if gid != FALLBACK_ORDER_BUCKET]
+    group_last_active = {
+        gid: max(float(s.get("effective_active_at", s.get("mtime", 0.0))) for s in bucket_members[gid])
+        for gid in active_gids
+    }
+    prev_group_order = list(state.get("group_order") or [])
+    if rebase or not prev_group_order:
+        state["group_order"] = sorted(active_gids, key=lambda gid: (-group_last_active[gid], gid))
+    else:
+        active_set = set(active_gids)
+        kept: list[str] = []
+        seen_g: set[str] = set()
+        for raw_gid in prev_group_order:
+            resolved = resolve_redirect(raw_gid, redirects)
+            if resolved in active_set and resolved not in seen_g:
+                seen_g.add(resolved)
+                kept.append(resolved)
+        new_gids = sorted(
+            (gid for gid in active_gids if gid not in seen_g),
+            key=lambda gid: (-group_last_active[gid], gid),
+        )
+        state["group_order"] = new_gids + kept
+
+    prev_member_order = state.get("member_order") if isinstance(state.get("member_order"), dict) else {}
+    next_member_order: dict[str, list[str]] = {}
+    for bucket, members in bucket_members.items():
+        by_key = {s["key"]: s for s in members}
+        prev_keys = list(prev_member_order.get(bucket) or [])
+        if rebase or not prev_keys:
+            next_member_order[bucket] = sorted(
+                by_key.keys(),
+                key=lambda k: (-float(by_key[k].get("effective_active_at", by_key[k].get("mtime", 0.0))), k),
+            )
+        else:
+            kept_keys = [k for k in prev_keys if k in by_key]
+            kept_set = set(kept_keys)
+            new_keys = sorted(
+                (k for k in by_key if k not in kept_set),
+                key=lambda k: (-float(by_key[k].get("effective_active_at", by_key[k].get("mtime", 0.0))), k),
+            )
+            next_member_order[bucket] = new_keys + kept_keys
+    state["member_order"] = next_member_order
+    if rebase and now is not None:
+        state["order_rebased_at"] = float(now)
+
+
+def find_unambiguous_path_group(
+    grouped_members: dict[str, list[dict[str, Any]]],
+    session: dict[str, Any],
+) -> str | None:
+    """Return the sole active group sharing a specific normalized project cwd, or None if ambiguous."""
+    target_cwd = _normalize_project_cwd(session.get("cwd"))
+    if not target_cwd:
+        return None
+    matched_gid: str | None = None
+    for gid, members in grouped_members.items():
+        if any(_normalize_project_cwd(m.get("cwd")) == target_cwd for m in members):
+            if matched_gid is not None and matched_gid != gid:
+                return None
+            matched_gid = gid
+    return matched_gid
+
+
 def project_snapshot(
     state: dict[str, Any],
     active_sessions: list[dict[str, Any]],
@@ -384,7 +590,7 @@ def project_snapshot(
     now: float | None = None,
     session_ttl: float = DEFAULT_SESSION_TTL_SECONDS,
 ) -> dict[str, Any]:
-    """Pure read-time projection applying 36h recency decay, redirect resolution, and canonical ordering.
+    """Pure read-time projection applying 36h recency decay, redirect resolution, and stable ordering.
 
     Never mutates ``state`` and never calls an LLM.
     """
@@ -392,6 +598,8 @@ def project_snapshot(
     groups_map = state.get("groups") or {}
     redirects = state.get("group_redirects") or {}
     assignments = state.get("assignments") or {}
+    group_order = list(state.get("group_order") or [])
+    member_order = state.get("member_order") if isinstance(state.get("member_order"), dict) else {}
 
     unassigned_since = state.get("unassigned_since") or {}
     has_any_groups = any(
@@ -400,6 +608,7 @@ def project_snapshot(
     )
 
     grouped_members: dict[str, list[dict[str, Any]]] = {}
+    staging_candidates: list[dict[str, Any]] = []
     staging_new: list[dict[str, Any]] = []
     fallback_recent: list[dict[str, Any]] = []
 
@@ -408,7 +617,7 @@ def project_snapshot(
         if (ts - eff) > session_ttl:
             continue
         if sess.get("is_staging_new"):
-            staging_new.append(sess)
+            staging_candidates.append(sess)
             continue
         skey = sess["key"]
         asn = assignments.get(skey)
@@ -419,21 +628,45 @@ def project_snapshot(
         if isinstance(grp, dict) and grp.get("status") in {"active", "dormant"} and not grp.get("split_children"):
             grouped_members.setdefault(gid, []).append(sess)
         elif has_any_groups and not (state.get("failure_state") or {}).get("reason") and skey not in unassigned_since and sess.get("live"):
-            staging_new.append(sess)
+            staging_candidates.append(sess)
         else:
             fallback_recent.append(sess)
 
-    projected_groups: list[dict[str, Any]] = []
-    for gid, members in grouped_members.items():
-        grp = groups_map[gid]
-        members_sorted = sorted(
-            members,
+    # Zero-latency path pre-placement: if a brand-new live session shares an unambiguous project
+    # directory with a single active group, place it directly into that group instead of bouncing
+    # it through the top staging_new section.
+    for sess in staging_candidates:
+        hinted_gid = find_unambiguous_path_group(grouped_members, sess) if grouped_members else None
+        if hinted_gid is not None:
+            grouped_members.setdefault(hinted_gid, []).append(sess)
+        else:
+            staging_new.append(sess)
+
+    def _sort_bucket_members(bucket_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        persisted = member_order.get(bucket_id)
+        if isinstance(persisted, list) and persisted:
+            rank = {k: i for i, k in enumerate(persisted)}
+            return sorted(
+                items,
+                key=lambda item: (
+                    0 if item["key"] not in rank else 1,
+                    rank.get(item["key"], 0),
+                    -float(item.get("effective_active_at", item.get("mtime", 0.0))),
+                    item["key"],
+                ),
+            )
+        return sorted(
+            items,
             key=lambda item: (
-                0 if (item.get("live") or (item.get("attention_kind") or "none") != "none") else 1,
                 -float(item.get("effective_active_at", item.get("mtime", 0.0))),
                 item["key"],
             ),
         )
+
+    projected_groups: list[dict[str, Any]] = []
+    for gid, members in grouped_members.items():
+        grp = groups_map[gid]
+        members_sorted = _sort_bucket_members(gid, members)
         last_active_at = max(float(item.get("effective_active_at", item.get("mtime", 0.0))) for item in members_sorted)
         projected_groups.append(
             {
@@ -449,9 +682,25 @@ def project_snapshot(
             }
         )
 
-    projected_groups.sort(key=lambda item: (-item["last_active_at"], item["id"]))
+    if group_order:
+        g_rank: dict[str, int] = {}
+        for raw_gid in group_order:
+            resolved = resolve_redirect(raw_gid, redirects)
+            if resolved and resolved not in g_rank:
+                g_rank[resolved] = len(g_rank)
+        projected_groups.sort(
+            key=lambda item: (
+                0 if item["id"] not in g_rank else 1,
+                g_rank.get(item["id"], 0),
+                -item["last_active_at"],
+                item["id"],
+            )
+        )
+    else:
+        projected_groups.sort(key=lambda item: (-item["last_active_at"], item["id"]))
+
     staging_sorted = sorted(staging_new, key=lambda item: (-item["effective_active_at"], item["key"]))
-    fallback_sorted = sorted(fallback_recent, key=lambda item: (-item["effective_active_at"], item["key"]))
+    fallback_sorted = _sort_bucket_members(FALLBACK_ORDER_BUCKET, fallback_recent)
     pinned_sorted = sorted(pinned_active, key=lambda item: (-item["effective_active_at"], item["key"]))
 
     return {

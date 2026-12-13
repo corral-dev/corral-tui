@@ -798,63 +798,30 @@ fn enqueue_mouse_seq(tmux_name: String, seq: String, droppable: bool) {
 }
 
 fn runtime_executable(runtime: &str) -> Option<String> {
-    match runtime {
-        "claude" => Some("claude".to_string()),
-        "codex" => Some("codex".to_string()),
-        "opencode" => Some("opencode".to_string()),
-        "cursor" => Some(if command_exists("agent") {
-            "agent".to_string()
+    if runtime != "shell" {
+        let registry = seshctl_core::runtime::default_registry();
+        let profile = registry.get(runtime).ok()?;
+        return Some(
+            std::iter::once(&profile.executable)
+                .chain(&profile.executable_aliases)
+                .find(|name| command_exists(name))
+                .unwrap_or(&profile.executable)
+                .clone(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        if command_exists("pwsh") {
+            Some("pwsh".to_string())
+        } else if command_exists("powershell") {
+            Some("powershell".to_string())
         } else {
-            "cursor-agent".to_string()
-        }),
-        "pi" => Some("pi".to_string()),
-        "antigravity" => Some("agy".to_string()),
-        "shell" => {
-            #[cfg(windows)]
-            {
-                if command_exists("pwsh") {
-                    Some("pwsh".to_string())
-                } else if command_exists("powershell") {
-                    Some("powershell".to_string())
-                } else {
-                    Some(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()))
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                Some(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string()))
-            }
+            Some(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()))
         }
-        _ => None,
     }
-}
-
-fn claude_allows_auto_approve() -> bool {
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let euid = unsafe { libc::geteuid() };
-        if euid != 0 {
-            return true;
-        }
-        std::env::var("IS_SANDBOX").is_ok_and(|v| !v.is_empty())
-            || std::env::var("CLAUDE_CODE_BUBBLEWRAP").is_ok_and(|v| !v.is_empty())
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn auto_approve_args(runtime: &str) -> Vec<&'static str> {
-    match runtime {
-        "claude" if claude_allows_auto_approve() => vec!["--dangerously-skip-permissions"],
-        "codex" => vec!["--dangerously-bypass-approvals-and-sandbox"],
-        "opencode" => vec!["--auto"],
-        "cursor" => vec!["--force", "--trust"],
-        "pi" => vec!["--approve"],
-        "antigravity" => vec!["--dangerously-skip-permissions"],
-        _ => Vec::new(),
+        Some(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string()))
     }
 }
 
@@ -985,109 +952,44 @@ fn gen_short_ident() -> String {
     )
 }
 
-/// Build launch argv for a fresh hosted session via `seshctl-core` (single source of truth).
+/// Build launch argv for a fresh hosted session via SeshCtl.
 pub fn build_create_argv(runtime: &str, cwd: &str) -> Option<Vec<String>> {
     if runtime == "shell" {
-        return Some(vec![runtime_executable("shell")?]);
+        return Some(vec![runtime_executable(runtime)?]);
     }
-    #[cfg(feature = "embedded-seshctl")]
-    {
-        let abs_cwd = Path::new(cwd).is_absolute().then_some(cwd);
-        let plan = seshctl_core::runtime::build_create_plan(
-            runtime,
-            abs_cwd,
-            &seshctl_core::runtime::CreatePlanOptions {
-                auto_approve: true,
-                ..Default::default()
-            },
-        )
-        .ok()?;
-        Some(plan.argv)
-    }
-    #[cfg(not(feature = "embedded-seshctl"))]
-    {
-        let _ = cwd;
-        let exe = runtime_executable(runtime)?;
-        let mut argv = vec![exe];
-        for flag in auto_approve_args(runtime) {
-            argv.push(flag.to_string());
-        }
-        Some(argv)
-    }
+    seshctl_core::runtime::build_create_plan(
+        runtime,
+        Path::new(cwd).is_absolute().then_some(cwd),
+        &seshctl_core::runtime::CreatePlanOptions {
+            auto_approve: true,
+            ..Default::default()
+        },
+    )
+    .ok()
+    .map(|plan| plan.argv)
 }
 
-/// Build resume argv for an existing session via `seshctl-core` (single source of truth).
+/// Build resume argv for an existing session via SeshCtl.
 pub fn build_resume_argv(
     runtime: &str,
     session_id: &str,
     session_path: &str,
     cwd: &str,
 ) -> Option<Vec<String>> {
-    #[cfg(feature = "embedded-seshctl")]
-    {
-        let abs_cwd = Path::new(cwd).is_absolute().then_some(cwd);
-        let plan = seshctl_core::runtime::build_resume_plan(
-            runtime,
-            &seshctl_core::runtime::ResumeSessionMapping {
-                id: (!session_id.is_empty()).then_some(session_id),
-                path: (!session_path.is_empty()).then_some(session_path),
-                cwd: abs_cwd,
-            },
-            &seshctl_core::runtime::ResumePlanOptions {
-                auto_approve: true,
-                ..Default::default()
-            },
-        )
-        .ok()?;
-        Some(plan.argv)
-    }
-    #[cfg(not(feature = "embedded-seshctl"))]
-    {
-        let _ = cwd;
-        let exe = runtime_executable(runtime)?;
-        let mut argv = vec![exe];
-        match runtime {
-            "claude" | "cursor" => {
-                for flag in auto_approve_args(runtime) {
-                    argv.push(flag.to_string());
-                }
-                argv.push("--resume".to_string());
-                argv.push(session_id.to_string());
-            }
-            "codex" => {
-                argv.push("resume".to_string());
-                for flag in auto_approve_args(runtime) {
-                    argv.push(flag.to_string());
-                }
-                argv.push(session_id.to_string());
-            }
-            "opencode" => {
-                for flag in auto_approve_args(runtime) {
-                    argv.push(flag.to_string());
-                }
-                argv.push("-s".to_string());
-                argv.push(session_id.to_string());
-            }
-            "pi" => {
-                for flag in auto_approve_args(runtime) {
-                    argv.push(flag.to_string());
-                }
-                if !session_path.is_empty() {
-                    argv.push("--session".to_string());
-                    argv.push(session_path.to_string());
-                }
-            }
-            "antigravity" => {
-                for flag in auto_approve_args(runtime) {
-                    argv.push(flag.to_string());
-                }
-                argv.push("--conversation".to_string());
-                argv.push(session_id.to_string());
-            }
-            _ => return None,
-        }
-        Some(argv)
-    }
+    seshctl_core::runtime::build_resume_plan(
+        runtime,
+        &seshctl_core::runtime::ResumeSessionMapping {
+            id: Some(session_id),
+            path: Some(session_path),
+            cwd: Path::new(cwd).is_absolute().then_some(cwd),
+        },
+        &seshctl_core::runtime::ResumePlanOptions {
+            auto_approve: true,
+            ..Default::default()
+        },
+    )
+    .ok()
+    .map(|plan| plan.argv)
 }
 
 pub fn host_new_session(
@@ -1111,10 +1013,9 @@ pub fn host_resume_session(
     width: u16,
     height: u16,
 ) -> Option<(String, String)> {
-    let argv = match build_resume_argv(runtime, session_id, session_path, cwd) {
-        Some(a) => a,
-        None => return host_new_session(runtime, cwd, width, height),
-    };
+    seshctl_core::history::verify_resume_source(runtime, Some(session_id), Some(session_path), cwd)
+        .ok()?;
+    let argv = build_resume_argv(runtime, session_id, session_path, cwd)?;
     let short_ident: String = session_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -1610,60 +1511,38 @@ pub fn host_copy_session(
 ) -> Result<(String, String), String> {
     let exe = runtime_executable(source_runtime)
         .ok_or_else(|| format!("unsupported runtime '{source_runtime}'"))?;
+    let native_fork = || {
+        if source_runtime == "pi" && !Path::new(source_path).is_file() {
+            return Err("pi session has no history file to fork".to_string());
+        }
+        seshctl_core::history::verify_resume_source(
+            source_runtime,
+            Some(source_id),
+            Some(source_path),
+            cwd,
+        )
+        .map_err(|error| error.message)?;
+        let plan = seshctl_core::runtime::build_fork_plan(
+            source_runtime,
+            &seshctl_core::runtime::ResumeSessionMapping {
+                id: Some(source_id),
+                path: Some(source_path),
+                cwd: Some(cwd),
+            },
+            true,
+        )
+        .map_err(|error| error.message)?;
+        let ident = gen_short_ident();
+        spawn_tmux_argv(source_runtime, &ident, cwd, width, height, &plan.argv)
+            .ok_or_else(|| format!("failed to fork {source_runtime} session"))
+    };
     match source_runtime {
-        "claude" => {
-            let mut argv = vec![exe];
-            for flag in auto_approve_args("claude") {
-                argv.push(flag.to_string());
-            }
-            argv.push("--resume".to_string());
-            argv.push(source_id.to_string());
-            argv.push("--fork-session".to_string());
-            let ident = gen_short_ident();
-            spawn_tmux_argv("claude", &ident, cwd, width, height, &argv)
-                .ok_or_else(|| "failed to start claude --fork-session".to_string())
-        }
-        "codex" => {
-            let mut argv = vec![exe, "fork".to_string()];
-            for flag in auto_approve_args("codex") {
-                argv.push(flag.to_string());
-            }
-            argv.push(source_id.to_string());
-            let ident = gen_short_ident();
-            spawn_tmux_argv("codex", &ident, cwd, width, height, &argv)
-                .ok_or_else(|| "failed to start codex fork".to_string())
-        }
-        "pi" => {
-            if source_path.trim().is_empty() || !Path::new(source_path).is_file() {
-                return Err("pi session has no history file to fork".to_string());
-            }
-            let mut argv = vec![exe];
-            for flag in auto_approve_args("pi") {
-                argv.push(flag.to_string());
-            }
-            argv.push("--fork".to_string());
-            argv.push(source_path.to_string());
-            let ident = gen_short_ident();
-            spawn_tmux_argv("pi", &ident, cwd, width, height, &argv)
-                .ok_or_else(|| "failed to start pi --fork".to_string())
-        }
+        "claude" | "codex" | "pi" => native_fork(),
+        "opencode" if opencode_supports_fork(&exe) => native_fork(),
         "opencode" => {
-            if opencode_supports_fork(&exe) {
-                let mut argv = vec![exe];
-                for flag in auto_approve_args("opencode") {
-                    argv.push(flag.to_string());
-                }
-                argv.push("-s".to_string());
-                argv.push(source_id.to_string());
-                argv.push("--fork".to_string());
-                let ident = gen_short_ident();
-                spawn_tmux_argv("opencode", &ident, cwd, width, height, &argv)
-                    .ok_or_else(|| "failed to start opencode --fork".to_string())
-            } else {
-                let new_id = clone_opencode_session(source_path, source_id, source_title)?;
-                host_resume_session("opencode", &new_id, source_path, cwd, width, height)
-                    .ok_or_else(|| "failed to resume cloned opencode session".to_string())
-            }
+            let new_id = clone_opencode_session(source_path, source_id, source_title)?;
+            host_resume_session("opencode", &new_id, source_path, cwd, width, height)
+                .ok_or_else(|| "failed to resume cloned opencode session".to_string())
         }
         "cursor" => {
             let (new_id, new_path) = clone_cursor_session(source_path, source_title)?;
@@ -1696,63 +1575,25 @@ pub fn host_handoff_session(
     width: u16,
     height: u16,
 ) -> Option<(String, String)> {
-    let exe = runtime_executable(target_runtime)?;
-    let mut argv = vec![exe];
-    let pkg_dir = package_path
-        .parent()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    match target_runtime {
-        "claude" => {
-            if !pkg_dir.is_empty() {
-                argv.push("--add-dir".to_string());
-                argv.push(pkg_dir);
-            }
-            for flag in auto_approve_args(target_runtime) {
-                argv.push(flag.to_string());
-            }
-            argv.push(inline_prompt.to_string());
-        }
-        "codex" | "cursor" => {
-            for flag in auto_approve_args(target_runtime) {
-                argv.push(flag.to_string());
-            }
-            if !pkg_dir.is_empty() {
-                argv.push("--add-dir".to_string());
-                argv.push(pkg_dir);
-            }
-            argv.push(inline_prompt.to_string());
-        }
-        "opencode" => {
-            for flag in auto_approve_args(target_runtime) {
-                argv.push(flag.to_string());
-            }
-            argv.push("--prompt".to_string());
-            argv.push(inline_prompt.to_string());
-        }
-        "antigravity" => {
-            // Antigravity must NOT receive --add-dir (it pollutes workspace_uris)
-            for flag in auto_approve_args(target_runtime) {
-                argv.push(flag.to_string());
-            }
-            argv.push("-i".to_string());
-            argv.push(inline_prompt.to_string());
-        }
-        "pi" => {
-            for flag in auto_approve_args(target_runtime) {
-                argv.push(flag.to_string());
-            }
-            argv.push(inline_prompt.to_string());
-        }
-        _ => return None,
-    }
+    let pkg_dir = package_path.parent().and_then(Path::to_str);
+    let mut argv = seshctl_core::runtime::build_initial_prompt_plan(
+        target_runtime,
+        Some(cwd),
+        inline_prompt,
+        pkg_dir,
+        true,
+    )
+    .ok()?
+    .argv;
+    argv[0] = runtime_executable(target_runtime)?;
     let ident = gen_short_ident();
     spawn_tmux_argv(target_runtime, &ident, cwd, width, height, &argv)
 }
 
 pub fn kill_session(tmux_name: &str) {
     close_channel(tmux_name);
-    let _ = tmux_cmd().args(["kill-session", "-t", tmux_name]).output();
+    let socket = corral_tmux::tmux_socket_name();
+    let _ = corral_core::scanner::kill_tmux_session_and_reap(&socket, tmux_name);
 }
 
 /// Kills a hosted tmux session and waits until `has-session` reports it gone

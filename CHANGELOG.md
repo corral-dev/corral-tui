@@ -6,6 +6,26 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.31
+
+### English
+
+- Restored real-time progressive chat streaming in the pure-Rust host (Codex tap, universal ACP v1 live streaming, OpenCode lazy SSE, and ordered `session.watch` snapshot handoff).
+- Restored native interactive agent question cards and answer submission across Claude Code, Codex, OpenCode, Cursor, and Antigravity in the pure-Rust host.
+- Enabled installed ACP adapters (such as Antigravity and OpenCode) by default for unhosted chat turns, `corral workflow`, and `corral run`, with warm connection reuse, deterministic cancellation, and automatic tmux handover on terminal attach.
+- Added local-first hybrid session recall (`corral recall`) combining FTS5 full-text search with local semantic embeddings.
+- Reduced completion notification latency with event-driven transcript watching and refined Smart Session List updates and grouping stability.
+- Added offline-first desired-state model switching with per-runtime defaults, lowered the default resident session reclaim budget to 4, and compacted the search index.
+
+### 简体中文
+
+- 在纯 Rust 主机中恢复实时逐字流式对话输出（支持 Codex 旁路采集、通用 ACP v1 流式推送、OpenCode 惰性 SSE 监听以及 `session.watch` 快照原子衔接）。
+- 在纯 Rust 主机中恢复各运行时（Claude Code、Codex、OpenCode、Cursor、Antigravity）的原生交互式提问卡片识别与回答提交。
+- 在未托管纯聊天会话、`corral workflow` 与 `corral run` 中默认启用本机已安装的 ACP 适配器（如 Antigravity、OpenCode），支持热连接复用、精准中断以及进入终端时自动无缝切换回 tmux。
+- 新增本地优先的混合会话回忆检索（`corral recall`），结合 FTS5 全文检索与本地语义向量快速定位历史上下文。
+- 通过事件驱动的会话监听降低完成通知延迟，并优化智能会话列表的刷新速度与分组稳定性。
+- 新增离线优先的期望状态模型切换与按运行时记忆的默认配置，将默认常驻会话回收预算调整为 4，并压缩搜索索引体积。
+
 ## 1.0.30
 
 ### English

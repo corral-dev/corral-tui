@@ -339,6 +339,7 @@ impl SmartListClient {
         } else {
             cmd.args(&entry.rpc_args);
         }
+        corral_core::shell_env::apply_to_command(&mut cmd);
         cmd.env("CORRAL_BIN", resolve_corral_bin())
             .env("CORRAL_PLUGIN_NAME", &plugin_name)
             .env("CORRAL_PLUGIN_DIR", &entry.plugin_dir)

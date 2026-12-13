@@ -14,14 +14,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use corral_core::paths::{cache_dir, config_dir, titles_path};
-use corral_core::snapshot::{sanitize_title, SidebarSnapshot, SnapshotSession};
+use corral_core::snapshot::{
+    sanitize_title, task_title, without_image_prefix, SidebarSnapshot, SnapshotSession,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 pub const TITLE_CACHE_VERSION: u32 = 4;
 pub const INSUFFICIENT_TITLE_TOKEN: &str = "__INSUFFICIENT__";
 pub const PROMPT_MARKER: &str = "你将看到一批编程助手会话的摘录";
-const FAILED_RETRY_COOLDOWN_SECS: f64 = 1800.0;
+fn retry_delay(attempt: u64) -> f64 {
+    match attempt {
+        0 | 1 => 30.0,
+        2 => 120.0,
+        3 => 300.0,
+        _ => 1800.0,
+    }
+}
 const DEFAULT_MAX_PER_TICK: usize = 2;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -82,7 +91,13 @@ fn now_unix_f64() -> f64 {
 }
 
 pub fn title_fingerprint(session: &SnapshotSession) -> String {
-    format!("v{}:{}", TITLE_CACHE_VERSION, session.size_bytes)
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    for msg in [&session.first_user_msg, &session.last_user_msg] {
+        without_image_prefix(msg).hash(&mut hash);
+    }
+    session.last_agent_msg.trim().is_empty().hash(&mut hash);
+    format!("v{}:input:{:016x}", TITLE_CACHE_VERSION, hash.finish())
 }
 
 fn session_needs_title(session: &SnapshotSession, cache: &Map<String, Value>, now: f64) -> bool {
@@ -100,8 +115,7 @@ fn session_needs_title(session: &SnapshotSession, cache: &Map<String, Value>, no
         return true;
     };
     let Some(obj) = entry.as_object() else {
-        // Legacy plain string entry -> preserve it
-        return false;
+        return entry.as_str().is_none_or(|s| task_title(s).is_empty());
     };
     let cached_fp = obj.get("fp").and_then(|v| v.as_str()).unwrap_or("");
     let state = obj
@@ -111,12 +125,13 @@ fn session_needs_title(session: &SnapshotSession, cache: &Map<String, Value>, no
     let title = obj
         .get("title")
         .and_then(|v| v.as_str())
-        .map(sanitize_title)
+        .map(task_title)
         .unwrap_or_default();
 
     if state == "failed" {
         let failed_at = obj.get("failed_at").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        if cached_fp == fp && (now - failed_at) < FAILED_RETRY_COOLDOWN_SECS {
+        let attempts = obj.get("attempts").and_then(Value::as_u64).unwrap_or(1);
+        if cached_fp == fp && (now - failed_at) < retry_delay(attempts) {
             return false;
         }
         return true;
@@ -134,14 +149,15 @@ pub fn build_title_prompt(session: &SnapshotSession) -> String {
         key: {
             "runtime": session.source,
             "cwd": session.cwd_display,
-            "first_user": session.first_user_msg.chars().take(400).collect::<String>(),
-            "last_user": session.last_user_msg.chars().take(300).collect::<String>(),
+            "first_user": without_image_prefix(&session.first_user_msg).chars().take(400).collect::<String>(),
+            "last_user": without_image_prefix(&session.last_user_msg).chars().take(300).collect::<String>(),
             "last_agent": session.last_agent_msg.chars().take(300).collect::<String>(),
         }
     });
     let payload = serde_json::to_string_pretty(&sample).unwrap_or_default();
     format!(
         "为下面的编程助手会话生成一个简洁准确的标题（中文不超过 16 字，英文不超过 6 词）。\n\
+         概括用户要完成的任务，忽略附件路径和文件名；用户描述简略时参考助手回复。\n\
          使用与用户消息一致的语言。每个标题必须以恰好 1 个 emoji 开头（emoji + 1 个空格 + 正文），\n\
          例如 {{\"id\": \"🔧 修复登录闪退\"}} 或 {{\"id\": \"🚀 Fix checkout crash\"}}。\n\
          若信息不足无法概括，值必须是 {INSUFFICIENT_TITLE_TOKEN}（不要加 emoji）。\n\
@@ -187,7 +203,7 @@ pub fn is_valid_generated_title(title: &str) -> bool {
     if trimmed == INSUFFICIENT_TITLE_TOKEN {
         return true;
     }
-    if trimmed.contains(PROMPT_MARKER) {
+    if trimmed.contains(PROMPT_MARKER) || task_title(trimmed) != sanitize_title(trimmed) {
         return false;
     }
     let compact: String = trimmed
@@ -270,25 +286,47 @@ pub fn call_gateway_chat(cfg: &GatewayConfig, prompt: &str, timeout_secs: u64) -
             "Accept: application/json",
             "-H",
             "Content-Type: application/json",
-            "-d",
-            &body_str,
+            "--write-out",
+            "\\n%{http_code}",
             &url,
         ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
+        .map_err(|e| eprintln!("[corral-daemon] title gateway spawn: {:?}", e.kind()))
         .ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         let escaped_key = cfg.api_key.replace('\\', "\\\\").replace('"', "\\\"");
-        let _ = writeln!(stdin, "header = \"Authorization: Bearer {escaped_key}\"");
+        writeln!(stdin, "header = \"Authorization: Bearer {escaped_key}\"").ok()?;
+        // Keep user excerpts out of process listings as well as the credential.
+        writeln!(stdin, "data = {}", serde_json::to_string(&body_str).ok()?).ok()?;
     }
-    let out = child.wait_with_output().ok()?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| eprintln!("[corral-daemon] title gateway wait: {:?}", e.kind()))
+        .ok()?;
     if !out.status.success() {
+        eprintln!(
+            "[corral-daemon] title gateway curl exit: {:?}",
+            out.status.code()
+        );
         return None;
     }
-    let resp: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let content = resp.pointer("/choices/0/message/content")?;
+    let raw = std::str::from_utf8(&out.stdout).ok()?;
+    let (body, status) = raw.rsplit_once('\n')?;
+    let status = status.parse::<u16>().ok()?;
+    if !(200..300).contains(&status) {
+        eprintln!("[corral-daemon] title gateway HTTP {status}");
+        return None;
+    }
+    let resp: Value = serde_json::from_str(body)
+        .map_err(|_| eprintln!("[corral-daemon] title gateway invalid JSON"))
+        .ok()?;
+    let content = resp.pointer("/choices/0/message/content").or_else(|| {
+        eprintln!("[corral-daemon] title gateway missing content");
+        None
+    })?;
     if let Some(s) = content.as_str() {
         return Some(s.to_string());
     }
@@ -370,7 +408,7 @@ where
     let mut stats = TitlegenStats::default();
 
     // Select most-recent candidates needing titles (without holding lock during HTTP calls)
-    let candidates: Vec<SnapshotSession> = {
+    let candidates: Vec<(SnapshotSession, u64)> = {
         let _lock = acquire_titles_lock(lock_file)?;
         let cache = load_titles_map(titles_file);
         let mut all: Vec<&SnapshotSession> = snap.sessions.values().flatten().collect();
@@ -378,7 +416,15 @@ where
         all.into_iter()
             .filter(|s| session_needs_title(s, &cache, now))
             .take(max_per_tick.max(1))
-            .cloned()
+            .map(|s| {
+                let fp = title_fingerprint(s);
+                let attempts = cache
+                    .get(&s.key())
+                    .filter(|v| v["fp"] == fp && v["generation_state"] == "failed")
+                    .and_then(|v| v["attempts"].as_u64())
+                    .unwrap_or_default();
+                (s.clone(), attempts)
+            })
             .collect()
     };
 
@@ -388,11 +434,15 @@ where
     }
 
     let mut updates: Vec<(String, Value)> = Vec::new();
-    for session in &candidates {
+    for (session, attempts) in &candidates {
         let key = session.key();
         let fp = title_fingerprint(session);
         let prompt = build_title_prompt(session);
-        match generate_fn(&prompt).and_then(|raw| parse_title_response(&raw, &key, &session.id)) {
+        let response = generate_fn(&prompt);
+        match response
+            .as_deref()
+            .and_then(|raw| parse_title_response(raw, &key, &session.id))
+        {
             Some(ref t) if t == INSUFFICIENT_TITLE_TOKEN => {
                 stats.insufficient += 1;
                 updates.push((
@@ -424,8 +474,9 @@ where
                         "title": session.display_title(),
                         "generation_state": "failed",
                         "generation_version": TITLE_CACHE_VERSION,
-                        "failed_at": now,
-                        "failure_reason": "transport",
+                        "failed_at": now_unix_f64(),
+                        "attempts": attempts.saturating_add(1),
+                        "failure_reason": if response.is_some() { "invalid" } else { "transport" },
                     }),
                 ));
             }
@@ -436,6 +487,15 @@ where
     let _lock = acquire_titles_lock(lock_file)?;
     let mut cache = load_titles_map(titles_file);
     for (k, v) in updates {
+        if cache.get(&k).is_some_and(|prior| {
+            prior["generation_state"].is_null()
+                && prior
+                    .as_str()
+                    .or_else(|| prior["title"].as_str())
+                    .is_some_and(|t| !task_title(t).is_empty())
+        }) {
+            continue;
+        }
         cache.insert(k, v);
     }
     save_titles_map_atomic(titles_file, &cache)?;
@@ -683,6 +743,39 @@ mod tests {
             loop_count: Some(2),
             viewed_at: None,
         };
+        for runtime in ["pi", "codex", "claude", "cursor", "opencode", "antigravity"] {
+            let mut row = new_session.clone();
+            row.source = runtime.into();
+            let clipped = "/Users/example/Library/Application Support/Snapzy/Captu";
+            row.native_title = Some(clipped.into());
+            row.fallback_title = clipped.into();
+            row.first_user_msg = format!("{clipped}res/a.png /tmp/b.JPG 修复输入框");
+            row.last_user_msg = row.first_user_msg.clone();
+            assert_eq!(row.display_title(), "修复输入框");
+            assert!(!build_title_prompt(&row).contains("Snapzy"));
+            let fp = title_fingerprint(&row);
+            row.size_bytes += 42;
+            assert_eq!(title_fingerprint(&row), fp);
+            let mut cache = Map::new();
+            cache.insert(row.key(), json!({"fp":fp,"title":clipped}));
+            assert!(session_needs_title(&row, &cache, 1.0));
+            cache.insert(
+                row.key(),
+                json!({"fp":fp,"title":"修复输入框","generation_state":"failed","failed_at":1.0}),
+            );
+            assert!(!session_needs_title(&row, &cache, 2.0));
+            assert!(session_needs_title(&row, &cache, 31.0));
+            for (attempt, after) in [(2, 120.0), (3, 300.0), (4, 1800.0)] {
+                cache.get_mut(&row.key()).unwrap()["attempts"] = json!(attempt);
+                assert!(!session_needs_title(&row, &cache, after));
+                assert!(session_needs_title(&row, &cache, 1.0 + after));
+            }
+            row.last_user_msg = "修复发送".into();
+            assert!(session_needs_title(&row, &cache, 2.0));
+            row.first_user_msg = r#""C:\Users\Test User\capture.png""#.into();
+            assert_eq!(row.display_title(), "修复发送");
+            assert!(!is_valid_generated_title(clipped));
+        }
         let mut sessions = BTreeMap::new();
         sessions.insert("codex".into(), vec![new_session]);
         let snap = SidebarSnapshot {
@@ -701,7 +794,10 @@ mod tests {
         let saved = load_titles_map(&tpath);
         assert_eq!(saved["claude:existing"]["title"], "🔧 已有标题");
         assert_eq!(saved["codex:new-1"]["title"], "🔔 恢复推送通知");
-        assert_eq!(saved["codex:new-1"]["fp"], "v4:5432");
+        assert_eq!(
+            saved["codex:new-1"]["fp"],
+            title_fingerprint(&snap.sessions["codex"][0])
+        );
 
         // Second pass skips already-titled session
         let stats2 = run_titlegen_pass_with(&snap, &tpath, &lpath, 2, |_| {
@@ -710,6 +806,10 @@ mod tests {
         .unwrap();
         assert_eq!(stats2.candidates, 0);
 
+        fs::write(&tpath, r#"{"pi:path":{"title":"/Users/example/Desktop/untitled folder/a"},"pi:failed":{"generation_state":"failed","title":"Old fallback"},"pi:valid":"Fix upload"}"#).unwrap();
+        let visible = corral_core::snapshot::load_titles(&tpath);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible["pi:valid"], "Fix upload");
         assert!(!is_valid_generated_title(""));
         assert!(!is_valid_generated_title("待生成标题"));
         assert!(!is_valid_generated_title(&format!("{PROMPT_MARKER} blah")));

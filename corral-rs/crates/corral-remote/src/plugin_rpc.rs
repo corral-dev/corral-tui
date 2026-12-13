@@ -409,6 +409,7 @@ impl PluginRpcManager {
         } else {
             cmd.args(&entry.rpc_args);
         }
+        corral_core::shell_env::apply_to_command(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

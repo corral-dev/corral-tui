@@ -74,6 +74,8 @@ impl MediaError {
 #[derive(Debug, Clone)]
 struct EncodedPreview {
     mime: String,
+    source_mime: String,
+    animated: bool,
     data: Vec<u8>,
     width: u32,
     height: u32,
@@ -84,7 +86,7 @@ struct EncodedPreview {
 
 impl EncodedPreview {
     fn to_wire(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "mime": self.mime,
             "data": BASE64_STD.encode(&self.data),
             "width": self.width,
@@ -93,7 +95,17 @@ impl EncodedPreview {
             "source_height": self.source_height,
             "bytes": self.data.len(),
             "source_bytes": self.source_bytes,
-        })
+        });
+        if self.animated {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("animated".to_string(), Value::Bool(true));
+                map.insert(
+                    "source_mime".to_string(),
+                    Value::String(self.source_mime.clone()),
+                );
+            }
+        }
+        obj
     }
 }
 
@@ -414,6 +426,70 @@ fn sniff_image_mime(raw: &[u8]) -> Option<&'static str> {
     None
 }
 
+fn is_animated_gif(raw: &[u8]) -> bool {
+    if raw.len() < 14 || !(raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a")) {
+        return false;
+    }
+    let mut i = 13usize;
+    let gct_packed = raw[10];
+    if (gct_packed & 0x80) != 0 {
+        let table_size = 3usize << ((gct_packed & 0x07) + 1);
+        i = i.saturating_add(table_size);
+    }
+
+    let mut frames = 0u32;
+    while i < raw.len() {
+        match raw[i] {
+            0x2C => {
+                frames += 1;
+                if frames >= 2 {
+                    return true;
+                }
+                if i + 10 > raw.len() {
+                    break;
+                }
+                let lct_packed = raw[i + 9];
+                i += 10;
+                if (lct_packed & 0x80) != 0 {
+                    let table_size = 3usize << ((lct_packed & 0x07) + 1);
+                    i = i.saturating_add(table_size);
+                }
+                if i >= raw.len() {
+                    break;
+                }
+                // LZW minimum code size byte
+                i += 1;
+                // Skip image data sub-blocks
+                while i < raw.len() {
+                    let sub_len = raw[i] as usize;
+                    i += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    i = i.saturating_add(sub_len);
+                }
+            }
+            0x21 => {
+                if i + 2 > raw.len() {
+                    break;
+                }
+                i += 2;
+                while i < raw.len() {
+                    let sub_len = raw[i] as usize;
+                    i += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    i = i.saturating_add(sub_len);
+                }
+            }
+            0x3B => break,
+            _ => break,
+        }
+    }
+    false
+}
+
 fn sniff_dimensions(raw: &[u8], mime: &str) -> Option<(u32, u32)> {
     match mime {
         "image/png" if raw.len() >= 24 && &raw[12..16] == b"IHDR" => {
@@ -549,6 +625,9 @@ fn encode_with_sips(
     let (sw, sh) = sniff_dimensions(raw, source_mime).or_else(|| sips_dimensions(&source))?;
 
     // Preserve lossless PNG for screenshots when it fits within budget.
+    // Never replace a pre-compressed/quantized PNG (e.g. pngquant screenshot)
+    // with a larger 32-bit RGBA `sips` re-encode when the original already fits
+    // within `budget`.
     if source_mime == "image/png" {
         let png_target = work.path().join("preview.png");
         let mut cmd = Command::new("/usr/bin/sips");
@@ -561,9 +640,24 @@ fn encode_with_sips(
             if out.status.success() {
                 if let Ok(data) = fs::read(&png_target) {
                     if !data.is_empty() && data.len() <= budget {
+                        if raw.len() <= budget && data.len() >= raw.len() {
+                            return Some(EncodedPreview {
+                                mime: "image/png".to_string(),
+                                source_mime: source_mime.to_string(),
+                                animated: false,
+                                data: raw.to_vec(),
+                                width: sw,
+                                height: sh,
+                                source_width: sw,
+                                source_height: sh,
+                                source_bytes: raw.len(),
+                            });
+                        }
                         let (pw, ph) = sniff_dimensions(&data, "image/png").unwrap_or((sw, sh));
                         return Some(EncodedPreview {
                             mime: "image/png".to_string(),
+                            source_mime: source_mime.to_string(),
+                            animated: false,
                             data,
                             width: pw,
                             height: ph,
@@ -574,6 +668,21 @@ fn encode_with_sips(
                     }
                 }
             }
+        }
+        // If `sips` PNG re-encoding bloated past `budget` while the original PNG
+        // already fits within `budget`, pass the original PNG through verbatim.
+        if raw.len() <= budget {
+            return Some(EncodedPreview {
+                mime: "image/png".to_string(),
+                source_mime: source_mime.to_string(),
+                animated: false,
+                data: raw.to_vec(),
+                width: sw,
+                height: sh,
+                source_width: sw,
+                source_height: sh,
+                source_bytes: raw.len(),
+            });
         }
     }
 
@@ -614,6 +723,8 @@ fn encode_with_sips(
             .unwrap_or((sw, sh));
         let preview = EncodedPreview {
             mime: "image/jpeg".to_string(),
+            source_mime: source_mime.to_string(),
+            animated: false,
             data,
             width: pw,
             height: ph,
@@ -636,7 +747,25 @@ fn encode_image_preview(
 ) -> Result<EncodedPreview, MediaError> {
     let source_mime =
         sniff_image_mime(raw).ok_or_else(|| MediaError::unavailable("not an image"))?;
+    let animated = source_mime == "image/gif" && is_animated_gif(raw);
     let budget = budget_for(max_px);
+
+    // Preserve animated GIFs verbatim whenever they fit within the single-frame
+    // wire budget; routing through `sips` would flatten them into a static JPEG.
+    if animated && raw.len() <= HARD_IMAGE_BUDGET {
+        let (sw, sh) = sniff_dimensions(raw, source_mime).unwrap_or((0, 0));
+        return Ok(EncodedPreview {
+            mime: source_mime.to_string(),
+            source_mime: source_mime.to_string(),
+            animated: true,
+            data: raw.to_vec(),
+            width: sw,
+            height: sh,
+            source_width: sw,
+            source_height: sh,
+            source_bytes: raw.len(),
+        });
+    }
 
     // Fast zero-subprocess pass-through for web-safe images that already fit bounds and budget.
     if matches!(
@@ -648,6 +777,8 @@ fn encode_image_preview(
             if sw.max(sh) <= max_px {
                 return Ok(EncodedPreview {
                     mime: source_mime.to_string(),
+                    source_mime: source_mime.to_string(),
+                    animated,
                     data: raw.to_vec(),
                     width: sw,
                     height: sh,
@@ -659,7 +790,9 @@ fn encode_image_preview(
         }
     }
 
-    if let Some(encoded) = encode_with_sips(raw, source_mime, max_px, quality, budget) {
+    if let Some(mut encoded) = encode_with_sips(raw, source_mime, max_px, quality, budget) {
+        encoded.animated = animated;
+        encoded.source_mime = source_mime.to_string();
         return Ok(encoded);
     }
 
@@ -667,6 +800,8 @@ fn encode_image_preview(
         let (sw, sh) = sniff_dimensions(raw, source_mime).unwrap_or((0, 0));
         return Ok(EncodedPreview {
             mime: source_mime.to_string(),
+            source_mime: source_mime.to_string(),
+            animated,
             data: raw.to_vec(),
             width: sw,
             height: sh,
@@ -1099,5 +1234,130 @@ mod tests {
             "See [notes.md](file:///tmp/notes.md)",
             "file:///etc/passwd"
         ));
+    }
+
+    fn make_test_gif(width: u16, height: u16, frames: usize, comment_padding: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        // GCT flag = 1, 2-color table (size code 0 -> 2 entries = 6 bytes)
+        out.push(0x80);
+        out.push(0x00);
+        out.push(0x00);
+        // 2 RGB entries (black, white)
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF]);
+
+        if comment_padding > 0 {
+            out.push(0x21);
+            out.push(0xFE);
+            let mut remaining = comment_padding;
+            while remaining > 0 {
+                let chunk = remaining.min(255);
+                out.push(chunk as u8);
+                // Include 0x2C bytes inside extension sub-blocks to verify parser ignores them.
+                out.extend(std::iter::repeat_n(0x2C, chunk));
+                remaining -= chunk;
+            }
+            out.push(0x00);
+        }
+
+        for _ in 0..frames {
+            // Graphics Control Extension (delay 10 = 100ms)
+            out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00]);
+            // Image Descriptor (1x1 at 0,0)
+            out.push(0x2C);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.push(0x00);
+            // LZW min code size = 2, single minimal data sub-block
+            out.extend_from_slice(&[0x02, 0x02, 0x44, 0x01, 0x00]);
+        }
+        out.push(0x3B);
+        out
+    }
+
+    #[test]
+    fn animated_gif_detection_and_passthrough_preserve_frames() {
+        let static_gif = make_test_gif(64, 64, 1, 512);
+        assert!(!is_animated_gif(&static_gif));
+
+        // Animated GIF larger than tier budget_for(640) (~143KB) and wider than max_px=640
+        // must still pass through untouched as image/gif while under HARD_IMAGE_BUDGET.
+        let animated_gif = make_test_gif(1600, 1200, 2, 220_000);
+        assert!(is_animated_gif(&animated_gif));
+        assert!(animated_gif.len() > budget_for(640));
+        assert!(animated_gif.len() <= HARD_IMAGE_BUDGET);
+
+        let preview = encode_image_preview(&animated_gif, 640, 55).unwrap();
+        assert_eq!(preview.mime, "image/gif");
+        assert!(preview.animated);
+        assert_eq!(preview.data, animated_gif);
+        assert_eq!(preview.width, 1600);
+        assert_eq!(preview.height, 1200);
+        let wire = preview.to_wire();
+        assert_eq!(wire["animated"], true);
+        assert_eq!(wire["source_mime"], "image/gif");
+    }
+
+    #[test]
+    fn png_preview_does_not_bloat_past_original_when_original_fits_budget() {
+        // Construct a valid tiny-byte large-dimension PNG via sips/minimal check
+        // or test directly with a real palette PNG if available; here we build a
+        // minimal valid 2000x1000 1-bit PNG (very small compressed bytes) so
+        // `sw > max_px` enters `encode_with_sips` where `sips` expands to 32-bit RGBA.
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(12 + payload.len());
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            let mut crc_in = Vec::with_capacity(4 + payload.len());
+            crc_in.extend_from_slice(tag);
+            crc_in.extend_from_slice(payload);
+            out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+            out
+        }
+        if !Path::new("/usr/bin/sips").is_file() {
+            return;
+        }
+        // Create a 2000x1200 solid PNG using sips? Better: compress a minimal 1-bit 2000x1200 PNG.
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2000u32.to_be_bytes());
+        ihdr.extend_from_slice(&1200u32.to_be_bytes());
+        ihdr.extend_from_slice(&[1, 0, 0, 0, 0]); // 1-bit grayscale
+        let row_len = 1 + 250; // filter byte + 2000/8 bytes
+        let raw_scanlines = vec![0u8; row_len * 1200];
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut encoder, &raw_scanlines).unwrap();
+        let idat = encoder.finish().unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&chunk(b"IDAT", &idat));
+        png.extend_from_slice(&chunk(b"IEND", &[]));
+
+        let preview = encode_image_preview(&png, 1600, 78).unwrap();
+        assert_eq!(preview.mime, "image/png");
+        assert!(
+            preview.data.len() <= png.len(),
+            "resized PNG ({}) must not bloat past original PNG ({})",
+            preview.data.len(),
+            png.len()
+        );
     }
 }

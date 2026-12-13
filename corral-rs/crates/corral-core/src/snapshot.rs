@@ -61,6 +61,12 @@ impl SnapshotSession {
         viewed_at: Option<f64>,
     ) -> Self {
         let is_live = info.live || keepalive_name.is_some();
+        let fallback = fallback_title(
+            &info.fallback_title,
+            &info.first_user_msg,
+            &info.last_user_msg,
+            &info.short_id,
+        );
         Self {
             source: info.source,
             id: info.id,
@@ -78,9 +84,9 @@ impl SnapshotSession {
             size_kb: info.size_kb,
             native_title: info
                 .native_title
-                .map(|t| sanitize_title(&t))
+                .map(|t| task_title(&t))
                 .filter(|t| !t.is_empty()),
-            fallback_title: sanitize_title(&info.fallback_title),
+            fallback_title: fallback,
             status_tag: info.status_tag,
             live: is_live,
             pid: info.pid,
@@ -103,7 +109,7 @@ impl SnapshotSession {
     }
 
     pub fn with_generated_title(mut self, generated: Option<&str>) -> Self {
-        if let Some(title) = generated.map(sanitize_title).filter(|t| !t.is_empty()) {
+        if let Some(title) = generated.map(task_title).filter(|t| !t.is_empty()) {
             self.native_title = Some(title);
         }
         self
@@ -111,16 +117,17 @@ impl SnapshotSession {
 
     pub fn display_title(&self) -> String {
         if let Some(ref t) = self.native_title {
-            let clean = sanitize_title(t);
+            let clean = task_title(t);
             if !clean.is_empty() {
                 return clean;
             }
         }
-        let fb = sanitize_title(&self.fallback_title);
-        if !fb.is_empty() {
-            return fb;
-        }
-        self.short_id.clone()
+        fallback_title(
+            &self.fallback_title,
+            &self.first_user_msg,
+            &self.last_user_msg,
+            &self.short_id,
+        )
     }
 
     pub fn effective_mtime(&self) -> f64 {
@@ -189,6 +196,16 @@ impl SidebarSnapshot {
             let _ = std::fs::remove_file(&tmp);
             format!("failed renaming snapshot into {}", path.display())
         })?;
+        // Pre-populate the in-process snapshot cache so co-located readers (`corral-remote`)
+        // consume the freshly written snapshot without re-reading and re-parsing 1.4MB JSON.
+        if let Some(s) = file_sig(path) {
+            let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= 8 && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), (s, Arc::new(self.clone())));
+        }
         Ok(())
     }
 }
@@ -286,6 +303,73 @@ pub fn sanitize_title(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn local_path(s: &str) -> bool {
+    [
+        "/Users/",
+        "/home/",
+        "/tmp/",
+        "/private/",
+        "/var/",
+        "~/",
+        "file://",
+    ]
+    .iter()
+    .any(|prefix| s.starts_with(prefix))
+        || (s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && matches!(s.as_bytes().get(1..3), Some(b":\\" | b":/")))
+}
+
+/// Find the file boundary before splitting on whitespace: directory names can contain spaces.
+pub fn without_image_prefix(mut text: &str) -> &str {
+    loop {
+        let path = text.trim_start().trim_start_matches(['"', '\'', '[', '<']);
+        if !local_path(path) {
+            return text.trim();
+        }
+        let end = path.match_indices('.').find_map(|(i, _)| {
+            let tail = &path[i + 1..];
+            [
+                "png", "jpg", "jpeg", "webp", "gif", "heic", "bmp", "tiff", "avif",
+            ]
+            .into_iter()
+            .find_map(|ext| {
+                let suffix = tail.get(..ext.len())?;
+                let rest = &tail[ext.len()..];
+                (suffix.eq_ignore_ascii_case(ext)
+                    && !rest.starts_with(|c: char| {
+                        c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_')
+                    }))
+                .then_some(rest)
+            })
+        });
+        let Some(rest) = end else { return text.trim() };
+        text = rest.trim_start_matches(['"', '\'', ']', '>', ',', '，', ':', '：']);
+    }
+}
+
+pub fn task_title(raw: &str) -> String {
+    let task = without_image_prefix(raw);
+    if local_path(task.trim_start_matches(['"', '\'', '[', '<']))
+        || !task.chars().any(char::is_alphanumeric)
+    {
+        return String::new();
+    }
+    sanitize_title(task)
+}
+
+fn fallback_title(raw: &str, first: &str, last: &str, id: &str) -> String {
+    let title = task_title(raw);
+    if !title.is_empty() && without_image_prefix(raw) == raw.trim() {
+        return title;
+    }
+    [first, last, raw]
+        .into_iter()
+        .map(task_title)
+        .find(|s| !s.is_empty())
+        .map(|s| s.chars().take(60).collect())
+        .unwrap_or_else(|| id.to_owned())
+}
+
 /// Reads generated session titles from `~/.cache/corral/titles.json`.
 /// Supports both `{"runtime:id": {"title": "...", "fp": "..."}}` and `{"runtime:id": "..."}`.
 pub fn load_titles(path: &Path) -> HashMap<String, String> {
@@ -314,10 +398,17 @@ pub fn load_titles(path: &Path) -> HashMap<String, String> {
     for (key, entry) in obj {
         let title_str = match entry {
             serde_json::Value::String(s) => Some(s.as_str()),
-            serde_json::Value::Object(m) => m.get("title").and_then(|v| v.as_str()),
+            serde_json::Value::Object(m)
+                if !matches!(
+                    m.get("generation_state").and_then(|v| v.as_str()),
+                    Some("failed" | "insufficient")
+                ) =>
+            {
+                m.get("title").and_then(|v| v.as_str())
+            }
             _ => None,
         };
-        if let Some(clean) = title_str.map(sanitize_title).filter(|t| !t.is_empty()) {
+        if let Some(clean) = title_str.map(task_title).filter(|t| !t.is_empty()) {
             map.insert(key.clone(), clean);
         }
     }

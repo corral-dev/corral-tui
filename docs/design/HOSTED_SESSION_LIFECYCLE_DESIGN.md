@@ -125,6 +125,7 @@ Each signal is listed with how it is read, what it proves, and how it lies. A si
 - A respawned process resets its CPU time. Compare start time first; a changed start time means "unknown", not "zero delta".
 - Long intervals wrap and the printed format varies (`[[dd-]hh:]mm:ss` vs `hh:mm:ss`); parse defensively and treat a parse failure as unknown.
 - CPU burned by the tmux *server* (redraw of 43 panes) belongs to the server, not to any session. Do not attribute it.
+- **Idle background heartbeats & pre-capture skew (2026-12-12).** `PsSnapshot::captured_at` records the post-capture timestamp so prior disk-scan latency does not skew process `start_at()`, and `CPU_IDLE_DUTY_TOLERANCE = 0.007` (`0.7%` of 1 core scaled by `cpu_window_secs`, `0.5s` floor) absorbs periodic idle LSP/quota-refresh heartbeats (e.g., `agy` ~0.74–1.35s per 300s) without falsely tripping `cpu_active`.
 
 ### 3.2 S2 — live child process tree
 
@@ -135,7 +136,7 @@ Each signal is listed with how it is read, what it proves, and how it lies. A si
 **Lies.**
 
 - Orphans that reparent to `init` escape the tree by design. A backgrounded `npm test` that outlives its parent is invisible.
-- The helper allowlist (`_HELPER_ARGS`) is a name heuristic in both directions: an MCP server doing real work reads as helper, and a new helper name reads as busy forever. The second direction is safe; the first is a real hole for hosts whose tool work happens inside an MCP server.
+- The helper allowlist (`HELPER_ARGS`, including `cua-driver serve` for `pi`) is a name heuristic in both directions: an MCP server doing real work reads as helper, and a new helper name reads as busy forever. The second direction is safe; the first is a real hole for hosts whose tool work happens inside an MCP server.
 - A child that starts and exits between two snapshots is never seen. At a 60 s tick this is a genuine miss; it does not matter for *retirement* (the work is already done) but it does matter for "was there work at all".
 - A shared server (OpenCode's account-wide `opencode serve`) is not a descendant of the pane at all. See §6.4.
 - `D`-state processes consume no CPU and still block. Treat as busy.
@@ -148,7 +149,7 @@ Each signal is listed with how it is read, what it proves, and how it lies. A si
 
 **Lies.**
 
-- Idle agent TUIs repaint continuously, so `window_activity` is always fresh for a finished session. Measured on this repo's own machine: Codex sessions finished 24-34 h earlier showed pane output 0.1-1 min old; with output gating, 0 of 39 were reclaimable. This is why `reclaim.WINDOW_OUTPUT_GATES_HISTORY = False`; that flag must stay False for history-backed sessions.
+- Idle agent TUIs repaint continuously, so `window_activity` is always fresh for a finished session. Measured on this repo's own machine: Codex sessions finished 24-34 h earlier showed pane output 0.1-1 min old; with output gating, 0 of 39 were reclaimable. This is why `reclaim.WINDOW_OUTPUT_GATES_HISTORY = False`; that flag must stay False for history-backed sessions. Likewise, zero-history `provisional` panes (`time_source == "provisional"`) on continuously-repainting runtimes (`antigravity`, `codex`) skip `window_activity` gating and retire directly once idle ≥ 60 min without occupying `RESIDENT_BUDGET`.
 - **Corral's own write counts as activity.** `send-keys` (remote inject, paste injection, mouse sequence, resize) advances window activity. A monitoring loop that pokes a parked agent therefore makes it look busy forever — the exact failure recorded upstream as "last_active inaccurate for parked agents: `#{window_activity}` counts gc's own wake send-keys as activity" ([gascity#3049](https://github.com/gastownhall/gascity/issues/3049)). Corral does not currently poke agents, but the remote input path does.
 - `session_activity` is not documented to advance on agent work. Measurement on this repo's machine: a detached test continued producing output and received `send-keys` while `session_activity` stayed unchanged and `window_activity` advanced ([`MAINTAINER_GUIDE.md`](../MAINTAINER_GUIDE.md) "Misleading idle timestamp"). Its trigger set is undocumented; it is a weak signal that may only *delay*, never *permit*.
 - Timestamps are integer seconds; wall-clock jumps (NTP, sleep/wake) produce negative ages. Treat negative as fresh (the existing code already does via `min(ages)` plus the freshness comparison).
@@ -217,7 +218,7 @@ Parked footprint measured on this machine: median ~124 MB per parked session (4.
 | Grace after creation | 30 min (`GRACE_SECONDS`) | 30 min | Unchanged |
 | Grace after resume | 10 min | 10 min | A resumed pane spends its first minutes re-reading history and can look idle; retiring it again is the worst possible behaviour |
 | Per-session cooldown | 30 min | 30 min | Anti-flap: a session oscillating parked/working must not be retired repeatedly |
-| Resident parked budget | 8 sessions (`RESIDENT_BUDGET`) | 0 (`PRESSURE_RESIDENT_BUDGET`) | Owner ruling 2026-11-18: normally keep up to the 8 newest parked sessions resident and retire excess ≥ 60 min; under armed pressure keep 0 resident and retire every eligible session ≥ 60 min |
+| Resident parked budget | 4 sessions (`RESIDENT_BUDGET`) | 0 (`PRESSURE_RESIDENT_BUDGET`) | Owner ruling 2026-12-12 (lowering 2026-11-18 `8 → 4`): normally keep up to the 4 newest parked sessions resident and retire excess ≥ 60 min; under armed pressure keep 0 resident and retire every eligible session ≥ 60 min |
 | Max retirements per pass | uncapped | uncapped | Owner ruling 2026-11-18: remove per-pass rate limit (`MAX_PER_PASS` / `MAX_PER_PASS_UNDER_PRESSURE`) |
 | Pass interval, machine-wide | 5 min (`_MIN_INTERVAL_SECONDS = 300.0`) | 5 min | Owner ruling 2026-11-18: changed from 60 s to 300 s; the cross-process `flock` slot guarantees one pass per 5 minutes |
 | Young-process guard | 120 s (`_MIN_PROCESS_AGE_SECONDS`) | same | Unchanged: opening the TUI must never kill anything |
@@ -239,7 +240,7 @@ The budget is a **count**, not a byte budget, and that is deliberate. `phys_foot
 
 This is the normal position during the incident: many sessions, most of them pinned to a live pane or owned by a user who was actually working, or parked for less than 60 minutes. Under the 2026-11-18 owner ruling, Corral does **not** shorten the 60-minute threshold below 60 minutes even when pressure is armed:
 
-1. **Under armed pressure:** drop the 8-session resident holdback to 0 (`PRESSURE_RESIDENT_BUDGET = 0`) and retire **all** eligible sessions idle ≥ 60 minutes without a per-pass cap.
+1. **Under armed pressure:** drop the 4-session resident holdback to 0 (`PRESSURE_RESIDENT_BUDGET = 0`) and retire **all** eligible sessions idle ≥ 60 minutes without a per-pass cap.
 2. **Do nothing destructive beyond `parked` ≥ 60 min.** Record one `reclaim_blocked` event per pass carrying the reason histogram (`attached_client: 12, busy: 9, viewed: 3, grace: 2`) and the resident count. Do not kill anything outside `parked` or younger than the threshold.
 3. **Reduce Corral's own cost** through the already-shipped pressure-adaptive backoff for scans and frame pacing ([`PERFORMANCE_KNOWLEDGE_BASE.md`](../PERFORMANCE_KNOWLEDGE_BASE.md) perf-B item (e)). This is the only other lever the owner has authorised.
 
@@ -267,7 +268,7 @@ Numbered so tests can name them. Each is stated as a property of `evaluate`/`dec
 3. **INV-3 — never the session the user is using.** Any fresh `live_host_viewer_names` entry, any unsettled `RunStore.active_hosts` lease, any non-control-mode attached client, and any pinned key blocks retirement.
 4. **INV-4 — never below a floor.** No retirement before the 30-minute absolute floor, the 30-minute creation grace, the 10-minute resume grace, or the 30-minute per-session cooldown, whatever the budget or pressure says.
 5. **INV-5 — always leave a resumable record.** Retirement must not touch any history file, and must write a retirement record (§7.3) that outlives the Corral process. A retirement whose record cannot be written does not happen.
-6. **INV-6 — identity before the kill.** The pane pid and server pid observed at decision time are re-read immediately before `kill-session`. A mismatch cancels the retirement and records `reclaim_skipped: pane_replaced`. `kill-session` keeps its exact-match `=` target.
+6. **INV-6 — identity before the kill & process-tree reaping.** The pane pid and server pid observed at decision time are re-read immediately before `kill-session`. A mismatch cancels the retirement and records `reclaim_skipped: pane_replaced`. Every hosted kill path (reclaim, model switch, stop/restart/delete, TUI close) uses `kill_tmux_session_and_reap` with exact-match `-t =<tmux_name>` (120 ms `SIGHUP` grace -> process-group & descendant `SIGTERM` + 200 ms wait -> `SIGKILL`), because `agy` ignores `SIGHUP` and otherwise survives `tmux kill-session` as a reparented orphan. Each daemon pass also sweeps direct `tmux` server children (`etime >= 10s`) absent from two consecutive `list-panes -a` snapshots (`reason: "orphan_detached_pane"`).
 7. **INV-7 — idempotent under a resume race.** If the user resumes between decision and kill, the outcome is exactly one live pane, one agent process, and no lost message. Mechanically: a per-session advisory lock (a file under the cache dir, `flock`) held across *re-check protections → kill → record*; `resume` takes the same lock. Whoever loses waits and re-reads, never retries blindly.
 8. **INV-8 — never from a UI thread or a startup path.** Only the existing background ticks call it; `maybe_reclaim` must not appear in `host_controller`, `embed` or `cli` (an existing test already guards the source).
 9. **INV-9 — no retirement without a durable audit.** The audit write is verified (append + `fsync` or a size check) before the kill.
@@ -407,7 +408,7 @@ There is exactly one resume path for all surfaces: `SessionHub.resume_session(ke
 | Retirement on/off | On (unchanged) | `CORRAL_RECLAIM=0` disables everything |
 | Age thresholds | 60 / 60 min (normal / pressure) | `CORRAL_RECLAIM_IDLE_MINUTES`, `CORRAL_RECLAIM_PRESSURE_IDLE_MINUTES` |
 | Absolute floor | 30 min | none: a fixed invariant, not a product setting; tests may inject it |
-| Resident parked budget | 8 normal / 0 under pressure | `CORRAL_RECLAIM_BUDGET=0` disables the normal 8-session holdback |
+| Resident parked budget | 4 normal / 0 under pressure | `CORRAL_RECLAIM_BUDGET=0` disables the normal 4-session holdback |
 | Per-pass retirement cap | Uncapped | removed per 2026-11-18 owner ruling |
 | Pass interval | 5 min (300 s) | `_MIN_INTERVAL_SECONDS` |
 | Resume grace / cooldown | 10 / 30 min | not configurable; constants |
@@ -501,7 +502,7 @@ These supersede any conflicting sentence above; where the two disagree, this sec
 | No explanation of a retirement on any surface (§8.1). | D4's copy change is withdrawn. The list row does not change at all; the only visible thing is a spinner while the owner's own resume runs. |
 | The owner uses the native Mac client, not the TUI (2026-11-15). | UI work targets the client and stays with the primary model. The TUI and remote payload follow the same behavioural rules. |
 | Swap size is not a lever (see the host's performance governance guide). | Retirement exists to lower the working set; "add more swap" is never the answer to memory pressure. |
-| Idle 60 min, 8-session normal budget, uncapped per pass, 5-min cadence, pressure kills all > 60 min without dropping to 30 min (2026-11-18). | Normal mode keeps the 8 newest parked sessions and retires excess idle ≥ 60 min; armed pressure drops the resident budget to 0 and retires all eligible sessions idle ≥ 60 min with no per-pass cap; passes run every 5 minutes (`300 s`). |
+| Idle 60 min, 4-session normal budget (updated 2026-12-12 from 8), uncapped per pass, 5-min cadence, pressure kills all > 60 min without dropping to 30 min (2026-11-18). | Normal mode keeps the 4 newest parked sessions and retires excess idle ≥ 60 min; armed pressure drops the resident budget to 0 and retires all eligible sessions idle ≥ 60 min with no per-pass cap; passes run every 5 minutes (`300 s`). |
 | Never auto-launch agent sessions in the background on reboot or server loss (2026-11-18). | Supersedes §7.6 / 2026-11-15 auto-restore: `SessionHub` never calls `_heal_lost_server` or auto-resumes sessions from `hosted-inventory.json`; `hosted_lifecycle` records `machine_reboot` vs `server_lost` purely for diagnostics, and pre-boot `resume-retries.json` entries are discarded. |
 
 <!-- 该文档整理/压缩于 2026-12-05 -->

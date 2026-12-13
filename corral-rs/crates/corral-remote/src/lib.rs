@@ -7,11 +7,13 @@
 //! RPC helpers (`rpc_helpers`), outbound relay client (`relay_client`), and direct
 //! `corral-core` RPC worker (`worker`).
 
+pub mod acp_chat;
 pub mod command_receipts;
 pub mod composer_completions;
 pub mod config;
 pub mod crypto;
 pub mod gateway;
+pub mod live_stream;
 pub mod media;
 pub mod message_cache;
 pub mod model_switch;

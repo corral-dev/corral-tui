@@ -2,12 +2,46 @@
 //! multi-runtime skill discovery, `git ls-files` respect for `.gitignore`,
 //! `dir` metadata, and fuzzy ranking.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
+
+const SKILLS_CACHE_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+struct CachedSkillEntry {
+    name: String,
+    name_lower: String,
+    description: String,
+    desc_lower: String,
+    scope: &'static str,
+    path: String,
+}
+
+struct CachedSkillBucket {
+    fetched_at: Instant,
+    dir_mtimes: Vec<Option<SystemTime>>,
+    items: Vec<CachedSkillEntry>,
+}
+
+type SkillCacheMap = HashMap<Vec<(PathBuf, &'static str)>, CachedSkillBucket>;
+
+fn skills_cache() -> &'static Mutex<SkillCacheMap> {
+    static CACHE: OnceLock<Mutex<SkillCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn snapshot_dir_mtimes(roots: &[(PathBuf, &'static str)]) -> Vec<Option<SystemTime>> {
+    roots
+        .iter()
+        .map(|(root, _)| fs::metadata(root).and_then(|m| m.modified()).ok())
+        .collect()
+}
 
 fn extract_skill_description(skill_md: &Path) -> String {
     let Ok(raw) = fs::read_to_string(skill_md) else {
@@ -32,16 +66,20 @@ fn extract_skill_description(skill_md: &Path) -> String {
     String::new()
 }
 
-pub fn list_session_skills_in(
-    roots: &[(PathBuf, &'static str)],
-    query: &str,
-    limit: usize,
-) -> Vec<Value> {
-    let q = query.trim().to_ascii_lowercase();
-    let cap = limit.clamp(1, 500);
-    let mut seen = HashSet::new();
-    let mut rows = Vec::new();
+fn load_all_skills_cached(roots: &[(PathBuf, &'static str)]) -> Vec<CachedSkillEntry> {
+    let key: Vec<(PathBuf, &'static str)> = roots.to_vec();
+    let mtimes = snapshot_dir_mtimes(roots);
+    {
+        let guard = skills_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bucket) = guard.get(&key) {
+            if bucket.fetched_at.elapsed() < SKILLS_CACHE_TTL && bucket.dir_mtimes == mtimes {
+                return bucket.items.clone();
+            }
+        }
+    }
 
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
     for (root, scope) in roots {
         let Ok(entries) = fs::read_dir(root) else {
             continue;
@@ -61,32 +99,68 @@ pub fn list_session_skills_in(
             if !skill_md.is_file() {
                 continue;
             }
-            let key = name.to_ascii_lowercase();
-            if !seen.insert(key.clone()) {
+            let name_lower = name.to_ascii_lowercase();
+            if !seen.insert(name_lower.clone()) {
                 continue;
             }
-            let desc = extract_skill_description(&skill_md);
-            if !q.is_empty() && !key.contains(&q) && !desc.to_ascii_lowercase().contains(&q) {
-                continue;
-            }
-            rows.push(json!({
-                "name": name,
-                "description": desc,
-                "scope": scope,
-                "path": skill_md.display().to_string(),
-            }));
+            let description = extract_skill_description(&skill_md);
+            let desc_lower = description.to_ascii_lowercase();
+            items.push(CachedSkillEntry {
+                name: name.to_string(),
+                name_lower,
+                description,
+                desc_lower,
+                scope,
+                path: skill_md.display().to_string(),
+            });
         }
     }
 
+    let mut guard = skills_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.clear();
+    }
+    guard.insert(
+        key,
+        CachedSkillBucket {
+            fetched_at: Instant::now(),
+            dir_mtimes: mtimes,
+            items: items.clone(),
+        },
+    );
+    items
+}
+
+pub fn list_session_skills_in(
+    roots: &[(PathBuf, &'static str)],
+    query: &str,
+    limit: usize,
+) -> Vec<Value> {
+    let q = query.trim().to_ascii_lowercase();
+    let cap = limit.clamp(1, 500);
+    let items = load_all_skills_cached(roots);
+
+    let mut rows: Vec<&CachedSkillEntry> = items
+        .iter()
+        .filter(|item| q.is_empty() || item.name_lower.contains(&q) || item.desc_lower.contains(&q))
+        .collect();
+
     rows.sort_by(|a, b| {
-        let an = a["name"].as_str().unwrap_or("");
-        let bn = b["name"].as_str().unwrap_or("");
-        let a_exact = !q.is_empty() && an.to_ascii_lowercase().starts_with(&q);
-        let b_exact = !q.is_empty() && bn.to_ascii_lowercase().starts_with(&q);
-        b_exact.cmp(&a_exact).then_with(|| an.cmp(bn))
+        let a_exact = !q.is_empty() && a.name_lower.starts_with(&q);
+        let b_exact = !q.is_empty() && b.name_lower.starts_with(&q);
+        b_exact.cmp(&a_exact).then_with(|| a.name.cmp(&b.name))
     });
     rows.truncate(cap);
-    rows
+    rows.into_iter()
+        .map(|item| {
+            json!({
+                "name": item.name,
+                "description": item.description,
+                "scope": item.scope,
+                "path": item.path,
+            })
+        })
+        .collect()
 }
 
 pub fn list_session_skills(runtime: &str, cwd: &str, query: &str, limit: usize) -> Vec<Value> {
@@ -130,7 +204,14 @@ pub fn list_session_skills(runtime: &str, cwd: &str, query: &str, limit: usize) 
         "user",
     ));
 
-    list_session_skills_in(&roots, query, limit)
+    let mut deduped: Vec<(PathBuf, &'static str)> = Vec::with_capacity(roots.len());
+    let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+    for (r, scope) in roots {
+        if seen_roots.insert(r.clone()) {
+            deduped.push((r, scope));
+        }
+    }
+    list_session_skills_in(&deduped, query, limit)
 }
 
 fn fuzzy_score(path: &str, q: &str) -> Option<i32> {

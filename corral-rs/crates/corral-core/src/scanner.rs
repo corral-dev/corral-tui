@@ -225,6 +225,155 @@ fn build_ppid_map() -> std::collections::HashMap<u32, u32> {
     map
 }
 
+/// Lists live `#{pane_pid}` values for an exact tmux session name on `socket`.
+pub fn query_tmux_session_pane_pids(socket: &str, tmux_name: &str) -> Vec<u32> {
+    if tmux_name.trim().is_empty() || !tmux_socket_exists(socket) {
+        return Vec::new();
+    }
+    let exact_target = format!("={tmux_name}");
+    let Ok(out) = Command::new(tmux_bin())
+        .args([
+            "-L",
+            socket,
+            "list-panes",
+            "-t",
+            &exact_target,
+            "-F",
+            "#{pane_pid}",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter(|&p| p > 1)
+        .collect()
+}
+
+/// Ensures `root_pids` (and their process groups / descendant trees) actually terminate
+/// after a `tmux kill-session` (handling runtimes like `agy` whose Go runtime or embedded
+/// language server may ignore `SIGHUP` when the PTY master closes).
+pub fn terminate_process_trees(root_pids: &[u32]) {
+    #[cfg(unix)]
+    {
+        use std::collections::HashSet;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let self_pid = std::process::id();
+        let valid_roots: Vec<u32> = root_pids
+            .iter()
+            .copied()
+            .filter(|&p| p > 1 && p != self_pid)
+            .collect();
+        if valid_roots.is_empty() {
+            return;
+        }
+
+        let collect_targets = |roots: &[u32]| -> Vec<u32> {
+            let ppid_map = build_ppid_map();
+            let mut set: HashSet<u32> = roots.iter().copied().collect();
+            for &pid in ppid_map.keys() {
+                if pid > 1
+                    && pid != self_pid
+                    && roots.iter().any(|&r| is_descendant_pid(pid, r, &ppid_map))
+                {
+                    set.insert(pid);
+                }
+            }
+            set.into_iter().collect()
+        };
+
+        let pid_alive = |pid: u32| -> bool {
+            // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
+            unsafe { libc::kill(pid as i32, 0) == 0 }
+        };
+
+        let mut targets = collect_targets(&valid_roots);
+        let wait_until = |pids: &[u32], timeout: Duration| -> bool {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if !pids.iter().any(|&p| pid_alive(p)) {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // 1. Give SIGHUP from PTY closure up to 120ms to exit naturally.
+        if wait_until(&targets, Duration::from_millis(120)) {
+            return;
+        }
+
+        // 2. Escalate to SIGTERM across each pane's process group and remaining descendants.
+        targets = collect_targets(&valid_roots);
+        for &root in &valid_roots {
+            // SAFETY: tmux places each pane root in its own session/process group (`pgid == root`).
+            unsafe {
+                let _ = libc::kill(-(root as i32), libc::SIGTERM);
+            }
+        }
+        for &pid in &targets {
+            if pid_alive(pid) {
+                unsafe {
+                    let _ = libc::kill(pid as i32, libc::SIGTERM);
+                }
+            }
+        }
+        if wait_until(&targets, Duration::from_millis(200)) {
+            return;
+        }
+
+        // 3. Final escalation: SIGKILL any stubborn survivor (e.g. hung gRPC/LSP child).
+        let survivors = collect_targets(&valid_roots);
+        for &root in &valid_roots {
+            unsafe {
+                let _ = libc::kill(-(root as i32), libc::SIGKILL);
+            }
+        }
+        for &pid in &survivors {
+            if pid_alive(pid) {
+                unsafe {
+                    let _ = libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
+        }
+        let _ = wait_until(&survivors, Duration::from_millis(60));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root_pids;
+    }
+}
+
+/// Kills an exact hosted tmux session (`=<tmux_name>`) on `socket` and reaps any pane
+/// processes that ignore `SIGHUP` so detached orphan agent processes never leak RAM.
+pub fn kill_tmux_session_and_reap(socket: &str, tmux_name: &str) -> bool {
+    if tmux_name.trim().is_empty() {
+        return false;
+    }
+    let pane_pids = query_tmux_session_pane_pids(socket, tmux_name);
+    let exact_target = format!("={tmux_name}");
+    let killed = Command::new(tmux_bin())
+        .args(["-L", socket, "kill-session", "-t", &exact_target])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !pane_pids.is_empty() {
+        terminate_process_trees(&pane_pids);
+    }
+    killed
+}
+
 fn is_descendant_pid(
     pid: u32,
     ancestor: u32,

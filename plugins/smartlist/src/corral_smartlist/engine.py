@@ -40,7 +40,18 @@ def _cooldown_seconds(reason: str, consecutive_failures: int) -> float:
 
 
 def _semantic_state_digest(state: dict[str, Any]) -> str:
-    stable = {k: v for k, v in state.items() if k not in {"revision", "updated_at"}}
+    stable = {
+        k: v
+        for k, v in state.items()
+        if k not in {"revision", "updated_at", "source_signature", "order_rebased_at"}
+    }
+    raw_groups = stable.get("groups")
+    if isinstance(raw_groups, dict):
+        # Volatile per-group last_active_at ticks from background agents must never churn groups.json.
+        stable["groups"] = {
+            gid: ({gk: gv for gk, gv in grp.items() if gk != "last_active_at"} if isinstance(grp, dict) else grp)
+            for gid, grp in raw_groups.items()
+        }
     return json.dumps(stable, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -249,16 +260,16 @@ class SmartlistEngine:
 
         # Stat-only fast path: skip spawning `corral list` and rewriting state when source files
         # have not changed and no time-based work (consolidation, flush, split, cooldown retry) is due.
+        cached_is_empty = self._cached_sessions is not None and not self._cached_sessions[0] and not self._cached_sessions[1]
         can_use_sig_fast_path = (
             not force
             and not consolidate
             and (self._session_fetcher is None or self._signature_prober is not None)
             and _sig_has_real_files(sig)
-            and sig == initial_state.get("source_signature")
             and self._cached_sig == sig
             and self._cached_sessions is not None
-            and bool(initial_state.get("groups"))
-            and not initial_state.get("split_streaks")
+            and (bool(initial_state.get("groups")) or cached_is_empty)
+            and not state_machine.has_pending_split_streak(initial_state, now=now)
             and not (fs.get("reason") and not in_cooldown)
         )
         if can_use_sig_fast_path:
@@ -361,8 +372,97 @@ class SmartlistEngine:
                 ):
                     pending_fast.append(sess)
 
+        # Zero-latency path pre-assignment for brand-new live sessions not yet title-ready:
+        # if their project cwd unambiguously maps to a single active assignable group, place them
+        # straight into that group with title_state="fallback" (so UC7 still runs one LLM check
+        # once the stable title lands) instead of bouncing them through staging_new.
+        assignable_before = state_machine.active_assignable_groups(working)
+        counts_before, members_before = self._active_counts(working, active_sessions)
+        if assignable_before and members_before:
+            active_grouped_members = {
+                gid: slist for gid, slist in members_before.items() if gid in assignable_before
+            }
+            for sess in active_sessions:
+                if sess.get("is_staging_new") or not sess.get("live"):
+                    continue
+                skey = sess["key"]
+                if skey in assignments or skey in unassigned_since or _is_title_ready(sess, now=now):
+                    continue
+                hinted_gid = state_machine.find_unambiguous_path_group(active_grouped_members, sess)
+                if hinted_gid is not None:
+                    assignments[skey] = {
+                        "group_id": hinted_gid,
+                        "input_fp": sess["input_fp"],
+                        "title_state": "fallback",
+                        "source": "path_hint",
+                        "pinned": False,
+                        "assigned_at": now,
+                    }
+                    groups[hinted_gid]["last_active_at"] = max(
+                        float(groups[hinted_gid].get("last_active_at") or 0.0),
+                        sess["effective_active_at"],
+                    )
+                    counts_before[hinted_gid] = counts_before.get(hinted_gid, 0) + 1
+                    active_grouped_members.setdefault(hinted_gid, []).append(sess)
+
+        # Check whether any LLM work is actually pending before testing transport availability
+        # so fresh hosts with zero sessions never record spurious `missing_config` failures
+        # or churn `groups.json` on periodic polls.
+        would_bootstrap = not groups and len(active_sessions) >= BOOTSTRAP_MIN_SESSIONS
+        would_resurrect = bool(resurrected_split_queue)
+        would_fast = bool(pending_fast) and bool(assignable_before)
+        projected_unassigned_keys = [k for k in unassigned_since if k in active_by_key]
+        if pending_fast and not assignable_before:
+            for sess in pending_fast:
+                if sess["key"] not in projected_unassigned_keys:
+                    projected_unassigned_keys.append(sess["key"])
+        would_flush = bool(projected_unassigned_keys) and (
+            force
+            or (
+                any(
+                    unassigned_flushed_fp.get(k) != active_by_key[k]["input_fp"]
+                    for k in projected_unassigned_keys
+                )
+                and (
+                    len(projected_unassigned_keys) >= FLUSH_MIN_COUNT
+                    or max(
+                        (now - unassigned_since.get(k, now) for k in projected_unassigned_keys),
+                        default=0.0,
+                    )
+                    >= FLUSH_MAX_AGE_SECONDS
+                    or not assignable_before
+                )
+            )
+        )
+        would_split = any(
+            count >= state_machine.SPLIT_TRIGGER_COUNT
+            and not state_machine._is_group_in_split_cooldown(groups[gid], count, now=now)
+            for gid, count in counts_before.items()
+            if isinstance(groups.get(gid), dict)
+            and groups[gid].get("status") == "active"
+            and not groups[gid].get("parent_domain_id")
+        )
+        due_consolidation_before = consolidate or (
+            (now - float(working.get("last_consolidation_at") or 0.0)) >= CONSOLIDATION_INTERVAL_SECONDS
+        )
+        would_consolidate = due_consolidation_before and len(assignable_before) >= 2 and bool(active_sessions)
+        has_llm_work = (
+            would_bootstrap
+            or would_resurrect
+            or would_fast
+            or would_flush
+            or would_split
+            or would_consolidate
+        )
+
         # Check if we can skip LLM work entirely.
-        if in_cooldown:
+        if not has_llm_work:
+            if pending_fast and not assignable_before:
+                for sess in pending_fast:
+                    unassigned_since.setdefault(sess["key"], now)
+            state_machine.update_split_streaks(working, counts_before, now=now)
+            actions["llm_skipped_reason"] = "no_work"
+        elif in_cooldown:
             actions["llm_skipped_reason"] = str(fs.get("reason") or "cooldown")
         elif not transport.is_available():
             self._record_failure(working, "missing_config", now=now)
@@ -886,10 +986,18 @@ class SmartlistEngine:
                             },
                         )
 
-        # Finalize active/dormant statuses and GC expired >14d dormant groups.
+        # Finalize active/dormant statuses, GC expired >14d dormant groups, and sync host stable order.
         final_counts, _ = self._active_counts(working, active_sessions)
         state_machine.sync_dormant_statuses(working, final_counts, now=now)
-        working["source_signature"] = sig
+        did_bootstrap = actions["bootstrap_created"] > 0
+        state_machine.sync_stable_order(
+            working,
+            active_sessions,
+            rebase=(force or did_bootstrap),
+            now=now,
+        )
+        if _sig_has_real_files(sig):
+            working["source_signature"] = sig
 
         # Persist atomically under LOCK_EX only when semantic state changed, preserving concurrent user pins/renames.
         if _semantic_state_digest(working) != _semantic_state_digest(initial_state):

@@ -515,6 +515,9 @@ impl AppState {
     }
 
     pub(super) fn trigger_toggle_pin(&mut self, effects: &mut Vec<Effect>) {
+        if self.is_smart_mode_active() {
+            return;
+        }
         if matches!(self.base_focus, BaseFocus::Pane(_)) {
             if let Some(key) = self
                 .panes

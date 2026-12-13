@@ -107,6 +107,8 @@ pub struct PairedDevice {
     pub notify_aborted: bool,
     #[serde(default)]
     pub notify_transient: bool,
+    #[serde(default)]
+    pub notify_quota_recovered: bool,
 }
 
 fn default_access() -> String {
@@ -148,11 +150,67 @@ struct PairingWindow {
 }
 
 pub fn load_state_from(dir: &Path) -> RemoteState {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct RemoteSig {
+        mtime_ns: u128,
+        len: u64,
+        ino: u64,
+    }
+
+    static STATE_CACHE: OnceLock<Mutex<HashMap<PathBuf, (RemoteSig, RemoteState)>>> =
+        OnceLock::new();
+
     let path = dir.join("remote.json");
-    fs::read_to_string(path)
+    let sig = fs::metadata(&path).ok().map(|m| {
+        let mtime_ns = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            m.ino()
+        };
+        #[cfg(not(unix))]
+        let ino = 0;
+        RemoteSig {
+            mtime_ns,
+            len: m.len(),
+            ino,
+        }
+    });
+
+    if let Some(s) = sig {
+        let cache = STATE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_sig, state)) = guard.get(&path) {
+                if *cached_sig == s {
+                    return state.clone();
+                }
+            }
+        }
+    }
+
+    let parsed = fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<RemoteState>(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    if let Some(s) = sig {
+        let cache = STATE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 16 && !guard.contains_key(&path) {
+                guard.clear();
+            }
+            guard.insert(path, (s, parsed.clone()));
+        }
+    }
+    parsed
 }
 
 pub fn save_state_to(dir: &Path, state: &RemoteState) -> Result<()> {
@@ -684,6 +742,7 @@ mod tests {
             notify_completed: true,
             notify_aborted: true,
             notify_transient: false,
+            notify_quota_recovered: false,
         };
         let updated = add_device_in(&dir, dev).unwrap();
         assert!(find_device_by_pubkey(&updated, &"AA".repeat(32)).is_some());
@@ -844,6 +903,7 @@ mod tests {
             notify_completed: true,
             notify_aborted: true,
             notify_transient: false,
+            notify_quota_recovered: false,
         };
         let saved = add_device_in(&dir, dev).unwrap();
         assert!(find_device_by_pubkey_bytes(&saved, &dev_pk).is_some());

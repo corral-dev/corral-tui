@@ -12,14 +12,14 @@ path = "src/main.rs"
 
 [features]
 default = ["embedded-seshkit", "embedded-seshctl"]
-embedded-seshkit = ["dep:seshkit-core"]
-embedded-seshctl = ["dep:seshctl-core"]
+embedded-seshkit = []
+embedded-seshctl = []
 
 [dependencies]
 anyhow.workspace = true
-seshctl-core = { workspace = true, optional = true }
+seshctl-core.workspace = true
 chrono.workspace = true
-corral-core = { path = "../corral-core" }
+corral-core = { path = "../corral-core", default-features = false }
 corral-tmux = { path = "../corral-tmux" }
 crossterm.workspace = true
 futures.workspace = true
@@ -28,7 +28,7 @@ ratatui.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-seshkit-core = { workspace = true, optional = true }
+seshkit-core.workspace = true
 sha2 = "0.10"
 tokio.workspace = true
 unicode-width.workspace = true

@@ -264,6 +264,23 @@ pub fn cmd_run_list(
     let fmt = resolve_format(format.as_deref(), as_json, compact, &["tsv", "text"])?;
     let caller = detect_caller_identity();
     let mut runs = read_all_runs_ro(limit.max(200), active);
+    if active {
+        let root = control_root();
+        let now = corral_core::attention::now_unix_f64();
+        runs.retain(|r| {
+            let run_id = r.get("run_id").and_then(|v| v.as_str()).unwrap_or("");
+            if !run_id.is_empty() && supervisor_is_alive(&root, run_id) {
+                return true;
+            }
+            let updated_at = r
+                .get("updated_at")
+                .or_else(|| r.get("created_at"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            updated_at > 0.0
+                && (now - updated_at) <= corral_core::control::UNSUPERVISED_RUN_GRACE_SECS
+        });
+    }
     if let Some(ref t) = target {
         runs.retain(|r| {
             r.get("session_ref")

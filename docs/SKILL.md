@@ -45,6 +45,7 @@ SQLite 数据库（`~/.local/share/opencode/opencode.db`，只读打开）下的
 | 命令 | 用途 |
 | --- | --- |
 | `corral list [--since T] [--until T] [--runtime R] [--limit N] [--top/-n N] [--format json\|tsv] [--json] [--compact] [--status S] [--cwd 子串] [--live] [--keepalive] [--include-workflow] [--fields a,b] [--out 路径] [--fresh]` | 结构化列出会话（默认隐藏工作流子会话，传 `--include-workflow` 显式包含；浏览近期会话优先 `--since 7d --format tsv`） |
+| `corral recall <查询...> [--pitfalls] [--mode hybrid\|lexical\|semantic] [--runtime R] [--project 路径] [--since T] [--until T] [--top/-n N] [--chunks N] [--format json\|tsv\|text] [--json] [--compact]` | **Agent 首选**：本地混合会话检索（CJK+Code FTS5 BM25 + `model2vec-rs` 多语言向量 + `--pitfalls` 坑点加权）；支持 `corral recall index` / `corral recall status` |
 | `corral search <关键词...> [--any] [--since T] [--until T] [--deep] [--scope conversation\|activity] [--project 路径] [--runtime R] [--limit N] [--top/-n N] [--format json\|tsv] [--json] [--compact] [--live] [--keepalive] [--include-workflow] [--fields a,b] [--out 路径] [--fresh]` | 按主题或工具调用找会话（默认隐藏工作流子会话、复用共享索引；`--any` 为 OR 匹配；`-` 开头关键词放 `--` 后） |
 | `corral show <会话> [--messages/--last/-n N \| --full] [--compact] [--json] [--out 路径] [--fields a,b]` | 会话详情 + 纯文本对话内容 |
 | `corral share <会话> [--events 类型,...] [--grep 子串] [--tail/-n N] [--max-chars N] [--format jsonl\|json\|tsv] [--json] [--out 路径] [--compact]` | 导出或按事件类型/关键词过滤统一 transcript（含 `tool_call`/`tool_result`/`thinking`；`--out` 默认写 JSONL；stdout 巡检可用 `--max-chars 300 --format tsv`） |

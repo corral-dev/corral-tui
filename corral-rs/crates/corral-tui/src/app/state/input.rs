@@ -277,7 +277,7 @@ impl AppState {
                     self.rebuild_rows(None);
                     self.queue_sidebar_catalog_search(effects);
                 }
-                KeyCode::Char(c) if !ctrl => {
+                KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                     self.filter_query.push(c);
                     self.list_scroll_lines = 0;
                     self.scroll_to_selected = true;
@@ -1122,20 +1122,49 @@ impl AppState {
                 }
             }
             Modal::Settings { ref mut cursor } => {
-                const SETTINGS_COUNT: usize = 2;
+                const SETTINGS_COUNT: usize = 3;
                 match key.code {
                     KeyCode::Up => *cursor = cursor.saturating_sub(1),
                     KeyCode::Down if *cursor + 1 < SETTINGS_COUNT => {
                         *cursor += 1;
                     }
+                    KeyCode::Left | KeyCode::Right if *cursor == 0 => {
+                        self.toggle_theme(effects);
+                    }
+                    KeyCode::Right if *cursor == 1 => {
+                        self.modals.push(modal);
+                        self.open_language_picker_modal();
+                        return;
+                    }
                     KeyCode::Enter | KeyCode::Char(' ') => match *cursor {
                         0 => self.toggle_theme(effects),
                         1 => {
+                            self.modals.push(modal);
+                            self.open_language_picker_modal();
+                            return;
+                        }
+                        2 => {
                             keep_modal = false;
                             self.open_plugins_modal(effects);
                         }
                         _ => {}
                     },
+                    _ => {}
+                }
+            }
+            Modal::LanguagePicker { ref mut cursor } => {
+                let count = crate::core::i18n::UiLangPref::ALL.len();
+                match key.code {
+                    KeyCode::Up => *cursor = cursor.saturating_sub(1),
+                    KeyCode::Down if *cursor + 1 < count => {
+                        *cursor += 1;
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some(&pref) = crate::core::i18n::UiLangPref::ALL.get(*cursor) {
+                            self.set_language_pref(pref, effects);
+                        }
+                        keep_modal = false;
+                    }
                     _ => {}
                 }
             }
@@ -1149,6 +1178,12 @@ impl AppState {
     pub(crate) fn open_settings_modal(&mut self) {
         self.modals.clear();
         self.modals.push(Modal::Settings { cursor: 0 });
+    }
+
+    pub(crate) fn open_language_picker_modal(&mut self) {
+        self.modals.push(Modal::LanguagePicker {
+            cursor: self.lang_pref.index(),
+        });
     }
 
     pub(crate) fn toggle_theme(&mut self, effects: &mut Vec<Effect>) {
@@ -1169,11 +1204,22 @@ impl AppState {
                 tmux_names,
             });
         }
-        self.status_toast = Some(if self.palette.is_dark {
-            "Dark theme".into()
-        } else {
-            "Light theme".into()
-        });
+        self.status_toast = Some(self.lang.theme_toast(self.palette.is_dark).into());
+    }
+
+    pub(crate) fn set_language_pref(
+        &mut self,
+        pref: crate::core::i18n::UiLangPref,
+        effects: &mut Vec<Effect>,
+    ) {
+        self.lang_pref = pref;
+        self.lang = pref.resolve();
+        self.data.ui_lang_pref = pref;
+        if !self.read_only {
+            effects.push(Effect::SetUiLang(pref));
+        }
+        self.rebuild_rows(None);
+        self.status_toast = Some(self.lang.settings_language_toast(pref));
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>) -> bool {
@@ -1316,7 +1362,8 @@ impl AppState {
                                 | Modal::AgentPicker { cursor }
                                 | Modal::ProjectPicker { cursor, .. }
                                 | Modal::NewPaneMenu { cursor }
-                                | Modal::Settings { cursor },
+                                | Modal::Settings { cursor }
+                                | Modal::LanguagePicker { cursor },
                             ) = self.modals.last_mut()
                             {
                                 *cursor = item_idx;
@@ -1467,10 +1514,6 @@ impl AppState {
                     }
                     return true;
                 }
-                if self.smart_error.is_some() && hit(self.hits.smart_banner_rect, x, y) {
-                    self.trigger_smart_refresh(true, effects);
-                    return true;
-                }
 
                 for &(r, pane_idx, prompt_idx) in &self.hits.hud_prompt_rects.clone() {
                     if hit(r, x, y) {
@@ -1596,6 +1639,21 @@ impl AppState {
                         self.close_pane(pane_idx);
                         return true;
                     }
+                }
+                if let Some((_, idx)) = self
+                    .hits
+                    .preview_resume_rects
+                    .iter()
+                    .copied()
+                    .find(|(r, _)| hit(*r, x, y))
+                {
+                    if let Some(session) = self.resumable_preview(idx).cloned() {
+                        self.active_pane_idx = idx;
+                        self.base_focus = BaseFocus::Pane(idx);
+                        self.selection = None;
+                        self.resume_session_effect(session, effects);
+                    }
+                    return true;
                 }
                 for (idx, &r) in self.hits.pane_rects.iter().enumerate() {
                     if hit(r, x, y) {
@@ -1738,7 +1796,9 @@ impl AppState {
                                         .is_some_and(|s| s.hosted_tmux_name.is_some());
                                     self.open_session_or_group(&session_key, is_live);
                                 }
-                                SidebarRow::Separator { .. } | SidebarRow::Spacer => {}
+                                SidebarRow::Separator { .. }
+                                | SidebarRow::Divider
+                                | SidebarRow::Spacer => {}
                             }
                         }
                         return true;

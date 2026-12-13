@@ -7,12 +7,14 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
+use crate::live_stream::{ChannelBaseline, HeldEventQueue};
 use crate::protocol::ChannelId;
 use crate::terminal::TerminalStreamManager;
 
@@ -39,12 +41,21 @@ pub fn hash_last_message(page: &Value) -> u64 {
 #[derive(Clone)]
 struct ChannelWatchState {
     push_tx: mpsc::UnboundedSender<Value>,
+    /// Direct FIFO transport sink (`(channel_id, payload, wants_deflate)`) shared with RPC
+    /// responses so `session.watch` baselines and `session:<key>` events are strictly ordered.
+    direct_tx: Option<mpsc::UnboundedSender<(ChannelId, Value, bool)>>,
+    /// Paired control-plane channel when this channel is an attached data plane.
+    control_channel: Option<ChannelId>,
+    /// Whether this client opted into ephemeral chat streaming (`want_chat_streaming: true`).
+    chat_streaming: bool,
     watching_sessions: bool,
     last_sessions_version: String,
     watching_layout: bool,
     last_layout_revision: i64,
     /// `session_key -> WatchedSessionCursor`
     watched_sessions: HashMap<String, WatchedSessionCursor>,
+    /// Per-channel held event queues active during `session.watch` snapshot handoff.
+    held_events: HashMap<String, HeldEventQueue>,
     watching_plugins: bool,
     /// Arbitrary plugin event channels (`smartlist`, `workflows`, `workflow:<id>`, `quotas`).
     watched_plugin_channels: HashSet<String>,
@@ -52,10 +63,38 @@ struct ChannelWatchState {
     terminal_theme: Option<Vec<u8>>,
 }
 
+impl ChannelWatchState {
+    fn send_event_direct(&self, ch: ChannelId, evt: Value) {
+        if let Some(ref dtx) = self.direct_tx {
+            let _ = dtx.send((ch, evt, false));
+        } else {
+            let _ = self.push_tx.send(evt);
+        }
+    }
+
+    fn send_response_direct(&self, ch: ChannelId, resp: Value, wants_deflate: bool) -> bool {
+        if let Some(ref dtx) = self.direct_tx {
+            dtx.send((ch, resp, wants_deflate)).is_ok()
+        } else {
+            self.push_tx.send(resp).is_ok()
+        }
+    }
+
+    /// Delivers a `session:<key>` event or queues it behind an active baseline gate.
+    fn deliver_session_event(&mut self, ch: ChannelId, channel: &str, evt: Value) {
+        if let Some(held) = self.held_events.get_mut(channel) {
+            held.append(evt);
+        } else {
+            self.send_event_direct(ch, evt);
+        }
+    }
+}
+
 #[derive(Default)]
 struct QuotasPollState {
     last_poll_at: Option<Instant>,
     last_fingerprint: Option<String>,
+    in_flight: Arc<AtomicBool>,
 }
 
 const QUOTAS_POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -63,6 +102,165 @@ const QUOTAS_POLL_INTERVAL: Duration = Duration::from_secs(15);
 type WeakChannelMap = Weak<Mutex<HashMap<ChannelId, ChannelWatchState>>>;
 
 static ACTIVE_HUBS: OnceLock<Mutex<Vec<WeakChannelMap>>> = OnceLock::new();
+static SESSIONS_CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
+static SESSIONS_CHANGE_TX: OnceLock<watch::Sender<u64>> = OnceLock::new();
+static SESSION_ACTIVITY_GEN: AtomicU64 = AtomicU64::new(0);
+static SESSION_ACTIVITY_TX: OnceLock<watch::Sender<u64>> = OnceLock::new();
+static PENDING_ACTIVITY_KEYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn sessions_change_sender() -> &'static watch::Sender<u64> {
+    SESSIONS_CHANGE_TX.get_or_init(|| watch::channel(0u64).0)
+}
+
+fn session_activity_sender() -> &'static watch::Sender<u64> {
+    SESSION_ACTIVITY_TX.get_or_init(|| watch::channel(0u64).0)
+}
+
+/// Wakes active watcher loops to poll transcript updates for `canonical_key` immediately
+/// (e.g., when a live streaming item completes or a turn finishes).
+pub fn notify_global_session_activity(canonical_key: &str) {
+    if canonical_key.is_empty() {
+        return;
+    }
+    let set = PENDING_ACTIVITY_KEYS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        guard.insert(canonical_key.to_string());
+    }
+    let next = SESSION_ACTIVITY_GEN
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let _ = session_activity_sender().send(next);
+}
+
+fn drain_pending_activity_keys() -> HashSet<String> {
+    let Some(set) = PENDING_ACTIVITY_KEYS.get() else {
+        return HashSet::new();
+    };
+    set.lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
+
+/// Returns the latest known durable `newest_seq` for `canonical_key` across active hubs,
+/// falling back to 0 when unwatched.
+pub fn latest_watched_seq_for_canonical(canonical_key: &str) -> u64 {
+    let Some(lock) = ACTIVE_HUBS.get() else {
+        return 0;
+    };
+    let hubs: Vec<Arc<Mutex<HashMap<ChannelId, ChannelWatchState>>>> = {
+        let Ok(mut list) = lock.lock() else {
+            return 0;
+        };
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut best = 0u64;
+    for channels in hubs {
+        if let Ok(guard) = channels.lock() {
+            for st in guard.values() {
+                for (watched_key, cur) in &st.watched_sessions {
+                    if watched_key == canonical_key
+                        || crate::rpc::resolve_canonical_session_key(watched_key) == canonical_key
+                    {
+                        best = best.max(cur.newest_seq);
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Broadcasts an ephemeral `kind: "stream"` event on `session:<watched_key>` to every
+/// opted-in (`want_chat_streaming: true`) channel watching `canonical_key` or an alias of it.
+pub fn broadcast_global_stream_event(canonical_key: &str, mut payload: Value) {
+    let Some(lock) = ACTIVE_HUBS.get() else {
+        return;
+    };
+    let hubs: Vec<Arc<Mutex<HashMap<ChannelId, ChannelWatchState>>>> = {
+        let Ok(mut list) = lock.lock() else {
+            return;
+        };
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(Weak::upgrade).collect()
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("kind".to_string(), json!("stream"));
+    }
+    for channels in hubs {
+        if let Ok(mut guard) = channels.lock() {
+            for (&ch_id, st) in guard.iter_mut() {
+                if !st.chat_streaming || st.watched_sessions.is_empty() {
+                    continue;
+                }
+                let matching_keys: Vec<String> = st
+                    .watched_sessions
+                    .keys()
+                    .filter(|wk| {
+                        wk.as_str() == canonical_key
+                            || crate::rpc::resolve_canonical_session_key(wk) == canonical_key
+                    })
+                    .cloned()
+                    .collect();
+                for watched_key in matching_keys {
+                    let channel = format!("session:{watched_key}");
+                    let mut d = payload.clone();
+                    if let Some(obj) = d.as_object_mut() {
+                        obj.insert("session".to_string(), json!(watched_key));
+                    }
+                    let evt = json!({
+                        "t": "evt",
+                        "c": channel,
+                        "d": d,
+                    });
+                    st.deliver_session_event(ch_id, &channel, evt);
+                }
+            }
+        }
+    }
+}
+
+fn sync_global_watched_opencode() {
+    let Some(lock) = ACTIVE_HUBS.get() else {
+        return;
+    };
+    let hubs: Vec<Arc<Mutex<HashMap<ChannelId, ChannelWatchState>>>> = {
+        let Ok(mut list) = lock.lock() else {
+            return;
+        };
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut watched_oc = HashSet::new();
+    for channels in hubs {
+        if let Ok(guard) = channels.lock() {
+            for st in guard.values() {
+                if !st.chat_streaming {
+                    continue;
+                }
+                for key in st.watched_sessions.keys() {
+                    let canonical = crate::rpc::resolve_canonical_session_key(key);
+                    if let Some(sid) = canonical.strip_prefix("opencode:") {
+                        if !sid.is_empty() {
+                            watched_oc.insert(sid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    crate::live_stream::global_live_stream_broker().set_watched_opencode(watched_oc);
+}
+
+/// Immediately wakes every active local/relay `SubscriptionHub` watcher loop so updated
+/// session lists (red dots, live/attention transitions) push in <15ms instead of waiting
+/// for the 1-second periodic poll timer.
+pub fn notify_global_sessions_changed() {
+    let next = SESSIONS_CHANGE_GEN
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let _ = sessions_change_sender().send(next);
+}
 
 fn register_active_hub_channels(channels: &Arc<Mutex<HashMap<ChannelId, ChannelWatchState>>>) {
     let lock = ACTIVE_HUBS.get_or_init(|| Mutex::new(Vec::new()));
@@ -141,13 +339,70 @@ pub fn set_global_last_terminal_theme(report: Vec<u8>) {
     }
 }
 
+type ChannelGateMap = HashMap<(ChannelId, String), (Arc<Mutex<()>>, usize)>;
+
 /// Shared subscription hub for all connected channels on a transport (local worker or relay).
 #[derive(Clone, Default)]
 pub struct SubscriptionHub {
     channels: Arc<Mutex<HashMap<ChannelId, ChannelWatchState>>>,
+    channel_gates: Arc<Mutex<ChannelGateMap>>,
     terminals: TerminalStreamManager,
     quotas_poll: Arc<Mutex<QuotasPollState>>,
     last_terminal_theme: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+/// Safe handle passed into `SubscriptionHub::with_channel_baseline` to deliver the
+/// `session.watch` response atomically ahead of rebased held frames.
+pub struct ChannelBaselineHandle<'a> {
+    hub: &'a SubscriptionHub,
+    control_ch: ChannelId,
+    channel: &'a str,
+    baseline: ChannelBaseline,
+    flushed: bool,
+}
+
+impl<'a> ChannelBaselineHandle<'a> {
+    /// Atomically enqueues the `session.watch` response on the control lane, records its
+    /// `active_streams` baseline, and flushes all rebased held frames immediately behind it.
+    pub fn deliver_response_and_flush(
+        &mut self,
+        resp: Value,
+        payload: &Value,
+        wants_deflate: bool,
+    ) -> bool {
+        self.flushed = true;
+        if let Ok(mut guard) = self.hub.channels.lock() {
+            if let Some(st) = guard.get_mut(&self.control_ch) {
+                let delivered = st.send_response_direct(self.control_ch, resp, wants_deflate);
+                if delivered {
+                    self.baseline.snapshot(payload);
+                }
+                if let Some(held) = st.held_events.remove(self.channel) {
+                    for frame in held.flush(self.channel, &self.baseline) {
+                        st.send_event_direct(self.control_ch, frame);
+                    }
+                }
+                return delivered;
+            }
+        }
+        false
+    }
+}
+
+impl<'a> Drop for ChannelBaselineHandle<'a> {
+    fn drop(&mut self) {
+        if !self.flushed {
+            if let Ok(mut guard) = self.hub.channels.lock() {
+                if let Some(st) = guard.get_mut(&self.control_ch) {
+                    if let Some(held) = st.held_events.remove(self.channel) {
+                        for frame in held.flush(self.channel, &self.baseline) {
+                            st.send_event_direct(self.control_ch, frame);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl SubscriptionHub {
@@ -160,22 +415,143 @@ impl SubscriptionHub {
     }
 
     pub fn register_channel(&self, ch: ChannelId, push_tx: mpsc::UnboundedSender<Value>) {
+        self.register_channel_inner(ch, push_tx, None);
+    }
+
+    pub fn register_channel_with_direct(
+        &self,
+        ch: ChannelId,
+        push_tx: mpsc::UnboundedSender<Value>,
+        direct_tx: mpsc::UnboundedSender<(ChannelId, Value, bool)>,
+    ) {
+        self.register_channel_inner(ch, push_tx, Some(direct_tx));
+    }
+
+    fn register_channel_inner(
+        &self,
+        ch: ChannelId,
+        push_tx: mpsc::UnboundedSender<Value>,
+        direct_tx: Option<mpsc::UnboundedSender<(ChannelId, Value, bool)>>,
+    ) {
         if let Ok(mut guard) = self.channels.lock() {
             guard.insert(
                 ch,
                 ChannelWatchState {
                     push_tx,
+                    direct_tx,
+                    control_channel: None,
+                    chat_streaming: false,
                     watching_sessions: false,
                     last_sessions_version: String::new(),
                     watching_layout: false,
                     last_layout_revision: 0,
                     watched_sessions: HashMap::new(),
+                    held_events: HashMap::new(),
                     watching_plugins: false,
                     watched_plugin_channels: HashSet::new(),
                     terminal_theme: None,
                 },
             );
         }
+    }
+
+    /// Links a data-plane channel to its paired control-plane channel so `session.watch`,
+    /// `session.unwatch`, and `chat_streaming` state resolve to the logical client's control lane.
+    pub fn bind_data_plane(&self, data_ch: &ChannelId, control_ch: ChannelId) {
+        if let Ok(mut guard) = self.channels.lock() {
+            if let Some(st) = guard.get_mut(data_ch) {
+                st.control_channel = Some(control_ch);
+            }
+        }
+    }
+
+    /// Returns the paired control-plane channel when `ch` is an attached data plane (and its
+    /// control channel is still connected), or `ch` itself otherwise.
+    pub fn control_channel_for(&self, ch: &ChannelId) -> ChannelId {
+        if let Ok(guard) = self.channels.lock() {
+            if let Some(ctrl) = guard.get(ch).and_then(|st| st.control_channel) {
+                if guard.contains_key(&ctrl) {
+                    return ctrl;
+                }
+            }
+        }
+        *ch
+    }
+
+    pub fn set_chat_streaming(&self, ch: &ChannelId, enabled: bool) {
+        let ctrl = self.control_channel_for(ch);
+        let changed = if let Ok(mut guard) = self.channels.lock() {
+            if let Some(st) = guard.get_mut(&ctrl) {
+                let prev = st.chat_streaming;
+                st.chat_streaming = enabled;
+                prev != enabled
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            sync_global_watched_opencode();
+        }
+    }
+
+    pub fn is_chat_streaming(&self, ch: &ChannelId) -> bool {
+        let ctrl = self.control_channel_for(ch);
+        self.channels
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&ctrl).map(|st| st.chat_streaming))
+            .unwrap_or(false)
+    }
+
+    fn acquire_channel_gate(&self, control_ch: ChannelId, channel: &str) -> Arc<Mutex<()>> {
+        let mut gates = self.channel_gates.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = gates
+            .entry((control_ch, channel.to_string()))
+            .or_insert_with(|| (Arc::new(Mutex::new(())), 0));
+        entry.1 += 1;
+        Arc::clone(&entry.0)
+    }
+
+    fn release_channel_gate(&self, control_ch: &ChannelId, channel: &str) {
+        let mut gates = self.channel_gates.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (*control_ch, channel.to_string());
+        if let Some(entry) = gates.get_mut(&key) {
+            if entry.1 <= 1 {
+                gates.remove(&key);
+            } else {
+                entry.1 -= 1;
+            }
+        }
+    }
+
+    /// Serializes `session.watch` snapshot handoffs per `(control_ch, channel)` and holds all
+    /// `session:<key>` events on `control_ch` until the response is enqueued and flushed.
+    pub fn with_channel_baseline<R, F>(&self, control_ch: ChannelId, channel: &str, f: F) -> R
+    where
+        F: FnOnce(&mut ChannelBaselineHandle<'_>) -> R,
+    {
+        let gate = self.acquire_channel_gate(control_ch, channel);
+        let result = {
+            let _gate_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut guard) = self.channels.lock() {
+                if let Some(st) = guard.get_mut(&control_ch) {
+                    st.held_events
+                        .insert(channel.to_string(), HeldEventQueue::default());
+                }
+            }
+            let mut handle = ChannelBaselineHandle {
+                hub: self,
+                control_ch,
+                channel,
+                baseline: ChannelBaseline::default(),
+                flushed: false,
+            };
+            f(&mut handle)
+        };
+        self.release_channel_gate(&control_ch, channel);
+        result
     }
 
     /// Remembers a writable client's terminal OSC 11/10 theme report on the channel,
@@ -214,8 +590,15 @@ impl SubscriptionHub {
 
     pub fn remove_channel(&self, ch: &ChannelId) {
         self.terminals.detach_all_for_channel(ch);
-        if let Ok(mut guard) = self.channels.lock() {
-            guard.remove(ch);
+        let had_watched = if let Ok(mut guard) = self.channels.lock() {
+            guard
+                .remove(ch)
+                .is_some_and(|st| !st.watched_sessions.is_empty())
+        } else {
+            false
+        };
+        if had_watched {
+            sync_global_watched_opencode();
         }
     }
 
@@ -407,8 +790,9 @@ impl SubscriptionHub {
         live: bool,
         attention: String,
     ) {
+        let ctrl = self.control_channel_for(ch);
         if let Ok(mut guard) = self.channels.lock() {
-            if let Some(st) = guard.get_mut(ch) {
+            if let Some(st) = guard.get_mut(&ctrl) {
                 st.watched_sessions.insert(
                     key,
                     WatchedSessionCursor {
@@ -421,13 +805,20 @@ impl SubscriptionHub {
                 );
             }
         }
+        sync_global_watched_opencode();
     }
 
     pub fn unwatch_session(&self, ch: &ChannelId, key: &str) {
-        if let Ok(mut guard) = self.channels.lock() {
-            if let Some(st) = guard.get_mut(ch) {
-                st.watched_sessions.remove(key);
-            }
+        let ctrl = self.control_channel_for(ch);
+        let removed = if let Ok(mut guard) = self.channels.lock() {
+            guard
+                .get_mut(&ctrl)
+                .is_some_and(|st| st.watched_sessions.remove(key).is_some())
+        } else {
+            false
+        };
+        if removed {
+            sync_global_watched_opencode();
         }
     }
 
@@ -507,11 +898,11 @@ impl SubscriptionHub {
                 "live": true,
             }
         });
-        if let Ok(guard) = self.channels.lock() {
-            for st in guard.values() {
+        if let Ok(mut guard) = self.channels.lock() {
+            for (&ch_id, st) in guard.iter_mut() {
                 if st.watched_sessions.contains_key(key) {
-                    let _ = st.push_tx.send(echo_evt.clone());
-                    let _ = st.push_tx.send(attn_evt.clone());
+                    st.deliver_session_event(ch_id, &channel, echo_evt.clone());
+                    st.deliver_session_event(ch_id, &channel, attn_evt.clone());
                 }
             }
         }
@@ -540,19 +931,20 @@ impl SubscriptionHub {
 
     /// Pushes a `kind: "metadata"` event carrying a full `SessionSummary` on `session:<key>`.
     pub fn push_session_metadata(&self, ch: &ChannelId, key: &str, summary: Value) {
+        let channel = format!("session:{key}");
         let evt = json!({
             "t": "evt",
-            "c": format!("session:{key}"),
+            "c": channel,
             "d": {
                 "kind": "metadata",
                 "session": key,
                 "summary": summary,
             }
         });
-        if let Ok(guard) = self.channels.lock() {
-            if let Some(st) = guard.get(ch) {
+        if let Ok(mut guard) = self.channels.lock() {
+            if let Some(st) = guard.get_mut(ch) {
                 if st.watched_sessions.contains_key(key) {
-                    let _ = st.push_tx.send(evt);
+                    st.deliver_session_event(*ch, &channel, evt);
                 }
             }
         }
@@ -560,9 +952,10 @@ impl SubscriptionHub {
 
     /// Pushes an authoritative `attention` / `live` change for a watched session.
     pub fn push_session_attention(&self, ch: &ChannelId, key: &str, live: bool, attention: &str) {
+        let channel = format!("session:{key}");
         let evt = json!({
             "t": "evt",
-            "c": format!("session:{key}"),
+            "c": channel,
             "d": {
                 "kind": "attention",
                 "session": key,
@@ -575,7 +968,7 @@ impl SubscriptionHub {
                 if let Some(cur) = st.watched_sessions.get_mut(key) {
                     cur.live = live;
                     cur.attention = attention.to_string();
-                    let _ = st.push_tx.send(evt);
+                    st.deliver_session_event(*ch, &channel, evt);
                 }
             }
         }
@@ -633,9 +1026,10 @@ impl SubscriptionHub {
                 "messages": messages,
             })
         };
+        let channel = format!("session:{key}");
         let evt = json!({
             "t": "evt",
-            "c": format!("session:{key}"),
+            "c": channel,
             "d": d,
         });
         if let Ok(mut guard) = self.channels.lock() {
@@ -651,7 +1045,7 @@ impl SubscriptionHub {
                             attention: attention.to_string(),
                         },
                     );
-                    let _ = st.push_tx.send(evt);
+                    st.deliver_session_event(*ch, &channel, evt);
                 }
             }
         }
@@ -659,18 +1053,41 @@ impl SubscriptionHub {
 
     /// Spawns a lightweight background poller that checks active `sessions.watch`,
     /// `layout.watch`, and `session.watch` subscriptions and pushes Server Push events
-    /// only when underlying data actually changes.
+    /// only when underlying data actually changes. Also reacts immediately to
+    /// `notify_global_sessions_changed()` and `notify_global_session_activity()` so
+    /// daemon updates and completed live turns hand off in milliseconds.
     pub fn spawn_watcher_loop(
         &self,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
         register_active_hub_channels(&self.channels);
         let hub = self.clone();
+        let mut sessions_rx = sessions_change_sender().subscribe();
+        let mut activity_rx = session_activity_sender().subscribe();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.tick().await;
             loop {
                 tokio::select! {
+                    changed = sessions_rx.changed() => {
+                        if changed.is_ok() {
+                            let hub_clone = hub.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                hub_clone.poll_sessions_and_layout_only();
+                            }).await;
+                        }
+                    }
+                    act = activity_rx.changed() => {
+                        if act.is_ok() {
+                            let keys = drain_pending_activity_keys();
+                            if !keys.is_empty() {
+                                let hub_clone = hub.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    hub_clone.poll_watched_sessions_for_canonical_keys(&keys);
+                                }).await;
+                            }
+                        }
+                    }
                     _ = tick.tick() => {
                         let hub_clone = hub.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -687,7 +1104,39 @@ impl SubscriptionHub {
         })
     }
 
+    /// Fast-path push invoked immediately on daemon snapshot/attention updates:
+    /// broadcasts `sessions` (red dots / live state) and `layout` without waiting
+    /// on slow per-session transcript reads or plugin quota RPCs.
+    pub fn poll_sessions_and_layout_only(&self) {
+        let (any_sessions, any_layout) = {
+            let Ok(guard) = self.channels.lock() else {
+                return;
+            };
+            (
+                guard.values().any(|s| s.watching_sessions),
+                guard.values().any(|s| s.watching_layout),
+            )
+        };
+        if any_sessions {
+            let (ver, payload_arc) = crate::rpc::session_list::default_sessions_list_cached();
+            if !ver.is_empty() && self.has_stale_sessions_watcher(&ver) {
+                self.broadcast_sessions_if_changed(&ver, (*payload_arc).clone());
+            }
+        }
+        if any_layout {
+            let snap = corral_core::layout::LayoutStore::default_store().read_snapshot();
+            let rev = snap.revision;
+            if self.has_stale_layout_watcher(rev) {
+                let payload = crate::worker::layout_wire_payload(&snap);
+                self.broadcast_layout(rev, payload);
+            }
+        }
+    }
+
     pub fn poll_once(&self) {
+        // Converge any deferred model/effort switches whose sessions have become idle.
+        crate::rpc::sessions::flush_all_idle_pending_model_switches();
+
         let (any_sessions, any_layout, any_quotas, watched_pairs): (
             bool,
             bool,
@@ -728,136 +1177,175 @@ impl SubscriptionHub {
         }
 
         if any_quotas {
-            let due = self
-                .quotas_poll
-                .lock()
-                .ok()
-                .map(|g| {
-                    g.last_poll_at
-                        .is_none_or(|t| t.elapsed() >= QUOTAS_POLL_INTERVAL)
-                })
-                .unwrap_or(false);
-            if due {
-                if let Ok(mut guard) = self.quotas_poll.lock() {
-                    guard.last_poll_at = Some(Instant::now());
+            let maybe_flag = self.quotas_poll.lock().ok().and_then(|mut g| {
+                let due = g
+                    .last_poll_at
+                    .is_none_or(|t| t.elapsed() >= QUOTAS_POLL_INTERVAL);
+                if due
+                    && g.in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    g.last_poll_at = Some(Instant::now());
+                    Some(Arc::clone(&g.in_flight))
+                } else {
+                    None
                 }
-                let payload = crate::rpc::plugins::fetch_quotas_snapshot(false);
-                let fp = quotas_payload_fingerprint(&payload);
-                let changed = self
-                    .quotas_poll
-                    .lock()
-                    .ok()
-                    .map(|mut guard| {
-                        let is_diff = guard.last_fingerprint.as_deref() != Some(fp.as_str());
-                        guard.last_fingerprint = Some(fp);
-                        is_diff
+            });
+            if let Some(in_flight) = maybe_flag {
+                let hub_q = self.clone();
+                std::thread::Builder::new()
+                    .name("corral-quotas-poll".into())
+                    .spawn(move || {
+                        let payload = crate::rpc::plugins::fetch_quotas_snapshot(false);
+                        let fp = quotas_payload_fingerprint(&payload);
+                        let changed = hub_q
+                            .quotas_poll
+                            .lock()
+                            .ok()
+                            .map(|mut guard| {
+                                let is_diff =
+                                    guard.last_fingerprint.as_deref() != Some(fp.as_str());
+                                guard.last_fingerprint = Some(fp);
+                                is_diff
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            hub_q.broadcast_plugin_event("quotas", payload);
+                        }
+                        in_flight.store(false, Ordering::Release);
                     })
-                    .unwrap_or(false);
-                if changed {
-                    self.broadcast_plugin_event("quotas", payload);
-                }
+                    .ok();
             }
         }
 
         if !watched_pairs.is_empty() {
-            // Deduplicate transcript reads across channels watching the same session
-            let unique_keys: HashSet<String> =
-                watched_pairs.iter().map(|(_, k, _)| k.clone()).collect();
-            let mut pages: HashMap<String, Value> = HashMap::new();
-            for key in unique_keys {
-                if let Ok(page) = crate::worker::build_messages_page(&key, &json!({ "limit": 200 }))
-                {
-                    pages.insert(key, page);
+            self.poll_watched_pairs(watched_pairs);
+        }
+    }
+
+    fn poll_watched_sessions_for_canonical_keys(&self, canonical_keys: &HashSet<String>) {
+        let watched_pairs: Vec<(ChannelId, String, WatchedSessionCursor)> = {
+            let Ok(guard) = self.channels.lock() else {
+                return;
+            };
+            let mut pairs = Vec::new();
+            for (ch, st) in guard.iter() {
+                for (k, cur) in &st.watched_sessions {
+                    if canonical_keys.contains(k)
+                        || canonical_keys.contains(&crate::rpc::resolve_canonical_session_key(k))
+                    {
+                        pairs.push((*ch, k.clone(), cur.clone()));
+                    }
                 }
             }
-            for (ch, key, prev) in watched_pairs {
-                let Some(page) = pages.get(&key) else {
-                    continue;
-                };
-                let oldest = page.get("oldest_seq").and_then(Value::as_u64).unwrap_or(0);
-                let newest = page.get("newest_seq").and_then(Value::as_u64).unwrap_or(0);
-                let has_more = page
-                    .get("has_more")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let total = page.get("total").and_then(Value::as_u64).unwrap_or(0);
-                let generation = page.get("generation").and_then(Value::as_u64).unwrap_or(0);
-                let live = page.get("live").and_then(Value::as_bool).unwrap_or(false);
-                let attention = page
-                    .get("attention")
-                    .and_then(Value::as_str)
-                    .unwrap_or("none");
-                let tail_hash = hash_last_message(page);
-                let state_changed = live != prev.live || attention != prev.attention;
+            pairs
+        };
+        if !watched_pairs.is_empty() {
+            self.poll_watched_pairs(watched_pairs);
+        }
+    }
 
-                if prev.generation > 0 && generation > 0 && generation != prev.generation {
-                    let all_tail: Vec<Value> = page
-                        .get("messages")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    self.push_session_update(
-                        &ch,
-                        &key,
-                        "history_reset",
-                        all_tail,
-                        oldest,
-                        newest,
-                        has_more,
-                        total,
-                        generation,
-                        tail_hash,
-                        live,
-                        attention,
-                    );
-                    if state_changed {
-                        self.push_session_attention(&ch, &key, live, attention);
-                    }
-                } else if newest > prev.newest_seq {
-                    let delta: Vec<Value> = page
-                        .get("messages")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter(|m| {
-                                    m.get("seq").and_then(Value::as_u64).unwrap_or(0)
-                                        > prev.newest_seq
-                                })
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    self.push_session_update(
-                        &ch, &key, "messages", delta, oldest, newest, has_more, total, generation,
-                        tail_hash, live, attention,
-                    );
-                    if state_changed {
-                        self.push_session_attention(&ch, &key, live, attention);
-                    }
-                } else if newest > 0 && tail_hash != prev.tail_hash {
-                    let last_only: Vec<Value> = page
-                        .get("messages")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| arr.last())
-                        .cloned()
-                        .into_iter()
-                        .collect();
-                    self.push_session_update(
-                        &ch, &key, "messages", last_only, oldest, newest, has_more, total,
-                        generation, tail_hash, live, attention,
-                    );
-                    if state_changed {
-                        self.push_session_attention(&ch, &key, live, attention);
-                    }
-                } else if state_changed {
+    fn poll_watched_pairs(&self, watched_pairs: Vec<(ChannelId, String, WatchedSessionCursor)>) {
+        // Deduplicate transcript reads across channels watching the same session
+        let unique_keys: HashSet<String> =
+            watched_pairs.iter().map(|(_, k, _)| k.clone()).collect();
+        let mut pages: HashMap<String, Value> = HashMap::new();
+        for key in unique_keys {
+            if let Ok(page) = crate::worker::build_messages_page(&key, &json!({ "limit": 200 })) {
+                pages.insert(key, page);
+            }
+        }
+        let broker = crate::live_stream::global_live_stream_broker();
+        for (ch, key, prev) in watched_pairs {
+            let Some(page) = pages.get(&key) else {
+                continue;
+            };
+            let canonical_key = crate::rpc::resolve_canonical_session_key(&key);
+            let oldest = page.get("oldest_seq").and_then(Value::as_u64).unwrap_or(0);
+            let newest = page.get("newest_seq").and_then(Value::as_u64).unwrap_or(0);
+            let has_more = page
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let total = page.get("total").and_then(Value::as_u64).unwrap_or(0);
+            let generation = page.get("generation").and_then(Value::as_u64).unwrap_or(0);
+            let live = page.get("live").and_then(Value::as_bool).unwrap_or(false);
+            let attention = page
+                .get("attention")
+                .and_then(Value::as_str)
+                .unwrap_or("none");
+            let tail_hash = hash_last_message(page);
+            let state_changed = live != prev.live || attention != prev.attention;
+
+            if prev.generation > 0 && generation > 0 && generation != prev.generation {
+                let all_tail: Vec<Value> = page
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let _ = broker.clear_session(&canonical_key);
+                self.push_session_update(
+                    &ch,
+                    &key,
+                    "history_reset",
+                    all_tail,
+                    oldest,
+                    newest,
+                    has_more,
+                    total,
+                    generation,
+                    tail_hash,
+                    live,
+                    attention,
+                );
+                if state_changed {
                     self.push_session_attention(&ch, &key, live, attention);
                 }
+            } else if newest > prev.newest_seq {
+                let delta: Vec<Value> = page
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|m| {
+                                m.get("seq").and_then(Value::as_u64).unwrap_or(0) > prev.newest_seq
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let _ = broker.reconcile_official(&canonical_key, &delta);
+                self.push_session_update(
+                    &ch, &key, "messages", delta, oldest, newest, has_more, total, generation,
+                    tail_hash, live, attention,
+                );
                 if state_changed {
-                    if let Some(summary) =
-                        crate::rpc::session_list::build_session_summary_by_key(&key)
-                    {
-                        self.push_session_metadata(&ch, &key, summary);
-                    }
+                    self.push_session_attention(&ch, &key, live, attention);
+                }
+            } else if newest > 0 && tail_hash != prev.tail_hash {
+                let last_only: Vec<Value> = page
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.last())
+                    .cloned()
+                    .into_iter()
+                    .collect();
+                let _ = broker.reconcile_official(&canonical_key, &last_only);
+                self.push_session_update(
+                    &ch, &key, "messages", last_only, oldest, newest, has_more, total, generation,
+                    tail_hash, live, attention,
+                );
+                if state_changed {
+                    self.push_session_attention(&ch, &key, live, attention);
+                }
+            } else if state_changed {
+                self.push_session_attention(&ch, &key, live, attention);
+            }
+            if state_changed {
+                if let Some(summary) = crate::rpc::session_list::build_session_summary_by_key(&key)
+                {
+                    self.push_session_metadata(&ch, &key, summary);
                 }
             }
         }
@@ -1009,5 +1497,82 @@ mod tests {
         assert_eq!(e4["d"]["kind"], "attention");
         assert_eq!(e4["d"]["attention"], "working");
         assert_eq!(e4["d"]["provisional"], true);
+    }
+
+    #[test]
+    fn channel_baseline_holds_stream_events_and_flushes_rebased_after_watch_response_on_control_lane(
+    ) {
+        let hub = SubscriptionHub::new();
+        let ctrl_ch: ChannelId = [0xAAu8; 16];
+        let data_ch: ChannelId = [0xBBu8; 16];
+        let (ctrl_push_tx, _ctrl_push_rx) = mpsc::unbounded_channel();
+        let (data_push_tx, _data_push_rx) = mpsc::unbounded_channel();
+        let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<(ChannelId, Value, bool)>();
+
+        hub.register_channel_with_direct(ctrl_ch, ctrl_push_tx, direct_tx.clone());
+        hub.register_channel_with_direct(data_ch, data_push_tx, direct_tx);
+        hub.bind_data_plane(&data_ch, ctrl_ch);
+        hub.set_chat_streaming(&ctrl_ch, true);
+        assert!(hub.is_chat_streaming(&data_ch));
+        assert_eq!(hub.control_channel_for(&data_ch), ctrl_ch);
+
+        // Watch initiated on data plane registers under the control plane.
+        let key = "codex:stream-handoff-test";
+        let channel = format!("session:{key}");
+        hub.watch_session(&data_ch, key.into(), 5, 10, 0, true, "working".into());
+
+        // Simulate baseline gate holding concurrent stream deltas while response is built.
+        hub.with_channel_baseline(ctrl_ch, &channel, |baseline| {
+            // Deltas rev 2 (already in snapshot) and rev 3 (newer) arrive mid-watch.
+            if let Ok(mut guard) = hub.channels.lock() {
+                let st = guard.get_mut(&ctrl_ch).unwrap();
+                st.deliver_session_event(
+                    ctrl_ch,
+                    &channel,
+                    json!({
+                        "t": "evt",
+                        "c": channel,
+                        "d": { "kind": "stream", "op": "delta", "stream_id": "m1", "rev": 2, "delta": "bb" }
+                    }),
+                );
+                st.deliver_session_event(
+                    ctrl_ch,
+                    &channel,
+                    json!({
+                        "t": "evt",
+                        "c": channel,
+                        "d": { "kind": "stream", "op": "delta", "stream_id": "m1", "rev": 3, "delta": "cc" }
+                    }),
+                );
+            }
+            // Nothing should have reached the wire yet while gate is held.
+            assert!(direct_rx.try_recv().is_err());
+
+            let payload = json!({
+                "kind": "snapshot",
+                "active_streams": [
+                    { "stream_id": "m1", "rev": 2, "text": "aabb", "after_seq": 5, "complete": false }
+                ]
+            });
+            let resp = json!({ "t": "res", "id": 77, "ok": true, "d": payload });
+            assert!(baseline.deliver_response_and_flush(resp, &payload, false));
+        });
+
+        // First frame on the control lane MUST be the session.watch response.
+        let (ch1, msg1, _) = direct_rx.try_recv().expect("expected watch response");
+        assert_eq!(ch1, ctrl_ch);
+        assert_eq!(msg1["t"], "res");
+        assert_eq!(msg1["id"], 77);
+
+        // Second frame MUST be the rebased delta (rev 3 only, with first_rev=3).
+        let (ch2, msg2, _) = direct_rx.try_recv().expect("expected rebased delta");
+        assert_eq!(ch2, ctrl_ch);
+        assert_eq!(msg2["t"], "evt");
+        assert_eq!(msg2["d"]["kind"], "stream");
+        assert_eq!(msg2["d"]["op"], "delta");
+        assert_eq!(msg2["d"]["first_rev"], 3);
+        assert_eq!(msg2["d"]["rev"], 3);
+        assert_eq!(msg2["d"]["delta"], "cc");
+        assert!(direct_rx.try_recv().is_err());
     }
 }

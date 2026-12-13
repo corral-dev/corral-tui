@@ -63,6 +63,7 @@ pub struct GatewayConfig {
     pub version: String,
     pub worker_argv: Vec<String>,
     pub worker_heartbeat_timeout_secs: u64,
+    pub discovery_json: Option<String>,
 }
 
 struct ClientHandle {
@@ -96,6 +97,7 @@ struct BridgeMsg {
 
 struct GatewayState {
     version: String,
+    discovery_json: Option<String>,
     bound_port: AtomicU32,
     loopback_channels: AtomicUsize,
     lan_channels: AtomicUsize,
@@ -107,10 +109,11 @@ struct GatewayState {
 }
 
 impl GatewayState {
-    fn new(version: String) -> Self {
+    fn new(version: String, discovery_json: Option<String>) -> Self {
         let (worker_ready_tx, _) = watch::channel(false);
         Self {
             version,
+            discovery_json,
             bound_port: AtomicU32::new(0),
             loopback_channels: AtomicUsize::new(0),
             lan_channels: AtomicUsize::new(0),
@@ -269,6 +272,27 @@ async fn handle_healthz(mut stream: TcpStream, state: Arc<GatewayState>) {
     let _ = stream.shutdown().await;
 }
 
+async fn handle_discovery(mut stream: TcpStream, state: Arc<GatewayState>) {
+    let mut buf = [0u8; 2048];
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+    let response = if let Some(body) = state.discovery_json.as_deref() {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    } else {
+        let body = r#"{"ok":false,"error":"discovery_unavailable"}"#;
+        format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    };
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
 async fn handle_tcp_client(stream: TcpStream, peer: SocketAddr, state: Arc<GatewayState>) {
     let _ = stream.set_nodelay(true);
     let mut peek_buf = [0u8; 32];
@@ -290,6 +314,10 @@ async fn handle_tcp_client(stream: TcpStream, peer: SocketAddr, state: Arc<Gatew
     };
     if peek_buf[..peeked].starts_with(b"GET /healthz") {
         handle_healthz(stream, state).await;
+        return;
+    }
+    if peek_buf[..peeked].starts_with(b"GET /v2/discovery") {
+        handle_discovery(stream, state).await;
         return;
     }
 
@@ -698,7 +726,10 @@ pub async fn run_gateway_async(
     config: GatewayConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    let state = Arc::new(GatewayState::new(config.version.clone()));
+    let state = Arc::new(GatewayState::new(
+        config.version.clone(),
+        config.discovery_json.clone(),
+    ));
     let uds_listener = prepare_uds_listener(&config.bridge_socket)?;
     let heartbeat_timeout = if config.worker_heartbeat_timeout_secs > 0 {
         Duration::from_secs(config.worker_heartbeat_timeout_secs)
@@ -886,6 +917,7 @@ mod tests {
             version: "1.0.16-test".to_string(),
             worker_argv: Vec::new(),
             worker_heartbeat_timeout_secs: 10,
+            discovery_json: None,
         };
         let gw = tokio::spawn(run_gateway_async(cfg, sd_rx));
         tokio::time::sleep(Duration::from_millis(120)).await;

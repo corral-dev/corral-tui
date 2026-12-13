@@ -76,6 +76,7 @@ pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState, modal: &M
         }
         Modal::NewPaneMenu { cursor } => render_new_pane_menu(frame, area, app, *cursor),
         Modal::Settings { cursor } => render_settings_modal(frame, area, app, *cursor),
+        Modal::LanguagePicker { cursor } => render_language_picker_modal(frame, area, app, *cursor),
     }
 }
 
@@ -1490,8 +1491,8 @@ fn render_new_pane_menu(frame: &mut Frame, area: Rect, app: &mut AppState, curso
 fn render_settings_modal(frame: &mut Frame, area: Rect, app: &mut AppState, cursor: usize) {
     let pal = app.palette;
     let lang = app.lang;
-    let w = 52u16.min(area.width.saturating_sub(4));
-    let h = 7u16.min(area.height.saturating_sub(2));
+    let w = 56u16.min(area.width.saturating_sub(4));
+    let h = 8u16.min(area.height.saturating_sub(2));
     let rect = Rect::new(
         area.x + area.width.saturating_sub(w) / 2,
         area.y + area.height.saturating_sub(h) / 2,
@@ -1504,24 +1505,12 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &mut AppState, curs
     let inner = block.inner(rect);
     let iw = inner.width as usize;
 
-    let theme_val = if pal.is_dark {
-        if lang.is_zh() {
-            "深色 · 回车切换"
-        } else {
-            "Dark · Enter to toggle"
-        }
-    } else if lang.is_zh() {
-        "浅色 · 回车切换"
-    } else {
-        "Light · Enter to toggle"
-    };
-    let plugins_val = if lang.is_zh() {
-        "管理官方与本地插件"
-    } else {
-        "Manage official & local plugins"
-    };
+    let theme_val = lang.settings_theme_value(pal.is_dark);
+    let lang_val = lang.settings_language_row_value(app.lang_pref);
+    let plugins_val = lang.settings_plugins_value();
     let rows = [
         (lang.settings_theme_label(), theme_val),
+        (lang.settings_language_label(), lang_val.as_str()),
         (lang.settings_plugins_label(), plugins_val),
     ];
 
@@ -1566,13 +1555,91 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &mut AppState, curs
         ]));
     }
 
-    let hint = if lang.is_zh() {
-        " ↑/↓ 选择 · Enter 确认 · Esc 关闭"
-    } else {
-        " ↑/↓ Select · Enter Confirm · Esc Close"
-    };
+    let hint = lang.settings_hint();
     lines.push(Line::from(Span::styled(
         fit_cell(hint, iw),
+        Style::default().fg(pal.muted).bg(pal.surface),
+    )));
+
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::default().bg(pal.panel)),
+        rect,
+    );
+}
+
+fn render_language_picker_modal(frame: &mut Frame, area: Rect, app: &mut AppState, cursor: usize) {
+    let pal = app.palette;
+    let lang = app.lang;
+    let w = 44u16.min(area.width.saturating_sub(4));
+    let h = 9u16.min(area.height.saturating_sub(2));
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
+    app.hits.modal_rect = rect;
+
+    let block = modal_block(pal.muted, pal.panel);
+    let inner = block.inner(rect);
+    let iw = inner.width as usize;
+
+    let mut lines = Vec::with_capacity(crate::core::i18n::UiLangPref::ALL.len() + 3);
+    lines.push(Line::from(Span::styled(
+        fit_cell(&format!(" {}", lang.settings_language_label()), iw),
+        Style::default()
+            .fg(pal.foreground)
+            .bg(pal.surface)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(iw),
+        Style::default().fg(pal.muted).bg(pal.panel),
+    )));
+
+    for (i, &pref) in crate::core::i18n::UiLangPref::ALL.iter().enumerate() {
+        let focused = i == cursor;
+        let selected = pref == app.lang_pref;
+        let bg = if focused { pal.selection_bg } else { pal.panel };
+        let rail = if focused { "▎" } else { " " };
+        let check = if selected { "✓ " } else { "  " };
+        let label = lang.settings_language_value(pref);
+        let row_y = inner.y + 2 + i as u16;
+        app.hits
+            .modal_item_rects
+            .push((Rect::new(inner.x, row_y, inner.width, 1), i));
+
+        let text = format!(" {check}{label}");
+        let pad = iw.saturating_sub(1 + text.width());
+        lines.push(Line::from(vec![
+            Span::styled(rail, Style::default().fg(pal.primary).bg(bg)),
+            Span::styled(
+                format!(" {check}"),
+                Style::default()
+                    .fg(if selected { pal.primary } else { pal.muted })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(pal.foreground)
+                    .bg(bg)
+                    .add_modifier(if focused || selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+        ]));
+    }
+
+    lines.push(Line::from(Span::styled(
+        fit_cell(lang.settings_language_picker_hint(), iw),
         Style::default().fg(pal.muted).bg(pal.surface),
     )));
 

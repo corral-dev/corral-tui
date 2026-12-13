@@ -432,8 +432,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let fname = entry.file_name();
+        if matches!(
+            fname.to_str(),
+            Some(".venv" | "__pycache__" | ".pytest_cache" | ".DS_Store")
+        ) {
+            continue;
+        }
         let ty = entry.file_type()?;
-        let dst_path = dst.join(entry.file_name());
+        let dst_path = dst.join(fname);
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &dst_path)?;
         } else if ty.is_file() {
@@ -573,6 +580,9 @@ pub fn remove_plugin_in(plugins_root: &Path, name: &str) -> Result<bool> {
         }
     }
     std::fs::remove_dir_all(&dst)?;
+    if is_default_enabled_official_plugin(name) {
+        mark_default_plugin_bootstrapped_in(plugins_root, name);
+    }
     let _ = rebuild_plugin_index_in(plugins_root)?;
     Ok(true)
 }
@@ -813,10 +823,26 @@ pub fn call_plugin_rpc(entry: &PluginIndexEntry, method: &str, params: Value) ->
 }
 
 /// Sets up `.venv` and executable `bin/<entrypoint>` wrappers for `python-venv` plugins.
+/// Plugins that already ship an executable `bin/<entrypoint>` (such as zero-dependency stdlib
+/// `smartlist`) skip slow `.venv` / network pip provisioning so fresh installs work offline
+/// and start in milliseconds.
 fn provision_python_venv_if_needed(dst_dir: &Path, manifest: &PluginManifest) {
     let pyproject = dst_dir.join("pyproject.toml");
     let bin_dir = dst_dir.join("bin");
     if !pyproject.is_file() {
+        return;
+    }
+    let ep_trimmed = manifest.entrypoint.trim();
+    let ep_name = if ep_trimmed.is_empty() {
+        manifest.name.as_str()
+    } else {
+        Path::new(ep_trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(ep_trimmed)
+    };
+    let target_bin = bin_dir.join(ep_name);
+    if target_bin.is_file() && is_executable(&target_bin) {
         return;
     }
     let venv_dir = dst_dir.join(".venv");
@@ -855,16 +881,6 @@ fn provision_python_venv_if_needed(dst_dir: &Path, manifest: &PluginManifest) {
         }
     }
     let _ = std::fs::create_dir_all(&bin_dir);
-    let ep_trimmed = manifest.entrypoint.trim();
-    let ep_name = if ep_trimmed.is_empty() {
-        manifest.name.as_str()
-    } else {
-        Path::new(ep_trimmed)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(ep_trimmed)
-    };
-    let target_bin = bin_dir.join(ep_name);
     let venv_script = venv_dir.join("bin").join(ep_name);
     if !target_bin.exists() && venv_script.is_file() {
         let wrapper = format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", venv_script.display());
@@ -880,6 +896,102 @@ fn provision_python_venv_if_needed(dst_dir: &Path, manifest: &PluginManifest) {
 }
 
 pub const OFFICIAL_CATALOG_NAMES: &[&str] = &["workflow", "smartlist", "subswap", "a2a"];
+/// Official plugins automatically provisioned once on fresh setups so brand-new users get
+/// them enabled out of the box without overriding later user disable/remove decisions.
+pub const DEFAULT_ENABLED_OFFICIAL_PLUGINS: &[&str] = &["smartlist"];
+
+pub fn is_default_enabled_official_plugin(name: &str) -> bool {
+    DEFAULT_ENABLED_OFFICIAL_PLUGINS.contains(&name)
+}
+
+const BOOTSTRAP_STATE_FILE: &str = ".bootstrap-state.json";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PluginBootstrapState {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    bootstrapped: BTreeSet<String>,
+}
+
+fn load_bootstrap_state_from(plugins_root: &Path) -> PluginBootstrapState {
+    let path = plugins_root.join(BOOTSTRAP_STATE_FILE);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PluginBootstrapState>(&raw).ok())
+        .unwrap_or_else(|| PluginBootstrapState {
+            schema_version: PLUGIN_INDEX_SCHEMA_VERSION,
+            bootstrapped: BTreeSet::new(),
+        })
+}
+
+fn save_bootstrap_state_in(plugins_root: &Path, state: &PluginBootstrapState) {
+    if std::fs::create_dir_all(plugins_root).is_err() {
+        return;
+    }
+    let path = plugins_root.join(BOOTSTRAP_STATE_FILE);
+    let tmp = plugins_root.join(format!("{BOOTSTRAP_STATE_FILE}.tmp-{}", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn mark_default_plugin_bootstrapped_in(plugins_root: &Path, name: &str) {
+    let mut state = load_bootstrap_state_from(plugins_root);
+    if state.bootstrapped.insert(name.to_string()) {
+        state.schema_version = PLUGIN_INDEX_SCHEMA_VERSION;
+        save_bootstrap_state_in(plugins_root, &state);
+    }
+}
+
+/// Ensures default-enabled official plugins (currently `smartlist`) are installed once on fresh
+/// setups while preserving any later explicit user `disable` or `remove`.
+pub fn ensure_default_plugins_installed_in(plugins_root: &Path) -> Vec<String> {
+    if crate::paths::corral_env("DISABLE_DEFAULT_PLUGIN_BOOTSTRAP").as_deref() == Some("1") {
+        return Vec::new();
+    }
+    let mut state = load_bootstrap_state_from(plugins_root);
+    let idx = load_plugin_index_from(plugins_root);
+    let mut installed = Vec::new();
+    let mut state_dirty = false;
+
+    for &name in DEFAULT_ENABLED_OFFICIAL_PLUGINS {
+        if state.bootstrapped.contains(name) {
+            continue;
+        }
+        if idx.plugins.contains_key(name) {
+            state.bootstrapped.insert(name.to_string());
+            state_dirty = true;
+            continue;
+        }
+        if let Some(src) = find_official_plugin_source(name) {
+            if install_plugin_from_dir_with_source(
+                &src,
+                plugins_root,
+                Some(name),
+                json!({"type": "official", "official_name": name, "path": src}),
+            )
+            .is_ok()
+            {
+                state.bootstrapped.insert(name.to_string());
+                state_dirty = true;
+                installed.push(name.to_string());
+            }
+        }
+    }
+
+    if state_dirty {
+        state.schema_version = PLUGIN_INDEX_SCHEMA_VERSION;
+        save_bootstrap_state_in(plugins_root, &state);
+    }
+    installed
+}
+
+pub fn ensure_default_plugins_installed() -> Vec<String> {
+    ensure_default_plugins_installed_in(&plugins_dir())
+}
 
 fn find_official_plugin_source(name: &str) -> Option<PathBuf> {
     if !OFFICIAL_CATALOG_NAMES.contains(&name) {
@@ -895,6 +1007,17 @@ fn find_official_plugin_source(name: &str) -> Option<PathBuf> {
         let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
         for anc in resolved.ancestors().take(6) {
             candidates.push(anc.join("share/corral/plugins").join(name));
+            candidates.push(anc.join("plugins").join(name));
+        }
+    }
+    #[cfg(test)]
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../plugins")
+            .join(name),
+    );
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors().take(4) {
             candidates.push(anc.join("plugins").join(name));
         }
     }
@@ -1205,6 +1328,39 @@ mod tests {
 
         assert!(meets_minimum_version(&[1, 10, 0], &[1, 2, 0]));
         assert!(!meets_minimum_version(&[1, 1, 9], &[1, 2, 0]));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ensure_default_plugins_installs_once_and_respects_disable_and_remove() {
+        let root = temp_dir("default-bootstrap");
+        let plugins_root = root.join("plugins");
+
+        let first = ensure_default_plugins_installed_in(&plugins_root);
+        assert_eq!(first, vec!["smartlist".to_string()]);
+        let idx = load_plugin_index_from(&plugins_root);
+        let entry = idx.plugins.get("smartlist").expect("smartlist installed");
+        assert!(entry.enabled);
+        assert!(Path::new(&entry.entrypoint).is_file());
+        assert!(is_executable(Path::new(&entry.entrypoint)));
+        // Zero-dependency shipped wrapper skips creating .venv
+        assert!(!plugins_root.join("smartlist/.venv").exists());
+
+        // Second run is a no-op
+        assert!(ensure_default_plugins_installed_in(&plugins_root).is_empty());
+
+        // Disabling stays disabled across subsequent calls
+        set_plugin_enabled_in(&plugins_root, "smartlist", false).unwrap();
+        assert!(ensure_default_plugins_installed_in(&plugins_root).is_empty());
+        assert!(!load_plugin_index_from(&plugins_root).plugins["smartlist"].enabled);
+
+        // Removing stays removed across subsequent calls
+        assert!(remove_plugin_in(&plugins_root, "smartlist").unwrap());
+        assert!(ensure_default_plugins_installed_in(&plugins_root).is_empty());
+        assert!(!load_plugin_index_from(&plugins_root)
+            .plugins
+            .contains_key("smartlist"));
 
         let _ = std::fs::remove_dir_all(root);
     }

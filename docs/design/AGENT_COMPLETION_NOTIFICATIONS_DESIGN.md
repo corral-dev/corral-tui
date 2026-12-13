@@ -6,6 +6,38 @@
 > 验收硬门槛沿用 `REMOTE_KNOWLEDGE_BASE.md`：走中继上的整表订阅 +
 > **每个助手一条详情**，禁止用 5 条摘要、单条 Codex 或本机 unittest 冒充。
 
+## Table of Contents
+
+<!-- toc:begin -->
+- [0. 一句话结论](#0-一句话结论)
+- [1. 现状（已核源码，不是推测）](#1-现状已核源码不是推测)
+  - [1.1 链路已经通了](#11-链路已经通了)
+  - [1.2 已确认的缺口](#12-已确认的缺口)
+  - [1.3 不需要做的事（已排除）](#13-不需要做的事已排除)
+- [2. 触发口径：SeshKit 只补 `completion_id` + 收紧 Cursor](#2-触发口径seshkit-只补-completion_id--收紧-cursor)
+  - [2.1 SeshKit 侧（小改，跨仓）](#21-seshkit-侧小改跨仓)
+  - [2.2 Corral 侧消费（不改扫描，只改推送层）](#22-corral-侧消费不改扫描只改推送层)
+- [3. 开关与投递（Corral + iOS + 中继，不动 SeshKit）](#3-开关与投递corral--ios--中继不动-seshkit)
+  - [3.1 开关语义（两层，默认全开）](#31-开关语义两层默认全开)
+  - [3.2 投递与重试（2026-09-30 可靠性修订：enqueue ≠ APNs 接受；](#32-投递与重试2026-09-30-可靠性修订enqueue--apns-接受)
+  - [2026-09-30 review 修正：显式重试接线、失败持久化、靶向重试、节流轮次规则）](#2026-09-30-review-修正显式重试接线失败持久化靶向重试节流轮次规则)
+  - [3.2.1 Closure corrections (2026-09-30, final; sources before code)](#321-closure-corrections-2026-09-30-final-sources-before-code)
+  - [3.3 推送内容（载荷已带 `kind`，NSE 侧按 `kind` 选分类）](#33-推送内容载荷已带-kindnse-侧按-kind-选分类)
+  - [3.4 中继（2026-09-30 可靠性修订：回执 + 永不因推送杀主连接）](#34-中继2026-09-30-可靠性修订回执--永不因推送杀主连接)
+  - [3.5 Notification sound presets (owner requirement, 2026-10-19)](#35-notification-sound-presets-owner-requirement-2026-10-19)
+- [4. 可选增强（不进首版，留口子）](#4-可选增强不进首版留口子)
+- [5. 实施切片（建议 4 步，每步可独立验收）](#5-实施切片建议-4-步每步可独立验收)
+- [6. 风险与取舍](#6-风险与取舍)
+- [7. 验收清单（发布前逐项勾）](#7-验收清单发布前逐项勾)
+  - [Transient abort classification and settle window (owner decision 2026-10-25)](#transient-abort-classification-and-settle-window-owner-decision-2026-10-25)
+  - [Invisible device mute correction (2026-10-05)](#invisible-device-mute-correction-2026-10-05)
+  - [Delivery record (2026-10-25)](#delivery-record-2026-10-25)
+  - [Antigravity terminal-only completion notifications (owner correction, 2026-11-14)](#antigravity-terminal-only-completion-notifications-owner-correction-2026-11-14)
+  - [Rust `PushEngine` + `seshkit-core` parity (2026-12-06)](#rust-pushengine--seshkit-core-parity-2026-12-06)
+  - [Subswap quota-recovery notifications (owner requirement, 2026-12-12)](#subswap-quota-recovery-notifications-owner-requirement-2026-12-12)
+  - [Low-latency event-driven notification pipeline (2026-12-13)](#low-latency-event-driven-notification-pipeline-2026-12-13)
+<!-- toc:end -->
+
 ## 0. 一句话结论
 
 - **要改 SeshKit，但只补“结束身份”**：让每个 `SessionInfo` 带一个
@@ -351,9 +383,13 @@ search crawl 2026-09-30):
   silent option (the system's own notification settings already cover that).
 - The choice is device-local and client-only: the host, push payload and relay
   protocol are unchanged. Settings shows it under Notifications as a native
-  picker; choosing a preset (including re-choosing the current one) plays a
-  preview through AudioToolbox system sounds, so it follows the ringer/silent
-  switch like a real notification.
+  picker (with an explicit `Preview` replay button on Mac and tap-to-replay
+  rows on iOS); choosing or replaying a preset plays an immediate non-overlapping
+  preview via a retained `AVAudioPlayer` on a serial background queue rather than
+  `AudioServicesPlaySystemSound`, because macOS `AudioServicesCreateSystemSoundID`
+  sets `kAudioServicesPropertyIsUISound = 1` and silently mutes previews whenever
+  `com.apple.sound.uiaudio.enabled` ("Play user interface sound effects") is `0`
+  (owner bug report, 2026-12-12).
 - iPhone: the notification service extension cannot read the app's
   `UserDefaults` (no App Group), so the choice is mirrored into the existing
   shared Keychain access group (`AfterFirstUnlock`, readable while locked).
@@ -536,5 +572,20 @@ Both owned hosts were verified to retain disabled completion/abort preferences f
 
 - **`seshkit-core` (commit `55e42f2`)**: emits native `completion_id`, `terminal_error_kind`, and `terminal_error_retryable` on `SessionInfo` across active runtimes (Cursor heuristic DONE keeps empty `completion_id`).
 - **`corral-daemon::push::PushEngine`**: consumes `SnapshotSession.completion_id` directly (preserving Cursor's empty-`completion_id` permanent safety gate), tracks `last_completion_id` so consecutive `DONE -> DONE` turns fire cleanly, implements `KIND_TRANSIENT` with the 75-second abort settle window for retryable errors, wires `KIND_WAITING` transitions from reconciled `session_attention`, and returns `LocalNotificationEvent`s that `corral-rs serve` broadcasts as `kind: "notification"` on the `"sessions"` Server Push channel to connected Mac/iOS clients.
+
+### Subswap quota-recovery notifications (owner requirement, 2026-12-12)
+
+- **Settings visibility & preference**: When the `subswap` plugin is enabled on the host (`hostCapabilities.hasSubswapPlugin`), Notification Settings on both Mac (`MacNotificationSettings`) and iPhone (`HostSettingsView`) expose an additional toggle ("When an account's quota is available again" / "账号额度恢复可用时"). The preference is persisted locally (`MacNotifications.quotaRecovered`, `CompletionNotificationPreferences.quotaRecovered`) and synchronized to the host via `push.register` (`devices[].notify_quota_recovered`, default `false` on legacy/unregistered records so older paired devices are never spammed, default `true` in updated client preferences).
+- **Trigger semantics (`KIND_QUOTA_RECOVERED` = `"quota_recovered"`)**: `corral-daemon` / `corral-remote` monitors `subswap` snapshots while the `subswap` plugin is enabled. The first observed snapshot establishes the per-account baseline without notifying. A `quota_recovered` notification fires strictly when a previously confirmed unavailable/exhausted account (`(provider, id)`, following Subswap's single-pool / parallel-pool / multi-named-pool gating semantics) is re-observed in a non-failed, non-unknown snapshot as available again (never merely because wall-clock passed `reset_at` without a fresh observation; passing `reset_at` triggers a bounded live refresh probe).
+- **Evidence and retries:** Failed or indeterminate observations do not establish or clear exhaustion. A parallel pool needs a confirmed available path; a serial pool needs all its windows available. Recheck the current device preference and token on every retry and discard ineligible entries.
+- **Delivery & tap routing**: Delivered via encrypted APNs (`PushEngine` receipt-backed dedupe ledger) to eligible iOS devices and broadcast over the live `sessions` notification channel to connected Mac clients. Tapping a `quota_recovered` notification opens Corral on the originating host and presents the Subswap Quotas sheet (`MacQuotasSheet` / `IOSQuotasSheet`).
+
+### Low-latency event-driven notification pipeline (2026-12-13)
+
+Supersedes the original 2026-09-19 blind-polling wake assumption on macOS (completion semantics and `(session_key, completion_id)` dedupe remain unchanged):
+
+- **Host wake & persistence**: `corral-daemon/src/watcher.rs` runs a single macOS `FSEventStream` (`NoDefer | IgnoreSelf | FileEvents`, mutation-filtered, `-shm` excluded) over all six active runtime roots (including `~/.gemini/antigravity*` roots so root-level `conversation_summaries.db-wal` status flips wake immediately) plus `control/`, signaling the daemon via `Condvar` (`wait_for_daemon_wake`). `titlegen` and `reclaim` run on `QOS_CLASS_UTILITY` background threads so they never block notification ticks. `PushEngine::emit_session` batches all pending device records for a session event into one atomic `push-pending.json` write + `fsync` before frame dispatch.
+- **Relay & client fast path**: Daemon snapshot/attention writes trigger `corral_remote::push::notify_global_sessions_changed()` (`tokio::sync::watch`) to wake every LAN + Relay `SubscriptionHub` immediately. `relay/internal/hub/hub.go` dispatches `forwardPush` asynchronously under a bounded 32-slot semaphore. On Apple clients, `HostSessionFeed` patches `SessionListStore.applySessionEvent(summary)` immediately upon receiving `.notification` so list red dots appear on the same frame, and `MacNotifications.deliver` skips redundant `UNUserNotificationCenter.notificationSettings()` XPC round-trips once already authorized.
+- Profiling baselines, root causes, and post-fix timings (`p50 8.80 s → 166 ms`) live in [Performance KB](../PERFORMANCE_KNOWLEDGE_BASE.md#end-to-end-completion-to-notification-latency-2026-12-13).
 
 <!-- 该文档整理/压缩于 2026-12-05 -->

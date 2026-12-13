@@ -37,10 +37,16 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let y_filter = area.y + 2;
     let y_chips = area.y + 3;
     let mut list_top_y = area.y + 5;
+    let total = app
+        .data
+        .order
+        .iter()
+        .filter(|key| app.lookup_session(key).is_some())
+        .count();
     let smart_mode_active = app.is_smart_mode_active();
-    let show_smart_banner = smart_mode_active
-        && (app.smart_loading || app.smart_refreshing || app.smart_error.is_some())
-        && area.height > 7;
+    let smart_busy =
+        (app.smart_loading || app.smart_refreshing) && (total > 0 || app.visible_session_count > 0);
+    let show_smart_banner = smart_mode_active && smart_busy && area.height > 7;
     if show_smart_banner {
         list_top_y += 1;
     }
@@ -99,12 +105,6 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     };
     fill_row(buf, x0, y_filter, w, pal.foreground, input_bg);
 
-    let total = app
-        .data
-        .order
-        .iter()
-        .filter(|key| app.lookup_session(key).is_some())
-        .count();
     let visible = app.visible_session_count;
     let mut count_buf = [0u8; 32];
     let mut count_writer = StackStr::new(&mut count_buf);
@@ -179,24 +179,18 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     fill_row(buf, x0, y_chips + 1, w, pal.foreground, pal.surface);
 
     let smart_chip_text = if app.smart_available {
-        let glyph = if app.smart_loading || app.smart_refreshing {
-            "◌"
-        } else {
-            "✦"
-        };
+        let glyph = if smart_busy { "◌" } else { "✦" };
         Some(format!("{glyph} {}", lang.smart_word()))
     } else {
         None
     };
     let focus_lbl: &str = if let Some(ref s) = smart_chip_text {
         s.as_str()
-    } else if lang.is_zh() {
+    } else {
         match app.quick_filter {
             QuickFilterMode::Active => lang.active_word(),
             QuickFilterMode::Off | QuickFilterMode::Focus => lang.focus_word(),
         }
-    } else {
-        app.quick_filter.label()
     };
     let focus_slot_w = if let Some(ref s) = smart_chip_text {
         s.width() + 2
@@ -340,37 +334,6 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 &truncate_ellipsis(&msg, right_edge.saturating_sub(bx) as usize),
                 CellStyle::plain(pal.muted, pal.panel),
             );
-        } else if app.smart_error.is_some() {
-            let retry_lbl = format!(" {} ", lang.retry_word());
-            let retry_w = retry_lbl.width() as u16;
-            let retry_x = right_edge.saturating_sub(retry_w);
-            let bx = draw_str(
-                buf,
-                x0,
-                by,
-                retry_x,
-                " ⚠ ",
-                CellStyle::plain(pal.warning, pal.panel),
-            );
-            draw_str(
-                buf,
-                bx,
-                by,
-                retry_x,
-                &truncate_ellipsis(
-                    lang.smart_update_failed(),
-                    retry_x.saturating_sub(bx) as usize,
-                ),
-                CellStyle::plain(pal.muted, pal.panel),
-            );
-            draw_str(
-                buf,
-                retry_x,
-                by,
-                right_edge,
-                &retry_lbl,
-                CellStyle::bold(pal.primary, pal.panel),
-            );
         }
     } else {
         app.hits.smart_banner_rect = Rect::default();
@@ -508,6 +471,10 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
             SidebarRow::Separator { label } => {
                 draw_section_divider_row(buf, x0, render_y, w, right_edge, label, &pal);
             }
+            SidebarRow::Divider => {
+                let rule_st = CellStyle::plain(pal.time_tiers[2], pal.surface);
+                draw_repeat_sym(buf, x0, render_y, right_edge, w, "─", rule_st);
+            }
             SidebarRow::Spacer => {
                 fill_row(buf, x0, render_y, w, pal.foreground, pal.surface);
             }
@@ -515,6 +482,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 title,
                 count,
                 collapsed,
+                status_dot,
                 ..
             } => {
                 let bg = if is_selected {
@@ -527,39 +495,44 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 let rail_st =
                     CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg);
                 let arrow = if *collapsed { "▶ " } else { "▼ " };
+                let dot_color = match status_dot {
+                    AttentionDot::Unread => Some(pal.error),
+                    AttentionDot::Waiting => Some(pal.warning),
+                    AttentionDot::Working => Some(pal.success),
+                    AttentionDot::None => None,
+                };
                 let count_txt = format!(" {count} ");
                 let count_w = count_txt.width() as u16;
+                let dot_w: u16 = if dot_color.is_some() { 2 } else { 0 }; // " ●"
                 let count_x = right_edge.saturating_sub(count_w);
+                let right_cluster_x = count_x.saturating_sub(dot_w);
                 let mut hx = draw_str(buf, x0, render_y, right_edge, rail, rail_st);
                 hx = draw_str(
                     buf,
                     hx,
                     render_y,
-                    count_x,
+                    right_cluster_x,
                     arrow,
                     CellStyle::plain(pal.primary, bg),
                 );
-                let title_max = count_x.saturating_sub(hx) as usize;
+                let title_max = right_cluster_x.saturating_sub(hx) as usize;
                 let shown = truncate_ellipsis(title, title_max);
-                hx = draw_str(
+                draw_str(
                     buf,
                     hx,
                     render_y,
-                    count_x,
+                    right_cluster_x,
                     &shown,
                     CellStyle::bold(pal.primary, bg),
                 );
-                if hx + 2 < count_x {
-                    let rule_start = hx + 1;
-                    let rule_len = count_x.saturating_sub(rule_start);
-                    draw_repeat_sym(
+                if let Some(col) = dot_color {
+                    draw_str(
                         buf,
-                        rule_start,
+                        right_cluster_x,
                         render_y,
                         count_x,
-                        rule_len,
-                        "─",
-                        CellStyle::plain(pal.muted, bg),
+                        " ●",
+                        CellStyle::plain(col, bg),
                     );
                 }
                 draw_str(
@@ -574,6 +547,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
             SidebarRow::SmartShowMore {
                 hidden_count,
                 expanded,
+                status_dot,
                 ..
             } => {
                 let bg = if is_selected {
@@ -591,15 +565,35 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 } else {
                     format!("  ▾ {}", lang.smart_show_more(*hidden_count))
                 };
+                let dot_reserve: u16 = if !*expanded && *status_dot != AttentionDot::None {
+                    2
+                } else {
+                    0
+                };
+                let label_right = right_edge.saturating_sub(dot_reserve);
                 mx = draw_str(
                     buf,
                     mx,
                     render_y,
-                    right_edge,
-                    &truncate_ellipsis(&label, right_edge.saturating_sub(mx) as usize),
+                    label_right,
+                    &truncate_ellipsis(&label, label_right.saturating_sub(mx) as usize),
                     CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg),
                 );
-                let _ = mx;
+                if let Some(dot_col) = (!*expanded).then_some(*status_dot).and_then(|d| match d {
+                    AttentionDot::Unread => Some(pal.error),
+                    AttentionDot::Waiting => Some(pal.warning),
+                    AttentionDot::Working => Some(pal.success),
+                    AttentionDot::None => None,
+                }) {
+                    let _ = draw_str(
+                        buf,
+                        mx,
+                        render_y,
+                        right_edge,
+                        " ●",
+                        CellStyle::plain(dot_col, bg),
+                    );
+                }
             }
             SidebarRow::OlderStack { count, expanded } => {
                 let bg = if is_selected {
@@ -768,11 +762,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
                         let sum_max = tx.saturating_sub(1);
                         let mut sx = x0 + 3;
                         if waiting_n == 0 && working_n == 0 && unread_n == 0 {
-                            let all_read = if lang.is_zh() {
-                                format!("{member_count} 已读")
-                            } else {
-                                format!("{member_count} read")
-                            };
+                            let all_read = lang.group_all_read(*member_count);
                             draw_str(buf, sx, render_y + 2, sum_max, &all_read, muted_st);
                         } else {
                             for (cnt, col) in [
@@ -1140,10 +1130,75 @@ fn draw_sticky_anchor_row(
     anchor: &SidebarSectionAnchor,
     pal: &crate::core::theme::Palette,
 ) {
-    let max_name_w = (w as usize).saturating_sub(arrow.width() + 4);
-    let name = truncate_ellipsis(&anchor.label, max_name_w);
-    let text = format!("{name}{arrow}");
-    draw_section_divider_row(buf, x0, y, w, right_edge, &text, pal);
+    let dot_color = match anchor
+        .status_dot
+        .header_dot(crate::infra::data::SmartHeaderSurface::StackedDock)
+    {
+        AttentionDot::Unread => Some(pal.error),
+        AttentionDot::Waiting => Some(pal.warning),
+        AttentionDot::Working => Some(pal.success),
+        AttentionDot::None => None,
+    };
+    if let Some(col) = dot_color {
+        fill_row(buf, x0, y, w, pal.primary, pal.surface);
+        let right_txt = format!(" {} {arrow}", anchor.count);
+        let right_w = right_txt.width() as u16;
+        let dot_w: u16 = 2; // " ●"
+        let right_x = right_edge.saturating_sub(right_w);
+        let dot_x = right_x.saturating_sub(dot_w);
+        let max_name_w = (dot_x.saturating_sub(x0 + 2)) as usize;
+        let name = truncate_ellipsis(&anchor.label, max_name_w);
+        let mut hx = draw_str(
+            buf,
+            x0,
+            y,
+            dot_x,
+            " ",
+            CellStyle::plain(pal.muted, pal.surface),
+        );
+        hx = draw_str(
+            buf,
+            hx,
+            y,
+            dot_x,
+            &name,
+            CellStyle::bold(pal.primary, pal.surface),
+        );
+        if hx + 2 < dot_x {
+            let rule_start = hx + 1;
+            let rule_len = dot_x.saturating_sub(rule_start);
+            draw_repeat_sym(
+                buf,
+                rule_start,
+                y,
+                dot_x,
+                rule_len,
+                "─",
+                CellStyle::plain(pal.muted, pal.surface),
+            );
+        }
+        draw_str(
+            buf,
+            dot_x,
+            y,
+            right_x,
+            " ●",
+            CellStyle::plain(col, pal.surface),
+        );
+        draw_str(
+            buf,
+            right_x,
+            y,
+            right_edge,
+            &right_txt,
+            CellStyle::plain(pal.primary, pal.surface),
+        );
+    } else {
+        let max_name_w = (w as usize).saturating_sub(arrow.width() + 4);
+        let name = truncate_ellipsis(&anchor.label, max_name_w);
+        let text = format!("{name}{arrow}");
+        draw_section_divider_row(buf, x0, y, w, right_edge, &text, pal);
+    }
 }
 
 #[inline]

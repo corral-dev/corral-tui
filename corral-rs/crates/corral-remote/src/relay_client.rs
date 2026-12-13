@@ -37,8 +37,7 @@ use crate::protocol::{
 use crate::push::SubscriptionHub;
 use crate::status::RemoteStatusTracker;
 use crate::worker::{
-    dispatch_rpc_with_context, extract_client_instance, find_superseded_channels,
-    requests_deflate_compression, RpcContext,
+    extract_client_instance, find_superseded_channels, requests_deflate_compression, RpcContext,
 };
 
 /// Optional channel bridge for outbound `FRAME_PUSH` (`0x06`) and inbound `FRAME_PUSH_RECEIPT` (`0x09`).
@@ -494,7 +493,7 @@ pub async fn run_relay_once(
                                                     }
                                                 }
                                             });
-                                            hub.register_channel(ch_id, ch_push_tx);
+                                            hub.register_channel_with_direct(ch_id, ch_push_tx, rpc_tx.clone());
                                             if let Some(ref tracker) = cfg.status_tracker {
                                                 tracker.mark_channel_connected(
                                                     &ch_id,
@@ -575,7 +574,7 @@ pub async fn run_relay_once(
                                                 }
                                             }
                                         });
-                                        hub.register_channel(ch_id, ch_push_tx);
+                                        hub.register_channel_with_direct(ch_id, ch_push_tx, rpc_tx.clone());
                                         if let Some(ref tracker) = cfg.status_tracker {
                                             tracker.mark_channel_connected(
                                                 &ch_id,
@@ -642,9 +641,12 @@ pub async fn run_relay_once(
                                         Ok(req_msg) => {
                                         let ci = extract_client_instance(&req_msg);
                                         if let Some(tok) = crate::worker::extract_data_plane_bind(&req_msg) {
-                                            if crate::rpc::consume_data_bind_token(tok, dev_pk) {
+                                            if let Some(ctrl_opt) = crate::rpc::consume_data_bind_token_with_control(tok, dev_pk) {
                                                 if let Some(Some(st_mut)) = channels.get_mut(&ch_id) {
                                                     st_mut.is_data_plane = true;
+                                                }
+                                                if let Some(ctrl_ch) = ctrl_opt {
+                                                    hub.bind_data_plane(&ch_id, ctrl_ch);
                                                 }
                                             } else {
                                                 eprintln!("[corral-relay] rejected invalid data-plane bind token");
@@ -713,12 +715,16 @@ pub async fn run_relay_once(
                                             readonly,
                                         };
                                         tokio::task::spawn_blocking(move || {
-                                            let resp = dispatch_rpc_with_context(
-                                                &req_msg,
-                                                &ver,
-                                                Some(&ctx),
-                                            );
-                                            let _ = tx.send((ch_id, resp, wants_deflate));
+                                            if let Some(resp) =
+                                                crate::rpc::dispatch_rpc_with_context_and_delivery(
+                                                    &req_msg,
+                                                    &ver,
+                                                    Some(&ctx),
+                                                    wants_deflate,
+                                                )
+                                            {
+                                                let _ = tx.send((ch_id, resp, wants_deflate));
+                                            }
                                         });
                                         }
                                         Err(e) => {

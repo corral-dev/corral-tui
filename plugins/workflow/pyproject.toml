@@ -8,9 +8,7 @@ version = "0.1.0"
 description = "Corral workflow plugin: multi-stage Python DAG orchestration, capability routing, and playbooks."
 requires-python = ">=3.10"
 license = "MIT"
-dependencies = [
-  "seshctl @ git+https://github.com/x0c/seshctl.git@1ff4fb62006b7425ddf64cf3fa13d1cc207c9cf1",
-]
+dependencies = []
 
 [project.scripts]
 corral-workflow = "corral_workflow.cli:entrypoint"

@@ -38,6 +38,7 @@ pub struct TerminalSession {
     kitty_keyboard_enabled: bool,
     sync_output_enabled: bool,
     last_size: (u16, u16),
+    torn_down: bool,
 }
 
 impl TerminalSession {
@@ -91,6 +92,7 @@ impl TerminalSession {
             kitty_keyboard_enabled,
             sync_output_enabled,
             last_size: (w.max(1), h.max(1)),
+            torn_down: false,
         })
     }
 
@@ -149,10 +151,14 @@ impl TerminalSession {
     }
 
     fn teardown(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
         let _ = disable_raw_mode();
-        proto::restore_nested_passthrough();
-        let in_tmux = std::env::var("TMUX").is_ok_and(|v| !v.is_empty());
-        let reset_ptr = proto::pointer_reset_sequence(in_tmux);
+        let mux = proto::Multiplexer::from_env();
+        let in_tmux = mux == proto::Multiplexer::Tmux;
+        let reset_ptr = proto::pointer_reset_sequence_for_mux(mux);
         let dec2031_dis = proto::build_dec2031_disable_sequence(in_tmux);
         let out = self.terminal.backend_mut();
         let _ = out.write_all(SYNC_UPDATE_END);
@@ -170,6 +176,9 @@ impl TerminalSession {
             LeaveAlternateScreen
         );
         let _ = out.flush();
+        // Restore tmux `allow-passthrough` AFTER flushing the reset DCS sequence so tmux
+        // actually forwards the OSC 22 reset to the outer terminal.
+        proto::restore_nested_passthrough();
     }
 }
 
@@ -194,8 +203,9 @@ fn format_hidden_cursor(buf: &mut [u8; 32], cx: u16, cy: u16) -> usize {
 /// Panic-safe raw terminal restoration (used inside `std::panic::set_hook`).
 pub fn restore_terminal_raw() {
     let _ = disable_raw_mode();
-    let in_tmux = std::env::var("TMUX").is_ok_and(|v| !v.is_empty());
-    let reset_ptr = proto::pointer_reset_sequence(in_tmux);
+    let mux = proto::Multiplexer::from_env();
+    let in_tmux = mux == proto::Multiplexer::Tmux;
+    let reset_ptr = proto::pointer_reset_sequence_for_mux(mux);
     let dec2031_dis = proto::build_dec2031_disable_sequence(in_tmux);
     let mut stdout = io::stdout();
     let _ = stdout.write_all(SYNC_UPDATE_END);
@@ -210,4 +220,5 @@ pub fn restore_terminal_raw() {
         LeaveAlternateScreen
     );
     let _ = stdout.flush();
+    proto::restore_nested_passthrough();
 }

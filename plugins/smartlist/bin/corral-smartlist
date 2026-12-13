@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PLUGIN_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+if [ -x "$PLUGIN_DIR/.venv/bin/corral-smartlist" ]; then
+  exec "$PLUGIN_DIR/.venv/bin/corral-smartlist" "$@"
+fi
+export PYTHONPATH="$PLUGIN_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
+for py in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+  if command -v "$py" >/dev/null 2>&1; then
+    exec "$py" -m corral_smartlist "$@"
+  fi
+done
+echo '{"ok":false,"error":{"code":"missing_dependency","message":"python3 not found for corral-smartlist"}}' >&2
+exit 127

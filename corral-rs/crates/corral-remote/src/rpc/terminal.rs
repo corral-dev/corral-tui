@@ -438,6 +438,8 @@ pub fn handle_terminal_rpc(
             let pane = match find_hosted_pane_for_key(key) {
                 Some(p) => p,
                 None if allow_vote && !key.starts_with("shell:") => {
+                    let canonical = crate::rpc::resolve_canonical_session_key(key);
+                    crate::acp_chat::global_acp_chat_manager().release_for_handover(&canonical);
                     match crate::rpc::session_actions::auto_resume_hosted_session(
                         key,
                         ctx,

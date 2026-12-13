@@ -84,6 +84,19 @@ def corral_bin() -> str:
     return shutil.which("corral") or "corral"
 
 
+def seshctl_bin() -> str:
+    override = os.environ.get("SESHCTL_BIN", "").strip()
+    if override:
+        return override
+    found = shutil.which("seshctl")
+    if found:
+        return found
+    local_candidate = Path.home() / ".local" / "bin" / "seshctl"
+    if local_candidate.is_file() and os.access(local_candidate, os.X_OK):
+        return str(local_candidate)
+    return "seshctl"
+
+
 def caller_identity() -> dict[str, str | None]:
     runtime = (os.environ.get("CORRAL_RUNTIME") or os.environ.get("SC_RUNTIME") or "").strip() or None
     ident = (os.environ.get("CORRAL_SESSION_ID") or os.environ.get("SC_SESSION_ID") or "").strip() or None
