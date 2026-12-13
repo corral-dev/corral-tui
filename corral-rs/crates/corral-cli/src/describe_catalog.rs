@@ -58,6 +58,32 @@ pub fn builtin_command_specs() -> Vec<Value> {
             "fields": ["ref", "corral_id", "score", "matched_via", "matched_fields", "snippet", "sessions", "hits", "history_read_failures", "failed_runtimes", "next_commands"]
         }),
         json!({
+            "name": "recall",
+            "source": "core",
+            "side_effect": "read",
+            "help": "Hybrid semantic + keyword session recall for AI agents (local-first FTS5 BM25 + model2vec-rs int8 vectors)",
+            "args": [
+                {"name": "query", "type": "string[]", "help": "Natural-language or keyword query (or `index` / `status`)"},
+                {"name": "--index", "type": "bool", "help": "Build or incrementally update the local recall index"},
+                {"name": "--status", "type": "bool", "help": "Show recall index statistics"},
+                {"name": "--lexical-only", "type": "bool", "help": "Skip local vector embedding when indexing"},
+                {"name": "--force", "type": "bool", "help": "Force full rebuild when indexing"},
+                {"name": "--no-download", "type": "bool", "help": "Strictly offline indexing (never download model weights)"},
+                {"name": "--mode", "type": "string", "choices": ["hybrid", "lexical", "semantic"], "default": "hybrid"},
+                {"name": "-n/--top", "type": "integer", "default": 8},
+                {"name": "--chunks", "type": "integer", "default": 2},
+                {"name": "--runtime", "type": "string"},
+                {"name": "--project", "type": "string"},
+                {"name": "--since", "type": "string"},
+                {"name": "--until", "type": "string"},
+                {"name": "--pitfalls", "type": "bool", "help": "Boost chunks containing root-cause, pitfall, error, or fix signals"},
+                {"name": "--format", "type": "string", "choices": ["json", "tsv", "text"], "default": "json"},
+                {"name": "--json", "type": "bool"},
+                {"name": "--compact", "type": "bool"}
+            ],
+            "fields": ["query", "mode_requested", "mode_used", "query_profile", "elapsed_ms", "indexed_sessions", "embedded_chunks", "embed_model_id", "hint", "hits"]
+        }),
+        json!({
             "name": "peers",
             "source": "core",
             "side_effect": "read",

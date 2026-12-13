@@ -640,6 +640,25 @@ impl AppState {
                 rows.len(),
             ));
         }
+        let mut older_collapsed_dot = AttentionDot::None;
+        if older_block_count > 0 && has_recent && !expand_older {
+            for b in weekday_buckets.iter().flatten().chain(older.iter()) {
+                match b {
+                    Block::Session { key, .. } => {
+                        if let Some(s) = self.data.sessions.get(key) {
+                            older_collapsed_dot = older_collapsed_dot.merge_rollup(s.dot);
+                        }
+                    }
+                    Block::Group { members, .. } => {
+                        for k in members {
+                            if let Some(s) = self.data.sessions.get(k) {
+                                older_collapsed_dot = older_collapsed_dot.merge_rollup(s.dot);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if older_block_count > 0 {
             let stack_row = rows.len();
             if has_recent {
@@ -711,15 +730,39 @@ impl AppState {
         }
         self.section_anchors = raw_sections
             .into_iter()
-            .map(
-                |(label, count, first_row_idx, end_row_idx)| SidebarSectionAnchor {
+            .map(|(label, count, first_row_idx, end_row_idx)| {
+                let mut status_dot = AttentionDot::None;
+                for row in &rows[first_row_idx..end_row_idx.min(rows.len())] {
+                    match row {
+                        SidebarRow::SessionCard { session_key, .. } => {
+                            if let Some(s) = self.data.sessions.get(session_key) {
+                                status_dot = status_dot.merge_rollup(s.dot);
+                            }
+                        }
+                        SidebarRow::GroupCard { member_keys, .. } => {
+                            for k in member_keys {
+                                if let Some(s) = self.data.sessions.get(k) {
+                                    status_dot = status_dot.merge_rollup(s.dot);
+                                }
+                            }
+                        }
+                        SidebarRow::OlderStack {
+                            expanded: false, ..
+                        } => {
+                            status_dot = status_dot.merge_rollup(older_collapsed_dot);
+                        }
+                        _ => {}
+                    }
+                }
+                SidebarSectionAnchor {
                     label,
                     count,
                     start_line: offsets.get(first_row_idx).copied().unwrap_or(0),
                     end_line: offsets.get(end_row_idx).copied().unwrap_or(acc),
                     first_row_idx,
-                },
-            )
+                    status_dot,
+                }
+            })
             .collect();
         self.rows = rows;
         self.row_line_offsets = offsets;
@@ -882,7 +925,65 @@ impl AppState {
                 ));
             }
 
-            ordered_groups.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            // Register unseen groups & members respecting the host-persisted snapshot order on
+            // initial load and locking already-visible groups/members against live mtime ticks.
+            let seed_groups = self.smart_group_order.is_empty();
+            let seed_members = self.smart_member_order.is_empty();
+            let register_first_seen =
+                |order: &mut Vec<(String, f64)>,
+                 id: &str,
+                 time: f64,
+                 preserve_input_order: bool| {
+                    if order.iter().any(|(existing, _)| existing == id) {
+                        return;
+                    }
+                    if preserve_input_order {
+                        order.push((id.to_string(), time));
+                        return;
+                    }
+                    let pos = order
+                        .iter()
+                        .position(|(_, existing_t)| *existing_t < time)
+                        .unwrap_or(order.len());
+                    order.insert(pos, (id.to_string(), time));
+                };
+
+            for (last_active, _, sec) in &mut ordered_groups {
+                for key in &sec.keys {
+                    let t = live_by_key
+                        .get(key)
+                        .or_else(|| fallback_store.get(key))
+                        .map(|s| s.mtime)
+                        .unwrap_or(0.0);
+                    register_first_seen(&mut self.smart_member_order, key, t, seed_members);
+                }
+                sec.keys.sort_by_key(|k| {
+                    self.smart_member_order
+                        .iter()
+                        .position(|(id, _)| id == k)
+                        .unwrap_or(usize::MAX)
+                });
+                register_first_seen(
+                    &mut self.smart_group_order,
+                    &sec.id,
+                    *last_active,
+                    seed_groups,
+                );
+            }
+
+            ordered_groups.sort_by(|a, b| {
+                let ra = self
+                    .smart_group_order
+                    .iter()
+                    .position(|(id, _)| id == &a.2.id)
+                    .unwrap_or(usize::MAX);
+                let rb = self
+                    .smart_group_order
+                    .iter()
+                    .position(|(id, _)| id == &b.2.id)
+                    .unwrap_or(usize::MAX);
+                ra.cmp(&rb).then_with(|| a.1.cmp(&b.1))
+            });
 
             // 0ms optimistic staging for brand-new live sessions active within 5 minutes.
             for key in &filtered_live_order {
@@ -941,7 +1042,7 @@ impl AppState {
             .count();
 
         let mut rows: Vec<SidebarRow> = Vec::with_capacity(64);
-        let mut raw_sections: Vec<(String, usize, usize, usize)> =
+        let mut raw_sections: Vec<(String, usize, usize, usize, AttentionDot)> =
             Vec::with_capacity(sections.len());
         let mut group_ord = 0usize;
 
@@ -970,8 +1071,17 @@ impl AppState {
             };
 
             if sec_idx > 0 {
-                rows.push(SidebarRow::Spacer);
+                rows.push(SidebarRow::Divider);
             }
+            let rollup_dot =
+                sec.keys
+                    .iter()
+                    .fold(AttentionDot::None, |acc, k| match self.lookup_session(k) {
+                        Some(s) => acc.merge_rollup(s.dot),
+                        None => acc,
+                    });
+            let status_dot =
+                rollup_dot.header_dot(crate::infra::data::SmartHeaderSurface::Inline { collapsed });
             let first_row = rows.len();
             rows.push(SidebarRow::SmartSectionHeader {
                 section_id: sec.id.clone(),
@@ -979,6 +1089,7 @@ impl AppState {
                 count,
                 collapsed,
                 is_staging: sec.is_staging,
+                status_dot,
             });
 
             if !collapsed {
@@ -1005,15 +1116,27 @@ impl AppState {
                     });
                 }
                 if sec.is_smart_group && !has_scope && count > SMART_GROUP_PREVIEW_LIMIT {
+                    let hidden_dot = if show_all {
+                        AttentionDot::None
+                    } else {
+                        sec.keys
+                            .iter()
+                            .skip(display_count)
+                            .fold(AttentionDot::None, |acc, k| match self.lookup_session(k) {
+                                Some(s) => acc.merge_rollup(s.dot),
+                                None => acc,
+                            })
+                    };
                     rows.push(SidebarRow::SmartShowMore {
                         section_id: sec.id.clone(),
                         hidden_count: count - SMART_GROUP_PREVIEW_LIMIT,
                         expanded: show_all,
+                        status_dot: hidden_dot,
                     });
                 }
             }
 
-            raw_sections.push((sec.title, count, first_row, rows.len()));
+            raw_sections.push((sec.title, count, first_row, rows.len(), rollup_dot));
         }
 
         self.visible_session_count = total_visible;
@@ -1028,12 +1151,13 @@ impl AppState {
         self.section_anchors = raw_sections
             .into_iter()
             .map(
-                |(label, count, first_row_idx, end_row_idx)| SidebarSectionAnchor {
+                |(label, count, first_row_idx, end_row_idx, status_dot)| SidebarSectionAnchor {
                     label,
                     count,
                     start_line: offsets.get(first_row_idx).copied().unwrap_or(0),
                     end_line: offsets.get(end_row_idx).copied().unwrap_or(acc),
                     first_row_idx,
+                    status_dot,
                 },
             )
             .collect();

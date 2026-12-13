@@ -18,6 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde_json::{json, Value};
+use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 
 use crate::config::{
     add_device_in, consume_pairing_in, decode_pubkey_32, has_open_pairing_window, load_state_from,
@@ -84,15 +85,19 @@ pub(crate) fn resolve_canonical_session_key(key: &str) -> String {
         return key.to_string();
     }
     let hosted = cached_hosted_tmux_sessions(false);
-    let snap = corral_core::snapshot::SidebarSnapshot::read_from(
+    let aliases = match corral_core::snapshot::SidebarSnapshot::read_cached_from(
         &corral_core::paths::sidebar_snapshot_path(),
-    )
-    .unwrap_or(corral_core::snapshot::SidebarSnapshot {
-        version: corral_core::snapshot::SNAPSHOT_SCHEMA_VERSION,
-        order: Vec::new(),
-        sessions: std::collections::BTreeMap::new(),
-    });
-    let aliases = corral_core::scanner::resolve_hosted_aliases_with(&snap, &hosted);
+    ) {
+        Ok(snap) => corral_core::scanner::resolve_hosted_aliases_with(&snap, &hosted),
+        Err(_) => {
+            let empty = corral_core::snapshot::SidebarSnapshot {
+                version: corral_core::snapshot::SNAPSHOT_SCHEMA_VERSION,
+                order: Vec::new(),
+                sessions: std::collections::BTreeMap::new(),
+            };
+            corral_core::scanner::resolve_hosted_aliases_with(&empty, &hosted)
+        }
+    };
     aliases.get(key).cloned().unwrap_or_else(|| key.to_string())
 }
 
@@ -128,7 +133,7 @@ pub fn find_hosted_pane_for_key(key: &str) -> Option<String> {
     if let Some(found) = match_hosted_pane(&cached, rt, sid, &prefix) {
         return Some(found);
     }
-    let snap = corral_core::snapshot::SidebarSnapshot::read_from(
+    let snap = corral_core::snapshot::SidebarSnapshot::read_cached_from(
         &corral_core::paths::sidebar_snapshot_path(),
     )
     .ok();
@@ -136,7 +141,7 @@ pub fn find_hosted_pane_for_key(key: &str) -> Option<String> {
         &cached,
         rt,
         sid,
-        snap.as_ref(),
+        snap.as_deref(),
     ) {
         return Some(found);
     }
@@ -159,7 +164,7 @@ pub fn find_hosted_pane_for_key(key: &str) -> Option<String> {
             &fresh,
             rt,
             sid,
-            snap.as_ref(),
+            snap.as_deref(),
         );
     }
     None
@@ -290,6 +295,19 @@ pub fn dispatch_rpc(msg: &Value, version: &str) -> Value {
 }
 
 pub fn dispatch_rpc_with_context(msg: &Value, version: &str, ctx: Option<&RpcContext>) -> Value {
+    dispatch_rpc_with_context_and_delivery(msg, version, ctx, false)
+        .unwrap_or_else(|| ok_response(msg.get("id").cloned().unwrap_or(Value::Null), json!({})))
+}
+
+/// Dispatches an RPC request, returning `None` when the handler already delivered the
+/// response atomically onto the client's control lane (e.g. `session.watch` with chat
+/// streaming baseline gating).
+pub fn dispatch_rpc_with_context_and_delivery(
+    msg: &Value,
+    version: &str,
+    ctx: Option<&RpcContext>,
+    wants_deflate: bool,
+) -> Option<Value> {
     let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
     let method = msg.get("m").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("p").cloned().unwrap_or_else(|| json!({}));
@@ -302,7 +320,7 @@ pub fn dispatch_rpc_with_context(msg: &Value, version: &str, ctx: Option<&RpcCon
         eprintln!("[corral-rpc] -> m={method}");
     }
     let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch_rpc_inner(req_id.clone(), method, &params, version, ctx)
+        dispatch_rpc_inner(req_id.clone(), method, &params, version, ctx, wants_deflate)
     })) {
         Ok(r) => r,
         Err(payload) => {
@@ -312,25 +330,33 @@ pub fn dispatch_rpc_with_context(msg: &Value, version: &str, ctx: Option<&RpcCon
                 .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("unexpected panic");
             eprintln!("[corral-rpc] PANIC in m={method}: {panic_msg}");
-            err_response(req_id, "internal_error", "internal server error")
+            Some(err_response(
+                req_id,
+                "internal_error",
+                "internal server error",
+            ))
         }
     };
     let ms = started.elapsed().as_millis();
-    let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    if !ok {
-        let code = resp
-            .get("e")
-            .and_then(|e| e.get("code"))
-            .and_then(Value::as_str)
-            .unwrap_or("?");
-        let err_msg = resp
-            .get("e")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        eprintln!("[corral-rpc] m={method} ok=false code={code} msg={err_msg} ({ms}ms)");
+    if let Some(ref r) = resp {
+        let ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if !ok {
+            let code = r
+                .get("e")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let err_msg = r
+                .get("e")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            eprintln!("[corral-rpc] m={method} ok=false code={code} msg={err_msg} ({ms}ms)");
+        } else if !is_high_freq {
+            eprintln!("[corral-rpc] m={method} ok=true ({ms}ms)");
+        }
     } else if !is_high_freq {
-        eprintln!("[corral-rpc] m={method} ok=true ({ms}ms)");
+        eprintln!("[corral-rpc] m={method} ok=true (control-lane) ({ms}ms)");
     }
     resp
 }
@@ -378,6 +404,17 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
     if !is_data_plane && ctx.is_none_or(|c| c.paired && !c.readonly) {
         let _ = remember_client_theme(ctx, params);
     }
+    if !is_data_plane {
+        if let Some(c) = ctx {
+            if c.paired {
+                let want_stream = params
+                    .get("want_chat_streaming")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                c.hub.set_chat_streaming(&c.channel_id, want_stream);
+            }
+        }
+    }
     let dir = remote_dir();
     let mut state = load_state_from(&dir);
     let host_pq_public_key = crate::config::load_or_create_mldsa65_seed_in(&dir)
@@ -403,12 +440,9 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
                 use base64::Engine;
                 if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(pq_b64) {
                     if decoded.len() == crate::pq_crypto::MLDSA65_PUBLIC_KEY_LEN {
-                        let pk_hex: String = dev_pk.iter().map(|b| format!("{b:02x}")).collect();
-                        if let Some(dev) = state
-                            .devices
-                            .iter_mut()
-                            .find(|d| d.public_key.eq_ignore_ascii_case(&pk_hex))
-                        {
+                        if let Some(dev) = state.devices.iter_mut().find(|d| {
+                            crate::config::decode_pubkey_32(&d.public_key).as_ref() == Some(&dev_pk)
+                        }) {
                             if dev.pq_public_key.is_empty() {
                                 dev.pq_public_key = pq_b64.to_string();
                                 let _ = crate::config::save_state_to(&dir, &state);
@@ -466,8 +500,10 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         "session_interrupt",
         "completion_notify",
         "transient_notify",
+        "quota_recovery_notify",
         "command_receipts",
         "session_create_receipts",
+        "chat_streaming",
         "session_model_switch",
         "plugin_management",
         "pq_v3",
@@ -497,9 +533,10 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         "session_interrupt": true,
         "completion_notify": true,
         "transient_notify": true,
+        "quota_recovery_notify": true,
         "command_receipts": true,
         "session_create_receipts": true,
-        "chat_streaming": false,
+        "chat_streaming": true,
         "quotas": has_quotas,
         "plugin_management": true,
         "session_model_switch": true,
@@ -533,7 +570,7 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         && params.get("want_data_plane").and_then(Value::as_bool) == Some(true)
     {
         if let Some(pk) = ctx.and_then(|c| c.device_pubkey) {
-            if let Some(tok) = issue_data_bind_token(pk) {
+            if let Some(tok) = issue_data_bind_token(pk, ctx.map(|c| c.channel_id)) {
                 payload["data_bind"] = json!(tok);
             }
         }
@@ -544,12 +581,16 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
 #[derive(Clone)]
 struct DataBindEntry {
     device_pubkey: [u8; 32],
+    control_channel_id: Option<crate::protocol::ChannelId>,
     issued_at: Instant,
 }
 
 static DATA_BIND_TOKENS: OnceLock<Mutex<HashMap<String, DataBindEntry>>> = OnceLock::new();
 
-pub(crate) fn issue_data_bind_token(device_pubkey: [u8; 32]) -> Option<String> {
+pub(crate) fn issue_data_bind_token(
+    device_pubkey: [u8; 32],
+    control_channel_id: Option<crate::protocol::ChannelId>,
+) -> Option<String> {
     let mut raw = [0u8; 24];
     getrandom::getrandom(&mut raw).ok()?;
     let token = URL_SAFE_NO_PAD.encode(raw);
@@ -561,6 +602,7 @@ pub(crate) fn issue_data_bind_token(device_pubkey: [u8; 32]) -> Option<String> {
             token.clone(),
             DataBindEntry {
                 device_pubkey,
+                control_channel_id,
                 issued_at: now,
             },
         );
@@ -568,26 +610,31 @@ pub(crate) fn issue_data_bind_token(device_pubkey: [u8; 32]) -> Option<String> {
     Some(token)
 }
 
-pub(crate) fn consume_data_bind_token(token: &str, device_pubkey: [u8; 32]) -> bool {
+pub(crate) fn consume_data_bind_token_with_control(
+    token: &str,
+    device_pubkey: [u8; 32],
+) -> Option<Option<crate::protocol::ChannelId>> {
     let trimmed = token.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
-    let Some(map) = DATA_BIND_TOKENS.get() else {
-        return false;
-    };
-    let Ok(mut guard) = map.lock() else {
-        return false;
-    };
+    let map = DATA_BIND_TOKENS.get()?;
+    let mut guard = map.lock().ok()?;
     let now = Instant::now();
     guard.retain(|_, v| now.duration_since(v.issued_at).as_secs() < 120);
     if let Some(entry) = guard.get(trimmed) {
         if entry.device_pubkey == device_pubkey {
+            let ctrl = entry.control_channel_id;
             guard.remove(trimmed);
-            return true;
+            return Some(ctrl);
         }
     }
-    false
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn consume_data_bind_token(token: &str, device_pubkey: [u8; 32]) -> bool {
+    consume_data_bind_token_with_control(token, device_pubkey).is_some()
 }
 
 /// Methods a read-only paired device is allowed to call (view/watch/search/export only).
@@ -698,6 +745,7 @@ fn handle_pair(req_id: Value, params: &Value, ctx: Option<&RpcContext>) -> Value
         notify_completed: true,
         notify_aborted: true,
         notify_transient: false,
+        notify_quota_recovered: false,
     };
     match add_device_in(&dir, device) {
         Ok(state) => {
@@ -725,37 +773,70 @@ fn handle_pair(req_id: Value, params: &Value, ctx: Option<&RpcContext>) -> Value
     }
 }
 
+static HISTORY_RPC_SLOTS: Semaphore = Semaphore::const_new(4);
+
+fn try_history_rpc_slot<'a>(
+    slots: &'a Semaphore,
+    method: &str,
+) -> Result<Option<SemaphorePermit<'a>>, TryAcquireError> {
+    match method {
+        "session.get"
+        | "session.messages"
+        | "session.watch"
+        | "session.userPrompts"
+        | "session.prompts"
+        | "session.toolDetail"
+        | "session.locate_message"
+        | "session.locateMessage"
+        | "session.export"
+        | "media.image"
+        | "media.file" => slots.try_acquire().map(Some),
+        _ => Ok(None),
+    }
+}
+
 fn dispatch_rpc_inner(
     req_id: Value,
     method: &str,
     params: &Value,
     version: &str,
     ctx: Option<&RpcContext>,
-) -> Value {
+    wants_deflate: bool,
+) -> Option<Value> {
     if ctx.is_some_and(|c| !c.paired) && method != "hello" && method != "pair" {
-        return err_response(req_id, "unauthorized", "device is not paired");
+        return Some(err_response(req_id, "unauthorized", "device is not paired"));
     }
     if ctx.is_some_and(|c| c.readonly) && !is_readonly_rpc_method(method) {
-        return err_response(
+        return Some(err_response(
             req_id,
             "unauthorized",
             "read-only device cannot perform write actions",
-        );
+        ));
     }
     if let Some(c) = ctx {
         if !crate::ratelimit::check_rpc_rate_limit(method, params, c) {
-            return err_response(
+            return Some(err_response(
                 req_id,
                 "rate_limited",
                 "too many requests; please wait and retry",
-            );
+            ));
         }
     }
 
+    // LAN and relay dispatch into the same budget. Never wait or park a worker
+    // behind a burst of cold histories; leave input and receipt handlers free.
+    let Ok(_history_slot) = try_history_rpc_slot(&HISTORY_RPC_SLOTS, method) else {
+        return Some(err_response(
+            req_id,
+            "rate_limited",
+            "History is busy; please retry shortly.",
+        ));
+    };
+
     match method {
-        "hello" => return handle_hello(req_id, params, version, ctx),
-        "pair" => return handle_pair(req_id, params, ctx),
-        "screen.unwatch" => return ok_response(req_id, json!({ "ok": true })),
+        "hello" => return Some(handle_hello(req_id, params, version, ctx)),
+        "pair" => return Some(handle_pair(req_id, params, ctx)),
+        "screen.unwatch" => return Some(ok_response(req_id, json!({ "ok": true }))),
         "command.status" => {
             let cid = params
                 .get("command_id")
@@ -763,12 +844,16 @@ fn dispatch_rpc_inner(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if cid.trim().is_empty() {
-                return err_response(req_id, "usage_error", "missing required param: command_id");
+                return Some(err_response(
+                    req_id,
+                    "usage_error",
+                    "missing required param: command_id",
+                ));
             }
-            return ok_response(
+            return Some(ok_response(
                 req_id,
                 crate::command_receipts::global_receipts().status(cid),
-            );
+            ));
         }
         "push.register" => {
             let token = params
@@ -791,6 +876,9 @@ fn dispatch_rpc_inner(
             let notify_completed = params.get("notify_completed").and_then(Value::as_bool);
             let notify_aborted = params.get("notify_aborted").and_then(Value::as_bool);
             let notify_transient = params.get("notify_transient").and_then(Value::as_bool);
+            let notify_quota_recovered = params
+                .get("notify_quota_recovered")
+                .and_then(Value::as_bool);
             if let Some(pk) = ctx.and_then(|c| c.device_pubkey) {
                 let dir = remote_dir();
                 let mut state = load_state_from(&dir);
@@ -809,6 +897,9 @@ fn dispatch_rpc_inner(
                         if let Some(v) = notify_transient {
                             dev.notify_transient = v;
                         }
+                        if let Some(v) = notify_quota_recovered {
+                            dev.notify_quota_recovered = v;
+                        }
                         dev.last_seen_at = now_unix_f64();
                         matched = true;
                     }
@@ -817,43 +908,92 @@ fn dispatch_rpc_inner(
                     let _ = save_state_to(&dir, &state);
                 }
             }
-            return ok_response(
+            return Some(ok_response(
                 req_id,
                 json!({ "ok": true, "registered": !token.is_empty() }),
-            );
+            ));
         }
         _ => {}
     }
 
     if sessions::handles_sessions_method(method) {
-        return sessions::handle_sessions_rpc(req_id, method, params, ctx);
+        return sessions::handle_sessions_rpc_with_delivery(
+            req_id,
+            method,
+            params,
+            ctx,
+            wants_deflate,
+        );
     }
     if session_actions::handles_session_action_method(method) {
-        return session_actions::handle_session_action_rpc(req_id, method, params, ctx);
+        return Some(session_actions::handle_session_action_rpc(
+            req_id, method, params, ctx,
+        ));
     }
     if terminal::handles_terminal_method(method) {
-        return terminal::handle_terminal_rpc(req_id, method, params, ctx);
+        return Some(terminal::handle_terminal_rpc(req_id, method, params, ctx));
     }
     if layout::handles_layout_method(method) {
-        return layout::handle_layout_rpc(req_id, method, params, ctx);
+        return Some(layout::handle_layout_rpc(req_id, method, params, ctx));
     }
     if let Some(resp) = search::handle_search_rpc(req_id.clone(), method, params, ctx) {
-        return resp;
+        return Some(resp);
     }
     if let Some(resp) = plugins::handle_plugin_management_rpc(req_id.clone(), method, params, ctx) {
-        return resp;
+        return Some(resp);
     }
     if let Some(resp) = plugins::handle_plugin_namespace_rpc(req_id.clone(), method, params, ctx) {
-        return resp;
+        return Some(resp);
     }
 
-    err_response(req_id, "not_found", &format!("unknown method: {method}"))
+    Some(err_response(
+        req_id,
+        "not_found",
+        &format!("unknown method: {method}"),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::push::SubscriptionHub;
+
+    #[test]
+    fn history_burst_rejects_excess_reads_and_does_not_admit_control_through_history_gate() {
+        let slots = Semaphore::new(4);
+        let admitted: Vec<_> = [
+            "session.messages",
+            "session.userPrompts",
+            "session.watch",
+            "session.toolDetail",
+        ]
+        .into_iter()
+        .map(|method| try_history_rpc_slot(&slots, method).unwrap().unwrap())
+        .collect();
+        for method in [
+            "session.get",
+            "session.messages",
+            "session.userPrompts",
+            "media.image",
+        ] {
+            assert!(try_history_rpc_slot(&slots, method).is_err(), "{method}");
+        }
+        for method in [
+            "input.text",
+            "terminal.input",
+            "session.unwatch",
+            "command.status",
+        ] {
+            assert!(
+                try_history_rpc_slot(&slots, method).unwrap().is_none(),
+                "{method}"
+            );
+        }
+        drop(admitted);
+        assert!(try_history_rpc_slot(&slots, "session.watch")
+            .unwrap()
+            .is_some());
+    }
 
     fn test_ctx(paired: bool, readonly: bool, device_pubkey: Option<[u8; 32]>) -> RpcContext {
         RpcContext {
@@ -955,6 +1095,7 @@ mod tests {
             "transient_notify",
             "command_receipts",
             "session_create_receipts",
+            "chat_streaming",
             "session_model_switch",
             "terminal_prompt",
             "terminal_prompt_direct",

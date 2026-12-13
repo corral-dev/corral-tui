@@ -1,11 +1,17 @@
-//! Transparent local Codex `app-server` Unix-socket bridge for exact hosted-session identity.
+//! Transparent local Codex `app-server` Unix-socket bridge for exact hosted-session identity
+//! and non-blocking live chat streaming.
 //!
 //! Port of legacy `corral.codex_proxy`:
-//! - Spawns `codex app-server --listen stdio://` and a Unix-domain WebSocket server.
-//! - Launches `codex --remote unix://<socket> <tui_args...>` (stripping `--no-daemon`).
-//! - Forwards JSON-RPC frames unchanged while inspecting `thread/start`, `thread/resume`,
-//!   and `thread/fork` responses to write verified `CodexClaim` JSON files at
-//!   `CORRAL_CODEX_CLAIM_PATH` (`~/.cache/corral/codex-claims/<ident>.json`).
+//! - Spawns `codex app-server --stdio` (moving `--dangerously-bypass-approvals-and-sandbox`
+//!   and `--add-dir` onto `-c` config overrides supported by `app-server`).
+//! - Launches `codex --remote unix://<socket> <tui_args...>` (stripping `--no-daemon`,
+//!   `--remote`, `--dangerously-bypass-approvals-and-sandbox`, and `--add-dir`).
+//! - Forwards JSON-RPC frames unchanged while:
+//!   1. Inspecting `thread/start`, `thread/resume`, and `thread/fork` responses to write
+//!      verified `CodexClaim` JSON files at `$CORRAL_CODEX_CLAIM_PATH`.
+//!   2. Tapping live streaming notifications (`item/agentMessage/delta`, `item/started`,
+//!      `item/completed`, `turn/started`, `turn/completed`, `error`) to the daemon's
+//!      user-private local Unix socket (`live-stream.sock`) on a non-blocking background thread.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -13,56 +19,265 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::identity::{
     codex_claims_dir, is_uuid_like, write_codex_claim_to, CodexClaim, CODEX_CLAIM_PATH_ENV,
 };
-use crate::paths::home_dir;
+use crate::paths::{cache_dir, home_dir};
 
 const NO_DAEMON_FLAG: &str = "--no-daemon";
 const AUTO_APPROVE_FLAG: &str = "--dangerously-bypass-approvals-and-sandbox";
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+pub const LIVE_STREAM_SOCKET_ENV: &str = "CORRAL_LIVE_STREAM_SOCKET";
+const LIVE_STREAM_SOCKET_NAME: &str = "live-stream.sock";
+const LIVE_TAP_QUEUE_CAPACITY: usize = 256;
+const LIVE_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 
 fn is_thread_method(method: &str) -> bool {
     matches!(method, "thread/start" | "thread/resume" | "thread/fork")
 }
 
+fn is_live_stream_method(method: &str) -> bool {
+    matches!(
+        method,
+        "item/agentMessage/delta"
+            | "item/started"
+            | "item/completed"
+            | "turn/started"
+            | "turn/completed"
+            | "error"
+    )
+}
+
+/// Resolves the user-private Unix socket path for host live chat events.
+pub fn live_stream_socket_path() -> PathBuf {
+    if let Ok(raw) = std::env::var(LIVE_STREAM_SOCKET_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Some(rest) = trimmed.strip_prefix("~/") {
+                return home_dir().join(rest);
+            }
+            return PathBuf::from(trimmed);
+        }
+    }
+    cache_dir().join(LIVE_STREAM_SOCKET_NAME)
+}
+
+/// Best-effort non-blocking Unix-socket publisher for live Codex notifications.
+///
+/// Runs on a dedicated background writer thread so a missing/closed daemon socket
+/// or backpressure can never stall JSON-RPC forwarding to the Codex TUI.
+pub struct LiveStreamTap {
+    tx: Option<SyncSender<Option<Vec<u8>>>>,
+    thread: Option<JoinHandle<()>>,
+    disabled_until: Mutex<Option<Instant>>,
+    root_thread_id: Mutex<Option<String>>,
+}
+
+impl LiveStreamTap {
+    pub fn start(socket_path: Option<PathBuf>) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<Option<Vec<u8>>>(LIVE_TAP_QUEUE_CAPACITY);
+        let thread = std::thread::Builder::new()
+            .name("codex-live-tap".to_string())
+            .spawn(move || {
+                let mut sock: Option<UnixStream> = None;
+                let mut last_connect_fail: Option<Instant> = None;
+                while let Ok(Some(item)) = rx.recv() {
+                    if sock.is_none() {
+                        let now = Instant::now();
+                        if last_connect_fail
+                            .is_some_and(|t| now.duration_since(t) < LIVE_RETRY_COOLDOWN)
+                        {
+                            continue;
+                        }
+                        let path = socket_path.clone().unwrap_or_else(live_stream_socket_path);
+                        if !path.exists() {
+                            last_connect_fail = Some(now);
+                            continue;
+                        }
+                        match UnixStream::connect(&path) {
+                            Ok(candidate) => {
+                                let _ =
+                                    candidate.set_write_timeout(Some(Duration::from_millis(500)));
+                                sock = Some(candidate);
+                            }
+                            Err(_) => {
+                                last_connect_fail = Some(now);
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(ref mut s) = sock {
+                        if s.write_all(&item).is_err() {
+                            last_connect_fail = Some(Instant::now());
+                            sock = None;
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx: Some(tx),
+            thread,
+            disabled_until: Mutex::new(None),
+            root_thread_id: Mutex::new(None),
+        }
+    }
+
+    pub fn set_root_thread_id(&self, thread_id: &str) {
+        if !thread_id.is_empty() {
+            if let Ok(mut g) = self.root_thread_id.lock() {
+                *g = Some(thread_id.to_string());
+            }
+        }
+    }
+
+    pub fn observe_outgoing(&self, message: &Value) {
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            return;
+        };
+        if !is_live_stream_method(method) {
+            return;
+        }
+        let thread_id = message
+            .pointer("/params/threadId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| self.root_thread_id.lock().ok().and_then(|g| g.clone()));
+        let Some(thread_id) = thread_id else {
+            return;
+        };
+        if let Ok(g) = self.disabled_until.lock() {
+            if g.is_some_and(|until| Instant::now() < until) {
+                return;
+            }
+        }
+        let envelope = json!({
+            "v": 1,
+            "runtime": "codex",
+            "session_id": thread_id,
+            "event": message,
+        });
+        let Ok(mut payload) = serde_json::to_vec(&envelope) else {
+            return;
+        };
+        payload.push(b'\n');
+        if let Some(ref tx) = self.tx {
+            if let Err(TrySendError::Full(_)) = tx.try_send(Some(payload)) {
+                // Pause briefly rather than dropping partial characters silently.
+                if let Ok(mut g) = self.disabled_until.lock() {
+                    *g = Some(Instant::now() + LIVE_RETRY_COOLDOWN);
+                }
+            }
+        }
+    }
+
+    pub fn close(mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(None);
+            drop(tx);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for LiveStreamTap {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(None);
+            drop(tx);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn abs_path_string(raw: &str) -> String {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_string_lossy().into_owned()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p).to_string_lossy().into_owned()
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Separates `codex` invocation argv (`["codex", ...]`) into `(tui_args, server_args)`.
-/// Strips `--no-daemon` and `--remote` because the TUI connects to our local Unix socket
-/// and `app-server` runs over stdio.
+/// Strips `--no-daemon`, `--remote`, `--dangerously-bypass-approvals-and-sandbox`, and
+/// `--add-dir` from `tui_args`, translating local launch policy and workspace roots onto
+/// `app-server --stdio` `-c` overrides.
 pub fn parse_remote_launch_args(args: &[String]) -> (Vec<String>, Vec<String>) {
     let mut tui_args = Vec::new();
-    let mut server_args = vec![
-        "app-server".to_string(),
-        "--listen".to_string(),
-        "stdio://".to_string(),
-    ];
+    let mut roots = Vec::new();
+    let mut auto_approve = false;
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
-    let mut skip_next = false;
-    for tok in rest {
-        if skip_next {
-            skip_next = false;
-            continue;
+    let mut idx = 0;
+    while idx < rest.len() {
+        let tok = &rest[idx];
+        if tok == "--" {
+            tui_args.extend_from_slice(&rest[idx..]);
+            break;
         }
         if tok == NO_DAEMON_FLAG {
+            idx += 1;
             continue;
         }
         if tok == "--remote" {
-            skip_next = true;
+            idx += 2;
             continue;
         }
         if tok.starts_with("--remote=") {
+            idx += 1;
             continue;
         }
         if tok == AUTO_APPROVE_FLAG {
-            server_args.push(tok.clone());
+            auto_approve = true;
+            idx += 1;
+            continue;
+        }
+        if tok == "--add-dir" {
+            if let Some(dir) = rest.get(idx + 1).filter(|s| !s.is_empty()) {
+                roots.push(abs_path_string(dir));
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(dir) = tok.strip_prefix("--add-dir=") {
+            if !dir.is_empty() {
+                roots.push(abs_path_string(dir));
+            }
+            idx += 1;
+            continue;
         }
         tui_args.push(tok.clone());
+        idx += 1;
+    }
+
+    let mut server_args = vec!["app-server".to_string(), "--stdio".to_string()];
+    if auto_approve {
+        server_args.push("-c".to_string());
+        server_args.push("approval_policy=never".to_string());
+        server_args.push("-c".to_string());
+        server_args.push("sandbox_mode=danger-full-access".to_string());
+    }
+    if !roots.is_empty() {
+        if let Ok(encoded) = serde_json::to_string(&roots) {
+            let safe = encoded.replace('\x7f', r"\u007f");
+            server_args.push("-c".to_string());
+            server_args.push(format!("sandbox_workspace_write.writable_roots={safe}"));
+        }
     }
     (tui_args, server_args)
 }
@@ -185,6 +400,54 @@ pub fn write_verified_codex_claim(
     write_codex_claim_to(claim_path, &claim).is_ok()
 }
 
+/// Inspects an outgoing `app-server` JSON-RPC line, updates `pending` / `root_thread_id`,
+/// writes a `CodexClaim` on `thread/start|resume|fork` responses, and forwards live stream
+/// notifications to `tap` if provided.
+#[allow(clippy::too_many_arguments)]
+pub fn observe_rpc_line_with_tap(
+    line: &str,
+    pending: &mut HashMap<String, String>,
+    root_thread_id: &mut Option<String>,
+    claim_path: Option<&Path>,
+    pid: u32,
+    sessions_root_override: Option<&Path>,
+    claims_dir_override: Option<&Path>,
+    tap: Option<&LiveStreamTap>,
+) -> bool {
+    let Ok(msg) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    let mut wrote_claim = false;
+    if let Some(key) = request_key(&msg) {
+        if pending.remove(&key).is_some() {
+            if let Some(thread) = msg.pointer("/result/thread").and_then(Value::as_object) {
+                if let Some(thread_id) = thread.get("id").and_then(Value::as_str) {
+                    *root_thread_id = Some(thread_id.to_string());
+                    if let Some(t) = tap {
+                        t.set_root_thread_id(thread_id);
+                    }
+                    if let (Some(path_str), Some(dest)) =
+                        (thread.get("path").and_then(Value::as_str), claim_path)
+                    {
+                        wrote_claim = write_verified_codex_claim(
+                            dest,
+                            thread_id,
+                            path_str,
+                            pid,
+                            sessions_root_override,
+                            claims_dir_override,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(t) = tap {
+        t.observe_outgoing(&msg);
+    }
+    wrote_claim
+}
+
 /// Inspects an outgoing `app-server` JSON-RPC line and updates `pending` / `root_thread_id`
 /// and writes a `CodexClaim` when a `thread/start|resume|fork` response returns `thread.{id, path}`.
 pub fn observe_rpc_line(
@@ -196,35 +459,15 @@ pub fn observe_rpc_line(
     sessions_root_override: Option<&Path>,
     claims_dir_override: Option<&Path>,
 ) -> bool {
-    let Ok(msg) = serde_json::from_str::<Value>(line) else {
-        return false;
-    };
-    let Some(key) = request_key(&msg) else {
-        return false;
-    };
-    let Some(_method) = pending.remove(&key) else {
-        return false;
-    };
-    let Some(thread) = msg.pointer("/result/thread").and_then(Value::as_object) else {
-        return false;
-    };
-    let Some(thread_id) = thread.get("id").and_then(Value::as_str) else {
-        return false;
-    };
-    *root_thread_id = Some(thread_id.to_string());
-    let Some(path_str) = thread.get("path").and_then(Value::as_str) else {
-        return false;
-    };
-    let Some(dest) = claim_path else {
-        return false;
-    };
-    write_verified_codex_claim(
-        dest,
-        thread_id,
-        path_str,
+    observe_rpc_line_with_tap(
+        line,
+        pending,
+        root_thread_id,
+        claim_path,
         pid,
         sessions_root_override,
         claims_dir_override,
+        None,
     )
 }
 
@@ -334,8 +577,7 @@ pub fn websocket_accept_key(client_key: &str) -> String {
     base64_encode(&sha1_digest(combined.as_bytes()))
 }
 
-fn ws_handshake(stream: &mut UnixStream) -> Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+fn ws_handshake(reader: &mut BufReader<UnixStream>, writer: &mut UnixStream) -> Result<()> {
     let mut sec_key = None;
     loop {
         let mut line = String::new();
@@ -356,8 +598,8 @@ fn ws_handshake(stream: &mut UnixStream) -> Result<()> {
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );
-    stream.write_all(resp.as_bytes())?;
-    stream.flush()?;
+    writer.write_all(resp.as_bytes())?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -368,13 +610,14 @@ enum WsFrame {
     Other,
 }
 
-fn ws_read_frame<R: Read>(r: &mut R) -> Result<Option<WsFrame>> {
+fn ws_read_single_frame<R: Read>(r: &mut R) -> Result<Option<(bool, u8, Vec<u8>)>> {
     let mut hdr = [0u8; 2];
     match r.read_exact(&mut hdr) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e.into()),
     }
+    let fin = (hdr[0] & 0x80) != 0;
     let opcode = hdr[0] & 0x0f;
     let masked = (hdr[1] & 0x80) != 0;
     let mut len = (hdr[1] & 0x7f) as u64;
@@ -401,13 +644,53 @@ fn ws_read_frame<R: Read>(r: &mut R) -> Result<Option<WsFrame>> {
             *b ^= mask[i % 4];
         }
     }
-    match opcode {
-        0x1 => Ok(Some(WsFrame::Text(
-            String::from_utf8_lossy(&payload).into_owned(),
-        ))),
-        0x8 => Ok(Some(WsFrame::Close)),
-        0x9 => Ok(Some(WsFrame::Ping(payload))),
-        _ => Ok(Some(WsFrame::Other)),
+    Ok(Some((fin, opcode, payload)))
+}
+
+fn ws_read_frame<R: Read>(r: &mut R) -> Result<Option<WsFrame>> {
+    let mut text_buf: Option<Vec<u8>> = None;
+    loop {
+        let Some((fin, opcode, payload)) = ws_read_single_frame(r)? else {
+            return Ok(None);
+        };
+        match opcode {
+            0x8 => return Ok(Some(WsFrame::Close)),
+            0x9 => return Ok(Some(WsFrame::Ping(payload))),
+            0xA => {
+                if text_buf.is_none() {
+                    return Ok(Some(WsFrame::Other));
+                }
+            }
+            0x1 => {
+                if fin {
+                    return Ok(Some(WsFrame::Text(
+                        String::from_utf8_lossy(&payload).into_owned(),
+                    )));
+                }
+                text_buf = Some(payload);
+            }
+            0x0 => {
+                if let Some(ref mut buf) = text_buf {
+                    if buf.len().saturating_add(payload.len()) > 64 * 1024 * 1024 {
+                        bail!("fragmented websocket message too large");
+                    }
+                    buf.extend_from_slice(&payload);
+                    if fin {
+                        let done = text_buf.take().unwrap_or_default();
+                        return Ok(Some(WsFrame::Text(
+                            String::from_utf8_lossy(&done).into_owned(),
+                        )));
+                    }
+                } else if fin {
+                    return Ok(Some(WsFrame::Other));
+                }
+            }
+            _ => {
+                if text_buf.is_none() {
+                    return Ok(Some(WsFrame::Other));
+                }
+            }
+        }
     }
 }
 
@@ -431,7 +714,8 @@ fn ws_write_frame<W: Write>(w: &mut W, opcode: u8, payload: &[u8]) -> Result<()>
 }
 
 /// Runs the Codex app-server Unix-socket bridge (`codex ...`), writing verified
-/// `CodexClaim` JSON at `$CORRAL_CODEX_CLAIM_PATH` and returning the TUI exit code.
+/// `CodexClaim` JSON at `$CORRAL_CODEX_CLAIM_PATH`, tapping live streaming notifications
+/// to `live-stream.sock`, and returning the TUI exit code.
 pub fn run_codex_proxy(args: &[String]) -> Result<i32> {
     if args.is_empty() {
         bail!("Codex launch command is missing");
@@ -439,6 +723,7 @@ pub fn run_codex_proxy(args: &[String]) -> Result<i32> {
     let codex = crate::shell_env::which(&args[0])
         .with_context(|| format!("Codex executable '{}' is unavailable", args[0]))?;
     let (tui_args, server_args) = parse_remote_launch_args(args);
+    let tap = Arc::new(LiveStreamTap::start(None));
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -485,11 +770,13 @@ pub fn run_codex_proxy(args: &[String]) -> Result<i32> {
         .spawn()
         .with_context(|| format!("failed spawning {} --remote", codex.display()))?;
 
-    let (mut stream, _) = listener.accept().context("codex TUI failed connecting")?;
-    ws_handshake(&mut stream)?;
+    let (stream, _) = listener.accept().context("codex TUI failed connecting")?;
+    let mut write_sock = stream.try_clone()?;
+    let mut ws_reader = BufReader::new(stream);
+    ws_handshake(&mut ws_reader, &mut write_sock)?;
 
     let pending: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
-    let writer_stream = Arc::new(Mutex::new(stream.try_clone()?));
+    let writer_stream = Arc::new(Mutex::new(write_sock));
     let claim_path = std::env::var(CODEX_CLAIM_PATH_ENV)
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -498,6 +785,7 @@ pub fn run_codex_proxy(args: &[String]) -> Result<i32> {
 
     let pending_out = Arc::clone(&pending);
     let ws_out = Arc::clone(&writer_stream);
+    let tap_out = Arc::clone(&tap);
     let out_thread = std::thread::spawn(move || {
         let mut reader = BufReader::new(upstream_stdout);
         let mut root_tid = None;
@@ -509,7 +797,7 @@ pub fn run_codex_proxy(args: &[String]) -> Result<i32> {
             let trimmed = line.trim_end_matches(['\r', '\n']);
             {
                 let mut map = pending_out.lock().unwrap_or_else(|e| e.into_inner());
-                observe_rpc_line(
+                observe_rpc_line_with_tap(
                     trimmed,
                     &mut map,
                     &mut root_tid,
@@ -517,6 +805,7 @@ pub fn run_codex_proxy(args: &[String]) -> Result<i32> {
                     pid,
                     None,
                     None,
+                    Some(&tap_out),
                 );
             }
             if let Ok(mut ws) = ws_out.lock() {
@@ -528,9 +817,8 @@ pub fn run_codex_proxy(args: &[String]) -> Result<i32> {
         }
     });
 
-    let mut ws_in = stream;
     let mut up_in = upstream_stdin;
-    while let Ok(Some(frame)) = ws_read_frame(&mut ws_in) {
+    while let Ok(Some(frame)) = ws_read_frame(&mut ws_reader) {
         match frame {
             WsFrame::Text(text) => {
                 {
@@ -556,6 +844,9 @@ pub fn run_codex_proxy(args: &[String]) -> Result<i32> {
     let _ = upstream.kill();
     let _ = upstream.wait();
     let _ = out_thread.join();
+    if let Ok(owned) = Arc::try_unwrap(tap) {
+        owned.close();
+    }
     Ok(status.code().unwrap_or(1))
 }
 
@@ -570,16 +861,28 @@ mod tests {
             "codex".into(),
             "--no-daemon".into(),
             "--dangerously-bypass-approvals-and-sandbox".into(),
+            "--add-dir".into(),
+            "/tmp/extra".into(),
             "--remote".into(),
             "unix:///tmp/old.sock".into(),
             "resume".into(),
             "019c0000-0000-7000-8000-000000000001".into(),
         ];
         let (tui, srv) = parse_remote_launch_args(&args);
-        assert!(!tui.iter().any(|a| a == "--no-daemon" || a == "--remote"));
+        assert!(!tui.iter().any(|a| {
+            a == "--no-daemon"
+                || a == "--remote"
+                || a == "--dangerously-bypass-approvals-and-sandbox"
+                || a == "--add-dir"
+        }));
         assert!(tui.contains(&"resume".to_string()));
         assert_eq!(srv[0], "app-server");
-        assert!(srv.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert_eq!(srv[1], "--stdio");
+        assert!(srv.contains(&"approval_policy=never".to_string()));
+        assert!(srv.contains(&"sandbox_mode=danger-full-access".to_string()));
+        assert!(srv
+            .iter()
+            .any(|s| s.starts_with("sandbox_workspace_write.writable_roots=")));
     }
 
     #[test]
@@ -651,10 +954,71 @@ mod tests {
     }
 
     #[test]
+    fn live_stream_tap_delivers_codex_notifications_to_unix_socket() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("corral-tap-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("live.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let reader_thread = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut br = BufReader::new(conn);
+            let mut line = String::new();
+            br.read_line(&mut line).unwrap();
+            line
+        });
+
+        let tap = LiveStreamTap::start(Some(sock_path.clone()));
+        tap.set_root_thread_id("thread-42");
+        let mut pending = HashMap::new();
+        let mut root_tid = Some("thread-42".to_string());
+        observe_rpc_line_with_tap(
+            r#"{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"hello"}}"#,
+            &mut pending,
+            &mut root_tid,
+            None,
+            100,
+            None,
+            None,
+            Some(&tap),
+        );
+        tap.close();
+
+        let received = reader_thread.join().unwrap();
+        let parsed: Value = serde_json::from_str(received.trim()).unwrap();
+        assert_eq!(parsed["v"], 1);
+        assert_eq!(parsed["runtime"], "codex");
+        assert_eq!(parsed["session_id"], "thread-42");
+        assert_eq!(parsed["event"]["method"], "item/agentMessage/delta");
+        assert_eq!(parsed["event"]["params"]["delta"], "hello");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn websocket_accept_key_matches_rfc6455_vector() {
         assert_eq!(
             websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    #[test]
+    fn ws_read_frame_reassembles_fragmented_text_frames() {
+        // Two unmasked frames: FIN=0 opcode=1 ("hel"), FIN=1 opcode=0 ("lo")
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0x01, 0x03]);
+        raw.extend_from_slice(b"hel");
+        raw.extend_from_slice(&[0x80, 0x02]);
+        raw.extend_from_slice(b"lo");
+        let mut cursor = std::io::Cursor::new(raw);
+        match ws_read_frame(&mut cursor).unwrap().unwrap() {
+            WsFrame::Text(t) => assert_eq!(t, "hello"),
+            _ => panic!("expected reassembled text frame"),
+        }
     }
 }

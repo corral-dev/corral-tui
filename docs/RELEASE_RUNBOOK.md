@@ -122,6 +122,10 @@ that repository's lanes rerun from the start. Refresh is refused once a lane has
 - New warning: fix it if it is in owned code. Otherwise register it with an assessment.
 - New Linux failure: fix it. Register it only after showing that it also fails on the
   previous release tag on the same host, or after you have identified an environment cause.
+  CLI history fixtures that expect Claude Code and Codex in query results provide disposable
+  executables on their own `PATH`; the installed-runtime filter must not depend on the CI host's setup.
+  The Linux release gate requires Cargo on its configured host and a real full-suite report;
+  the version, describe, and TUI archive smoke checks alone do not establish suite coverage.
 - Leak-gate block on the public tag push (2026-11-17): the updated `generic-api-key` rule
   flagged three public-by-design values — the Developer Team ID inside the Keychain access
   group (also public in `project.yml`), a SHA-256 asset hash in the ChatDiagrams manifest and

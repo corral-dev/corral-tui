@@ -489,6 +489,19 @@ impl AppState {
         }
     }
 
+    pub(crate) fn resumable_preview(&self, idx: usize) -> Option<&SessionItem> {
+        let pane = self.panes.get(idx)?;
+        if pane.tmux_name.is_some()
+            || pane.pending_launch
+            || pane.startup_failure.is_some()
+            || pane.restarting
+        {
+            return None;
+        }
+        self.lookup_session(&pane.session_key)
+            .filter(|session| !session.live || session.hosted_tmux_name.is_some())
+    }
+
     pub fn default_pane_size(&self) -> (u16, u16) {
         let width = self
             .hits

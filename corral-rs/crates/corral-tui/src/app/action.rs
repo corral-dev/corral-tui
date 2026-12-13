@@ -264,6 +264,7 @@ pub enum Effect {
     SetSidebarWidth(u16),
     SetSidebarVisible(bool),
     SetSmartListEnabled(bool),
+    SetUiLang(crate::core::i18n::UiLangPref),
     ActivateSmartList,
     DeactivateSmartList,
     RefreshSmartList {

@@ -2,7 +2,8 @@
 //! `session.copy`, `session.handoff`, `session.stop`, `session.delete`, `session.export`,
 //! `session.interrupt`), input delivery (`input.*`), and bounded media reads (`media.*`).
 
-use std::collections::HashMap;
+mod pi_uploads;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -63,9 +64,7 @@ fn wait_for_startup_failure(socket: &str, tmux_name: &str) -> Result<(), String>
                         .map(str::trim)
                         .rfind(|l| !l.is_empty())
                         .unwrap_or("");
-                    let _ = std::process::Command::new(tmux_bin())
-                        .args(["-L", socket, "kill-session", "-t", tmux_name])
-                        .status();
+                    let _ = corral_core::scanner::kill_tmux_session_and_reap(socket, tmux_name);
                     if code != "0" {
                         if last_line.is_empty() {
                             return Err(format!("assistant exited immediately (code {code})"));
@@ -124,14 +123,78 @@ fn verify_pane_absent_after_kill(socket: &str, pane: &str) -> bool {
     false
 }
 
-pub(crate) fn spawn_hosted_tmux_pub(
+/// Fast non-blocking variant for `session.new` and `session.setModel` respawns:
+/// returns immediately once tmux spawns the detached pane instead of blocking
+/// 350-1000ms in `wait_for_startup_failure` while the agent TUI boots.
+pub(crate) fn spawn_hosted_tmux_fast(
     runtime: &str,
     ident: &str,
     cwd: &str,
     argv: &[String],
     theme: Option<&[u8]>,
 ) -> Result<String, String> {
-    spawn_hosted_tmux(runtime, ident, cwd, argv, theme)
+    spawn_hosted_tmux_inner(runtime, ident, cwd, argv, theme, false)
+}
+
+fn configured_tmux_sockets() -> &'static Mutex<HashSet<String>> {
+    static SOCKETS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SOCKETS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+const FRESH_PANE_SETTLE_WINDOW: Duration = Duration::from_secs(10);
+
+fn freshly_spawned_panes() -> &'static Mutex<HashMap<String, Instant>> {
+    static PANES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    PANES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mark_pane_freshly_spawned(pane: &str) {
+    let mut guard = freshly_spawned_panes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    guard.retain(|_, ts| now.duration_since(*ts) < FRESH_PANE_SETTLE_WINDOW);
+    guard.insert(pane.to_string(), now);
+}
+
+fn take_freshly_spawned_pane(pane: &str) -> bool {
+    let mut guard = freshly_spawned_panes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match guard.remove(pane) {
+        Some(ts) => ts.elapsed() < FRESH_PANE_SETTLE_WINDOW,
+        None => false,
+    }
+}
+
+const INITIAL_PROMPT_BUSY_WINDOW: Duration = Duration::from_secs(60);
+
+fn initial_prompt_busy_panes() -> &'static Mutex<HashMap<String, Instant>> {
+    static BUSY: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    BUSY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn mark_pane_initial_prompt_busy(pane: &str) {
+    let mut guard = initial_prompt_busy_panes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    guard.retain(|_, ts| now.duration_since(*ts) < INITIAL_PROMPT_BUSY_WINDOW);
+    guard.insert(pane.to_string(), now);
+}
+
+pub(crate) fn is_pane_initial_prompt_busy(pane: &str) -> bool {
+    let mut guard = initial_prompt_busy_panes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match guard.get(pane).copied() {
+        Some(ts) if ts.elapsed() < INITIAL_PROMPT_BUSY_WINDOW => true,
+        Some(_) => {
+            guard.remove(pane);
+            false
+        }
+        None => false,
+    }
 }
 
 fn spawn_hosted_tmux(
@@ -140,6 +203,17 @@ fn spawn_hosted_tmux(
     cwd: &str,
     argv: &[String],
     theme: Option<&[u8]>,
+) -> Result<String, String> {
+    spawn_hosted_tmux_inner(runtime, ident, cwd, argv, theme, true)
+}
+
+fn spawn_hosted_tmux_inner(
+    runtime: &str,
+    ident: &str,
+    cwd: &str,
+    argv: &[String],
+    theme: Option<&[u8]>,
+    wait_for_startup: bool,
 ) -> Result<String, String> {
     if argv.is_empty() {
         return Err("empty launch argv".to_string());
@@ -183,15 +257,27 @@ fn spawn_hosted_tmux(
     if !status.success() {
         return Err("failed spawning hosted tmux session".to_string());
     }
-    let _ = corral_tmux::tmux_cmd_for_socket(&socket)
-        .args(["set-option", "-p", "-t", &tmux_name, "remain-on-exit", "on"])
-        .status();
-    let _ = corral_tmux::ensure_truecolor_on_socket(&socket);
-    ensure_manual_window_size(&socket);
+    let needs_socket_init = {
+        let mut guard = configured_tmux_sockets()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(socket.clone())
+    };
+    if needs_socket_init {
+        let _ = corral_tmux::ensure_truecolor_on_socket(&socket);
+        ensure_manual_window_size(&socket);
+    }
     if let Some(report) = theme {
         crate::terminal::send_theme_to_pane(&tmux_name, report);
     }
-    wait_for_startup_failure(&socket, &tmux_name)?;
+    if wait_for_startup {
+        let _ = corral_tmux::tmux_cmd_for_socket(&socket)
+            .args(["set-option", "-p", "-t", &tmux_name, "remain-on-exit", "on"])
+            .status();
+        wait_for_startup_failure(&socket, &tmux_name)?;
+    } else {
+        mark_pane_freshly_spawned(&tmux_name);
+    }
     Ok(tmux_name)
 }
 
@@ -202,7 +288,7 @@ const RESUME_INPUT_SETTLE_MAX_WAIT: Duration = Duration::from_secs(12);
 const RESUME_INPUT_SETTLE_POLL: Duration = Duration::from_millis(250);
 const RESUME_INPUT_SETTLE_STABLE_POLLS: usize = 4;
 
-fn per_key_resume_lock(canonical_key: &str) -> Arc<Mutex<()>> {
+pub(crate) fn per_key_resume_lock(canonical_key: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -325,6 +411,10 @@ fn ensure_hosted_pane_for_input(
         return Ok((existing, false));
     }
 
+    // Release any warm chat-mode ACP process before spawning tmux resume so
+    // the two backends never contend on the same native session.
+    crate::acp_chat::global_acp_chat_manager().release_for_handover(&canonical);
+
     let (runtime, sid) = canonical
         .split_once(':')
         .ok_or_else(|| ("usage_error", "key must be <runtime>:<id>".to_string()))?;
@@ -354,8 +444,8 @@ fn ensure_hosted_pane_for_input(
         .as_ref()
         .map(|r| r.path.clone())
         .unwrap_or_default();
-    let argv = corral_core::control::build_resume_argv(runtime, sid, &path, &cwd)
-        .ok_or_else(|| ("unavailable", "cannot build resume argv".to_string()))?;
+    let argv = corral_core::control::prepare_resume_argv(runtime, sid, &path, &cwd)
+        .map_err(|error| ("unavailable", error.message))?;
     let ident: String = sid
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -588,40 +678,30 @@ fn build_native_fork_plan(
     cwd: &str,
 ) -> Option<(String, Vec<String>)> {
     match source_rt {
-        "claude" => {
-            let mut argv =
-                corral_core::control::build_resume_argv(source_rt, &info.id, &info.path, cwd)?;
-            if !argv.iter().any(|x| x == "--fork-session") {
-                argv.push("--fork-session".to_string());
-            }
+        "pi" if !Path::new(&info.path).is_file() => None,
+        "claude" | "codex" | "pi" => {
+            let id = if source_rt == "codex" {
+                source_sid
+            } else {
+                &info.id
+            };
+            let argv = corral_core::control::prepare_fork_argv(
+                source_rt,
+                id,
+                &info.path,
+                cwd,
+                source_rt != "codex",
+            )
+            .ok()?;
             Some((fresh_short_ident(), argv))
         }
-        "codex" => Some((
-            fresh_short_ident(),
-            vec![
-                "codex".to_string(),
-                "--no-daemon".to_string(),
-                "fork".to_string(),
-                source_sid.to_string(),
-            ],
-        )),
-        "pi" => {
-            if info.path.is_empty() || !Path::new(&info.path).is_file() {
-                return None;
-            }
-            let mut argv = corral_core::control::build_create_argv("pi", cwd)?;
-            argv.push("--fork".to_string());
-            argv.push(info.path.clone());
+        "opencode" if opencode_supports_fork_flag() => {
+            let argv =
+                corral_core::control::prepare_fork_argv(source_rt, &info.id, &info.path, cwd, true)
+                    .ok()?;
             Some((fresh_short_ident(), argv))
         }
         "opencode" => {
-            if opencode_supports_fork_flag() {
-                let mut argv = corral_core::control::build_create_argv("opencode", cwd)?;
-                argv.push("-s".to_string());
-                argv.push(info.id.clone());
-                argv.push("--fork".to_string());
-                return Some((fresh_short_ident(), argv));
-            }
             let db_path = if !info.path.is_empty() && Path::new(&info.path).is_file() {
                 PathBuf::from(&info.path)
             } else {
@@ -632,12 +712,13 @@ fn build_native_fork_plan(
                     .join("opencode.db")
             };
             let cloned_id = clone_opencode_session_id(&db_path, &info.id)?;
-            let argv = corral_core::control::build_resume_argv(
+            let argv = corral_core::control::prepare_resume_argv(
                 "opencode",
                 &cloned_id,
                 &db_path.display().to_string(),
                 cwd,
-            )?;
+            )
+            .ok()?;
             Some((cloned_id, argv))
         }
         "cursor" => {
@@ -707,12 +788,19 @@ fn spawn_session_with_options(
         ));
     }
     let abs_cwd = Path::new(cwd).is_absolute().then_some(cwd);
-    let argv = seshctl_core::runtime::build_create_plan(
+    let has_initial_prompt = initial_prompt.map(str::trim).is_some_and(|s| !s.is_empty());
+    let extra_args = if has_initial_prompt {
+        seshctl_core::runtime::owned_terminal_args(runtime)
+    } else {
+        Vec::new()
+    };
+    let mut argv = seshctl_core::runtime::build_create_plan(
         runtime,
         abs_cwd,
         &seshctl_core::runtime::CreatePlanOptions {
             model,
             auto_approve: true,
+            extra_args: &extra_args,
             ..Default::default()
         },
     )
@@ -726,23 +814,45 @@ fn spawn_session_with_options(
         )
     })?;
 
+    // If no explicit model was requested on `session.new`, apply the user's
+    // remembered Corral default model & effort for this runtime so the launched
+    // agent matches what the client shows on frame 0.
+    if model.is_none() {
+        let (saved_m, saved_e) = crate::model_switch::load_runtime_default(runtime);
+        if saved_m.is_some() || saved_e.is_some() {
+            let extra = crate::model_switch::build_resume_extra_argv(
+                runtime,
+                saved_m.as_deref(),
+                saved_e.as_deref(),
+            );
+            argv = crate::model_switch::apply_switch_argv_to_plan(runtime, argv, &extra);
+        }
+    }
+
     let mut rand_bytes = [0u8; 4];
     let _ = getrandom::getrandom(&mut rand_bytes);
     let ident = format!("{:08x}", u32::from_be_bytes(rand_bytes));
-    let tmux_name = spawn_hosted_tmux(runtime, &ident, cwd, &argv, theme)
+    let tmux_name = spawn_hosted_tmux_fast(runtime, &ident, cwd, &argv, theme)
         .map_err(|msg| ("unavailable", msg))?;
 
     if let Some(prompt_text) = initial_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        mark_pane_initial_prompt_busy(&tmux_name);
         let pane_clone = tmux_name.clone();
         let text_clone = prompt_text.to_string();
+        let runtime_clone = runtime.to_string();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1200));
             let backend = corral_core::control::bound_asc_backend(&pane_clone);
-            let _ = backend.submit_text(&pane_clone, &text_clone, true);
+            let _ = backend.submit_text_verified(&pane_clone, &text_clone, &runtime_clone, true);
         });
     }
 
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::model_switch::record_switch_override(runtime, &ident, Some(m), None);
+    }
+    let (cur_model, cur_effort) = crate::model_switch::resolve_session_model(runtime, &ident, "");
+
     let key = format!("{runtime}:{ident}");
+    crate::message_cache::global_message_cache().mark_fresh_placeholder(&key);
     let now = now_unix_f64();
     Ok(json!({
         "session": {
@@ -767,10 +877,57 @@ fn spawn_session_with_options(
             "last_user": initial_prompt.unwrap_or(""),
             "last_agent": "",
             "completion_id": "",
+            "model": cur_model,
+            "reasoning_level": cur_effort,
             "rich": true,
             "pinned": false,
         }
     }))
+}
+
+/// Submit key for chat-mode `input.text`.
+///
+/// Client chat sends always steer into a running turn, never park as a
+/// follow-up (owner ruling 2026-09-11, Antigravity correction 2026-11-18;
+/// see `REMOTE_KNOWLEDGE_BASE.md`). Antigravity's default `queuedMessages =
+/// "queue"` turns a mid-turn `Enter` into a queued follow-up, so it submits
+/// with the runtime's steering key (`M-m`), which also submits normally when
+/// idle. Only a `waiting` session (the agent asked a question) keeps `Enter`.
+/// `attention` is resolved lazily so other runtimes pay nothing.
+pub(crate) fn input_submit_key(
+    runtime: &str,
+    attention: impl FnOnce() -> Option<String>,
+) -> &'static str {
+    choose_input_submit_key(
+        seshctl_core::runtime::steering_submit_key(runtime),
+        attention,
+    )
+}
+
+fn choose_input_submit_key(
+    steering_key: &'static str,
+    attention: impl FnOnce() -> Option<String>,
+) -> &'static str {
+    if steering_key == seshctl_core::runtime::SUBMIT_KEY_ENTER {
+        return steering_key;
+    }
+    if attention().as_deref() == Some("waiting") {
+        return seshctl_core::runtime::SUBMIT_KEY_ENTER;
+    }
+    steering_key
+}
+
+/// Chat-mode text delivery into a hosted pane with steering semantics.
+fn submit_input_text(
+    backend: &seshctl_core::terminal::TmuxBackend,
+    pane: &str,
+    text: &str,
+    runtime: &str,
+    submit: bool,
+    attention: impl FnOnce() -> Option<String>,
+) -> Result<(), seshctl_core::errors::ControlError> {
+    let submit_key = input_submit_key(runtime, attention);
+    backend.submit_text_verified_with_key(pane, text, runtime, submit, submit_key)
 }
 
 /// Returns true if `method` is a session lifecycle, input, or media action RPC.
@@ -846,6 +1003,108 @@ pub fn handle_session_action_rpc(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let theme = crate::rpc::remember_client_theme(ctx, params);
+            crate::message_cache::global_message_cache().clear_fresh_placeholder(key);
+            // Wait for any in-flight `session.setModel` respawn on the same key
+            // and converge any deferred model switch once idle, then release
+            // before `ensure_hosted_pane_for_input` (which acquires the same lock).
+            let canonical_for_lock = crate::rpc::resolve_canonical_session_key(key);
+            crate::rpc::sessions::flush_pending_model_switch_if_idle(
+                &canonical_for_lock,
+                theme.as_deref(),
+            );
+            {
+                let key_lock = per_key_resume_lock(&canonical_for_lock);
+                drop(key_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+            // Chat-mode ACP fast path: when submitting plain text to an unhosted
+            // session whose runtime supports silent ACP resume (e.g. Antigravity
+            // `agy acp`, OpenCode `opencode acp`, or installed `codex-acp` /
+            // `claude-agent-acp`), execute over persistent warm ACP stdio with
+            // live token streaming instead of booting a full tmux PTY. Falls back
+            // transparently to tmux if ACP spawn/resume fails.
+            if submit
+                && !key.starts_with("shell:")
+                && !crate::model_switch::has_pending_switch(&canonical_for_lock)
+                && find_hosted_pane_for_key(key).is_none()
+                && find_hosted_pane_for_key(&canonical_for_lock).is_none()
+            {
+                if let Some((acp_rt, acp_sid)) = canonical_for_lock.split_once(':') {
+                    if is_active_runtime(acp_rt)
+                        && crate::acp_chat::is_eligible_for_chat_acp(acp_rt)
+                    {
+                        let acp_result = {
+                            let key_lock = per_key_resume_lock(&canonical_for_lock);
+                            let _guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if find_hosted_pane_for_key(key).is_some()
+                                || find_hosted_pane_for_key(&canonical_for_lock).is_some()
+                            {
+                                None
+                            } else {
+                                let resolved = corral_core::search_index::global_search_service()
+                                    .find_session_info(&canonical_for_lock)
+                                    .or_else(|| {
+                                        let opts = seshkit_core::parsers::ScanOptions {
+                                            limit: 500,
+                                            include_missing_cwd: true,
+                                            home: corral_core::paths::home_dir(),
+                                        };
+                                        seshkit_core::commands::resolve_ref(
+                                            &canonical_for_lock,
+                                            &opts,
+                                        )
+                                        .ok()
+                                    });
+                                let default_home =
+                                    corral_core::paths::home_dir().display().to_string();
+                                let cwd = resolved
+                                    .as_ref()
+                                    .map(|r| r.cwd.clone())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(default_home);
+                                crate::acp_chat::global_acp_chat_manager()
+                                    .submit_turn(&canonical_for_lock, acp_rt, acp_sid, &cwd, text)
+                                    .ok()
+                            }
+                        };
+                        if let Some(res) = acp_result {
+                            let now = corral_core::attention::now_unix_f64();
+                            let _ = corral_core::attention::mark_turn_submitted(
+                                &corral_core::paths::attention_db_path(),
+                                acp_rt,
+                                acp_sid,
+                                now,
+                            );
+                            corral_core::attention::notify_daemon_wake();
+                            if let Some(c) = ctx {
+                                let cmd_id_opt = params.get("command_id").and_then(Value::as_str);
+                                c.hub.broadcast_session_input_echo(key, text, cmd_id_opt);
+                                let payload = crate::rpc::session_list::build_sessions_list_payload(
+                                    &json!({}),
+                                );
+                                if let Some(ver) = payload
+                                    .get("version")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                {
+                                    c.hub.broadcast_sessions_if_changed(&ver, payload);
+                                }
+                            }
+                            let payload = json!({
+                                "ok": true,
+                                "status": "delivered",
+                                "backend": "acp",
+                                "reused": res.reused_warm,
+                                "turn_id": res.turn_id,
+                            });
+                            if !cmd_id.is_empty() {
+                                crate::command_receipts::global_receipts()
+                                    .complete(cmd_id, &payload);
+                            }
+                            return ok_response(req_id, payload);
+                        }
+                    }
+                }
+            }
             let (pane, resumed) = match ensure_hosted_pane_for_input(key, ctx, theme.as_deref()) {
                 Ok(pair) => pair,
                 Err((code, msg)) => {
@@ -855,7 +1114,7 @@ pub fn handle_session_action_rpc(
                     return err_response(req_id, code, &msg);
                 }
             };
-            if resumed {
+            if resumed || take_freshly_spawned_pane(&pane) {
                 if let Err(msg) = wait_for_resumed_pane_ready(&pane, RESUME_INPUT_SETTLE_MAX_WAIT) {
                     if !cmd_id.is_empty() {
                         crate::command_receipts::global_receipts().fail(
@@ -868,12 +1127,41 @@ pub fn handle_session_action_rpc(
                 }
             }
             let canonical = crate::rpc::resolve_canonical_session_key(key);
+            let staged = if submit && canonical.starts_with("pi:") {
+                match pi_uploads::take(ctx, &canonical, &pane, text) {
+                    Ok(batch) => batch,
+                    Err(msg) => {
+                        if !cmd_id.is_empty() {
+                            crate::command_receipts::global_receipts()
+                                .fail(cmd_id, "conflict", msg);
+                        }
+                        return err_response(req_id, "conflict", msg);
+                    }
+                }
+            } else {
+                None
+            };
+            let display_text = text;
+            let text = staged.as_deref().unwrap_or(text);
             let runtime = canonical
                 .split_once(':')
                 .map(|(rt, _)| rt)
                 .unwrap_or_else(|| key.split_once(':').map(|(rt, _)| rt).unwrap_or(""));
             let backend = corral_core::control::bound_asc_backend(&pane);
-            match backend.submit_text_verified(&pane, text, runtime, submit) {
+            let target = if submit && matches!(runtime, "opencode" | "cursor" | "antigravity") {
+                crate::rpc::sessions::resolve_input_target(&canonical)
+            } else {
+                None
+            };
+            let delivery = match target {
+                Some((state, id)) if state == "working" => {
+                    corral_core::control::steering::steer(&backend, &pane, runtime, &id, text)
+                }
+                other => submit_input_text(&backend, &pane, text, runtime, submit, || {
+                    other.map(|(state, _)| state)
+                }),
+            };
+            match delivery {
                 Ok(()) => {
                     if submit {
                         if let Some((rt, sid)) = canonical.split_once(':') {
@@ -888,7 +1176,8 @@ pub fn handle_session_action_rpc(
                         }
                         if let Some(c) = ctx {
                             let cmd_id = params.get("command_id").and_then(Value::as_str);
-                            c.hub.broadcast_session_input_echo(key, text, cmd_id);
+                            c.hub
+                                .broadcast_session_input_echo(key, display_text, cmd_id);
                             let payload =
                                 crate::rpc::session_list::build_sessions_list_payload(&json!({}));
                             if let Some(ver) = payload
@@ -938,11 +1227,16 @@ pub fn handle_session_action_rpc(
                 return err_response(req_id, "usage_error", "keys array must be non-empty");
             }
             let theme = crate::rpc::remember_client_theme(ctx, params);
+            let canonical_for_lock = crate::rpc::resolve_canonical_session_key(key);
+            crate::rpc::sessions::flush_pending_model_switch_if_idle(
+                &canonical_for_lock,
+                theme.as_deref(),
+            );
             let (pane, resumed) = match ensure_hosted_pane_for_input(key, ctx, theme.as_deref()) {
                 Ok(pair) => pair,
                 Err((code, msg)) => return err_response(req_id, code, &msg),
             };
-            if resumed {
+            if resumed || take_freshly_spawned_pane(&pane) {
                 if let Err(msg) = wait_for_resumed_pane_ready(&pane, RESUME_INPUT_SETTLE_MAX_WAIT) {
                     return err_response(req_id, "unavailable", &msg);
                 }
@@ -958,17 +1252,20 @@ pub fn handle_session_action_rpc(
             }
         }
         "input.question" => {
-            let Some(key) = params.get("key").and_then(Value::as_str) else {
+            let Some(raw_key) = params.get("key").and_then(Value::as_str) else {
                 return err_response(req_id, "usage_error", "missing required param: key");
             };
-            let pane = find_hosted_pane_for_key(key);
+            let canonical = crate::rpc::resolve_canonical_session_key(raw_key);
+            let pane =
+                find_hosted_pane_for_key(&canonical).or_else(|| find_hosted_pane_for_key(raw_key));
             if let Some(answers) = params.get("answers").filter(|v| v.is_array()) {
                 let request_id = params
                     .get("request_id")
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let cache = crate::message_cache::global_message_cache();
-                let (q_session, prompts) = if let Ok(info) = cache.resolve_session_info(key) {
+                let (q_session, prompts) = if let Ok(info) = cache.resolve_session_info(&canonical)
+                {
                     let msgs = cache
                         .get_or_load(&info, true)
                         .map(|(m, _)| m)
@@ -979,18 +1276,20 @@ pub fn handle_session_action_rpc(
                         id: info.id.clone(),
                         cwd: info.cwd.clone(),
                         path: info.path.clone(),
+                        live: info.live || pane.is_some(),
                         pane: pane.clone(),
                     };
                     let ps = crate::questions::pending_prompts(&qs, &msgs);
                     (qs, ps)
                 } else {
-                    let (rt, sid) = key.split_once(':').unwrap_or(("", key));
+                    let (rt, sid) = canonical.split_once(':').unwrap_or(("", &canonical));
                     let qs = crate::questions::QuestionSession {
-                        key: key.to_string(),
+                        key: canonical.clone(),
                         runtime: rt.to_string(),
                         id: sid.to_string(),
                         cwd: String::new(),
                         path: String::new(),
+                        live: pane.is_some(),
                         pane: pane.clone(),
                     };
                     (qs, Vec::new())
@@ -1135,8 +1434,8 @@ pub fn handle_session_action_rpc(
                 chunk_bytes
             };
 
-            if method == "input.file" && !cmd_id.is_empty() {
-                match crate::command_receipts::global_receipts().begin(cmd_id, "input.file", key) {
+            if !cmd_id.is_empty() {
+                match crate::command_receipts::global_receipts().begin(cmd_id, method, key) {
                     crate::command_receipts::ReceiptBegin::Duplicate(prev) => {
                         return ok_response(req_id, prev);
                     }
@@ -1151,18 +1450,23 @@ pub fn handle_session_action_rpc(
             }
 
             let theme = crate::rpc::remember_client_theme(ctx, params);
+            let canonical_for_lock = crate::rpc::resolve_canonical_session_key(key);
+            crate::rpc::sessions::flush_pending_model_switch_if_idle(
+                &canonical_for_lock,
+                theme.as_deref(),
+            );
             let (pane, resumed) = match ensure_hosted_pane_for_input(key, ctx, theme.as_deref()) {
                 Ok(pair) => pair,
                 Err((code, msg)) => {
-                    if method == "input.file" && !cmd_id.is_empty() {
+                    if !cmd_id.is_empty() {
                         crate::command_receipts::global_receipts().fail(cmd_id, code, &msg);
                     }
                     return err_response(req_id, code, &msg);
                 }
             };
-            if resumed {
+            if resumed || take_freshly_spawned_pane(&pane) {
                 if let Err(msg) = wait_for_resumed_pane_ready(&pane, RESUME_INPUT_SETTLE_MAX_WAIT) {
-                    if method == "input.file" && !cmd_id.is_empty() {
+                    if !cmd_id.is_empty() {
                         crate::command_receipts::global_receipts().fail(
                             cmd_id,
                             "unavailable",
@@ -1176,24 +1480,39 @@ pub fn handle_session_action_rpc(
             let saved = match stage_uploaded_file(filename, &bytes) {
                 Ok(p) => p,
                 Err(e) => {
-                    if method == "input.file" && !cmd_id.is_empty() {
+                    if !cmd_id.is_empty() {
                         crate::command_receipts::global_receipts().fail(cmd_id, "unavailable", &e);
                     }
                     return err_response(req_id, "unavailable", &e);
                 }
             };
             let path_str = saved.display().to_string();
+            if canonical_for_lock.starts_with("pi:") {
+                if let Err(msg) =
+                    pi_uploads::stage(ctx, &canonical_for_lock, &pane, path_str.clone())
+                {
+                    if !cmd_id.is_empty() {
+                        crate::command_receipts::global_receipts().fail(cmd_id, "conflict", msg);
+                    }
+                    return err_response(req_id, "conflict", msg);
+                }
+                let payload = json!({"ok":true,"status":"delivered","staged":true,"path":path_str,"pane":pane});
+                if !cmd_id.is_empty() {
+                    crate::command_receipts::global_receipts().complete(cmd_id, &payload);
+                }
+                return ok_response(req_id, payload);
+            }
             let backend = corral_core::control::bound_asc_backend(&pane);
             match backend.paste_text(&pane, &format!("{path_str} ")) {
                 Ok(()) => {
                     let payload = json!({ "ok": true, "status": "delivered", "path": path_str, "pane": pane });
-                    if method == "input.file" && !cmd_id.is_empty() {
+                    if !cmd_id.is_empty() {
                         crate::command_receipts::global_receipts().complete(cmd_id, &payload);
                     }
                     ok_response(req_id, payload)
                 }
                 Err(e) => {
-                    if method == "input.file" && !cmd_id.is_empty() {
+                    if !cmd_id.is_empty() {
                         crate::command_receipts::global_receipts()
                             .fail(cmd_id, &e.code, &e.message);
                     }
@@ -1213,7 +1532,18 @@ pub fn handle_session_action_rpc(
             let Some(key) = params.get("key").and_then(Value::as_str) else {
                 return err_response(req_id, "usage_error", "missing required param: key");
             };
+            let canonical = resolve_canonical_session_key(key);
             let Some(pane) = find_hosted_pane_for_key(key) else {
+                if crate::acp_chat::global_acp_chat_manager().interrupt(&canonical) {
+                    return ok_response(
+                        req_id,
+                        json!({
+                            "ok": true,
+                            "status": "interrupted",
+                            "backend": "acp",
+                        }),
+                    );
+                }
                 return err_response(req_id, "not_found", "session is not hosted in tmux");
             };
             let runtime = key.split_once(':').map(|(rt, _)| rt).unwrap_or("");
@@ -1351,14 +1681,11 @@ pub fn handle_session_action_rpc(
             let canonical = resolve_canonical_session_key(key);
             let key_lock = per_key_resume_lock(&canonical);
             let _resume_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if method == "session.restart" {
-                if let Some(pane) = find_hosted_pane_for_key(key) {
-                    let socket = corral_core::paths::socket_for_session_name(&pane);
-                    let _ = std::process::Command::new(tmux_bin())
-                        .args(["-L", &socket, "kill-session", "-t", &pane])
-                        .status();
-                }
-            }
+            crate::acp_chat::global_acp_chat_manager().release_for_handover(&canonical);
+            let existing = (method == "session.resume")
+                .then(|| find_hosted_pane_for_key(key))
+                .flatten();
+            let sid = canonical.split_once(':').map_or(sid, |(_, id)| id);
             let resolved = corral_core::search_index::global_search_service()
                 .find_session_info(key)
                 .or_else(|| {
@@ -1385,10 +1712,28 @@ pub fn handle_session_action_rpc(
                 .map(str::to_string)
                 .or_else(|| resolved.as_ref().map(|r| r.path.clone()))
                 .unwrap_or_default();
-            let Some(argv) = corral_core::control::build_resume_argv(runtime, sid, &path, &cwd)
-            else {
-                return err_response(req_id, "usage_error", "cannot build resume argv");
+            let argv = if existing.is_none() {
+                match corral_core::control::prepare_resume_argv(runtime, sid, &path, &cwd) {
+                    Ok(argv) => argv,
+                    Err(error) => return err_response(req_id, &error.code, &error.message),
+                }
+            } else {
+                Vec::new()
             };
+            if method == "session.restart" {
+                let cleared =
+                    crate::live_stream::global_live_stream_broker().clear_session(&canonical);
+                for sid in cleared {
+                    crate::push::broadcast_global_stream_event(
+                        &canonical,
+                        json!({ "op": "clear", "stream_id": sid }),
+                    );
+                }
+                if let Some(pane) = find_hosted_pane_for_key(key) {
+                    let socket = corral_core::paths::socket_for_session_name(&pane);
+                    let _ = corral_core::scanner::kill_tmux_session_and_reap(&socket, &pane);
+                }
+            }
             let ident: String = sid
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric())
@@ -1406,14 +1751,10 @@ pub fn handle_session_action_rpc(
                     .unwrap_or(key),
             );
             let theme = crate::rpc::remember_client_theme(ctx, params);
-            let tmux_name = if method == "session.resume" {
-                match find_hosted_pane_for_key(key) {
-                    Some(existing) => Ok(existing),
-                    None => spawn_hosted_tmux(runtime, &ident, &cwd, &argv, theme.as_deref()),
-                }
-            } else {
-                spawn_hosted_tmux(runtime, &ident, &cwd, &argv, theme.as_deref())
-            };
+            let tmux_name = existing.map_or_else(
+                || spawn_hosted_tmux(runtime, &ident, &cwd, &argv, theme.as_deref()),
+                Ok,
+            );
             match tmux_name {
                 Ok(tmux_name) => {
                     notify_hosted_sessions_mutated(ctx);
@@ -1587,15 +1928,39 @@ pub fn handle_session_action_rpc(
             {
                 return err_response(req_id, "usage_error", "session.stop requires confirm: true");
             }
+            let canonical = resolve_canonical_session_key(key);
+            let stopped_acp =
+                crate::acp_chat::global_acp_chat_manager().release_for_handover(&canonical);
             let Some(pane) = find_hosted_pane_for_key(key) else {
+                if stopped_acp {
+                    let cleared =
+                        crate::live_stream::global_live_stream_broker().clear_session(&canonical);
+                    for sid in cleared {
+                        crate::push::broadcast_global_stream_event(
+                            &canonical,
+                            json!({ "op": "clear", "stream_id": sid }),
+                        );
+                    }
+                    notify_hosted_sessions_mutated(ctx);
+                    return ok_response(
+                        req_id,
+                        json!({ "ok": true, "stopped": true, "backend": "acp" }),
+                    );
+                }
                 return ok_response(req_id, json!({ "ok": true, "stopped": false }));
             };
             let socket = corral_core::paths::socket_for_session_name(&pane);
-            let ok = std::process::Command::new(tmux_bin())
-                .args(["-L", &socket, "kill-session", "-t", &pane])
-                .status()
-                .is_ok_and(|s| s.success());
+            let ok = corral_core::scanner::kill_tmux_session_and_reap(&socket, &pane);
             if ok {
+                let canonical = resolve_canonical_session_key(key);
+                let cleared =
+                    crate::live_stream::global_live_stream_broker().clear_session(&canonical);
+                for sid in cleared {
+                    crate::push::broadcast_global_stream_event(
+                        &canonical,
+                        json!({ "op": "clear", "stream_id": sid }),
+                    );
+                }
                 notify_hosted_sessions_mutated(ctx);
                 ok_response(req_id, json!({ "ok": true, "stopped": true, "pane": pane }))
             } else {
@@ -1618,6 +1983,14 @@ pub fn handle_session_action_rpc(
                 );
             }
             let canonical = resolve_canonical_session_key(key);
+            crate::acp_chat::global_acp_chat_manager().release_for_handover(&canonical);
+            let cleared = crate::live_stream::global_live_stream_broker().clear_session(&canonical);
+            for sid in cleared {
+                crate::push::broadcast_global_stream_event(
+                    &canonical,
+                    json!({ "op": "clear", "stream_id": sid }),
+                );
+            }
             let tombstone_keys: Vec<&str> = if canonical != key {
                 vec![key, canonical.as_str()]
             } else {
@@ -1628,9 +2001,7 @@ pub fn handle_session_action_rpc(
                 find_hosted_pane_for_key(key).or_else(|| find_hosted_pane_for_key(&canonical))
             {
                 let socket = corral_core::paths::socket_for_session_name(&pane);
-                let _ = std::process::Command::new(tmux_bin())
-                    .args(["-L", &socket, "kill-session", "-t", &pane])
-                    .status();
+                let _ = corral_core::scanner::kill_tmux_session_and_reap(&socket, &pane);
                 if !verify_pane_absent_after_kill(&socket, &pane) {
                     release_deleted_tombstones(&tombstone_keys);
                     return err_response(
@@ -1766,6 +2137,163 @@ pub fn handle_session_action_rpc(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn input_submit_key_steers_busy_antigravity_and_keeps_enter_elsewhere() {
+        // Antigravity in default `queue` mode: steer with M-m unless answering a question.
+        for attention in [Some("working"), Some("none"), Some("unread"), None] {
+            assert_eq!(
+                choose_input_submit_key("M-m", || attention.map(str::to_string)),
+                "M-m",
+                "attention {attention:?}"
+            );
+        }
+        assert_eq!(
+            choose_input_submit_key("M-m", || Some("waiting".into())),
+            "Enter"
+        );
+        // `send-immediately` mode or any Enter-steering runtime never resolves attention.
+        assert_eq!(
+            choose_input_submit_key("Enter", || panic!("attention must stay lazy")),
+            "Enter"
+        );
+        for rt in ["claude", "codex", "opencode", "cursor", "pi"] {
+            assert_eq!(
+                input_submit_key(rt, || panic!("attention must stay lazy for {rt}")),
+                "Enter"
+            );
+        }
+        assert_eq!(
+            input_submit_key("antigravity", || Some("working".into())),
+            seshctl_core::runtime::steering_submit_key("antigravity")
+        );
+    }
+
+    /// Regression (Rust cutover dropped legacy `_submit_key_for_session`): a
+    /// chat-mode message to a busy Antigravity pane must steer into the
+    /// running turn instead of landing in agy's follow-up queue.
+    #[test]
+    fn chat_input_to_busy_antigravity_steers_instead_of_queueing_follow_up() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("corral_agy_steer_{nanos}"));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let backend = seshctl_core::terminal::TmuxBackend::new(root.clone(), "agysteer", None);
+        if !backend.available() {
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+        // Fake agy honoring the same `queuedMessages` mode the host machine has
+        // configured: in `queue` mode Enter queues and ESC-m steers; in
+        // `send-immediately` mode the keys swap.
+        let mode = if seshctl_core::runtime::steering_submit_key("antigravity") == "M-m" {
+            "queue"
+        } else {
+            "send-immediately"
+        };
+        let script = r#"
+import sys, tty, termios, os
+out, mode = sys.argv[1], sys.argv[2]
+rule = "─" * 60
+queued = []
+def render(buf):
+    sys.stdout.write("\x1b[2J\x1b[H")
+    sys.stdout.write("Fake Antigravity\r\n⣾  Running command... 3s\r\n")
+    for q in queued:
+        sys.stdout.write(f"▸ {q} (alt+m to send immediately)\r\n")
+    sys.stdout.write(f"{rule}\r\n> {buf}\r\n{rule}\r\nfake │ Gemini 4 Neon │ Medium │ 1k/1.0M\r\n")
+    sys.stdout.flush()
+def submit(buf, alternate):
+    steer = alternate if mode == "queue" else not alternate
+    if steer:
+        kind = "STEERED"
+    else:
+        kind = "QUEUED"
+        queued.append(buf)
+    with open(out, "a") as fh:
+        fh.write(f"{kind}:{buf}\n")
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+buf, pending = "", ""
+render(buf)
+try:
+    while True:
+        data = os.read(fd, 4096).decode("utf-8", "ignore")
+        if not data:
+            break
+        data = (pending + data).replace("\x1b[200~", "").replace("\x1b[201~", "")
+        pending = ""
+        i = 0
+        while i < len(data):
+            c = data[i]
+            if c == "\x1b":
+                if i + 1 >= len(data):
+                    pending = c
+                    break
+                if data[i + 1] == "m" and buf:
+                    submit(buf, True)
+                    buf = ""
+                i += 2
+                continue
+            if c in ("\r", "\n"):
+                if buf:
+                    submit(buf, False)
+                    buf = ""
+            else:
+                buf += c
+            i += 1
+        render(buf)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"#;
+        let out = root.join("agy-out.txt");
+        let (pane, _) = backend
+            .host(
+                "antigravity",
+                &[
+                    "python3".into(),
+                    "-u".into(),
+                    "-c".into(),
+                    script.into(),
+                    out.to_string_lossy().into_owned(),
+                    mode.into(),
+                ],
+                Some("/tmp"),
+                &std::collections::BTreeMap::new(),
+                Some("eeee7777"),
+            )
+            .expect("host fake busy antigravity");
+
+        submit_input_text(
+            &backend,
+            &pane,
+            "改用 steering probe-9031",
+            "antigravity",
+            true,
+            || Some("working".into()),
+        )
+        .expect("chat input delivery");
+
+        let mut recorded = String::new();
+        for _ in 0..40 {
+            recorded = std::fs::read_to_string(&out).unwrap_or_default();
+            if !recorded.trim().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = backend.close(&pane);
+        backend.kill_server();
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(
+            recorded.trim(),
+            "STEERED:改用 steering probe-9031",
+            "busy Antigravity chat input must steer, not queue a follow-up"
+        );
+    }
 
     #[test]
     fn assert_cwd_allowed_enforces_known_projects_and_whitelist() {

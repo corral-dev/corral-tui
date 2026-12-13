@@ -1,6 +1,28 @@
 //! Plugin lifecycle RPCs (`plugin.*`) and dynamic stdio RPC forwarding for enabled
 //! plugin namespaces (`workflow.*`, `smartlist.*`, `quotas.*`, etc.).
 
+use std::sync::{Arc, OnceLock, RwLock};
+
+type QuotasSnapshotObserver = Arc<dyn Fn(&Value) + Send + Sync>;
+static QUOTAS_OBSERVER: OnceLock<RwLock<Option<QuotasSnapshotObserver>>> = OnceLock::new();
+
+pub fn set_quotas_snapshot_observer(observer: QuotasSnapshotObserver) {
+    let lock = QUOTAS_OBSERVER.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(observer);
+    }
+}
+
+fn notify_quotas_observer(payload: &Value) {
+    if let Some(lock) = QUOTAS_OBSERVER.get() {
+        if let Ok(guard) = lock.read() {
+            if let Some(ref obs) = *guard {
+                obs(payload);
+            }
+        }
+    }
+}
+
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -596,11 +618,13 @@ pub fn fetch_quotas_snapshot(refresh: bool) -> Value {
 
     if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
         let snapshot = parsed.get("data").cloned().unwrap_or_else(|| json!({}));
-        return json!({
+        let out_payload = json!({
             "available": true,
             "snapshot": snapshot,
             "fetched_at": now_unix_f64(),
         });
+        notify_quotas_observer(&out_payload);
+        return out_payload;
     }
 
     let reason = parsed

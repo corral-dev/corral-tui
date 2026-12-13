@@ -323,64 +323,18 @@ fn build_continue_argv(
     path: &str,
     instruction: &str,
 ) -> Option<Vec<String>> {
-    match runtime {
-        "claude" => Some(vec![
-            "claude".into(),
-            "--dangerously-skip-permissions".into(),
-            "--resume".into(),
-            session_id.into(),
-            "--print".into(),
-            instruction.into(),
-        ]),
-        "codex" => Some(vec![
-            "codex".into(),
-            "exec".into(),
-            "resume".into(),
-            "--dangerously-bypass-approvals-and-sandbox".into(),
-            session_id.into(),
-            instruction.into(),
-        ]),
-        "opencode" => Some(vec![
-            "opencode".into(),
-            "run".into(),
-            "-s".into(),
-            session_id.into(),
-            instruction.into(),
-        ]),
-        "cursor" => Some(vec![
-            "agent".into(),
-            "--force".into(),
-            "--resume".into(),
-            session_id.into(),
-            "--print".into(),
-            instruction.into(),
-        ]),
-        "pi" => {
-            let target = if !path.trim().is_empty() {
-                path
-            } else {
-                session_id
-            };
-            Some(vec![
-                "pi".into(),
-                "--session".into(),
-                target.into(),
-                "-p".into(),
-                instruction.into(),
-            ])
-        }
-        "antigravity" => Some(vec![
-            "agy".into(),
-            "--dangerously-skip-permissions".into(),
-            "-p".into(),
-            instruction.into(),
-            "--conversation".into(),
-            session_id.into(),
-            "--output-format".into(),
-            "json".into(),
-        ]),
-        _ => None,
-    }
+    seshctl_core::runtime::build_headless_continuation_plan(
+        runtime,
+        &seshctl_core::runtime::ResumeSessionMapping {
+            id: Some(session_id),
+            path: Some(path),
+            cwd: None,
+        },
+        instruction,
+        !matches!(runtime, "opencode" | "pi"),
+    )
+    .ok()
+    .map(|plan| plan.argv)
 }
 
 pub fn cmd_plan_continue(

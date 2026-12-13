@@ -8,7 +8,7 @@
 
 ## 文档导航
 
-Read the documents whose described content is relevant before deciding or changing behavior.
+Read only the relevant section (via TOC/anchor) of documents whose described content applies before deciding or changing behavior; do not read 200+ KB knowledge bases end-to-end for localized fixes.
 
 - [Agent workflow](~/Codes/Corral/cli/docs/AGENT_WORKFLOW_GUIDE.md): Readiness, resource ownership, resumable delivery and checkpoints.
 - [Corral workflow orchestration](~/Codes/Corral/cli/docs/design/CORRAL_WORKFLOW_DESIGN.md): Python orchestration, approval/checkpoint recovery, structured output, routing/degradation, session-list isolation and Mac flowchart.
@@ -18,7 +18,9 @@ Read the documents whose described content is relevant before deciding or changi
 - [Release runbook](~/Codes/Corral/cli/docs/RELEASE_RUNBOOK.md): One-command CLI, Mac and iPhone releases: scope, gates, failure recovery and private config.
 - [CLI instructions](~/Codes/Corral/cli/AGENTS.md): Terminal UI, runtime integration, local development and CLI delivery.
 - [Local state ownership](~/Codes/Corral/cli/docs/LOCAL_STATE_OWNERSHIP.md): Single-writer ownership table and SQLite WAL / `busy_timeout` conventions for local cache/control files.
+- [Agent recall search engine](~/Codes/Corral/cli/docs/design/AGENT_RECALL_SEARCH_DESIGN.md): Local-first hybrid (CJK+Code FTS5 BM25 + `model2vec-rs` int8 vectors) agent session recall (`corral recall`), Turn-Pair chunking, pitfall boosting and `agent-search-v1.sqlite3`.
 - [Apple instructions](~/Codes/Corral/apple/AGENTS.md): Shared iPhone/Mac client, native UI, signing and device delivery.
+- [App Store checklist](~/Codes/Corral/docs/APP_STORE_CHECKLIST.md): iOS & Mac App Store readiness, CorralMacStore sandbox target, privacy manifest and review prep.
 - [Relay instructions](~/Codes/Corral/relay/AGENTS.md): Encrypted relay service, APNs and self-hosting.
 - [Public presentation](~/Codes/Corral/cli/docs/PUBLIC_PRESENTATION_GUIDE.md): Approved identity, brand assets and sanitized captures.
 - [Independent UI annotation](~/Codes/_standards/workspace-docs/IOS_UI_ANNOTATION_COMPONENT_DESIGN.md): Independent EditHere core and optional Corral adapter boundary.
@@ -74,16 +76,20 @@ Read the documents whose described content is relevant before deciding or changi
 （当前无待补充项；开源自建中继看 `relay/README.md`；维护者公网运维只在私有 agentsync，禁止当开源默认地址。覆盖度扫描必须跳过 `apple/.derivedData*`。）
 
 <!-- project-owned: runtime-support -->
-## 跨端缺陷修复（永久，2026-10-05 机主要求）
+## 分级闭环与跨端缺陷修复（2026-12-13 分级更新）
 
-任一端（iPhone / Mac / TUI）报告的缺陷须按同场景排查其余两端，同样存在的一并修复并逐端验收，交付写明每端结论（已修 / 不复现 / 无此功能）：
-- **开发机侧**（`cli/` / SeshKit）：修一处三端受益，仍须在受影响端验收。
-- **`apple/Shared/`**：修一处覆盖 iPhone 与 Mac，两端均须真机/真窗验收并一起安装（iPhone 走 `ios-deliver`，Mac 本机安装）；`#if os(...)` 与 `Shared/UI/Platform/` 仅影响单端。
-- **各端外壳**（`apple/iOS/`、`apple/macOS/`、TUI）：代码不共享，同类功能须逐端对照行为。
+按改动影响面分两档执行验收，避免单端小修背全套三端与全运行时开销：
+
+- **T1 单端外壳 / 局部样式修复**（仅改 `apple/macOS/`、`apple/iOS/`、`corral-tui/` 单个外壳视图或纯局部样式，不涉及共享逻辑、协议或状态机）：仅对受影响端做编译、对应单测与真实窗口路径验收并交付（Mac 优先走 `dev-run plan --intent build` + `python3 scripts/mac_verify.py --scenario <name>`），免除跨三端复查与全 6 运行时矩阵验。
+- **T2 共享层 / 协议 / 状态机 / 跨端行为修复**（改 `cli/`、`SeshKit`、`apple/Shared/` 或核心输入/会话/模型/同步状态机）：按同场景排查其余两端，同样存在的一并修复并逐端验收，交付写明每端结论（已修 / 不复现 / 无此功能）：
+  - **开发机侧**（`cli/` / SeshKit）：修一处三端受益，仍须在受影响端验收。
+  - **`apple/Shared/`**：修一处覆盖 iPhone 与 Mac，两端均须真机/真窗验收并一起安装（iPhone 走 `ios-deliver`，Mac 本机安装）；`#if os(...)` 与 `Shared/UI/Platform/` 仅影响单端。
+  - **各端外壳**（`apple/iOS/`、`apple/macOS/`、TUI）：同类跨端功能缺陷须逐端对照行为。
 
 ## 运行时支持（Corral 产品边界，永久）
 
 - **活跃 allowlist（仅 6 个）**：Claude Code、Codex、OpenCode、Cursor、Pi、Antigravity；新增须用户显式决策。
+- **全运行时闭环验收（适用于 T2 运行时控制/扫描/投递/模型切换改动）**：涉及多运行时控制或会话解析的修复完成后，须对全部已安装的活跃运行时逐一做实机端到端验证；纯单端外壳 UI 修复（T1）不触发全运行时矩阵。个别运行时无对应能力或未安装时写明原因。
 - **Kimi dormant**：源码/磁盘/历史文件保留不删，但不维护、不新增功能、不在任何用户可见入口出现（新建/选择器/筛选/接力/恢复/列表/详情均隐藏）；程序化兼容调用可保留。
 - **中间层边界（永久，2026-11-27 机主裁定）**：Corral 作为运行时无关中间层，**禁止把 Corral 能力做成各运行时的插件、Hook 或扩展**（Claude Code Hook / Pi Extension / OpenCode Plugin 等）；唯一存量例外是 Pi 的 `corral-session-identity`（见 `PI_SESSION_IDENTITY_EXTENSION_DESIGN.md`）。
 

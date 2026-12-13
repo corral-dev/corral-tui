@@ -1,0 +1,1134 @@
+//! Per-runtime model & reasoning-effort discovery, SWR disk caching, and switching
+//! (`session.models`, `session.setModel`, `session.messages` `model_catalog`),
+//! matching legacy Python `corral.remote.model_switch` and Apple `ComposerCompletions.swift`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+mod claude_tui;
+mod discovery;
+mod state;
+#[cfg(test)]
+mod tests;
+
+use claude_tui::select_claude_session_setting_live;
+pub use claude_tui::*;
+pub use discovery::*;
+use discovery::{discover_raw_for_runtime, split_agy_label_effort, split_agy_slug_effort};
+pub use state::*;
+use state::{load_overrides_from, overrides_path};
+
+const CATALOG_TTL_SECS: f64 = 1800.0;
+const PI_NATIVE_EFFORTS_VERSION: u32 = 1;
+const EFFORT_ORDER: &[&str] = &[
+    "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+#[derive(Clone, Debug)]
+pub struct SwitchSession {
+    pub key: String,
+    pub runtime: String,
+    pub id: String,
+    pub path: String,
+    pub pane: Option<String>,
+    pub attention: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub default_effort: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub variant_ids: BTreeMap<String, String>,
+    #[serde(
+        rename = "_cacheable",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub cacheable: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct OverrideEntry {
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DiskCatalogEntry {
+    updated_at: f64,
+    models: Vec<ModelOption>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    native_efforts_version: Option<u32>,
+}
+
+#[derive(Default)]
+struct CatalogCacheState {
+    disk_loaded: bool,
+    entries: HashMap<String, (f64, Vec<ModelOption>)>,
+    refreshing: HashSet<String>,
+}
+
+fn catalog_cache() -> &'static Mutex<CatalogCacheState> {
+    static CACHE: OnceLock<Mutex<CatalogCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CatalogCacheState::default()))
+}
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn effort_rank(lv: &str) -> usize {
+    EFFORT_ORDER.iter().position(|&x| x == lv).unwrap_or(99)
+}
+
+pub fn sort_efforts<I, S>(efforts: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = HashSet::new();
+    let mut cleaned = Vec::new();
+    for raw in efforts {
+        let lv = raw.as_ref().trim().to_ascii_lowercase();
+        if !lv.is_empty() && seen.insert(lv.clone()) {
+            cleaned.push(lv);
+        }
+    }
+    cleaned.sort_by(|a, b| effort_rank(a).cmp(&effort_rank(b)).then_with(|| a.cmp(b)));
+    cleaned
+}
+
+fn disk_cache_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join("corral")
+                .join("model_catalog.json");
+        }
+    }
+    corral_core::paths::home_dir()
+        .join(".cache")
+        .join("corral")
+        .join("model_catalog.json")
+}
+
+fn load_disk_cache_locked(state: &mut CatalogCacheState) {
+    if state.disk_loaded {
+        return;
+    }
+    state.disk_loaded = true;
+    let path = disk_cache_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(map) = serde_json::from_str::<HashMap<String, DiskCatalogEntry>>(&raw) else {
+        return;
+    };
+    for (rt, entry) in map {
+        if rt == "pi" && entry.native_efforts_version != Some(PI_NATIVE_EFFORTS_VERSION) {
+            continue;
+        }
+        if !entry.models.is_empty() {
+            state.entries.insert(rt, (entry.updated_at, entry.models));
+        }
+    }
+}
+
+fn save_disk_cache_locked(state: &CatalogCacheState) {
+    let path = disk_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut payload: BTreeMap<String, DiskCatalogEntry> = BTreeMap::new();
+    for (rt, (ts, models)) in &state.entries {
+        if models.is_empty() {
+            continue;
+        }
+        payload.insert(
+            rt.clone(),
+            DiskCatalogEntry {
+                updated_at: *ts,
+                models: models.clone(),
+                native_efforts_version: (rt == "pi").then_some(PI_NATIVE_EFFORTS_VERSION),
+            },
+        );
+    }
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+fn find_executable(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    // Check common macOS Homebrew / user paths if PATH is minimal under launchd
+    for fallback in [
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        corral_core::paths::home_dir().join(".local/bin"),
+    ] {
+        let candidate = fallback.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn extract_history_model(v: &Value, rt: &str) -> Option<String> {
+    let raw_model = v
+        .get("model")
+        .or_else(|| v.get("modelId"))
+        .or_else(|| v.pointer("/message/model"))
+        .or_else(|| v.pointer("/payload/model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if rt != "pi" || raw_model.contains('/') {
+        return Some(raw_model.to_string());
+    }
+    let provider = v
+        .get("provider")
+        .or_else(|| v.pointer("/message/provider"))
+        .or_else(|| v.pointer("/payload/provider"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(p) = provider {
+        Some(format!("{p}/{raw_model}"))
+    } else {
+        Some(raw_model.to_string())
+    }
+}
+
+fn extract_history_effort(v: &Value) -> Option<String> {
+    v.get("thinkingLevel")
+        .or_else(|| v.get("thinking_level"))
+        .or_else(|| v.get("reasoning_effort"))
+        .or_else(|| v.get("reasoning_level"))
+        .or_else(|| v.pointer("/payload/effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_session_model_from_history(
+    rt: &str,
+    history_path: &str,
+    mut model: Option<String>,
+    mut effort: Option<String>,
+) -> (Option<String>, Option<String>) {
+    if model.is_some() && effort.is_some() {
+        return (model, effort);
+    }
+    if !history_path.is_empty() && Path::new(history_path).is_file() {
+        if let Ok(raw) = fs::read_to_string(history_path) {
+            for line in raw.lines().rev() {
+                let want_model = model.is_none();
+                let want_effort = effort.is_none();
+                if !want_model && !want_effort {
+                    break;
+                }
+                let maybe_model =
+                    want_model && (line.contains("\"model\"") || line.contains("\"modelId\""));
+                let maybe_effort = want_effort
+                    && (line.contains("\"thinkingLevel\"")
+                        || line.contains("\"thinking_level\"")
+                        || line.contains("\"reasoning_effort\"")
+                        || line.contains("\"reasoning_level\"")
+                        || line.contains("\"effort\""));
+                if !maybe_model && !maybe_effort {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if want_model {
+                    model = extract_history_model(&v, rt);
+                }
+                if want_effort {
+                    effort = extract_history_effort(&v);
+                }
+            }
+        }
+    }
+    (model, effort)
+}
+
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_top_level_toml_string(raw: &str, target_key: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            break;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim() != target_key {
+            continue;
+        }
+        let val = v.split('#').next().unwrap_or("").trim();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(val)
+            .trim();
+        if !unquoted.is_empty() {
+            return Some(unquoted.to_string());
+        }
+    }
+    None
+}
+
+pub fn resolve_runtime_default_model_from(
+    runtime: &str,
+    home: &Path,
+) -> (Option<String>, Option<String>) {
+    let rt = runtime.trim().to_ascii_lowercase();
+    match rt.as_str() {
+        "antigravity" => {
+            let path = home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json");
+            let Ok(raw) = fs::read_to_string(path) else {
+                return (None, None);
+            };
+            let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+                return (None, None);
+            };
+            let Some(m) = non_empty_str(data.get("model")) else {
+                return (None, None);
+            };
+            if let Some((base, eff)) = split_agy_label_effort(&m) {
+                (Some(base.to_string()), Some(eff.to_string()))
+            } else if let Some((base, eff)) = split_agy_slug_effort(&m) {
+                (Some(base.to_string()), Some(eff.to_string()))
+            } else {
+                (Some(m), None)
+            }
+        }
+        "pi" => {
+            let path = home.join(".pi").join("agent").join("settings.json");
+            let Ok(raw) = fs::read_to_string(path) else {
+                return (None, None);
+            };
+            let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+                return (None, None);
+            };
+            let enabled: Vec<String> = data
+                .get("enabledModels")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(|v| non_empty_str(Some(v))).collect())
+                .unwrap_or_default();
+            let raw_model = non_empty_str(data.get("defaultModel"));
+            let candidate = raw_model.as_deref().map(|rm| {
+                if rm.contains('/') {
+                    rm.to_string()
+                } else if let Some(provider) = non_empty_str(data.get("defaultProvider")) {
+                    format!("{provider}/{rm}")
+                } else {
+                    rm.to_string()
+                }
+            });
+            // Match Pi's own startup behavior: when `enabledModels` is scoped and
+            // `defaultProvider/defaultModel` is not in it, Pi falls back to the first
+            // enabled model rather than launching with an excluded default.
+            let full_model = match candidate {
+                Some(ref c) if enabled.is_empty() => c.clone(),
+                Some(ref c)
+                    if enabled.iter().any(|e| {
+                        e.eq_ignore_ascii_case(c)
+                            || (!c.contains('/')
+                                && e.to_ascii_lowercase()
+                                    .ends_with(&format!("/{}", c.to_ascii_lowercase())))
+                    }) =>
+                {
+                    c.clone()
+                }
+                _ => match enabled.first() {
+                    Some(first) => first.clone(),
+                    None => return (None, None),
+                },
+            };
+            let short_model = full_model
+                .split_once('/')
+                .map(|(_, m)| m)
+                .unwrap_or(&full_model);
+            let per_model_effort = data
+                .get("modelThinkingLevels")
+                .and_then(Value::as_object)
+                .and_then(|obj| {
+                    non_empty_str(obj.get(&full_model))
+                        .or_else(|| non_empty_str(obj.get(short_model)))
+                });
+            let effort = per_model_effort
+                .or_else(|| non_empty_str(data.get("defaultThinkingLevel")))
+                .map(|s| s.to_ascii_lowercase());
+            (Some(full_model), effort)
+        }
+        "codex" => {
+            let path = home.join(".codex").join("config.toml");
+            let Ok(raw) = fs::read_to_string(path) else {
+                return (None, None);
+            };
+            let model = parse_top_level_toml_string(&raw, "model");
+            let effort = parse_top_level_toml_string(&raw, "model_reasoning_effort")
+                .map(|s| s.to_ascii_lowercase());
+            (model, effort)
+        }
+        "claude" => {
+            let path = home.join(".claude").join("settings.json");
+            let Ok(raw) = fs::read_to_string(path) else {
+                return (None, None);
+            };
+            let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+                return (None, None);
+            };
+            let configured = non_empty_str(data.get("model"))
+                .filter(|s| !s.eq_ignore_ascii_case("default"))
+                .or_else(|| non_empty_str(data.pointer("/env/ANTHROPIC_MODEL")));
+            let per_model_effort = configured.as_deref().and_then(|m| {
+                data.get("modelSettings")
+                    .and_then(Value::as_object)
+                    .and_then(|obj| obj.get(m))
+                    .and_then(|entry| non_empty_str(entry.get("effortLevel")))
+            });
+            let effort = per_model_effort
+                .or_else(|| non_empty_str(data.get("effortLevel")))
+                .or_else(|| non_empty_str(data.pointer("/env/CLAUDE_CODE_EFFORT_LEVEL")))
+                .map(|s| s.to_ascii_lowercase());
+            (configured, effort)
+        }
+        "cursor" => {
+            let path = home.join(".cursor").join("cli-config.json");
+            let Ok(raw) = fs::read_to_string(path) else {
+                return (None, None);
+            };
+            let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+                return (None, None);
+            };
+            let model = non_empty_str(data.pointer("/model/displayModelId"))
+                .or_else(|| {
+                    non_empty_str(data.pointer("/model/modelId"))
+                        .filter(|s| !s.eq_ignore_ascii_case("default"))
+                })
+                .or_else(|| non_empty_str(data.pointer("/model/displayNameShort")));
+            (model, None)
+        }
+        _ => (None, None),
+    }
+}
+
+pub fn resolve_runtime_default_model(runtime: &str) -> (Option<String>, Option<String>) {
+    let (saved_m, saved_e) = load_runtime_default(runtime);
+    if saved_m.is_some() {
+        return (saved_m, saved_e);
+    }
+    resolve_runtime_default_model_from(runtime, &corral_core::paths::home_dir())
+}
+
+pub fn resolve_session_model(
+    runtime: &str,
+    session_id: &str,
+    history_path: &str,
+) -> (Option<String>, Option<String>) {
+    let rt = runtime.trim().to_ascii_lowercase();
+    let key = format!("{rt}:{}", session_id.trim());
+    let map = load_overrides_from(&overrides_path());
+    let (override_model, override_effort) = map
+        .get(&key)
+        .map(|entry| (entry.model.clone(), entry.effort.clone()))
+        .unwrap_or((None, None));
+    let (model, effort) =
+        resolve_session_model_from_history(&rt, history_path, override_model, override_effort);
+    if model.is_some() {
+        return (model, effort);
+    }
+    let (default_model, default_effort) = resolve_runtime_default_model(&rt);
+    (default_model, effort.or(default_effort))
+}
+
+pub fn validate_switch_value(v: Option<&str>, field: &str) -> Result<Option<String>, String> {
+    let Some(raw) = v else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 160
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c == '\n' || c == '\r')
+        || trimmed.starts_with('-')
+    {
+        return Err(format!("invalid {field} value"));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RuntimeAdapterMeta {
+    executable: &'static str,
+    supports_model_switch: bool,
+    supports_effort_switch: bool,
+    use_disk_cache: bool,
+}
+
+fn adapter_meta(rt: &str) -> Option<RuntimeAdapterMeta> {
+    match rt {
+        "antigravity" => Some(RuntimeAdapterMeta {
+            executable: "agy",
+            supports_model_switch: true,
+            supports_effort_switch: true,
+            use_disk_cache: true,
+        }),
+        "codex" => Some(RuntimeAdapterMeta {
+            executable: "codex",
+            supports_model_switch: true,
+            supports_effort_switch: true,
+            use_disk_cache: false,
+        }),
+        "pi" => Some(RuntimeAdapterMeta {
+            executable: "pi",
+            supports_model_switch: true,
+            supports_effort_switch: true,
+            use_disk_cache: true,
+        }),
+        "claude" => Some(RuntimeAdapterMeta {
+            executable: "claude",
+            supports_model_switch: true,
+            supports_effort_switch: true,
+            use_disk_cache: false,
+        }),
+        "cursor" => Some(RuntimeAdapterMeta {
+            executable: "agent",
+            supports_model_switch: true,
+            supports_effort_switch: false,
+            use_disk_cache: true,
+        }),
+        "opencode" => Some(RuntimeAdapterMeta {
+            executable: "opencode",
+            supports_model_switch: false,
+            supports_effort_switch: false,
+            use_disk_cache: false,
+        }),
+        _ => None,
+    }
+}
+
+fn is_cacheable_catalog(models: &[ModelOption]) -> bool {
+    !models.is_empty() && models.iter().all(|m| m.cacheable.unwrap_or(true))
+}
+
+fn refresh_runtime_async(rt: String, use_disk_cache: bool) {
+    {
+        let mut guard = catalog_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.refreshing.insert(rt.clone()) {
+            return;
+        }
+    }
+    let _ = std::thread::Builder::new()
+        .name(format!("corral-models-{rt}"))
+        .spawn(move || {
+            let models = discover_raw_for_runtime(&rt);
+            let mut guard = catalog_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if is_cacheable_catalog(&models) {
+                guard.entries.insert(rt.clone(), (now_unix_secs(), models));
+                if use_disk_cache {
+                    save_disk_cache_locked(&guard);
+                }
+            }
+            guard.refreshing.remove(&rt);
+        });
+}
+
+fn get_catalog(rt: &str, allow_blocking: bool) -> Vec<ModelOption> {
+    let Some(meta) = adapter_meta(rt) else {
+        return Vec::new();
+    };
+    if !meta.supports_model_switch && !meta.supports_effort_switch {
+        return Vec::new();
+    }
+
+    let now = now_unix_secs();
+    let mut cached_models: Option<Vec<ModelOption>> = None;
+    let mut needs_refresh = false;
+    {
+        let mut guard = catalog_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if meta.use_disk_cache {
+            load_disk_cache_locked(&mut guard);
+        }
+        if let Some((ts, models)) = guard.entries.get(rt) {
+            if !models.is_empty() {
+                cached_models = Some(models.clone());
+                needs_refresh = (now - *ts) >= CATALOG_TTL_SECS;
+            }
+        }
+    }
+
+    if let Some(models) = cached_models {
+        if needs_refresh {
+            refresh_runtime_async(rt.to_string(), meta.use_disk_cache);
+        }
+        return models;
+    }
+
+    if !allow_blocking && meta.use_disk_cache {
+        refresh_runtime_async(rt.to_string(), meta.use_disk_cache);
+        return Vec::new();
+    }
+
+    let models = discover_raw_for_runtime(rt);
+    if is_cacheable_catalog(&models) {
+        let mut guard = catalog_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entries
+            .insert(rt.to_string(), (now_unix_secs(), models.clone()));
+        if meta.use_disk_cache {
+            save_disk_cache_locked(&guard);
+        }
+    }
+    models
+}
+
+/// Warm installed disk-cached runtimes' model catalogs asynchronously on host startup.
+pub fn warm_model_catalogs() {
+    let _ = std::thread::Builder::new()
+        .name("corral-models-warm".to_string())
+        .spawn(|| {
+            let now = now_unix_secs();
+            let mut to_warm: Vec<&'static str> = Vec::new();
+            {
+                let mut guard = catalog_cache().lock().unwrap_or_else(|e| e.into_inner());
+                load_disk_cache_locked(&mut guard);
+                for rt in ["antigravity", "pi", "cursor"] {
+                    let Some(meta) = adapter_meta(rt) else {
+                        continue;
+                    };
+                    if find_executable(meta.executable).is_none() {
+                        continue;
+                    }
+                    if let Some((ts, models)) = guard.entries.get(rt) {
+                        if !models.is_empty() && (now - *ts) < CATALOG_TTL_SECS {
+                            continue;
+                        }
+                    }
+                    to_warm.push(rt);
+                }
+            }
+            for rt in to_warm {
+                refresh_runtime_async(rt.to_string(), true);
+            }
+        });
+}
+
+pub fn normalize_selection(
+    rt: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    catalog: &[ModelOption],
+) -> (Option<String>, Option<String>) {
+    let mut clean_m = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut clean_e = effort
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let Some(m_val) = clean_m.as_deref() else {
+        return (None, clean_e);
+    };
+
+    match rt {
+        "antigravity" => {
+            if let Some((base, eff)) = split_agy_label_effort(m_val) {
+                clean_m = Some(base.to_string());
+                if clean_e.is_none() {
+                    clean_e = Some(eff.to_string());
+                }
+            } else if let Some((base, eff)) = split_agy_slug_effort(m_val) {
+                clean_m = Some(base.to_string());
+                if clean_e.is_none() {
+                    clean_e = Some(eff.to_string());
+                }
+            }
+            if let Some(ref cm) = clean_m {
+                let low = cm.to_ascii_lowercase();
+                for entry in catalog {
+                    if entry.id.eq_ignore_ascii_case(&low) || entry.label.eq_ignore_ascii_case(&low)
+                    {
+                        return (Some(entry.id.clone()), clean_e);
+                    }
+                    for (v_eff, v_slug) in &entry.variant_ids {
+                        if v_slug.eq_ignore_ascii_case(&low) {
+                            return (
+                                Some(entry.id.clone()),
+                                clean_e.or_else(|| Some(v_eff.to_ascii_lowercase())),
+                            );
+                        }
+                    }
+                }
+            }
+            (clean_m, clean_e)
+        }
+        "pi" => {
+            let low = m_val.to_ascii_lowercase();
+            for entry in catalog {
+                if entry.id.eq_ignore_ascii_case(&low) {
+                    return (Some(entry.id.clone()), clean_e);
+                }
+            }
+            if !m_val.contains('/') {
+                let suffix = format!("/{low}");
+                let matches: Vec<&str> = catalog
+                    .iter()
+                    .filter(|e| e.id.to_ascii_lowercase().ends_with(&suffix))
+                    .map(|e| e.id.as_str())
+                    .collect();
+                if matches.len() == 1 {
+                    return (Some(matches[0].to_string()), clean_e);
+                }
+            }
+            (clean_m, clean_e)
+        }
+        _ => (clean_m, clean_e),
+    }
+}
+
+pub fn build_resume_extra_argv_with_catalog(
+    runtime: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    catalog: &[ModelOption],
+) -> Vec<String> {
+    let rt = runtime.trim().to_ascii_lowercase();
+    let (norm_m, norm_e) = normalize_selection(&rt, model, effort, catalog);
+    let mut out = Vec::new();
+    match rt.as_str() {
+        "antigravity" => {
+            if let Some(ref m) = norm_m {
+                if let Some(entry) = catalog.iter().find(|e| e.id.eq_ignore_ascii_case(m)) {
+                    if !entry.variant_ids.is_empty() {
+                        let desired = norm_e
+                            .as_deref()
+                            .or(entry.default_effort.as_deref())
+                            .unwrap_or("");
+                        let slug = entry
+                            .variant_ids
+                            .get(desired)
+                            .or_else(|| {
+                                entry
+                                    .default_effort
+                                    .as_deref()
+                                    .and_then(|d| entry.variant_ids.get(d))
+                            })
+                            .or_else(|| entry.variant_ids.values().next());
+                        if let Some(s) = slug {
+                            out.push("--model".into());
+                            out.push(s.clone());
+                            return out;
+                        }
+                    }
+                    out.push("--model".into());
+                    out.push(entry.id.clone());
+                } else {
+                    out.push("--model".into());
+                    out.push(m.clone());
+                    if let Some(ref e) = norm_e {
+                        out.push("--effort".into());
+                        out.push(e.clone());
+                    }
+                }
+            }
+        }
+        "claude" => {
+            if let Some(m) = norm_m {
+                out.push("--model".into());
+                out.push(m);
+            }
+            if let Some(e) = norm_e {
+                out.push("--effort".into());
+                out.push(e);
+            }
+        }
+        "codex" => {
+            if let Some(m) = norm_m {
+                out.push("-m".into());
+                out.push(m);
+            }
+            if let Some(e) = norm_e {
+                out.push("-c".into());
+                out.push(format!("model_reasoning_effort=\"{e}\""));
+            }
+        }
+        "pi" => {
+            if let Some(m) = norm_m {
+                out.push("--model".into());
+                out.push(m);
+            }
+            if let Some(e) = norm_e {
+                out.push("--thinking".into());
+                out.push(e);
+            }
+        }
+        "cursor" => {
+            if let Some(m) = norm_m {
+                out.push("--model".into());
+                out.push(m);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn build_resume_extra_argv(
+    runtime: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Vec<String> {
+    let rt = runtime.trim().to_ascii_lowercase();
+    let catalog = if matches!(rt.as_str(), "antigravity" | "pi") {
+        get_catalog(&rt, false)
+    } else {
+        Vec::new()
+    };
+    build_resume_extra_argv_with_catalog(&rt, model, effort, &catalog)
+}
+
+/// Applies switch `extra_argv` onto a resume command plan.
+/// For `codex resume [OPTIONS] <SESSION_ID>`, flags must precede `<SESSION_ID>`.
+pub fn apply_switch_argv_to_plan(
+    runtime: &str,
+    mut argv: Vec<String>,
+    extra_argv: &[String],
+) -> Vec<String> {
+    if extra_argv.is_empty() {
+        return argv;
+    }
+    if runtime.eq_ignore_ascii_case("codex") && argv.len() >= 3 && argv[1] == "resume" {
+        let sid = argv.pop().unwrap();
+        argv.extend(extra_argv.iter().cloned());
+        argv.push(sid);
+        return argv;
+    }
+    argv.extend(extra_argv.iter().cloned());
+    argv
+}
+
+pub fn resolve_session_model_state(
+    runtime: &str,
+    session_id: &str,
+    history_path: &str,
+    allow_blocking: bool,
+) -> (Option<String>, Option<String>, Value) {
+    let (cur_model, cur_effort) = resolve_session_model(runtime, session_id, history_path);
+    let catalog = discover_runtime_models(
+        runtime,
+        cur_model.as_deref(),
+        cur_effort.as_deref(),
+        allow_blocking,
+    );
+    (cur_model, cur_effort, catalog)
+}
+
+pub fn discover_runtime_models(
+    runtime: &str,
+    current_model: Option<&str>,
+    current_effort: Option<&str>,
+    allow_blocking: bool,
+) -> Value {
+    let rt = runtime.trim().to_ascii_lowercase();
+    let Some(meta) = adapter_meta(&rt) else {
+        return json!({
+            "runtime": rt,
+            "current_model": current_model,
+            "current_effort": current_effort,
+            "can_switch_model": false,
+            "can_switch_effort": false,
+            "requires_idle": false,
+            "models": [],
+            "efforts": [],
+        });
+    };
+
+    let catalog = get_catalog(&rt, allow_blocking);
+    let (norm_model, norm_effort) =
+        normalize_selection(&rt, current_model, current_effort, &catalog);
+
+    let mut wire_models: Vec<Value> = Vec::with_capacity(catalog.len() + 1);
+    let mut matched_efforts: Option<Vec<String>> = None;
+    let mut efforts_union: Vec<String> = Vec::new();
+
+    for entry in &catalog {
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), json!(entry.id));
+        obj.insert("label".into(), json!(entry.label));
+        obj.insert("efforts".into(), json!(entry.efforts));
+        if let Some(ref p) = entry.provider {
+            obj.insert("provider".into(), json!(p));
+        }
+        if let Some(ref d) = entry.default_effort {
+            obj.insert("default_effort".into(), json!(d));
+        }
+        if let Some(ref nm) = norm_model {
+            if entry.id.eq_ignore_ascii_case(nm) {
+                matched_efforts = Some(entry.efforts.clone());
+            }
+        }
+        for lv in &entry.efforts {
+            if !efforts_union.contains(lv) {
+                efforts_union.push(lv.clone());
+            }
+        }
+        wire_models.push(Value::Object(obj));
+    }
+
+    let active_efforts = if let Some(me) = matched_efforts.clone() {
+        me
+    } else if rt == "pi" {
+        Vec::new()
+    } else {
+        sort_efforts(&efforts_union)
+    };
+
+    if let Some(ref nm) = norm_model {
+        if matched_efforts.is_none() && !wire_models.is_empty() {
+            wire_models.insert(
+                0,
+                json!({
+                    "id": nm,
+                    "label": nm,
+                    "efforts": active_efforts,
+                }),
+            );
+        }
+    }
+
+    let cold_miss_pending = !allow_blocking && meta.use_disk_cache && wire_models.is_empty();
+    let can_switch_model =
+        meta.supports_model_switch && (wire_models.len() > 1 || cold_miss_pending);
+    let can_switch_effort = meta.supports_effort_switch
+        && (active_efforts.len() > 1
+            || wire_models.iter().any(|m| {
+                m.get("efforts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.len() > 1)
+            }));
+
+    json!({
+        "runtime": rt,
+        "current_model": norm_model,
+        "current_effort": norm_effort,
+        "can_switch_model": can_switch_model,
+        "can_switch_effort": can_switch_effort,
+        "requires_idle": false,
+        "models": if can_switch_model { wire_models } else { Vec::new() },
+        "efforts": if can_switch_effort || rt == "pi" { active_efforts } else { Vec::new() },
+    })
+}
+
+pub fn set_session_model(
+    s: &SwitchSession,
+    model: Option<&str>,
+    effort: Option<&str>,
+    restart: &dyn Fn(&[String]) -> Result<(), String>,
+) -> Result<Value, (&'static str, String)> {
+    let model = validate_switch_value(model, "model").map_err(|e| ("usage_error", e))?;
+    let effort = validate_switch_value(effort, "effort").map_err(|e| ("usage_error", e))?;
+    if model.is_none() && effort.is_none() {
+        return Err((
+            "usage_error",
+            "at least one of model or effort is required".into(),
+        ));
+    }
+
+    let rt = s.runtime.trim().to_ascii_lowercase();
+    let catalog = get_catalog(&rt, true);
+    let (cur_model_raw, cur_effort_raw) = resolve_session_model(&rt, &s.id, &s.path);
+    let (cur_model, cur_effort) = normalize_selection(
+        &rt,
+        cur_model_raw.as_deref(),
+        cur_effort_raw.as_deref(),
+        &catalog,
+    );
+    let (req_model, req_effort) =
+        normalize_selection(&rt, model.as_deref(), effort.as_deref(), &catalog);
+
+    let effective_model = req_model.clone().or(cur_model);
+    let effective_effort = req_effort.clone().or(cur_effort);
+
+    // Reject Pi reasoning levels not advertised for the target model.
+    if rt == "pi" {
+        if let Some(ref e) = req_effort {
+            if let Some(ref target_m) = effective_model {
+                if let Some(entry) = catalog.iter().find(|c| c.id.eq_ignore_ascii_case(target_m)) {
+                    if !entry.efforts.iter().any(|lv| lv.eq_ignore_ascii_case(e)) {
+                        return Err((
+                            "usage_error",
+                            format!("reasoning level '{e}' is not supported by model '{target_m}'"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let extra = build_resume_extra_argv_with_catalog(
+        &rt,
+        effective_model.as_deref(),
+        effective_effort.as_deref(),
+        &catalog,
+    );
+    if extra.is_empty() {
+        return Err((
+            "unavailable",
+            format!("model switching is not supported for runtime {}", s.runtime),
+        ));
+    }
+
+    // Offline-first desired-state semantics: when the session is actively working,
+    // record the desired model/effort immediately without interrupting the current turn.
+    // The host converges automatically when the session returns to idle or before the next turn.
+    if s.attention == "working" {
+        record_pending_switch(
+            &s.runtime,
+            &s.id,
+            effective_model.as_deref(),
+            effective_effort.as_deref(),
+        );
+        record_switch_override(
+            &s.runtime,
+            &s.id,
+            effective_model.as_deref(),
+            effective_effort.as_deref(),
+        );
+        let model_known = catalog.is_empty()
+            || effective_model
+                .as_deref()
+                .is_none_or(|m| catalog.iter().any(|c| c.id.eq_ignore_ascii_case(m)));
+        if model_known {
+            record_runtime_default(
+                &s.runtime,
+                effective_model.as_deref(),
+                effective_effort.as_deref(),
+            );
+        }
+        return Ok(json!({
+            "ok": true,
+            "model": effective_model,
+            "reasoning_level": effective_effort,
+            "applied": "deferred",
+        }));
+    }
+
+    if rt == "claude" && !s.path.is_empty() {
+        if let Some(pane) = s.pane.as_deref().filter(|p| !p.is_empty()) {
+            let mut ok = true;
+            if let Some(ref m) = req_model {
+                ok = ok && select_claude_session_setting_live(pane, "model", m);
+            }
+            if ok {
+                if let Some(ref e) = req_effort {
+                    ok = ok && select_claude_session_setting_live(pane, "effort", e);
+                }
+            }
+            if ok {
+                clear_pending_switch(&s.runtime, &s.id);
+                record_switch_override(
+                    &s.runtime,
+                    &s.id,
+                    effective_model.as_deref(),
+                    effective_effort.as_deref(),
+                );
+                let model_known = catalog.is_empty()
+                    || effective_model
+                        .as_deref()
+                        .is_none_or(|m| catalog.iter().any(|c| c.id.eq_ignore_ascii_case(m)));
+                if model_known {
+                    record_runtime_default(
+                        &s.runtime,
+                        effective_model.as_deref(),
+                        effective_effort.as_deref(),
+                    );
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "model": effective_model,
+                    "reasoning_level": effective_effort,
+                    "applied": "immediate",
+                }));
+            }
+            // Live picker wasn't ready — fall through cleanly to CLI respawn
+            // with `--model`/`--effort` instead of surfacing a transient error.
+        }
+    }
+
+    restart(&extra).map_err(|e| ("unavailable", e))?;
+    clear_pending_switch(&s.runtime, &s.id);
+    record_switch_override(
+        &s.runtime,
+        &s.id,
+        effective_model.as_deref(),
+        effective_effort.as_deref(),
+    );
+    let model_known = catalog.is_empty()
+        || effective_model
+            .as_deref()
+            .is_none_or(|m| catalog.iter().any(|c| c.id.eq_ignore_ascii_case(m)));
+    if model_known {
+        record_runtime_default(
+            &s.runtime,
+            effective_model.as_deref(),
+            effective_effort.as_deref(),
+        );
+    }
+
+    Ok(json!({
+        "ok": true,
+        "model": effective_model,
+        "reasoning_level": effective_effort,
+        "applied": "immediate",
+    }))
+}

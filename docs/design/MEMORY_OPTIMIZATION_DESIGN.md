@@ -1,5 +1,21 @@
 # Memory budgets and resource lifetime
 
+## Rust host: history bursts and input isolation
+
+The Rust host shares one process-wide, non-queuing budget for expensive history RPCs across LAN and relay. When all four slots are in use, additional history requests receive retryable `rate_limited`; text input, terminal typing, and command receipts do not consume history slots. Session lookup for message reads does not request loop counts. The rich-message LRU uses a 64 MiB estimated payload budget in addition to its entry count; oversized histories remain readable without being retained. The macOS remote LaunchAgent requests a 4096-file soft limit for its own process only.
+
+On 2026-12-12, the `corral serve` process recorded a 23.4 GiB physical-footprint peak on a 16 GiB Mac. During the same incident the RPC log showed hundreds of history requests, some taking more than 80 seconds, and `EMFILE` affected history reads, snapshot writes, and the pre-send tmux liveness check. After the burst, its footprint was 2.2 GiB, including 1.9 GiB classified as `Malloc Large (empty)` by `vmmap`. These are host measurements; they do not attribute the peak to the TUI or demonstrate a retained-object leak.
+
+The installed resource fix brought the host back online on both LAN and relay with the same tmux pane PIDs. The 15:48 sample measured a 237.8 MiB host footprint, a 257.3 MiB peak since restart, and 30 open descriptors. An isolated launchd job verified the default 256-file soft limit and the service-specific 4096-file override. Native text delivery passed against Pi, Antigravity, Codex, Claude Code, and OpenCode; Cursor CLI was unauthenticated. This is recovery and smoke evidence rather than a reproduction of the prior production load.
+
+## 2026-12-12 memory reprofile
+
+The live Mac sampled 305.6 MiB physical footprint for `corral serve`, 302.4 MiB for `corral-tui-rs`, and 304.8 MiB for the native Mac client. `heap` counted 158.9 and 157.2 MiB of live malloc blocks in the two Rust processes, respectively. They share `SearchService` code but each starts its own eager full-text warmer. The frozen search-cache probe restored 4,909 entries and 94,855 lines: 51.7 MiB original text/roles, 51.1 MiB lowercased text, and 10.8 MiB line structures/signatures, before runtime overhead. Two paired repetitions over the frozen cache restored the same 4,908 valid entries and 94,829 lines within each pair. Holding the corpus added about 125 MiB from the post-catalog baseline in each full replay; decoding 16 entries at a time and releasing each batch added about 4 MiB. The catalog scan itself varied across the runs (38–91 MiB before replay), so do not attribute the entire difference in process peak to the replay mode. This measures cache replay; query latency, exact result parity, mutation invalidation, and end-to-end savings require a separate candidate test.
+
+The native Mac `heap --forkCorpse` capture identified 655 `__NSFontExtraData._glyphAdvancementCache` allocations totaling 230.9 MiB of live heap size. These are allocator bytes, not a direct physical-footprint attribution. A separate live `footprint` sample showed 33 MiB Core Animation and 24 MiB IOSurface. Identify which rendered surface creates the font-cache instances in a controlled viewport and compare cold launch, one open conversation, and pane switches before changing fonts or text rendering.
+
+Proposed direction: keep the complete metadata catalog independent; keep searchable bodies on disk with a shared bounded working set, and only hydrate bodies for requested search/snippets. Benchmark on the same corpus with ASCII, one-character Chinese, multiple terms, exact totals, and long histories; preserve interactive sends and verify native render performance separately.
+
 ## Goal and scope (owner authorization, 2026-10-25)
 
 Optimize measured memory costs across the Python developer-host service, TUI, SeshKit native-history readers and both Swift clients. Preserve complete native history, pending commands, drafts, reading position, native selection, terminal continuity, exact search semantics and cross-runtime handoff. The Go relay is already small and needs no speculative rewrite.

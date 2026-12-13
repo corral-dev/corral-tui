@@ -37,6 +37,10 @@ The contention-path ResourceWarning was fixed by closing the daemon lock descrip
 
 ## Confirmed product requirement
 
+**Screenshot-led requests (Rust host):** A scanner title may end midway through a path, including a directory containing spaces. Recover the task from the uncut user excerpt before clipping, even when the same path is present as native metadata. Strip leading image attachments from generation input. If no task follows, use later user text or a neutral session identifier. Never promote failed/insufficient cache entries to generated titles. Reject path-only successes on read and requeue them without disturbing valid titles. Changing transcript byte counts alone must not defeat retry backoff. Keep native history untouched.
+
+**Gateway recovery:** In an observed incident the gateway recorded only manual probes during repeated background failures. After the host restarted, both pending sessions succeeded via the same gateway without changes to credentials or routing. The old `transport` flag cannot establish a particular OS or network error. Record only failure stage and numeric status, never excerpts or credentials. Retry unchanged failed input after 30 seconds, 2 minutes, 5 minutes, then at 30-minute intervals. Fresh user input resets backoff. Never overwrite a concurrent successful title with a failed attempt.
+
 iOS and TUI must use the same session-title generation logic, generation channel and resulting title for the same host and session; iOS must not independently generate a competing title.
 
 **Title quality (2026-09-12):** a title must identify the session's task without requiring the reader to open the conversation. Standalone insults, `Task`, `实现` and a closing `Session recap` command label do not satisfy this for a substantive work session.

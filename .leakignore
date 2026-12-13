@@ -44,3 +44,6 @@ fp:6410d6cc9fea7b0e
 # external_deps.rs: standard upstream Linuxbrew system bin path, not a personal username
 fp:b6023662914d49b8
 fp:9f9340284d6fa437
+
+# p2p_transport.rs: synthetic RFC 1918 unit-test pairing fixture, not a real host endpoint
+fp:02160cec91a3ca4f

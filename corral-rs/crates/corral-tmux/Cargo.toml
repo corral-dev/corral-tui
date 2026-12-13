@@ -7,7 +7,7 @@ license.workspace = true
 description = "Shared tmux -C control-channel pool, octal unescaper, pane state query, and resize primitives for Corral"
 
 [dependencies]
-corral-core = { path = "../corral-core" }
+corral-core = { path = "../corral-core", default-features = false }
 seshctl-core = { workspace = true }
 tokio = { workspace = true }
 unicode-width = { workspace = true }

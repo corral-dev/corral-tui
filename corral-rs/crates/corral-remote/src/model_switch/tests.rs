@@ -1,0 +1,460 @@
+use super::*;
+
+#[test]
+fn resume_extra_argv_per_runtime() {
+    assert_eq!(
+        build_resume_extra_argv_with_catalog("claude", Some("opus"), Some("high"), &[]),
+        vec!["--model", "opus", "--effort", "high"]
+    );
+    assert_eq!(
+        build_resume_extra_argv_with_catalog("codex", Some("gpt-6.2-sol"), Some("xhigh"), &[]),
+        vec![
+            "-m",
+            "gpt-6.2-sol",
+            "-c",
+            "model_reasoning_effort=\"xhigh\""
+        ]
+    );
+    assert_eq!(
+        build_resume_extra_argv_with_catalog("pi", Some("m1"), Some("max"), &[]),
+        vec!["--model", "m1", "--thinking", "max"]
+    );
+}
+
+#[test]
+fn codex_apply_switch_argv_places_flags_before_session_id() {
+    let base = vec!["codex".into(), "resume".into(), "sess-123".into()];
+    let extra = vec!["-m".into(), "gpt-6.2-sol".into()];
+    assert_eq!(
+        apply_switch_argv_to_plan("codex", base, &extra),
+        vec!["codex", "resume", "-m", "gpt-6.2-sol", "sess-123"]
+    );
+}
+
+#[test]
+fn parses_antigravity_variants_and_builds_variant_slug() {
+    let raw = "\
+Fetching available models...
+gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+gemini-4-neon-medium\tGemini 4 Neon (Medium)
+gemini-4-neon-low\tGemini 4 Neon (Low)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+";
+    let models = parse_antigravity_models_output(raw);
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "gemini-4-neon");
+    assert_eq!(models[0].label, "Gemini 4 Neon");
+    assert_eq!(models[0].efforts, vec!["low", "medium", "high", "xhigh"]);
+    assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
+    assert_eq!(models[1].id, "gemini-pro-orchestrator-neon");
+    assert!(models[1].efforts.is_empty());
+
+    assert_eq!(
+        normalize_selection("antigravity", Some("Gemini 4 Neon Medium"), None, &models),
+        (Some("gemini-4-neon".into()), Some("medium".into()))
+    );
+    assert_eq!(
+        build_resume_extra_argv_with_catalog(
+            "antigravity",
+            Some("gemini-4-neon"),
+            Some("xhigh"),
+            &models
+        ),
+        vec!["--model", "gemini-4-neon-xhigh"]
+    );
+}
+
+#[test]
+fn parses_codex_models_cache_with_per_model_efforts() {
+    let raw = r#"{
+            "models": [
+                {
+                    "slug": "gpt-6.2-sol",
+                    "display_name": "GPT-6.2 Sol",
+                    "visibility": "list",
+                    "default_reasoning_level": "low",
+                    "supported_reasoning_levels": [{"effort": "ultra"}, {"effort": "low"}, {"effort": "high"}]
+                },
+                {
+                    "slug": "hidden-model",
+                    "visibility": "hidden"
+                }
+            ]
+        }"#;
+    let models = parse_codex_models_cache(raw);
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "gpt-6.2-sol");
+    assert_eq!(models[0].efforts, vec!["low", "high", "ultra"]);
+    assert_eq!(models[0].default_effort.as_deref(), Some("low"));
+}
+
+#[test]
+fn validates_model_strings() {
+    assert!(validate_switch_value(Some("--evil"), "model").is_err());
+    assert!(validate_switch_value(Some("bad\nline"), "model").is_err());
+    assert_eq!(
+        validate_switch_value(Some(" claude-opus "), "model").unwrap(),
+        Some("claude-opus".into())
+    );
+}
+
+#[test]
+fn discover_models_matches_apple_wire_shape() {
+    let v = discover_runtime_models("claude", Some("claude-sonnet-5-5"), Some("high"), false);
+    assert_eq!(v["can_switch_model"], true);
+    assert_eq!(v["can_switch_effort"], true);
+    assert_eq!(v["requires_idle"], false);
+    assert_eq!(v["current_model"], "claude-sonnet-5-5");
+    assert_eq!(v["current_effort"], "high");
+    assert!(v["models"].as_array().unwrap().len() >= 7);
+
+    let oc = discover_runtime_models("opencode", None, None, false);
+    assert_eq!(oc["can_switch_model"], false);
+    assert_eq!(oc["can_switch_effort"], false);
+}
+
+#[test]
+fn parses_claude_model_and_effort_pickers_and_receipts() {
+    let model_screen = "\
+Select model
+❯ 1. Opus ✔   Opus 4.6 · Most capable
+  2. Sonnet   Sonnet 4.6 · Daily driver
+Enter to confirm · s to use this session only";
+    let mp = parse_claude_picker(model_screen, "model").unwrap();
+    assert_eq!(mp.selected, 0);
+    assert_eq!(mp.choices.len(), 2);
+    assert!(mp.choices[1].contains(&"sonnet 4.6".to_string()));
+
+    let effort_screen = "\
+Effort
+        ▲
+  low  medium  high
+Enter to confirm · s to use this session only";
+    let ep = parse_claude_picker(effort_screen, "effort").unwrap();
+    assert_eq!(ep.selected, 1);
+    assert_eq!(ep.choices, vec![vec!["low"], vec!["medium"], vec!["high"]]);
+
+    let names = claude_target_names("model", "claude-sonnet-4-6");
+    assert!(names.contains("sonnet 4.6"));
+    assert_eq!(
+        claude_receipt_count(
+            "  ⎿ Set model to Sonnet 4.6 for this session only\n",
+            "model",
+            &names
+        ),
+        1
+    );
+}
+
+#[test]
+fn resolves_pi_provider_model_and_thinking_level_past_tail_window() {
+    let dir = std::env::temp_dir().join(format!("corral-pi-model-resolve-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("pi-session.jsonl");
+    let mut lines = vec![
+        r#"{"type":"session","version":3,"id":"test"}"#.to_string(),
+        r#"{"type":"model_change","provider":"subswap-codex","modelId":"gpt-6.2-sol"}"#.to_string(),
+        r#"{"type":"thinking_level_change","thinkingLevel":"high"}"#.to_string(),
+    ];
+    for i in 0..120 {
+        lines.push(format!(
+            r#"{{"type":"custom","customType":"cc-thinking-timing","id":"n{i}"}}"#
+        ));
+    }
+    lines.push(
+            r#"{"type":"message","message":{"role":"assistant","provider":"subswap-codex","model":"gpt-6.2-sol"}}"#
+                .to_string(),
+        );
+    fs::write(&path, lines.join("\n")).unwrap();
+
+    let (m, e) = resolve_session_model_from_history("pi", path.to_str().unwrap(), None, None);
+    assert_eq!(m.as_deref(), Some("subswap-codex/gpt-6.2-sol"));
+    assert_eq!(e.as_deref(), Some("high"));
+
+    // Partial override preserves history fallback for the unset field.
+    let (m2, e2) = resolve_session_model_from_history(
+        "pi",
+        path.to_str().unwrap(),
+        Some("subswap-codex/gpt-6.1-sol".into()),
+        None,
+    );
+    assert_eq!(m2.as_deref(), Some("subswap-codex/gpt-6.1-sol"));
+    assert_eq!(e2.as_deref(), Some("high"));
+
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_dir(&dir);
+}
+
+#[test]
+fn resolves_runtime_default_models_from_local_configs() {
+    let dir = std::env::temp_dir().join(format!(
+        "corral-default-model-resolve-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join(".gemini/antigravity-cli")).unwrap();
+    fs::create_dir_all(dir.join(".pi/agent")).unwrap();
+    fs::create_dir_all(dir.join(".codex")).unwrap();
+    fs::create_dir_all(dir.join(".claude")).unwrap();
+    fs::create_dir_all(dir.join(".cursor")).unwrap();
+
+    fs::write(
+        dir.join(".gemini/antigravity-cli/settings.json"),
+        r#"{"model": "Gemini 4 Neon (Medium)"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_runtime_default_model_from("antigravity", &dir),
+        (Some("Gemini 4 Neon".into()), Some("medium".into()))
+    );
+
+    fs::write(
+        dir.join(".pi/agent/settings.json"),
+        r#"{
+                "defaultProvider": "llm-gateway",
+                "defaultModel": "gemini-4-hydrogen",
+                "defaultThinkingLevel": "xhigh",
+                "modelThinkingLevels": {
+                    "llm-gateway/gemini-4-hydrogen": "high"
+                }
+            }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_runtime_default_model_from("pi", &dir),
+        (
+            Some("llm-gateway/gemini-4-hydrogen".into()),
+            Some("high".into())
+        )
+    );
+
+    // When enabledModels excludes defaultProvider/defaultModel, match Pi's fallback.
+    fs::write(
+        dir.join(".pi/agent/settings.json"),
+        r#"{
+                "defaultProvider": "llm-gateway",
+                "defaultModel": "gemini-4-hydrogen",
+                "defaultThinkingLevel": "medium",
+                "enabledModels": ["subswap-codex/gpt-6.2-sol", "subswap-codex/gpt-6.1-terra"],
+                "modelThinkingLevels": {
+                    "subswap-codex/gpt-6.2-sol": "xhigh",
+                    "llm-gateway/gemini-4-hydrogen": "high"
+                }
+            }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_runtime_default_model_from("pi", &dir),
+        (
+            Some("subswap-codex/gpt-6.2-sol".into()),
+            Some("xhigh".into())
+        )
+    );
+
+    fs::write(
+            dir.join(".codex/config.toml"),
+            "model = \"gpt-6.2-sol\"\nmodel_reasoning_effort = \"xhigh\"\n[projects.\"/tmp\"]\nmodel = \"ignored\"\n",
+        )
+        .unwrap();
+    assert_eq!(
+        resolve_runtime_default_model_from("codex", &dir),
+        (Some("gpt-6.2-sol".into()), Some("xhigh".into()))
+    );
+
+    fs::write(
+        dir.join(".claude/settings.json"),
+        r#"{"model": "opus", "env": {"CLAUDE_CODE_EFFORT_LEVEL": "max"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_runtime_default_model_from("claude", &dir),
+        (Some("opus".into()), Some("max".into()))
+    );
+
+    fs::write(
+        dir.join(".cursor/cli-config.json"),
+        r#"{"model": {"displayModelId": "auto", "modelId": "default"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_runtime_default_model_from("cursor", &dir),
+        (Some("auto".into()), None)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remembers_per_runtime_default_model_and_effort_roundtrip() {
+    let dir = std::env::temp_dir().join(format!(
+        "corral-runtime-defaults-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("model-runtime-defaults.json");
+
+    assert_eq!(load_runtime_default_from(&path, "pi"), (None, None));
+    record_runtime_default_to(
+        &path,
+        "pi",
+        Some("subswap-codex/gpt-6.2-sol"),
+        Some("xhigh"),
+    );
+    assert_eq!(
+        load_runtime_default_from(&path, "pi"),
+        (
+            Some("subswap-codex/gpt-6.2-sol".into()),
+            Some("xhigh".into())
+        )
+    );
+    // Switching to a model with no effort clears the stale effort cleanly.
+    record_runtime_default_to(&path, "pi", Some("subswap-codex/non-reasoning"), None);
+    assert_eq!(
+        load_runtime_default_from(&path, "pi"),
+        (Some("subswap-codex/non-reasoning".into()), None)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pending_switch_store_roundtrip() {
+    let dir =
+        std::env::temp_dir().join(format!("corral-pending-switch-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("model-pending-switches.json");
+
+    assert_eq!(load_pending_switch_from(&path, "codex", "abc123"), None);
+    record_pending_switch_to(&path, "codex", "abc123", Some("gpt-6.2-sol"), Some("high"));
+    assert_eq!(
+        load_pending_switch_from(&path, "codex", "abc123"),
+        Some((Some("gpt-6.2-sol".into()), Some("high".into())))
+    );
+    clear_pending_switch_from(&path, "codex", "abc123");
+    assert_eq!(load_pending_switch_from(&path, "codex", "abc123"), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_pending_switch_writes_do_not_lose_updates() {
+    let dir = std::env::temp_dir().join(format!(
+        "corral-pending-switch-concurrent-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let path = std::sync::Arc::new(dir.join("model-pending-switches.json"));
+
+    let mut handles = Vec::new();
+    for idx in 0..12 {
+        let p = std::sync::Arc::clone(&path);
+        handles.push(std::thread::spawn(move || {
+            record_pending_switch_to(
+                &p,
+                "codex",
+                &format!("sess-{idx}"),
+                Some("gpt-6.2-sol"),
+                Some("high"),
+            );
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    for idx in 0..12 {
+        assert_eq!(
+            load_pending_switch_from(&path, "codex", &format!("sess-{idx}")),
+            Some((Some("gpt-6.2-sol".into()), Some("high".into())))
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_session_model_defers_while_working_and_converges_when_idle() {
+    // Backup any existing user state files so the test never pollutes host defaults.
+    let orig_overrides = fs::read(overrides_path()).ok();
+    let orig_defaults = fs::read(runtime_defaults_path()).ok();
+    let orig_pending = fs::read(pending_switches_path()).ok();
+
+    let sid = format!("offline-first-test-{}", std::process::id());
+    let key = format!("codex:{sid}");
+    let mut sess = SwitchSession {
+        key: key.clone(),
+        runtime: "codex".into(),
+        id: sid.clone(),
+        path: String::new(),
+        pane: Some(format!("corral-codex-{sid}")),
+        attention: "working".into(),
+    };
+    let restarted = std::sync::atomic::AtomicUsize::new(0);
+    let restart_fn = |extra: &[String]| -> Result<(), String> {
+        assert!(extra.contains(&"-m".to_string()));
+        assert!(extra.contains(&"gpt-6.2-sol".to_string()));
+        restarted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    };
+
+    // While working: must NOT return busy error; defers cleanly without restarting.
+    let deferred = set_session_model(&sess, Some("gpt-6.2-sol"), Some("xhigh"), &restart_fn)
+        .expect("working session must accept deferred model switch");
+    assert_eq!(deferred["ok"], true);
+    assert_eq!(deferred["applied"], "deferred");
+    assert_eq!(deferred["model"], "gpt-6.2-sol");
+    assert_eq!(deferred["reasoning_level"], "xhigh");
+    assert_eq!(restarted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(has_pending_switch(&key));
+    assert_eq!(
+        resolve_session_model("codex", &sid, ""),
+        (Some("gpt-6.2-sol".into()), Some("xhigh".into()))
+    );
+
+    // Once idle: applies immediately via restart and clears pending switch.
+    sess.attention = "none".into();
+    let applied = set_session_model(&sess, Some("gpt-6.2-sol"), Some("xhigh"), &restart_fn)
+        .expect("idle session must apply switch immediately");
+    assert_eq!(applied["ok"], true);
+    assert_eq!(applied["applied"], "immediate");
+    assert_eq!(restarted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!has_pending_switch(&key));
+
+    // Unsupported runtime still rejects immediately even while working.
+    let oc_sess = SwitchSession {
+        key: format!("opencode:{sid}"),
+        runtime: "opencode".into(),
+        id: sid,
+        path: String::new(),
+        pane: None,
+        attention: "working".into(),
+    };
+    let err = set_session_model(&oc_sess, Some("any-model"), None, &|_| Ok(()))
+        .expect_err("unsupported runtime must still reject");
+    assert_eq!(err.0, "unavailable");
+
+    // Restore original user state files cleanly.
+    match orig_overrides {
+        Some(bytes) => {
+            let _ = fs::write(overrides_path(), bytes);
+        }
+        None => {
+            let _ = fs::remove_file(overrides_path());
+        }
+    }
+    match orig_defaults {
+        Some(bytes) => {
+            let _ = fs::write(runtime_defaults_path(), bytes);
+        }
+        None => {
+            let _ = fs::remove_file(runtime_defaults_path());
+        }
+    }
+    match orig_pending {
+        Some(bytes) => {
+            let _ = fs::write(pending_switches_path(), bytes);
+        }
+        None => {
+            let _ = fs::remove_file(pending_switches_path());
+        }
+    }
+}

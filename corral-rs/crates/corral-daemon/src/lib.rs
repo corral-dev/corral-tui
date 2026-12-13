@@ -3,6 +3,7 @@
 //! Replaces Python `scan_worker.py` + `attention.py` refresh loops with a
 //! low-RSS, zero-Python daemon backed directly by `corral-core` + `seshkit-core` + `seshctl-core`.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,17 +12,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use corral_core::attention::{migrate_session, now_unix_f64, sync_from_snapshot};
-use corral_core::control::load_active_runs_from;
-use corral_core::paths::{attention_db_path, cache_dir, control_root, sidebar_snapshot_path};
+use corral_core::attention::{
+    load_attention_map, migrate_session, now_unix_f64, sync_from_snapshot, AttentionRow,
+};
+use corral_core::control::{load_active_runs_from, DelegatedRunInfo};
+use corral_core::layout::LayoutStore;
+use corral_core::paths::{
+    attention_db_path, cache_dir, control_root, home_dir, sidebar_snapshot_path,
+};
 use corral_core::scanner::{
     resolve_hosted_aliases_with, scan_sidebar_snapshot_with_hosted, ScanConfig,
 };
 use serde::{Deserialize, Serialize};
 
 pub mod push;
+pub mod recall_indexer;
 pub mod reclaim;
 pub mod titlegen;
+pub mod watcher;
 
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
@@ -33,9 +41,11 @@ pub struct DaemonConfig {
     pub interval: Duration,
     pub reclaim_interval: Option<Duration>,
     pub titlegen_interval: Option<Duration>,
+    pub recall_index_interval: Option<Duration>,
     pub limit_per_runtime: usize,
     pub write_attention: bool,
     pub enable_titlegen: bool,
+    pub enable_recall_index: bool,
     pub runtimes_filter: Option<Vec<String>>,
 }
 
@@ -48,11 +58,15 @@ impl Default for DaemonConfig {
             lock_path: cache_dir().join("corral-daemon-rs.lock"),
             reclaim_pass_path: cache_dir().join("reclaim-pass.json"),
             interval: Duration::from_secs(5),
-            reclaim_interval: Some(Duration::from_secs(60)),
+            reclaim_interval: Some(Duration::from_secs(reclaim::DEFAULT_RECLAIM_INTERVAL_SECS)),
             titlegen_interval: Some(Duration::from_secs(30)),
+            recall_index_interval: Some(Duration::from_secs(
+                recall_indexer::configured_recall_index_interval_secs(),
+            )),
             limit_per_runtime: 200,
             write_attention: true,
             enable_titlegen: true,
+            enable_recall_index: true,
             runtimes_filter: None,
         }
     }
@@ -65,6 +79,16 @@ pub struct DaemonTickStats {
     pub attention_updated: usize,
     pub snapshot_written: bool,
     pub elapsed_ms: f64,
+}
+
+/// Complete artifacts produced by a single daemon scan/attention tick so downstream
+/// hooks (APNs push, live Server Push notification/list wake) reuse already-loaded
+/// `attention_map` and `active_runs` without re-opening SQLite on the hot path.
+pub struct DaemonTickArtifacts {
+    pub stats: DaemonTickStats,
+    pub snapshot: corral_core::snapshot::SidebarSnapshot,
+    pub attention_map: HashMap<String, AttentionRow>,
+    pub active_runs: HashMap<String, DelegatedRunInfo>,
 }
 
 /// Exclusive single-instance advisory lock for `corral-daemon`.
@@ -153,11 +177,13 @@ fn snapshot_content_hash(snap: &corral_core::snapshot::SidebarSnapshot) -> u64 {
     h
 }
 
-/// Executes a single scan -> attention sync -> atomic snapshot tick and returns both stats and snapshot.
-pub fn run_once_with_snapshot(
+/// Executes a single scan -> attention sync -> atomic snapshot tick and returns all
+/// tick artifacts, skipping alias migrations already applied during this daemon run.
+pub fn run_once_with_artifacts(
     cfg: &DaemonConfig,
     last_hash: &mut Option<u64>,
-) -> Result<(DaemonTickStats, corral_core::snapshot::SidebarSnapshot)> {
+    migrated_aliases: &mut HashSet<(String, String)>,
+) -> Result<DaemonTickArtifacts> {
     let t0 = Instant::now();
     let scan_cfg = ScanConfig {
         limit_per_runtime: cfg.limit_per_runtime,
@@ -170,20 +196,46 @@ pub fn run_once_with_snapshot(
     let now = now_unix_f64();
 
     let attention_updated = if cfg.write_attention {
-        // Promote provisional attention/view rows onto canonical session keys when aliases resolve.
+        // Promote provisional attention/view and sidebar layout rows onto canonical keys
+        // once per newly observed alias pair instead of re-scanning SQLite on every tick.
         let aliases = resolve_hosted_aliases_with(&snap, &hosted);
-        for (old_key, new_key) in &aliases {
-            if let (Some((old_rt, old_id)), Some((new_rt, new_id))) =
-                (old_key.split_once(':'), new_key.split_once(':'))
-            {
-                if old_rt == new_rt {
-                    let _ = migrate_session(&cfg.attention_db_path, old_rt, old_id, new_id);
+        let new_aliases: Vec<(&String, &String)> = aliases
+            .iter()
+            .filter(|(old_k, new_k)| {
+                !migrated_aliases.contains(&((*old_k).clone(), (*new_k).clone()))
+            })
+            .collect();
+        if !new_aliases.is_empty() {
+            let layout_store = LayoutStore::new(
+                cfg.snapshot_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("sidebar-layout.sqlite3"),
+            );
+            for (old_key, new_key) in new_aliases {
+                if let (Some((old_rt, old_id)), Some((new_rt, new_id))) =
+                    (old_key.split_once(':'), new_key.split_once(':'))
+                {
+                    if old_rt == new_rt {
+                        let _ = migrate_session(&cfg.attention_db_path, old_rt, old_id, new_id);
+                        let _ = layout_store.migrate_session_key(old_key, new_key);
+                    }
                 }
+                migrated_aliases.insert((old_key.clone(), new_key.clone()));
+            }
+            if migrated_aliases.len() > 2048 {
+                migrated_aliases.clear();
             }
         }
         sync_from_snapshot(&cfg.attention_db_path, &snap, &active_runs, now)?
     } else {
         0
+    };
+
+    let attention_map = if cfg.write_attention {
+        load_attention_map(&cfg.attention_db_path)
+    } else {
+        HashMap::new()
     };
 
     let hash = snapshot_content_hash(&snap);
@@ -202,7 +254,22 @@ pub fn run_once_with_snapshot(
         snapshot_written,
         elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
     };
-    Ok((stats, snap))
+    Ok(DaemonTickArtifacts {
+        stats,
+        snapshot: snap,
+        attention_map,
+        active_runs,
+    })
+}
+
+/// Executes a single scan -> attention sync -> atomic snapshot tick and returns both stats and snapshot.
+pub fn run_once_with_snapshot(
+    cfg: &DaemonConfig,
+    last_hash: &mut Option<u64>,
+) -> Result<(DaemonTickStats, corral_core::snapshot::SidebarSnapshot)> {
+    let mut migrated = HashSet::new();
+    let artifacts = run_once_with_artifacts(cfg, last_hash, &mut migrated)?;
+    Ok((artifacts.stats, artifacts.snapshot))
 }
 
 /// Executes a single scan -> attention sync -> atomic snapshot tick.
@@ -221,11 +288,10 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 }
 
 fn snapshot_has_active_attention(
-    cfg: &DaemonConfig,
     snap: &corral_core::snapshot::SidebarSnapshot,
+    att_map: &HashMap<String, AttentionRow>,
+    active_runs: &HashMap<String, DelegatedRunInfo>,
 ) -> bool {
-    let att_map = corral_core::attention::load_attention_map(&cfg.attention_db_path);
-    let active_runs = load_active_runs_from(&cfg.control_root);
     let now = now_unix_f64();
     snap.sessions.values().flatten().any(|s| {
         if !(s.live || s.keepalive_name.is_some()) {
@@ -236,7 +302,7 @@ fn snapshot_has_active_attention(
         let run = active_runs
             .get(&key)
             .or_else(|| active_runs.get(&short_key));
-        let row = corral_core::attention::lookup_attention_row(&att_map, s);
+        let row = corral_core::attention::lookup_attention_row(att_map, s);
         matches!(
             corral_core::attention::resolve_session_attention(s, row, run, now).attention,
             "working" | "waiting"
@@ -248,35 +314,53 @@ fn run_loop_holding_lock<F>(
     cfg: &DaemonConfig,
     stop: Arc<AtomicBool>,
     _guard: DaemonLockGuard,
-    mut on_snapshot: F,
+    mut on_tick: F,
 ) -> Result<()>
 where
-    F: FnMut(&corral_core::snapshot::SidebarSnapshot),
+    F: FnMut(&DaemonTickArtifacts),
 {
-    corral_core::schedprio::demote_background();
+    // Start a native OS filesystem watcher (macOS FSEvents NoDefer) on active runtime roots
+    // so finishing an agent turn wakes the scan/attention/notification loop in ~100ms instead
+    // of sleeping for the 5-15s fallback poll interval.
+    let _fs_watcher = watcher::RuntimeFsWatcher::start(&watcher::runtime_watch_dirs(
+        &home_dir(),
+        &cfg.control_root,
+    ));
+
     let mut last_hash = None;
+    let mut migrated_aliases: HashSet<(String, String)> = HashSet::new();
     let mut last_reclaim: Option<Instant> = None;
     let mut last_titlegen: Option<Instant> = None;
+    let mut last_recall_index: Option<Instant> = None;
+    let reclaim_running = Arc::new(AtomicBool::new(false));
+    let titlegen_running = Arc::new(AtomicBool::new(false));
+    let recall_index_running = Arc::new(AtomicBool::new(false));
     let mut idle_streak: u32 = 0;
-    let sleep_step = Duration::from_millis(200);
+    let stop_check_slice = Duration::from_millis(250);
+    // Coalesce burst filesystem writes arriving mid-tick without starving turn-end latency.
+    let wake_coalesce = Duration::from_millis(350);
 
     while !stop.load(Ordering::SeqCst) {
         // Sample wake generation before the tick so any wake arriving during
-        // scan/hook/reclaim/titlegen triggers an immediate follow-up tick
-        // instead of being lost until the next sleep interval expires.
+        // scan/hook triggers an immediate coalesced follow-up tick instead of
+        // waiting until the next fallback sleep interval expires.
         let wake_gen = corral_core::attention::daemon_wake_generation();
         let mut had_activity = false;
         let tick_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_once_with_snapshot(cfg, &mut last_hash)
+            run_once_with_artifacts(cfg, &mut last_hash, &mut migrated_aliases)
         }));
         match tick_res {
-            Ok(Ok((stats, snap))) => {
+            Ok(Ok(artifacts)) => {
                 corral_core::attention::record_daemon_tick(now_unix_f64() as u64);
-                had_activity = stats.snapshot_written
-                    || stats.attention_updated > 0
-                    || snapshot_has_active_attention(cfg, &snap);
+                had_activity = artifacts.stats.snapshot_written
+                    || artifacts.stats.attention_updated > 0
+                    || snapshot_has_active_attention(
+                        &artifacts.snapshot,
+                        &artifacts.attention_map,
+                        &artifacts.active_runs,
+                    );
                 if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    on_snapshot(&snap);
+                    on_tick(&artifacts);
                 })) {
                     eprintln!(
                         "[corral-daemon] on_snapshot panicked: {}",
@@ -284,55 +368,126 @@ where
                     );
                 }
 
-                // Periodic hosted-session reclaim (strictly protects active viewers & A2A runs)
+                // Offload periodic hosted-session reclaim to a low-priority background thread
+                // so `tmux`/`footprint`/`ps` never stall scan/attention/push latency.
                 if let Some(r_int) = cfg.reclaim_interval {
                     let due = last_reclaim.is_none_or(|t| t.elapsed() >= r_int);
-                    if due {
+                    if due
+                        && reclaim_running
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        last_reclaim = Some(Instant::now());
+                        let flag = Arc::clone(&reclaim_running);
                         let rcfg = reclaim::ReclaimConfig {
                             control_root: cfg.control_root.clone(),
+                            attention_db: cfg.attention_db_path.clone(),
+                            snapshot_path: cfg.snapshot_path.clone(),
                             ..Default::default()
                         };
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            reclaim::reclaim_hosted_sessions_with_pressure(
-                                &rcfg,
-                                Some(&cfg.reclaim_pass_path),
-                            )
-                        })) {
-                            Ok(Ok(_report)) => {}
-                            Ok(Err(err)) => {
-                                eprintln!("[corral-daemon] reclaim error: {err:#}");
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "[corral-daemon] reclaim panicked: {}",
-                                    panic_message(err)
-                                );
-                            }
-                        }
-                        last_reclaim = Some(Instant::now());
+                        let snap_clone = artifacts.snapshot.clone();
+                        let pass_path = cfg.reclaim_pass_path.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("corral-reclaim".into())
+                            .spawn(move || {
+                                corral_core::schedprio::demote_background();
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    reclaim::reclaim_hosted_sessions_with_snapshot_and_pressure(
+                                        &rcfg,
+                                        Some(&snap_clone),
+                                        Some(&pass_path),
+                                    )
+                                })) {
+                                    Ok(Ok(_report)) => {}
+                                    Ok(Err(err)) => {
+                                        eprintln!("[corral-daemon] reclaim error: {err:#}");
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "[corral-daemon] reclaim panicked: {}",
+                                            panic_message(err)
+                                        );
+                                    }
+                                }
+                                flag.store(false, Ordering::Release);
+                            });
                     }
                 }
 
-                // Periodic throttled background title generation
+                // Offload throttled LLM title generation to a low-priority background thread
+                // so gateway HTTP requests (up to 20s timeout) never freeze session scans or pushes.
                 if cfg.enable_titlegen {
                     if let Some(t_int) = cfg.titlegen_interval {
                         let due = last_titlegen.is_none_or(|t| t.elapsed() >= t_int);
-                        if due {
-                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                titlegen::run_titlegen_pass(&snap, 2)
-                            })) {
-                                Ok(Ok(_stats)) => {}
-                                Ok(Err(err)) => {
-                                    eprintln!("[corral-daemon] titlegen error: {err:#}");
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "[corral-daemon] titlegen panicked: {}",
-                                        panic_message(err)
-                                    );
-                                }
-                            }
+                        if due
+                            && titlegen_running
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
                             last_titlegen = Some(Instant::now());
+                            let flag = Arc::clone(&titlegen_running);
+                            let snap_clone = artifacts.snapshot.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("corral-titlegen".into())
+                                .spawn(move || {
+                                    corral_core::schedprio::demote_background();
+                                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || titlegen::run_titlegen_pass(&snap_clone, 2),
+                                    )) {
+                                        Ok(Ok(_stats)) => {}
+                                        Ok(Err(err)) => {
+                                            eprintln!("[corral-daemon] titlegen error: {err:#}");
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[corral-daemon] titlegen panicked: {}",
+                                                panic_message(err)
+                                            );
+                                        }
+                                    }
+                                    flag.store(false, Ordering::Release);
+                                });
+                        }
+                    }
+                }
+
+                // Offload bounded, strictly-offline incremental recall indexing to a low-priority
+                // background thread so new sessions become searchable via `corral recall` automatically.
+                if cfg.enable_recall_index {
+                    if let Some(r_int) = cfg.recall_index_interval {
+                        let due = last_recall_index.is_none_or(|t| t.elapsed() >= r_int);
+                        if due
+                            && recall_index_running
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            last_recall_index = Some(Instant::now());
+                            let flag = Arc::clone(&recall_index_running);
+                            let _ = std::thread::Builder::new()
+                                .name("corral-recall-indexer".into())
+                                .spawn(move || {
+                                    corral_core::schedprio::demote_background();
+                                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || {
+                                            recall_indexer::run_recall_index_pass(
+                                                recall_indexer::DEFAULT_DAEMON_MAX_SESSIONS_PER_PASS,
+                                                recall_indexer::DEFAULT_DAEMON_MAX_EMBED_CHUNKS_PER_PASS,
+                                            )
+                                        },
+                                    )) {
+                                        Ok(Ok(_report)) => {}
+                                        Ok(Err(err)) => {
+                                            eprintln!("[corral-daemon] recall_indexer error: {err:#}");
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[corral-daemon] recall_indexer panicked: {}",
+                                                panic_message(err)
+                                            );
+                                        }
+                                    }
+                                    flag.store(false, Ordering::Release);
+                                });
                         }
                     }
                 }
@@ -350,36 +505,54 @@ where
         } else {
             idle_streak = idle_streak.saturating_add(1);
         }
-        // Gently back off idle full-filesystem scans (5s -> 10s -> 15s cap) when nothing changed
-        // across consecutive ticks and no session is actively working/waiting, snapping back to
-        // `cfg.interval` immediately on any activity or wake signal.
+        // If another filesystem/RPC wake arrived while the tick ran, coalesce briefly so
+        // rapid streaming writes batch cleanly without missing the final turn-end write.
+        if corral_core::attention::daemon_wake_generation() != wake_gen {
+            idle_streak = 0;
+            let coalesce_deadline = Instant::now() + wake_coalesce;
+            while !stop.load(Ordering::SeqCst) && Instant::now() < coalesce_deadline {
+                let rem = coalesce_deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(rem.min(Duration::from_millis(30)));
+            }
+            continue;
+        }
+
+        // Gentle fallback poll cadence (5s -> 10s -> 15s cap); FSEvents/RPC wakes preempt
+        // immediately via Condvar in <1ms.
         let sleep_dur = match idle_streak {
             0..=2 => cfg.interval,
             3..=5 => cfg.interval.saturating_mul(2).min(Duration::from_secs(10)),
             _ => cfg.interval.saturating_mul(3).min(Duration::from_secs(15)),
         };
         let deadline = Instant::now() + sleep_dur;
-        while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
-            if corral_core::attention::daemon_wake_generation() != wake_gen {
+        while !stop.load(Ordering::SeqCst) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            if corral_core::attention::wait_for_daemon_wake(
+                wake_gen,
+                remaining.min(stop_check_slice),
+            ) {
                 idle_streak = 0;
                 break;
             }
-            std::thread::sleep(sleep_step);
         }
     }
     Ok(())
 }
 
-/// Runs the background daemon loop (scan, attention, periodic reclaim, periodic titlegen,
-/// and optional snapshot hook for APNs push notifications) until `stop` is set to `true`.
-/// Retries lock acquisition cleanly so transient restart overlaps never kill the loop.
-pub fn run_loop_with_hook<F>(
+/// Runs the background daemon loop with full tick artifacts (snapshot + attention_map +
+/// active_runs) delivered to `on_tick` until `stop` is set to `true`.
+pub fn run_loop_with_artifacts_hook<F>(
     cfg: &DaemonConfig,
     stop: Arc<AtomicBool>,
-    on_snapshot: F,
+    on_tick: F,
 ) -> Result<()>
 where
-    F: FnMut(&corral_core::snapshot::SidebarSnapshot),
+    F: FnMut(&DaemonTickArtifacts),
 {
     let mut logged_wait = false;
     let sleep_step = Duration::from_millis(200);
@@ -404,7 +577,23 @@ where
             }
         }
     };
-    run_loop_holding_lock(cfg, stop, guard, on_snapshot)
+    run_loop_holding_lock(cfg, stop, guard, on_tick)
+}
+
+/// Runs the background daemon loop (scan, attention, periodic reclaim, periodic titlegen,
+/// and optional snapshot hook for APNs push notifications) until `stop` is set to `true`.
+/// Retries lock acquisition cleanly so transient restart overlaps never kill the loop.
+pub fn run_loop_with_hook<F>(
+    cfg: &DaemonConfig,
+    stop: Arc<AtomicBool>,
+    mut on_snapshot: F,
+) -> Result<()>
+where
+    F: FnMut(&corral_core::snapshot::SidebarSnapshot),
+{
+    run_loop_with_artifacts_hook(cfg, stop, move |artifacts| {
+        on_snapshot(&artifacts.snapshot);
+    })
 }
 
 /// Runs the background daemon loop until `stop` is set to `true`.
@@ -439,9 +628,11 @@ mod tests {
             interval: Duration::from_secs(1),
             reclaim_interval: Some(Duration::from_secs(60)),
             titlegen_interval: None,
+            recall_index_interval: None,
             limit_per_runtime: 5,
             write_attention: true,
             enable_titlegen: false,
+            enable_recall_index: false,
             runtimes_filter: Some(vec!["kimi".to_string()]),
         };
 
@@ -550,9 +741,11 @@ mod tests {
             interval: Duration::from_secs(30),
             reclaim_interval: None,
             titlegen_interval: None,
+            recall_index_interval: None,
             limit_per_runtime: 5,
             write_attention: true,
             enable_titlegen: false,
+            enable_recall_index: false,
             runtimes_filter: Some(vec!["kimi".to_string()]),
         };
 

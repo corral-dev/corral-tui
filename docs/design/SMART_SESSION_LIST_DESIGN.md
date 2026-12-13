@@ -12,6 +12,38 @@ Related authorities:
 
 ---
 
+## Table of Contents
+
+<!-- toc:begin -->
+- [1. Problem Statement, Ownership & Plugin Boundary](#1-problem-statement-ownership--plugin-boundary)
+  - [1.1 Ownership & Strict Acyclic Dependencies](#11-ownership--strict-acyclic-dependencies)
+- [2. Plugin Packaging, Manifest & Core Contracts](#2-plugin-packaging-manifest--core-contracts)
+  - [2.1 Storage Layout](#21-storage-layout)
+  - [2.2 Manifest (`plugin.json`)](#22-manifest-pluginjson)
+  - [2.3 Zero-Coupling Data Ingestion from Core](#23-zero-coupling-data-ingestion-from-core)
+  - [2.4 On-Demand Remote RPC Bridge & Lifecycle](#24-on-demand-remote-rpc-bridge--lifecycle)
+  - [2.5 CLI Surface (`agent-friendly-cli`)](#25-cli-surface-agent-friendly-cli)
+- [3. Core Backend Use Cases](#3-core-backend-use-cases)
+- [4. Candidate Filtering, Recency & Activity Rules](#4-candidate-filtering-recency--activity-rules)
+  - [4.1 Candidate Eligibility (Layer 1)](#41-candidate-eligibility-layer-1)
+  - [4.2 Recency Timestamp & TTL Windows](#42-recency-timestamp--ttl-windows)
+- [5. Dynamic Domain Area ("动态领域面积") State Machine](#5-dynamic-domain-area-动态领域面积-state-machine)
+  - [5.1 Structural Invariants](#51-structural-invariants)
+  - [5.2 Hysteresis & Cooldown Gates (Anti-Oscillation)](#52-hysteresis--cooldown-gates-anti-oscillation)
+- [6. LLM Invocation Pipeline & Reliability Design](#6-llm-invocation-pipeline--reliability-design)
+  - [6.1 Shared Channel Configuration (Same Channel as Title Generation)](#61-shared-channel-configuration-same-channel-as-title-generation)
+  - [6.2 Three-Tier Task Decomposition](#62-three-tier-task-decomposition)
+  - [6.3 Cold-Start Bootstrap & Stateless Title Readiness](#63-cold-start-bootstrap--stateless-title-readiness)
+  - [6.4 Structured Failure Handling & Deterministic Validation](#64-structured-failure-handling--deterministic-validation)
+- [7. Persistence Schema, Concurrency & Observability](#7-persistence-schema-concurrency--observability)
+  - [7.1 `groups.json` Schema (v1)](#71-groupsjson-schema-v1)
+  - [7.2 Locking & Concurrency](#72-locking--concurrency)
+  - [7.3 Privacy-Safe Decision Audit (`audit.jsonl`)](#73-privacy-safe-decision-audit-auditjsonl)
+- [8. Implementation Phases & Verification Plan](#8-implementation-phases--verification-plan)
+  - [8.1 Phased Delivery](#81-phased-delivery)
+  - [8.2 Acceptance Checklist](#82-acceptance-checklist)
+<!-- toc:end -->
+
 ## 1. Problem Statement, Ownership & Plugin Boundary
 
 Developers frequently work across several parallel domains simultaneously, opening multiple sessions per domain across runtimes and repositories. A chronological session list or raw directory grouping fails in two ways:
@@ -39,13 +71,16 @@ Smart Session List is an **official external executable plugin** (`name: "smartl
 
 ```text
 ~/.config/corral/
-├── plugins/smartlist/
-│   ├── plugin.json                # Authoritative manifest (schema_version: 1)
-│   ├── describe.json              # Pre-generated CLI contract for `corral describe`
-│   ├── bin/corral-smartlist       # Executable entrypoint (+x)
-│   ├── .venv/                     # Minimal isolated Python venv (stdlib + optional helpers)
-│   └── skills/corral-smartlist/
-│       └── SKILL.md               # Delegated plugin skill (synced via corral plugin enable/disable)
+├── plugins/
+│   ├── .bootstrap-state.json      # Records one-time default plugin provisioning (respects user remove)
+│   └── smartlist/
+│       ├── plugin.json            # Authoritative manifest (schema_version: 1)
+│       ├── describe.json          # Pre-generated CLI contract for `corral describe`
+│       ├── bin/corral-smartlist   # Shipped zero-dependency executable wrapper (Python 3.9+ stdlib; uses .venv if present)
+│       ├── src/corral_smartlist/  # Pure-stdlib plugin implementation
+│       ├── .venv/                 # Optional isolated Python venv (skipped when bin/corral-smartlist is already executable)
+│       └── skills/corral-smartlist/
+│           └── SKILL.md           # Delegated plugin skill (synced via corral plugin enable/disable)
 └── smartlist/                     # Durable plugin state (mode 0700; preserved across upgrades)
     ├── groups.json                # Atomic taxonomy + assignment state (mode 0600)
     ├── groups.lock                # Single-writer / single-worker advisory lock
@@ -92,12 +127,25 @@ Instead of duplicating Core's scanner, liveness annotator, or `AttentionStore` i
 
 `smartlist` reuses `PluginRpcManager` (`cli/src/corral/remote/plugin_rpc.py`) with zero permanent background daemon:
 
-- **Capability advertisement:** `corral remote` automatically advertises `hello.capabilities.plugins.smartlist` (`namespaces: ["smartlist."]`) and emits `capabilities.changed` on `plugin.set_enabled` / `install` / `remove`.
-- **Lazy execution & memory budget:** `corral-smartlist --rpc-stdio` spawns on the first `smartlist.*` RPC from a paired client, runs a lightweight internal poll timer (every 10–30 s) while at least one `smartlist.watch` subscriber is active, and exits automatically after 120 s of idle time. `SubscriptionHub` reference-counts plugin channel subscribers so one client calling `smartlist.unwatch` never stops pushes for other active clients; only the last subscriber leaving forwards `smartlist.unwatch` to the plugin.
-- **Non-blocking refresh & timeout boundary:** `smartlist.refresh` runs on a single serialized background worker thread (shared with the poll loop) rather than blocking the stdio request loop or hitting the 15 s default plugin RPC timeout; mutating calls return the current snapshot immediately (`accepted: true`, `running: true`) and push updated projections over the `smartlist` event channel as work progresses and finishes.
+- **Capability advertisement & default provisioning:** Official packages (`install.sh`, Homebrew `pkgshare`, release tarballs) bundle `plugins/smartlist/` with a zero-dependency executable `bin/corral-smartlist` wrapper (pure Python 3.9+ stdlib, using `.venv` if present). On first run of `corral serve`, `corral remote on/pair`, `corral` (TUI), or `corral smartlist`/`sl`, `corral_core::plugins::ensure_default_plugins_installed()` automatically installs and enables `smartlist` once (recording completion in `plugins/.bootstrap-state.json` so explicit user disable or removal is always respected). `corral remote` automatically advertises `hello.capabilities.plugins.smartlist` (`namespaces: ["smartlist."]`) and emits `capabilities.changed` on `plugin.set_enabled` / `install` / `remove`.
+- **Client default-on behavior (owner ruling 2026-12-13):** Smart List defaults to **ON** for fresh installations across Mac (`@AppStorage("sessions.smartlist.enabled") = true`), iOS (`@AppStorage("sessions.smartlist.enabled") = true`), and Rust TUI (`smart_list_enabled = true` when absent from `layout_meta`), automatically falling back to chronological mode if the host does not advertise `smartlist` or the user toggles Smart List off. With zero sessions, clients suppress the "Organizing" busy indicator and skip redundant initial catch-up refresh RPCs; the plugin backend skips LLM availability checks and `missing_config` failure recording whenever no LLM work is needed so fresh empty hosts never churn `groups.json` or emit repeated events.
+- **Lazy execution & memory budget:** `corral-smartlist --rpc-stdio` spawns on the first `smartlist.*` RPC from a paired client (inheriting the host's resolved shell `PATH` via `shell_env::apply_to_command` so local CLI fallback works under `launchd`), runs a lightweight internal poll timer (every 10–30 s) while at least one `smartlist.watch` subscriber is active, and exits automatically after 120 s of idle time. `SubscriptionHub` reference-counts plugin channel subscribers so one client calling `smartlist.unwatch` never stops pushes for other active clients; only the last subscriber leaving forwards `smartlist.unwatch` to the plugin.
+- **Non-blocking refresh & timeout boundary:** `smartlist.refresh` runs on a single serialized background worker thread (shared with the poll loop) rather than blocking the stdio request loop or hitting the 15 s default plugin RPC timeout; mutating calls return the current snapshot immediately (`accepted: true`, `running: true`) and push updated projections over the `smartlist` event channel as work progresses and finishes (always emitting a final completion snapshot to active watchers even when taxonomy output is unchanged so client busy indicators never stick).
 - **RPC methods:**
   - Readonly (allowed for read-only paired devices): `smartlist.snapshot`, `smartlist.watch`, `smartlist.unwatch`, `smartlist.status`.
   - Mutating (requires full access): `smartlist.refresh` (trigger immediate incremental/consolidation pass), and reserved v2 user-override actions (`smartlist.pin`, `smartlist.rename`, `smartlist.move`).
+- **Silent client self-healing (owner ruling 2026-12-11):** Clients (iPhone, Mac, and TUI) **must never render a user-facing smart-group update failure banner** (e.g. `分组更新失败` / `Couldn't update smart groups` with a Retry button). Transient `smartlist.watch` / `smartlist.refresh` RPC or plugin startup errors are absorbed silently while keeping the last valid cached/projected snapshot visible, and clients automatically recover via bounded background retry and connection-change re-activation.
+- **Section header status-dot rollup (owner requirement 2026-12-12):** Both Smart List groups and normal date-grouped/pinned sections follow a single two-surface presentation model across all clients (Mac, iPhone, and Rust TUI):
+  - **Inline headers (`inline`):** Show at most **one** rolled-up status dot immediately to the left of the session count when **collapsed**; hide the header dot when **expanded** (member rows are directly visible below).
+  - **Stacked sticky-docked headers (`stackedDock`, Mac top/bottom `MacSidebarSectionDockStack` and Rust TUI top/bottom sticky anchors):** **Always** show the rolled-up status dot immediately to the left of the session count whenever any member in the group has a status dot, regardless of whether the group is logically expanded or collapsed, because member rows can be partially or fully scrolled out of view.
+  - Precedence is strictly **Red (`unread`) > Yellow (`waiting`) > Green (`working` / `recent`) > none**. Computed in each client's presentation/projection layer over the full reconciled member list (including live local unread clears and embedded fallback members outside the 80-row window) for 0 ms reactivity without wire-protocol coupling.
+- **Spatial-constancy stable ordering & zero layout jump (owner requirement 2026-12-12, upgraded 2026-12-13):**
+  - **Host-persisted canonical order:** `groups.json` persists `group_order` (`[gid, ...]`) and `member_order` (`{gid: [skey, ...], "__fallback__": [skey, ...]}`) so Mac, iPhone, and Rust TUI share the exact same spatial map across reconnects and restarts. Existing groups and members keep their exact relative slot during background activity; genuinely new groups and newly assigned members insert at index 0; splits replace the parent in place, collapses take the earliest child slot, and merges preserve the target slot. Explicit user refresh (`smartlist.refresh(force: true)`) rebases `group_order` and `member_order` by current recency.
+  - **Push & revision deduplication:** Volatile operational fields (`split_streaks`, `source_signature`, and per-group `last_active_at`) never trigger a `groups.json` revision bump on their own, and `split_streaks` in split cooldown never disable the stat-only fast path. `rpc.py` excludes sub-second live `mtime` churn and `last_active_at` from push-change signatures so unchanged taxonomy snapshots are not re-broadcast every 10 s.
+  - **Zero-latency path pre-assignment:** When an unassigned new live session shares an unambiguous normalized project `cwd` with a single active group, `smartlist` pre-assigns it directly (`source: "path_hint"`, `title_state: "fallback"`) into slot 0 of that group instead of bouncing through `staging_new`, while still letting UC7 run one LLM check once the stable title arrives.
+  - **Client spatial constancy (Smart + Normal lists):** `SmartListStableOrder` (Apple) and `smart_group_order` / `smart_member_order` (Rust TUI) respect the host's persisted order, inherit ranks in place across provisional → canonical `aliases`, never seed fallback-only ranks before the first real `SmartListSnapshot` arrives, and never reset on transient network reconnects or transport swaps (resetting only on host switch, toggling Smart mode off, or explicit manual refresh). Normal chronological lists across Mac, iOS (`SessionListStore`), and Rust TUI (`WorkspaceReloaded`) apply the same first-seen stability with alias inheritance (matching legacy Python `SessionStore._order`).
+  - **Zero height jumping from status dots:** Collapsed groups (beyond the first 4) stay calmly collapsed when status dots appear or clear, relying on their rolled-up section-header dot instead of auto-expanding/auto-collapsing. Collapsed group previews strictly show the first 3 rows without popping hidden rows in/out; instead, the "Show N more" disclosure row surfaces a single rolled-up status dot (`Red > Yellow > Green`) for hidden members across Mac, iPhone, and Rust TUI.
+- **Pinning disabled in Smart List (owner requirement 2026-12-12):** While Smart List mode is active, session pinning/unpinning is hidden and disabled across all three clients (Mac context menus, iOS swipe & context menus, Rust TUI `^P` shortcut and footer).
 - **Avoiding Core's 80-row phone window truncation:** Because `SessionHub.list_snapshot()` truncates to `_PHONE_LIST_LIMIT = 80`, `smartlist.snapshot` embeds compact member summaries (`key`, `title`, `runtime`, `mtime`, `live`, `attention_kind`, `project`) for every active smart-group member. Clients resolve members against live `SessionSummary` records (reconciling provisional/canonical keys via `aliases`) and synthesize lightweight fallback `SessionSummary` rows from the embedded summary when a member lies outside the 80-row window. Clients must still exclude confirmed-deleted session keys (and their aliases) from every smart-list section before applying embedded fallback, and `staging_new` never synthesizes fallback rows for sessions absent from the live session list (since newly created sessions are never truncated by the 80-row window and would otherwise appear as unselectable ghosts after deletion).
 
 ### 2.5 CLI Surface (`agent-friendly-cli`)
@@ -139,7 +187,7 @@ From the `$CORRAL_BIN list --json --limit 200` snapshot, exclude:
 - **Session recency window (`session_ttl`):** Default **36 hours** (owner ruling 2026-12-08: older sessions are out of focus and should not linger in Smart List), configurable. Computed dynamically at read/projection time so expired sessions disappear immediately on wall-clock drift without waiting for a worker rewrite.
 - **Domain recency:** `group.last_active_at = max(effective_active_at of active members)`. When active member count drops to `0`, the group projects as `dormant` (hidden from the active list) while retaining metadata for **`dormant_memory_ttl = 14 days`** so returning work can reactivate the same group ID and name.
 - **Stale active-attention isolation:** A session older than `session_ttl` is surfaced in `pinned_active` only when it is actively working or waiting for user input (`attention_kind` in `{"working", "waiting"}`). Idle stale keepalive panes (`live == true`, `attention_kind == "none"`) and old `unread` rows are excluded rather than flooding the top of Smart List. Client-side 0 ms optimistic staging (`smartStagingNew`) only inserts unseen `live` sessions that were active within the last 5 minutes, preventing stale pinned/out-of-window live sessions from getting stuck in "Organizing".
-- **Canonical ordering:** Active domains and the non-empty `fallback_recent` ("Recent Other") bucket sort together by `last_active_at` descending (using each section's most recent member activity), so newly opened unassigned sessions surface at the top alongside active work rather than being buried at the bottom; sessions within each section sort by `effective_active_at` descending.
+- **Canonical ordering:** `project_snapshot()` emits active domains strictly in host-persisted `group_order` (falling back to `last_active_at` descending only for groups not yet recorded) and emits members within each group and `fallback_recent` strictly in host-persisted `member_order` (falling back to `effective_active_at` descending for unseen members, never jumping live/attention rows ahead of existing members). `fallback_recent` interleaves with active groups by its stable order slot (or recency on initial seed/rebase).
 
 ---
 
@@ -241,6 +289,11 @@ Every LLM response is parsed and validated deterministically before touching `gr
   },
   "group_redirects": {
     "grp_old_child": "grp_root_corral"
+  },
+  "group_order": ["grp_01"],
+  "member_order": {
+    "grp_01": ["claude:abc123"],
+    "__fallback__": []
   },
   "assignments": {
     "claude:abc123": {

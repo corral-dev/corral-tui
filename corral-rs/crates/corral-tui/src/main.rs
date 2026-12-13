@@ -154,6 +154,10 @@ async fn main() -> Result<()> {
         .or_else(|| detected_colors.as_ref().map(|c| c.mode))
         .unwrap_or(ThemeMode::Dark);
 
+    if !args.demo && !args.read_only {
+        let _ = corral_core::plugins::ensure_default_plugins_installed();
+    }
+
     let empty_tombstones = HashSet::new();
     let (workspace, convs, demo_ansi) = if args.demo {
         let (w, c, a) = data::build_demo_workspace();
@@ -335,6 +339,7 @@ async fn main() -> Result<()> {
         &mut session,
         &mut app,
         detected_colors,
+        args.theme.is_some(),
         initial_direct_spawn,
         &mut upgrade_plan,
     )
@@ -345,7 +350,16 @@ async fn main() -> Result<()> {
     if let Some(plan) = upgrade_plan {
         infra::updater::execute_upgrade_and_restart(&plan);
     }
-    res
+    // Exit immediately after all terminal, tmux, and host-view cleanup completes so
+    // Tokio's Runtime::drop never blocks Ctrl+Q waiting for background `spawn_blocking`
+    // tasks (e.g. async update checks or smartlist RPCs) to time out.
+    match res {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -655,7 +669,8 @@ struct EffectExecCtx<'a> {
 async fn run_event_loop(
     session: &mut TerminalSession,
     app: &mut AppState,
-    outer_colors: Option<proto::TerminalColors>,
+    mut outer_colors: Option<proto::TerminalColors>,
+    theme_overridden: bool,
     initial_direct_spawn: Option<(String, String, String)>,
     upgrade_plan: &mut Option<infra::updater::UpgradeRestartPlan>,
 ) -> Result<()> {
@@ -675,6 +690,8 @@ async fn run_event_loop(
 
     let mut ptr_tracker = PointerTracker::from_env();
     ptr_tracker.set(PointerShape::Default);
+    let mut last_mouse_pos: Option<(u16, u16)> = None;
+    let mut reply_filter = proto::TerminalReplyFilter::new();
 
     // Draw first frame immediately so `app.hits.pane_rects` has exact real dimensions
     // before syncing any live tmux pane size!
@@ -708,18 +725,17 @@ async fn run_event_loop(
         });
     }
 
-    // Warm the shared persistent search index off-thread after first paint so Ctrl+F
-    // searches resolve in milliseconds from memory without touching startup latency.
+    // Defer SearchService startup until the user actually invokes Ctrl+F or catalog search,
+    // saving the entire full-text index footprint in ordinary TUI sessions that never search.
     struct SearchStopGuard(Arc<AtomicBool>);
     impl Drop for SearchStopGuard {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Relaxed);
         }
     }
+    let search_stop_flag = Arc::new(AtomicBool::new(false));
     let _search_stop_guard = if !app.is_demo {
-        let stop = Arc::new(AtomicBool::new(false));
-        corral_core::search_index::global_search_service().start_background(Arc::clone(&stop));
-        Some(SearchStopGuard(stop))
+        Some(SearchStopGuard(Arc::clone(&search_stop_flag)))
     } else {
         None
     };
@@ -820,6 +836,9 @@ async fn run_event_loop(
             stream_dirty = false;
             stream_flush_deadline = None;
             last_draw = Instant::now();
+            if let Some((mx, my)) = last_mouse_pos {
+                update_pointer_shape(app, mx, my, &mut ptr_tracker);
+            }
 
             if resize_sync_deadline.is_none() && !app.dragging_resizer {
                 let sync_effects = app.collect_pane_size_sync_effects();
@@ -874,6 +893,14 @@ async fn run_event_loop(
                 std::future::pending::<()>().await;
             }
         };
+        let reply_filter_sleep = async {
+            match reply_filter.pending_deadline() {
+                Some(dl) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
             biased;
@@ -926,7 +953,78 @@ async fn run_event_loop(
                 let was_dragging = app.dragging_resizer;
                 let mut saw_resize_or_drag = false;
                 let mut quit_now = false;
-                for ev in batch {
+                let filter_now = Instant::now();
+                let mut filtered_batch: Vec<Event> = Vec::with_capacity(batch.len());
+                let mut late_theme_mode: Option<ThemeMode> = None;
+                for raw_ev in batch {
+                    let out = reply_filter.push(raw_ev, filter_now);
+                    if let Some(fg) = out.fg_report {
+                        match outer_colors.as_mut() {
+                            Some(c) => c.fg = Some(fg),
+                            None => {
+                                let current_mode = if app.palette.is_dark {
+                                    ThemeMode::Dark
+                                } else {
+                                    ThemeMode::Light
+                                };
+                                outer_colors = Some(proto::TerminalColors {
+                                    mode: current_mode,
+                                    fg: Some(fg),
+                                    bg: None,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(bg) = out.bg_report {
+                        let current_mode = if app.palette.is_dark {
+                            ThemeMode::Dark
+                        } else {
+                            ThemeMode::Light
+                        };
+                        let next_mode = out.theme_mode.unwrap_or(current_mode);
+                        match outer_colors.as_mut() {
+                            Some(c) => {
+                                c.bg = Some(bg);
+                                if let Some(m) = out.theme_mode {
+                                    c.mode = m;
+                                }
+                            }
+                            None => {
+                                outer_colors = Some(proto::TerminalColors {
+                                    mode: next_mode,
+                                    fg: None,
+                                    bg: Some(bg),
+                                });
+                            }
+                        }
+                    }
+                    if let Some(mode) = out.theme_mode {
+                        if !theme_overridden {
+                            late_theme_mode = Some(mode);
+                        }
+                    }
+                    filtered_batch.extend(out.events);
+                }
+                if let Some(mode) = late_theme_mode {
+                    let effects = app.update(Action::ThemeChanged(mode));
+                    let mut ctx = EffectExecCtx {
+                        pending_search_query: &mut pending_search_query,
+                        search_debounce_deadline: &mut search_debounce_deadline,
+                        active_search_cancel: &mut active_search_cancel,
+                        upgrade_plan,
+                        launch_cooldown_until: &mut launch_cooldown_until,
+                        outer_colors: &outer_colors,
+                        capture_sched: &mut capture_sched,
+                        smartlist_client: &smartlist_client,
+                    };
+                    if execute_effects(effects, app, &action_tx, &mut ctx) {
+                        quit_now = true;
+                    }
+                }
+                for ev in filtered_batch {
+                    if quit_now {
+                        break;
+                    }
                     let is_resize = matches!(ev, Event::Resize(_, _));
                     let is_drag = matches!(
                         ev,
@@ -955,10 +1053,12 @@ async fn run_event_loop(
                     if is_resize || is_drag {
                         saw_resize_or_drag = true;
                     }
+                    let mut mouse_pos_this_event: Option<(u16, u16)> = None;
                     let action = match ev {
                         Event::Key(k) => Some(Action::Key(k)),
                         Event::Mouse(m) => {
-                            update_pointer_shape(app, m.column, m.row, &mut ptr_tracker);
+                            last_mouse_pos = Some((m.column, m.row));
+                            mouse_pos_this_event = Some((m.column, m.row));
                             Some(Action::Mouse(m))
                         }
                         Event::Paste(text) => {
@@ -974,6 +1074,7 @@ async fn run_event_loop(
                         }
                         Event::FocusGained => {
                             let _ = session.sync_size();
+                            ptr_tracker.reassert();
                             capture_sched.mark_all_open_dirty(app, Instant::now());
                             if !app.is_demo {
                                 let _ = watch_tx_focus.send(WatchEvent::CacheChanged);
@@ -984,6 +1085,9 @@ async fn run_event_loop(
                     };
                     if let Some(act) = action {
                         let effects = app.update(act);
+                        if let Some((mx, my)) = mouse_pos_this_event {
+                            update_pointer_shape(app, mx, my, &mut ptr_tracker);
+                        }
                         let mut ctx = EffectExecCtx {
                             pending_search_query: &mut pending_search_query,
                             search_debounce_deadline: &mut search_debounce_deadline,
@@ -1115,8 +1219,21 @@ async fn run_event_loop(
                         app.data.sessions.keys().cloned().collect();
                     let runtimes: Vec<_> = app.installed_runtime_ids().map(str::to_string).collect();
                     let tx_s = action_tx.clone();
+                    let lazy_stop = Arc::clone(&search_stop_flag);
                     tokio::task::spawn_blocking(move || {
                         let svc = corral_core::search_index::global_search_service();
+                        if !svc.is_started() {
+                            svc.start_background(lazy_stop);
+                        }
+                        if !svc.is_ready() {
+                            let deadline = std::time::Instant::now() + Duration::from_millis(220);
+                            while !svc.is_ready()
+                                && !cancel.load(Ordering::Relaxed)
+                                && std::time::Instant::now() < deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                        }
                         if svc.is_ready() {
                             let snap = svc.snapshot();
                             let progress = if snap.entries.len() < snap.catalog.len() {
@@ -1267,6 +1384,33 @@ async fn run_event_loop(
                         &action_tx,
                         &mut capture_flush_deadline,
                     );
+                }
+            }
+            _ = reply_filter_sleep => {
+                let flushed = reply_filter.flush_expired(Instant::now());
+                let mut quit_now = false;
+                for ev in flushed {
+                    if let Event::Key(k) = ev {
+                        last_input_at = Instant::now();
+                        let effects = app.update(Action::Key(k));
+                        let mut ctx = EffectExecCtx {
+                            pending_search_query: &mut pending_search_query,
+                            search_debounce_deadline: &mut search_debounce_deadline,
+                            active_search_cancel: &mut active_search_cancel,
+                            upgrade_plan,
+                            launch_cooldown_until: &mut launch_cooldown_until,
+                            outer_colors: &outer_colors,
+                            capture_sched: &mut capture_sched,
+                            smartlist_client: &smartlist_client,
+                        };
+                        if execute_effects(effects, app, &action_tx, &mut ctx) {
+                            quit_now = true;
+                            break;
+                        }
+                    }
+                }
+                if quit_now {
+                    break;
                 }
             }
             _ = hud_anim_sleep => {
@@ -2115,6 +2259,15 @@ fn execute_effects(
                 let installed = app.installed_runtimes.clone();
                 tokio::task::spawn_blocking(move || {
                     let svc = corral_core::search_index::global_search_service();
+                    if !svc.is_started() {
+                        svc.start_background(Arc::new(AtomicBool::new(false)));
+                    }
+                    if !svc.is_ready() {
+                        let deadline = std::time::Instant::now() + Duration::from_millis(220);
+                        while !svc.is_ready() && std::time::Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                    }
                     let Some(catalog) = svc.complete_catalog_with_overlay(&[]) else {
                         return;
                     };
@@ -2266,12 +2419,26 @@ fn execute_effects(
                     SidebarLayoutDb::default_db().set_smart_list_enabled(enabled);
                 });
             }
+            Effect::SetUiLang(pref) => {
+                tokio::task::spawn_blocking(move || {
+                    SidebarLayoutDb::default_db().set_ui_lang(pref);
+                });
+            }
             Effect::ActivateSmartList => {
                 let client = ctx.smartlist_client.clone();
                 let tx_s = tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    if let Err(err) = client.activate(tx_s.clone()) {
-                        let _ = tx_s.send(Action::SmartListError(err));
+                    const RETRY_DELAYS_SECS: [u64; 3] = [2, 5, 10];
+                    for attempt in 0..=RETRY_DELAYS_SECS.len() {
+                        match client.activate(tx_s.clone()) {
+                            Ok(()) => return,
+                            Err(err) => {
+                                let _ = tx_s.send(Action::SmartListError(err));
+                                if let Some(&delay) = RETRY_DELAYS_SECS.get(attempt) {
+                                    std::thread::sleep(std::time::Duration::from_secs(delay));
+                                }
+                            }
+                        }
                     }
                 });
             }
@@ -2520,10 +2687,7 @@ fn execute_effects(
             }
             Effect::KillTmuxSession(tname) => {
                 tokio::task::spawn_blocking(move || {
-                    tmux::close_channel(&tname);
-                    let _ = tmux::tmux_cmd()
-                        .args(["kill-session", "-t", &tname])
-                        .output();
+                    tmux::kill_session(&tname);
                 });
             }
             Effect::ColdScanWorkspace => {
@@ -2850,16 +3014,53 @@ fn render_buffer_to_svg(buf: &ratatui::buffer::Buffer, w: u16, h: u16, pal: &Pal
     out
 }
 
-fn update_pointer_shape(app: &AppState, x: u16, y: u16, tracker: &mut PointerTracker) {
-    if app.dragging_resizer || hit(app.hits.resizer_rect, x, y) {
-        tracker.set(PointerShape::EwResize);
-        return;
+fn resolve_pointer_shape(app: &AppState, x: u16, y: u16) -> PointerShape {
+    // When a modal is open, block all underlying background hit regions (cards, resizer,
+    // topbar, pane close buttons) and only expose modal controls + modal footer shortcuts.
+    if !app.modals.is_empty() {
+        let over_modal_clickable = app
+            .hits
+            .footer_item_rects
+            .iter()
+            .any(|(r, _)| hit(*r, x, y))
+            || (matches!(app.modals.last(), Some(app::modal::Modal::NewSession(_)))
+                && (app
+                    .hits
+                    .ns_dir_tree_rects
+                    .iter()
+                    .any(|(r, _)| hit(*r, x, y))
+                    || app.hits.ns_qs_rects.iter().any(|(r, _)| hit(*r, x, y))
+                    || hit(app.hits.ns_open_folder_rect, x, y)
+                    || app.hits.ns_proj_rects.iter().any(|(r, _)| hit(*r, x, y))
+                    || app.hits.ns_rt_rects.iter().any(|(r, _)| hit(*r, x, y))))
+            || app.hits.modal_item_rects.iter().any(|(r, _)| hit(*r, x, y));
+
+        return if over_modal_clickable {
+            PointerShape::Pointer
+        } else {
+            PointerShape::Default
+        };
     }
-    let over_clickable = hit(app.hits.new_session_rect, x, y)
+
+    if app.dragging_resizer || hit(app.hits.resizer_rect, x, y) {
+        return PointerShape::EwResize;
+    }
+
+    let update_toast_visible = !app.update_dismissed && app.update_offer.is_some();
+    let over_filter_clear = !app.filter_query.is_empty()
+        && hit(app.hits.filter_input_rect, x, y)
+        && app.hits.filter_input_rect.width >= 3
+        && x >= app.hits.filter_input_rect.x + app.hits.filter_input_rect.width - 3;
+
+    let over_clickable = (update_toast_visible
+        && (hit(app.hits.update_toast_close_rect, x, y) || hit(app.hits.update_toast_rect, x, y)))
+        || hit(app.hits.new_session_rect, x, y)
+        || over_filter_clear
+        || (!app.runtime_filters.is_empty() && hit(app.hits.agent_clear_rect, x, y))
         || hit(app.hits.agent_chip_rect, x, y)
+        || (!app.project_filters.is_empty() && hit(app.hits.project_clear_rect, x, y))
         || hit(app.hits.project_chip_rect, x, y)
         || hit(app.hits.focus_chip_rect, x, y)
-        || (app.smart_error.is_some() && hit(app.hits.smart_banner_rect, x, y))
         || hit(app.hits.sidebar_toggle_rect, x, y)
         || hit(app.hits.footer_brand_rect, x, y)
         || app
@@ -2867,23 +3068,42 @@ fn update_pointer_shape(app: &AppState, x: u16, y: u16, tracker: &mut PointerTra
             .footer_item_rects
             .iter()
             .any(|(r, _)| hit(*r, x, y))
-        || hit(app.hits.update_toast_rect, x, y)
         || app
             .hits
             .topbar_runtime_rects
             .iter()
             .any(|(r, _)| hit(*r, x, y))
         || app.hits.pane_close_rects.iter().any(|(r, _)| hit(*r, x, y))
+        || app
+            .hits
+            .preview_resume_rects
+            .iter()
+            .any(|(r, _)| hit(*r, x, y))
+        || app
+            .hits
+            .hud_prompt_rects
+            .iter()
+            .any(|(r, _, _)| hit(*r, x, y))
+        || app.hits.hud_latest_rects.iter().any(|(r, _)| hit(*r, x, y))
         || app.hits.hud_rects.iter().any(|(r, _)| hit(*r, x, y))
+        || app
+            .hits
+            .sticky_anchor_rects
+            .iter()
+            .any(|(r, _, _)| hit(*r, x, y))
         || app.hits.list_row_rects.iter().any(|(r, idx)| {
             hit(*r, x, y) && app.rows.get(*idx).is_some_and(|row| row.is_selectable())
         });
 
-    tracker.set(if over_clickable {
+    if over_clickable {
         PointerShape::Pointer
     } else {
         PointerShape::Default
-    });
+    }
+}
+
+fn update_pointer_shape(app: &AppState, x: u16, y: u16, tracker: &mut PointerTracker) {
+    tracker.set(resolve_pointer_shape(app, x, y));
 }
 
 #[cfg(test)]
@@ -3053,10 +3273,11 @@ mod tests {
         assert!(matches!(app.top_modal(), Some(Modal::NewSession(_))));
         app.update(key(KeyCode::Esc, KeyModifiers::NONE));
 
-        // Ctrl+S opens Settings modal globally inside a live pane; Plugins is row 1 inside Settings
+        // Ctrl+S opens Settings modal globally inside a live pane; Plugins is row 2 inside Settings
         let eff_s = app.update(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(!eff_s.iter().any(|e| matches!(e, Effect::ForwardKey { .. })));
         assert!(matches!(app.top_modal(), Some(Modal::Settings { .. })));
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
         app.update(key(KeyCode::Down, KeyModifiers::NONE));
         let eff_plugins = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(eff_plugins.iter().any(|e| matches!(e, Effect::LoadPlugins)));
@@ -3126,6 +3347,123 @@ mod tests {
         ));
         app.update(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.palette.is_dark);
+    }
+
+    #[test]
+    fn settings_modal_opens_language_picker_and_renders_japanese() {
+        use crate::core::i18n::{UiLang, UiLangPref};
+        let mut app = make_demo_app();
+        app.read_only = false;
+        app.lang_pref = UiLangPref::Auto;
+
+        let render_screen = |app: &mut AppState| -> String {
+            let backend = TestBackend::new(120, 32);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| {
+                    crate::ui::render(f, app);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let mut screen = String::new();
+            for y in 0..buf.area.height {
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    screen.push_str(sym);
+                    let w = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                    x += w;
+                }
+                screen.push('\n');
+            }
+            screen
+        };
+
+        // Open Settings and navigate to row 1 (Language), then press Enter to open picker
+        app.update(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::Settings { cursor: 1 })
+        ));
+        app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::LanguagePicker { cursor: 0 })
+        ));
+
+        // Picker renders all 4 choices at once
+        let picker_screen = render_screen(&mut app);
+        assert!(picker_screen.contains("English"));
+        assert!(picker_screen.contains("简体中文"));
+        assert!(picker_screen.contains("日本語"));
+
+        // Move down to index 3 (日本語) and press Enter -> applies immediately and pops back to Settings
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::LanguagePicker { cursor: 3 })
+        ));
+        let fx = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.lang_pref, UiLangPref::Ja);
+        assert_eq!(app.lang, UiLang::Ja);
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, Effect::SetUiLang(UiLangPref::Ja))));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::Settings { cursor: 1 })
+        ));
+
+        // Settings modal immediately re-renders in Japanese
+        let settings_screen = render_screen(&mut app);
+        assert!(
+            settings_screen.contains("設定"),
+            "expected Japanese settings title:\n{settings_screen}"
+        );
+        assert!(
+            settings_screen.contains("言語"),
+            "expected Japanese language label:\n{settings_screen}"
+        );
+        assert!(
+            settings_screen.contains("日本語 ▸"),
+            "expected Japanese submenu indicator:\n{settings_screen}"
+        );
+
+        // Opening picker again starts cursor on current choice (3), Esc cancels back to Settings
+        app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::LanguagePicker { cursor: 3 })
+        ));
+        app.update(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::Settings { cursor: 1 })
+        ));
+        assert_eq!(app.lang_pref, UiLangPref::Ja);
+    }
+
+    #[test]
+    fn ui_lang_layout_db_persists_preference() {
+        use crate::core::i18n::UiLangPref;
+        let dir = std::env::temp_dir().join(format!("corral-tui-lang-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = SidebarLayoutDb::new(dir.join("sidebar-layout.sqlite3"));
+
+        db.set_ui_lang(UiLangPref::Ja);
+        let mut data = crate::infra::data::WorkspaceData::default();
+        db.load_into(&mut data);
+        assert_eq!(data.ui_lang_pref, UiLangPref::Ja);
+
+        db.set_ui_lang(UiLangPref::Auto);
+        let mut data2 = crate::infra::data::WorkspaceData::default();
+        db.load_into(&mut data2);
+        assert_eq!(data2.ui_lang_pref, UiLangPref::Auto);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3458,6 +3796,192 @@ mod tests {
         assert!(effects2.iter().any(
             |e| matches!(e, Effect::ResumeSession { session, .. } if session.id == "demo-csv")
         ));
+    }
+
+    #[test]
+    fn preview_resume_composer_keeps_a_clear_outline_while_scrolling() {
+        let mut app = make_demo_app();
+        app.lang = crate::core::i18n::UiLang::En;
+        let session_key = "cursor:demo-csv";
+        app.open_single_pane(session_key, false);
+        app.conversations.insert(
+            session_key.into(),
+            (0..30)
+                .map(|i| crate::infra::data::ConversationMessage {
+                    role: "assistant".into(),
+                    text: format!("Example message {i}"),
+                    timestamp: None,
+                })
+                .collect(),
+        );
+        let mut term = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let [(field, 0)] = app.hits.preview_resume_rects.as_slice() else {
+            panic!("expected one preview composer");
+        };
+        let field = *field;
+        let transcript = app.hits.pane_rects[0];
+        assert_eq!(
+            field.height, 3,
+            "composer needs a prompt row between two rules"
+        );
+        assert_eq!(field.y, transcript.y + transcript.height);
+        assert_eq!(field.y + field.height, app.hits.pane_close_rects[0].0.y);
+        let before = app.panes[0].rendered_plain_lines.clone();
+        app.update(key(KeyCode::Home, KeyModifiers::NONE));
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        assert_ne!(app.panes[0].rendered_plain_lines, before);
+        assert_eq!(app.hits.preview_resume_rects, [(field, 0)]);
+        let luminance = |color| {
+            let ratatui::style::Color::Rgb(r, g, b) = color else {
+                panic!("expected an RGB theme color");
+            };
+            let rgb = [r, g, b].map(|channel| {
+                let v = f64::from(channel) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+        };
+        for palette in [Palette::light(), Palette::dark()] {
+            app.palette = palette;
+            term.draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+            let frame = term.backend().buffer();
+            let row = |y| -> String {
+                (field.x..field.x + field.width)
+                    .map(|x| frame[(x, y)].symbol())
+                    .collect()
+            };
+            let prompt_y = field.y + 1;
+            let horizontal = "─".repeat(field.width as usize - 2);
+            assert_eq!(row(field.y), format!("╭{horizontal}╮"));
+            assert_eq!(row(field.y + 2), format!("╰{horizontal}╯"));
+            let prompt = row(prompt_y);
+            assert!(prompt.starts_with("│ › Click to resume"));
+            assert!(prompt.ends_with('│'));
+            assert_eq!(frame[(field.x + 2, prompt_y)].fg, palette.primary);
+            for y in [field.y, field.y + 2] {
+                let cell = &frame[(field.x + 1, y)];
+                let (fg, bg) = (luminance(cell.fg), luminance(cell.bg));
+                let contrast = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                assert!(contrast >= 4.5, "outline contrast: {contrast:.2}:1");
+            }
+        }
+        assert!(app.panes[0].rendered_plain_lines.len() <= transcript.height as usize);
+    }
+
+    #[test]
+    fn preview_resume_click_targets_only_the_clicked_split_pane() {
+        use crate::app::state::BaseFocus;
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        let left = "cursor:demo-csv";
+        let right = "codex:demo-review";
+        app.open_group_panes_focus(&[left.into(), right.into()], Some(left), false);
+        let mut term = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let body = app.hits.pane_rects[1];
+        let click = |x, y| {
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert!(!app
+            .update(click(body.x, body.y))
+            .iter()
+            .any(|e| matches!(e, Effect::ResumeSession { .. })));
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: body.x,
+            row: body.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.base_focus = BaseFocus::Sidebar;
+        app.active_pane_idx = 0;
+        let field = app.hits.preview_resume_rects[1].0;
+        let effects = app.update(click(field.x + field.width - 1, field.y + 1));
+        let resumed: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::ResumeSession { session, .. } => Some(session.key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resumed, [right]);
+        assert_eq!(app.base_focus, BaseFocus::Pane(1));
+        assert!(app.mouse_down_in_pane.is_none());
+
+        app.update(Action::HostedCreated {
+            key: right.into(),
+            pending_key: None,
+            tmux_name: "corral-codex-preview-test".into(),
+            runtime: "codex".into(),
+            cwd: "/Users/dev/webapp".into(),
+            as_split: false,
+        });
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        assert_eq!(app.hits.preview_resume_rects.len(), 1);
+        assert_eq!(app.hits.preview_resume_rects[0].1, 0);
+        assert_eq!(app.hits.pane_rects[1].height, body.height + field.height);
+        assert!(app.update(key(KeyCode::Char('a'), KeyModifiers::NONE)).iter().any(|effect| matches!(effect, Effect::ForwardKey { tmux_name, .. } if tmux_name == "corral-codex-preview-test")));
+    }
+
+    #[test]
+    fn preview_resume_composer_preserves_a_transcript_row_in_short_windows() {
+        let mut app = make_demo_app();
+        app.open_single_pane("cursor:demo-csv", false);
+        for (height, expected_transcript_height, expected_composer_count) in [(6, 3, 0), (7, 1, 1)]
+        {
+            let mut term = Terminal::new(TestBackend::new(120, height)).unwrap();
+            term.draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+            assert_eq!(app.hits.pane_rects[0].height, expected_transcript_height);
+            assert_eq!(app.hits.preview_resume_rects.len(), expected_composer_count);
+        }
+    }
+
+    #[test]
+    fn preview_resume_row_is_absent_from_external_live_and_launch_states() {
+        let mut app = make_demo_app();
+        let mut term = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        let draw = |term: &mut Terminal<TestBackend>, app: &mut AppState| {
+            term.draw(|f| {
+                ui::render(f, app);
+            })
+            .unwrap();
+            assert!(app.hits.preview_resume_rects.is_empty());
+        };
+        app.open_single_pane("antigravity:demo-rate", false);
+        draw(&mut term, &mut app);
+        app.open_single_pane("cursor:demo-csv", false);
+        app.panes[0].pending_launch = true;
+        draw(&mut term, &mut app);
+        app.panes[0].pending_launch = false;
+        app.panes[0].startup_failure = Some((Some(1), Vec::new()));
+        draw(&mut term, &mut app);
     }
 
     #[test]
@@ -5180,18 +5704,40 @@ mod tests {
         .unwrap();
         assert!(
             app.rows.iter().any(|r| matches!(r, SidebarRow::Spacer)),
-            "smart list must include breathing spacer rows between headers, cards, and groups"
+            "smart list must include breathing spacer rows between headers and cards"
+        );
+        assert!(
+            app.rows.iter().any(|r| matches!(r, SidebarRow::Divider)),
+            "smart list must insert full-width horizontal divider rows between smart groups"
         );
         for &(rect, row_idx) in &app.hits.list_row_rects {
-            if matches!(
-                app.rows.get(row_idx),
-                Some(SidebarRow::SmartSectionHeader { .. })
-            ) {
-                let title_cell = term.backend().buffer().cell((rect.x + 3, rect.y)).unwrap();
-                assert_eq!(
-                    title_cell.fg, app.palette.primary,
-                    "smart section header title must use green primary color"
-                );
+            match app.rows.get(row_idx) {
+                Some(SidebarRow::SmartSectionHeader { .. }) => {
+                    let title_cell = term.backend().buffer().cell((rect.x + 3, rect.y)).unwrap();
+                    assert_eq!(
+                        title_cell.fg, app.palette.primary,
+                        "smart section header title must use green primary color"
+                    );
+                    for x in rect.x..rect.x + rect.width {
+                        let sym = term.backend().buffer().cell((x, rect.y)).unwrap().symbol();
+                        assert_ne!(
+                            sym, "─",
+                            "smart section header row should not draw inline leader dashes"
+                        );
+                    }
+                }
+                Some(SidebarRow::Divider) => {
+                    for x in rect.x..rect.x + rect.width {
+                        let cell = term.backend().buffer().cell((x, rect.y)).unwrap();
+                        assert_eq!(
+                            cell.symbol(),
+                            "─",
+                            "smart group divider row must span the full sidebar width"
+                        );
+                        assert_eq!(cell.fg, app.palette.time_tiers[2]);
+                    }
+                }
+                _ => {}
             }
         }
         app.selected_row = show_more_idx;
@@ -5244,23 +5790,18 @@ mod tests {
             .iter()
             .any(|e| matches!(e, Effect::RefreshSmartList { .. })));
 
-        // Error banner renders and clicking it retries refresh
+        // Transient smartlist errors never render an error banner and preserve existing groups
+        app.smart_loading = true;
+        app.smart_refreshing = true;
         app.update(Action::SmartListError("gateway timeout".into()));
-        assert!(app.smart_error.is_some());
+        assert!(!app.smart_loading);
+        assert!(!app.smart_refreshing);
+        assert!(app.smart_snapshot.is_some());
         term.draw(|f| {
             ui::render(f, &mut app);
         })
         .unwrap();
-        assert!(app.hits.smart_banner_rect.width > 0);
-        let retry_effects = app.update(Action::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: app.hits.smart_banner_rect.x + 2,
-            row: app.hits.smart_banner_rect.y,
-            modifiers: KeyModifiers::NONE,
-        }));
-        assert!(retry_effects
-            .iter()
-            .any(|e| matches!(e, Effect::RefreshSmartList { force: true })));
+        assert_eq!(app.hits.smart_banner_rect.width, 0);
 
         // Typing a filter query falls back out of smart mode; clearing restores it
         app.filter_query = "corral".to_string();
@@ -5372,7 +5913,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = SidebarLayoutDb::new(dir.join("sidebar-layout.sqlite3"));
-        db.set_smart_list_enabled(true);
+
+        // Brand-new empty DB defaults Smart List to enabled.
         let mut ws = data::WorkspaceData::default();
         db.load_into(&mut ws);
         assert!(ws.smart_list_enabled);
@@ -5380,6 +5922,816 @@ mod tests {
         db.set_smart_list_enabled(false);
         db.load_into(&mut ws);
         assert!(!ws.smart_list_enabled);
+
+        db.set_smart_list_enabled(true);
+        db.load_into(&mut ws);
+        assert!(ws.smart_list_enabled);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smartlist_zero_sessions_hides_organizing_banner_and_skips_catchup_refresh() {
+        let mut ws = data::WorkspaceData {
+            sidebar_width: 39,
+            sidebar_visible: true,
+            smart_list_enabled: true,
+            ..Default::default()
+        };
+        let mut app = AppState::new(
+            ws.clone(),
+            Palette::for_mode(ThemeMode::Dark),
+            HashMap::new(),
+            None,
+            0.0,
+            HashMap::new(),
+            false,
+            false,
+        );
+        app.smart_available = true;
+        app.smart_enabled = true;
+        app.smart_loading = true;
+        app.rebuild_rows(None);
+
+        let backend = TestBackend::new(120, 32);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("✦ Smart") || rendered.contains("✦ 智能"));
+        assert!(!rendered.contains("Organizing") && !rendered.contains("正在整理"));
+        assert_eq!(app.hits.smart_banner_rect, ratatui::layout::Rect::default());
+
+        // Empty initial snapshot must not trigger a redundant refresh.
+        let effects = app.update(Action::SmartListSnapshot {
+            snapshot: crate::infra::smartlist::SmartListSnapshot::default(),
+            refreshing: false,
+        });
+        assert!(!app.smart_loading);
+        assert!(!app.smart_refreshing);
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::RefreshSmartList { .. })));
+
+        // Non-empty ungrouped initial snapshot triggers one catch-up refresh.
+        ws.smart_list_enabled = true;
+        let mut app2 = AppState::new(
+            ws,
+            Palette::for_mode(ThemeMode::Dark),
+            HashMap::new(),
+            None,
+            0.0,
+            HashMap::new(),
+            false,
+            false,
+        );
+        app2.smart_available = true;
+        app2.smart_enabled = true;
+        let effects2 = app2.update(Action::SmartListSnapshot {
+            snapshot: crate::infra::smartlist::SmartListSnapshot {
+                fallback_recent: vec![crate::infra::smartlist::SmartListMember {
+                    key: "claude:abc".into(),
+                    title: "Fix bug".into(),
+                    runtime: "claude".into(),
+                    mtime: 1_700_000_000.0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            refreshing: false,
+        });
+        assert!(app2.smart_refreshing);
+        assert!(effects2
+            .iter()
+            .any(|e| matches!(e, Effect::RefreshSmartList { force: false })));
+    }
+
+    #[test]
+    fn smartlist_collapsed_header_renders_dominant_status_dot_and_hides_when_expanded() {
+        use crate::app::state::SidebarRow;
+        use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
+
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.smart_available = true;
+        app.smart_enabled = true;
+        let now = data::now_epoch();
+        // Ensure at least 8 distinct sessions so every smart group has non-overlapping members.
+        while app.data.order.len() < 8 {
+            let idx = app.data.order.len();
+            let mut s = app.data.sessions.get(&app.data.order[0]).unwrap().clone();
+            s.key = format!("codex:rollup-{idx}");
+            s.title = format!("Rollup Session {idx}");
+            s.dot = data::AttentionDot::None;
+            app.data.order.push(s.key.clone());
+            app.data.sessions.insert(s.key.clone(), s);
+        }
+        let keys: Vec<String> = app.data.order.iter().take(8).cloned().collect();
+        app.data.sessions.get_mut(&keys[0]).unwrap().dot = data::AttentionDot::Working;
+        app.data.sessions.get_mut(&keys[1]).unwrap().dot = data::AttentionDot::Waiting;
+        app.data.sessions.get_mut(&keys[2]).unwrap().dot = data::AttentionDot::Unread;
+        app.data.sessions.get_mut(&keys[3]).unwrap().dot = data::AttentionDot::Working;
+        app.data.sessions.get_mut(&keys[4]).unwrap().dot = data::AttentionDot::Waiting;
+        app.data.sessions.get_mut(&keys[5]).unwrap().dot = data::AttentionDot::None;
+        app.data.sessions.get_mut(&keys[6]).unwrap().dot = data::AttentionDot::Working;
+        app.data.sessions.get_mut(&keys[7]).unwrap().dot = data::AttentionDot::None;
+
+        let mk = |idx: usize| SmartListMember {
+            key: keys[idx].clone(),
+            ref_id: keys[idx].clone(),
+            title: format!("Title {idx}"),
+            runtime: "codex".into(),
+            mtime: now - (idx as f64) * 5.0,
+            effective_active_at: now - (idx as f64) * 5.0,
+            live: true,
+            attention_kind: "none".into(),
+            project: "Corral".into(),
+        };
+        let snapshot = SmartListSnapshot {
+            schema_version: 1,
+            revision: 9,
+            generated_at: now,
+            session_ttl_seconds: 129600.0,
+            staging_new: vec![],
+            pinned_active: vec![],
+            groups: vec![
+                SmartListGroup {
+                    id: "grp_red".into(),
+                    name: "Red Group".into(),
+                    desc: String::new(),
+                    last_active_at: now,
+                    session_count: 3,
+                    sessions: vec![mk(0), mk(1), mk(2)], // green + yellow + red -> red
+                    ..Default::default()
+                },
+                SmartListGroup {
+                    id: "grp_yellow".into(),
+                    name: "Yellow Group".into(),
+                    desc: String::new(),
+                    last_active_at: now - 10.0,
+                    session_count: 2,
+                    sessions: vec![mk(3), mk(4)], // green + yellow -> yellow
+                    ..Default::default()
+                },
+                SmartListGroup {
+                    id: "grp_green".into(),
+                    name: "Green Group".into(),
+                    desc: String::new(),
+                    last_active_at: now - 20.0,
+                    session_count: 2,
+                    sessions: vec![mk(5), mk(6)], // none + green -> green
+                    ..Default::default()
+                },
+                SmartListGroup {
+                    id: "grp_plain".into(),
+                    name: "Plain Group".into(),
+                    desc: String::new(),
+                    last_active_at: now - 30.0,
+                    session_count: 1,
+                    sessions: vec![mk(7)], // none -> none
+                    ..Default::default()
+                },
+            ],
+            fallback_recent: vec![],
+            failure_state: None,
+        };
+        app.update(Action::SmartListSnapshot {
+            snapshot,
+            refreshing: false,
+        });
+
+        // All 4 groups default expanded -> every header must hide its rollup dot.
+        for row in &app.rows {
+            if let SidebarRow::SmartSectionHeader { status_dot, .. } = row {
+                assert_eq!(
+                    *status_dot,
+                    data::AttentionDot::None,
+                    "expanded smart group header must not display a rollup dot"
+                );
+            }
+        }
+
+        // Collapse all 4 groups and verify exact precedence (red > yellow > green > none) + rendered buffer.
+        for id in [
+            "smart.group.grp_red",
+            "smart.group.grp_yellow",
+            "smart.group.grp_green",
+            "smart.group.grp_plain",
+        ] {
+            app.smart_section_collapsed.insert(id.to_string(), true);
+        }
+        app.rebuild_rows(None);
+
+        let expected = [
+            (
+                "smart.group.grp_red",
+                data::AttentionDot::Unread,
+                Some(app.palette.error),
+            ),
+            (
+                "smart.group.grp_yellow",
+                data::AttentionDot::Waiting,
+                Some(app.palette.warning),
+            ),
+            (
+                "smart.group.grp_green",
+                data::AttentionDot::Working,
+                Some(app.palette.success),
+            ),
+            ("smart.group.grp_plain", data::AttentionDot::None, None),
+        ];
+
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        for (sec_id, exp_dot, exp_color) in expected {
+            let row_idx = app
+                .rows
+                .iter()
+                .position(|r| matches!(r, SidebarRow::SmartSectionHeader { section_id, .. } if section_id == sec_id))
+                .unwrap_or_else(|| panic!("missing header for {sec_id}"));
+            match &app.rows[row_idx] {
+                SidebarRow::SmartSectionHeader {
+                    status_dot,
+                    collapsed,
+                    ..
+                } => {
+                    assert!(*collapsed);
+                    assert_eq!(*status_dot, exp_dot, "wrong rollup dot for {sec_id}");
+                }
+                _ => unreachable!(),
+            }
+            let &(rect, _) = app
+                .hits
+                .list_row_rects
+                .iter()
+                .find(|&&(_, idx)| idx == row_idx)
+                .unwrap_or_else(|| panic!("missing rendered rect for {sec_id}"));
+            let buf = term.backend().buffer();
+            let mut found_dot_color = None;
+            for x in rect.x..(rect.x + rect.width) {
+                let cell = buf.cell((x, rect.y)).unwrap();
+                if cell.symbol() == "●" {
+                    found_dot_color = Some(cell.fg);
+                    break;
+                }
+            }
+            assert_eq!(
+                found_dot_color, exp_color,
+                "rendered header dot color mismatch for {sec_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn smartlist_sticky_dock_renders_rollup_dot_for_offscreen_expanded_group() {
+        use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
+
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.smart_available = true;
+        app.smart_enabled = true;
+        let now = data::now_epoch();
+        while app.data.order.len() < 8 {
+            let idx = app.data.order.len();
+            let mut s = app.data.sessions.get(&app.data.order[0]).unwrap().clone();
+            s.key = format!("codex:sticky-{idx}");
+            s.title = format!("Sticky Session {idx}");
+            s.dot = data::AttentionDot::None;
+            app.data.order.push(s.key.clone());
+            app.data.sessions.insert(s.key.clone(), s);
+        }
+        let keys: Vec<String> = app.data.order.iter().take(8).cloned().collect();
+        for k in &keys {
+            app.data.sessions.get_mut(k).unwrap().dot = data::AttentionDot::None;
+        }
+        // Put a red unread dot in the last group, which will be docked at the bottom in a short viewport.
+        app.data.sessions.get_mut(&keys[7]).unwrap().dot = data::AttentionDot::Unread;
+
+        let mk = |idx: usize| SmartListMember {
+            key: keys[idx].clone(),
+            ref_id: keys[idx].clone(),
+            title: format!("Title {idx}"),
+            runtime: "codex".into(),
+            mtime: now - (idx as f64) * 5.0,
+            effective_active_at: now - (idx as f64) * 5.0,
+            live: true,
+            attention_kind: "none".into(),
+            project: "Corral".into(),
+        };
+        let snapshot = SmartListSnapshot {
+            schema_version: 1,
+            revision: 10,
+            generated_at: now,
+            session_ttl_seconds: 129600.0,
+            staging_new: vec![],
+            pinned_active: vec![],
+            groups: vec![
+                SmartListGroup {
+                    id: "grp_top1".into(),
+                    name: "Top One".into(),
+                    desc: String::new(),
+                    last_active_at: now,
+                    session_count: 3,
+                    sessions: vec![mk(0), mk(1), mk(2)],
+                    ..Default::default()
+                },
+                SmartListGroup {
+                    id: "grp_top2".into(),
+                    name: "Top Two".into(),
+                    desc: String::new(),
+                    last_active_at: now - 10.0,
+                    session_count: 3,
+                    sessions: vec![mk(3), mk(4), mk(5)],
+                    ..Default::default()
+                },
+                SmartListGroup {
+                    id: "grp_bottom_red".into(),
+                    name: "Bottom Red".into(),
+                    desc: String::new(),
+                    last_active_at: now - 20.0,
+                    session_count: 2,
+                    sessions: vec![mk(6), mk(7)],
+                    ..Default::default()
+                },
+            ],
+            fallback_recent: vec![],
+            failure_state: None,
+        };
+        app.update(Action::SmartListSnapshot {
+            snapshot,
+            refreshing: false,
+        });
+
+        // Short height (20 rows) forces grp_bottom_red (expanded!) into the bottom sticky dock.
+        let backend = ratatui::backend::TestBackend::new(100, 20);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        let bottom_anchor = app
+            .hits
+            .sticky_anchor_rects
+            .iter()
+            .find(|(_, _, first_row)| {
+                matches!(
+                    app.rows.get(*first_row),
+                    Some(crate::app::state::SidebarRow::SmartSectionHeader { section_id, .. })
+                        if section_id == "smart.group.grp_bottom_red"
+                )
+            })
+            .expect("expected grp_bottom_red to be stacked in bottom sticky dock");
+        let (rect, _, _) = *bottom_anchor;
+        let buf = term.backend().buffer();
+        let mut found_dot_color = None;
+        for x in rect.x..(rect.x + rect.width) {
+            let cell = buf.cell((x, rect.y)).unwrap();
+            if cell.symbol() == "●" {
+                found_dot_color = Some(cell.fg);
+                break;
+            }
+        }
+        assert_eq!(
+            found_dot_color,
+            Some(app.palette.error),
+            "bottom-docked stacked smart header must render its red rollup dot even when logically expanded"
+        );
+    }
+
+    #[test]
+    fn smartlist_stable_order_prevents_live_group_jumping_and_disables_pin() {
+        use crate::app::state::SidebarRow;
+        use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
+
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.read_only = false;
+        app.smart_available = true;
+        app.smart_enabled = true;
+        let now = data::now_epoch();
+        let keys: Vec<String> = app.data.order.iter().take(3).cloned().collect();
+        assert!(keys.len() >= 3);
+        app.data.sessions.get_mut(&keys[0]).unwrap().mtime = now - 10.0;
+        app.data.sessions.get_mut(&keys[1]).unwrap().mtime = now - 100.0;
+
+        let mk = |k: &str, t: f64| SmartListMember {
+            key: k.to_string(),
+            ref_id: k.to_string(),
+            title: format!("Title {k}"),
+            runtime: "codex".into(),
+            mtime: t,
+            effective_active_at: t,
+            live: true,
+            attention_kind: "none".into(),
+            project: "Corral".into(),
+        };
+        let snap1 = SmartListSnapshot {
+            schema_version: 1,
+            revision: 1,
+            generated_at: now,
+            session_ttl_seconds: 129600.0,
+            staging_new: vec![],
+            pinned_active: vec![],
+            groups: vec![
+                SmartListGroup {
+                    id: "g1".into(),
+                    name: "First".into(),
+                    desc: String::new(),
+                    last_active_at: now - 10.0,
+                    session_count: 1,
+                    sessions: vec![mk(&keys[0], now - 10.0)],
+                    ..Default::default()
+                },
+                SmartListGroup {
+                    id: "g2".into(),
+                    name: "Second".into(),
+                    desc: String::new(),
+                    last_active_at: now - 100.0,
+                    session_count: 1,
+                    sessions: vec![mk(&keys[1], now - 100.0)],
+                    ..Default::default()
+                },
+            ],
+            fallback_recent: vec![],
+            failure_state: None,
+        };
+        app.update(Action::SmartListSnapshot {
+            snapshot: snap1,
+            refreshing: false,
+        });
+
+        let header_ids = |app: &AppState| -> Vec<String> {
+            app.rows
+                .iter()
+                .filter_map(|r| match r {
+                    SidebarRow::SmartSectionHeader { section_id, .. } => Some(section_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(header_ids(&app), vec!["smart.group.g1", "smart.group.g2"]);
+
+        // Live mtime tick makes g2 much newer than g1 -> groups MUST NOT jump!
+        app.data.sessions.get_mut(&keys[1]).unwrap().mtime = now + 50.0;
+        app.rebuild_rows(None);
+        assert_eq!(header_ids(&app), vec!["smart.group.g1", "smart.group.g2"]);
+
+        // Pin shortcut (^P) must be a no-op while Smart List mode is active.
+        let pin_effects = app.update(Action::Key(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(
+            !pin_effects
+                .iter()
+                .any(|e| matches!(e, Effect::TogglePinSession(_) | Effect::TogglePinGroup(_))),
+            "pinning must be disabled in Smart List mode"
+        );
+    }
+
+    #[test]
+    fn pointer_shape_covers_all_main_surfaces_and_never_ibeam() {
+        let mut app = make_demo_app();
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+
+        let center = |r: ratatui::layout::Rect| (r.x + r.width / 2, r.y + r.height / 2);
+
+        // Resizer strip -> EwResize
+        assert!(app.hits.resizer_rect.width > 0);
+        let (rx, ry) = center(app.hits.resizer_rect);
+        assert_eq!(resolve_pointer_shape(&app, rx, ry), PointerShape::EwResize);
+
+        // While dragging resizer, even coordinates over a pane stay EwResize; releasing restores Default.
+        assert!(!app.hits.pane_rects.is_empty());
+        let pane_rect = app.hits.pane_rects[0];
+        let pane_body = (
+            pane_rect.x + pane_rect.width / 2,
+            pane_rect.y + pane_rect.height / 2,
+        );
+        app.dragging_resizer = true;
+        assert_eq!(
+            resolve_pointer_shape(&app, pane_body.0, pane_body.1),
+            PointerShape::EwResize
+        );
+        app.dragging_resizer = false;
+        assert_eq!(
+            resolve_pointer_shape(&app, pane_body.0, pane_body.1),
+            PointerShape::Default
+        );
+
+        // Primary clickable controls -> Pointer
+        for (label, rect) in [
+            ("new_session", app.hits.new_session_rect),
+            ("sidebar_toggle", app.hits.sidebar_toggle_rect),
+            ("agent_chip", app.hits.agent_chip_rect),
+            ("project_chip", app.hits.project_chip_rect),
+            ("focus_chip", app.hits.focus_chip_rect),
+            ("footer_brand", app.hits.footer_brand_rect),
+        ] {
+            assert!(rect.width > 0 && rect.height > 0, "{label} rect empty");
+            let (x, y) = center(rect);
+            assert_eq!(
+                resolve_pointer_shape(&app, x, y),
+                PointerShape::Pointer,
+                "{label} must show Pointer"
+            );
+        }
+        assert!(!app.hits.topbar_runtime_rects.is_empty());
+        for (r, rt) in &app.hits.topbar_runtime_rects {
+            let (x, y) = center(*r);
+            assert_eq!(
+                resolve_pointer_shape(&app, x, y),
+                PointerShape::Pointer,
+                "topbar runtime {rt} must show Pointer"
+            );
+        }
+        assert!(!app.hits.footer_item_rects.is_empty());
+        for (r, _) in &app.hits.footer_item_rects {
+            let (x, y) = center(*r);
+            assert_eq!(resolve_pointer_shape(&app, x, y), PointerShape::Pointer);
+        }
+        assert!(!app.hits.pane_close_rects.is_empty());
+        for (r, _) in &app.hits.pane_close_rects {
+            let (x, y) = center(*r);
+            assert_eq!(resolve_pointer_shape(&app, x, y), PointerShape::Pointer);
+        }
+
+        // Selectable sidebar rows -> Pointer; non-selectable separators/spacers -> Default
+        let mut saw_selectable = false;
+        let mut saw_non_selectable = false;
+        for (r, idx) in &app.hits.list_row_rects {
+            if r.width == 0 || r.height == 0 {
+                continue;
+            }
+            let (x, y) = center(*r);
+            if app.rows[*idx].is_selectable() {
+                saw_selectable = true;
+                assert_eq!(resolve_pointer_shape(&app, x, y), PointerShape::Pointer);
+            } else {
+                saw_non_selectable = true;
+                assert_eq!(resolve_pointer_shape(&app, x, y), PointerShape::Default);
+            }
+        }
+        assert!(saw_selectable, "demo must have selectable sidebar rows");
+        assert!(
+            saw_non_selectable,
+            "demo must have non-selectable separators"
+        );
+
+        // Filter input: text area is Default (never I-beam), clear `×` zone is Pointer only when query non-empty.
+        let fr = app.hits.filter_input_rect;
+        assert!(fr.width >= 6);
+        let clear_x = fr.x + fr.width - 1;
+        assert_eq!(
+            resolve_pointer_shape(&app, fr.x + 1, fr.y),
+            PointerShape::Default
+        );
+        assert_eq!(
+            resolve_pointer_shape(&app, clear_x, fr.y),
+            PointerShape::Default
+        );
+        app.filter_query = "abc".into();
+        assert_eq!(
+            resolve_pointer_shape(&app, fr.x + 1, fr.y),
+            PointerShape::Default
+        );
+        assert_eq!(
+            resolve_pointer_shape(&app, clear_x, fr.y),
+            PointerShape::Pointer
+        );
+        app.filter_query.clear();
+
+        // HUD prompt / latest / sticky anchor / update toast hit regions
+        app.hits
+            .hud_prompt_rects
+            .push((ratatui::layout::Rect::new(60, 5, 10, 1), 0, 0));
+        assert_eq!(resolve_pointer_shape(&app, 62, 5), PointerShape::Pointer);
+        app.hits
+            .hud_latest_rects
+            .push((ratatui::layout::Rect::new(72, 5, 8, 1), 0));
+        assert_eq!(resolve_pointer_shape(&app, 74, 5), PointerShape::Pointer);
+        app.hits
+            .sticky_anchor_rects
+            .push((ratatui::layout::Rect::new(2, 12, 10, 1), 0, 0));
+        assert_eq!(resolve_pointer_shape(&app, 4, 12), PointerShape::Pointer);
+
+        // Update toast respects visibility (`!update_dismissed && update_offer.is_some()`)
+        app.hits.update_toast_rect = ratatui::layout::Rect::new(90, 20, 24, 3);
+        app.hits.update_toast_close_rect = ratatui::layout::Rect::new(112, 20, 2, 1);
+        app.update_offer = None;
+        assert_eq!(resolve_pointer_shape(&app, 95, 21), PointerShape::Default);
+        assert_eq!(resolve_pointer_shape(&app, 112, 20), PointerShape::Default);
+        app.update_offer = Some(crate::infra::updater::UpdateOffer {
+            latest: "1.1.0".into(),
+            channel: "source".into(),
+            ready: true,
+        });
+        app.update_dismissed = false;
+        assert_eq!(resolve_pointer_shape(&app, 95, 21), PointerShape::Pointer);
+        assert_eq!(resolve_pointer_shape(&app, 112, 20), PointerShape::Pointer);
+        app.update_dismissed = true;
+        assert_eq!(resolve_pointer_shape(&app, 95, 21), PointerShape::Default);
+        assert_eq!(resolve_pointer_shape(&app, 112, 20), PointerShape::Default);
+    }
+
+    #[test]
+    fn pointer_shape_isolates_open_modals_from_background_widgets() {
+        let mut app = make_demo_app();
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Open Actions modal and render.
+        app.open_actions_modal();
+        terminal
+            .draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+
+        let center = |r: ratatui::layout::Rect| (r.x + r.width / 2, r.y + r.height / 2);
+
+        // Modal items & modal footer shortcuts -> Pointer.
+        assert!(!app.hits.modal_item_rects.is_empty());
+        for (r, _) in &app.hits.modal_item_rects {
+            let (x, y) = center(*r);
+            assert_eq!(resolve_pointer_shape(&app, x, y), PointerShape::Pointer);
+        }
+        for (r, _) in &app.hits.footer_item_rects {
+            let (x, y) = center(*r);
+            assert_eq!(resolve_pointer_shape(&app, x, y), PointerShape::Pointer);
+        }
+
+        // Background widgets behind the modal (resizer, new_session button, topbar) MUST be Default.
+        let (rx, ry) = center(app.hits.resizer_rect);
+        if !app
+            .hits
+            .modal_item_rects
+            .iter()
+            .any(|(r, _)| hit(*r, rx, ry))
+        {
+            assert_eq!(
+                resolve_pointer_shape(&app, rx, ry),
+                PointerShape::Default,
+                "resizer must not bleed EwResize through an open modal"
+            );
+        }
+        let (nx, ny) = center(app.hits.new_session_rect);
+        assert_eq!(
+            resolve_pointer_shape(&app, nx, ny),
+            PointerShape::Default,
+            "sidebar controls must not bleed Pointer through an open modal"
+        );
+
+        // Open NewSession modal and verify its dedicated interactive hit rects -> Pointer.
+        app.pop_modal();
+        app.open_new_session_modal();
+        terminal
+            .draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+        assert!(
+            !app.hits.ns_rt_rects.is_empty() || !app.hits.ns_proj_rects.is_empty(),
+            "NewSession modal should populate interactive rects"
+        );
+        for (r, _) in &app.hits.ns_rt_rects {
+            let (x, y) = center(*r);
+            assert_eq!(resolve_pointer_shape(&app, x, y), PointerShape::Pointer);
+        }
+        if app.hits.ns_open_folder_rect.width > 0 {
+            let (x, y) = center(app.hits.ns_open_folder_rect);
+            assert_eq!(resolve_pointer_shape(&app, x, y), PointerShape::Pointer);
+        }
+    }
+
+    #[test]
+    fn normal_workspace_reload_preserves_first_seen_order_and_migrates_alias_in_place() {
+        let mut app = make_demo_app();
+        app.smart_enabled = false;
+        app.rebuild_rows(None);
+        assert!(app.data.order.len() >= 3);
+        let k0 = app.data.order[0].clone();
+        let k1 = app.data.order[1].clone();
+        let k2 = app.data.order[2].clone();
+
+        // Simulate a background reload where k2 jumps to the newest mtime and orders first on disk.
+        let mut reloaded = app.data.clone();
+        let top_mtime = reloaded.sessions.get(&k0).unwrap().mtime + 60.0;
+        reloaded.sessions.get_mut(&k2).unwrap().mtime = top_mtime;
+        reloaded.order.retain(|k| k != &k2);
+        reloaded.order.insert(0, k2.clone());
+
+        // Also inject a genuinely brand-new session that SHOULD insert at the top.
+        let mut fresh = reloaded.sessions.get(&k0).unwrap().clone();
+        fresh.key = "codex:brand-new-live".to_string();
+        fresh.id = "brand-new-live".to_string();
+        fresh.mtime = top_mtime + 10.0;
+        reloaded.sessions.insert(fresh.key.clone(), fresh.clone());
+        reloaded.order.insert(0, fresh.key.clone());
+
+        app.update(Action::WorkspaceReloaded(reloaded));
+        assert_eq!(
+            app.data.order[0], fresh.key,
+            "brand-new session must insert at top"
+        );
+        assert_eq!(
+            app.data.order[1], k0,
+            "existing session k0 must remain ahead of k1/k2 despite k2 mtime tick"
+        );
+        assert_eq!(app.data.order[2], k1);
+        assert_eq!(app.data.order[3], k2);
+
+        // Provisional -> canonical key migration inherits slot in place.
+        app.migrate_stable_order_key(&k1, "codex:canonical-k1");
+        assert_eq!(app.stable_session_order[2].0, "codex:canonical-k1");
+    }
+
+    #[test]
+    fn smart_show_more_rolls_up_hidden_member_status_dot() {
+        use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.smart_available = true;
+        app.smart_enabled = true;
+        let keys: Vec<String> = app.data.order.iter().take(5).cloned().collect();
+        let now = data::now_epoch();
+        for (idx, k) in keys.iter().enumerate() {
+            let s = app.data.sessions.get_mut(k).unwrap();
+            s.mtime = now - (idx as f64) * 10.0;
+            s.dot = if idx == 4 {
+                data::AttentionDot::Waiting
+            } else {
+                data::AttentionDot::None
+            };
+        }
+        let mk = |idx: usize| SmartListMember {
+            key: keys[idx].clone(),
+            ref_id: keys[idx].clone(),
+            title: format!("S{idx}"),
+            runtime: "codex".into(),
+            mtime: now - (idx as f64) * 10.0,
+            effective_active_at: now - (idx as f64) * 10.0,
+            live: true,
+            attention_kind: if idx == 4 { "waiting" } else { "none" }.into(),
+            project: "Corral".into(),
+        };
+        app.update(Action::SmartListSnapshot {
+            snapshot: SmartListSnapshot {
+                schema_version: 1,
+                revision: 1,
+                generated_at: now,
+                session_ttl_seconds: 129600.0,
+                staging_new: vec![],
+                pinned_active: vec![],
+                groups: vec![SmartListGroup {
+                    id: "grp_hidden".into(),
+                    name: "Hidden Dot".into(),
+                    desc: String::new(),
+                    last_active_at: now,
+                    session_count: 5,
+                    sessions: (0..5).map(mk).collect(),
+                    ..Default::default()
+                }],
+                fallback_recent: vec![],
+                failure_state: None,
+            },
+            refreshing: false,
+        });
+
+        let show_more_dot = app.rows.iter().find_map(|r| match r {
+            crate::app::state::SidebarRow::SmartShowMore {
+                section_id,
+                hidden_count,
+                expanded,
+                status_dot,
+            } if section_id == "smart.group.grp_hidden" => {
+                Some((*hidden_count, *expanded, *status_dot))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            show_more_dot,
+            Some((2, false, data::AttentionDot::Waiting)),
+            "collapsed SmartShowMore must roll up hidden member status dots without popping rows out"
+        );
     }
 }

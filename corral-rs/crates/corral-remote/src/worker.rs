@@ -37,7 +37,8 @@ use crate::status::RemoteStatusTracker;
 
 pub use crate::rpc::{
     build_messages_page, build_sessions_list_payload, dispatch_rpc, dispatch_rpc_with_context,
-    find_hosted_pane_for_key, layout_wire_payload, resolve_session_generation,
+    dispatch_rpc_with_context_and_delivery, find_hosted_pane_for_key, layout_wire_payload,
+    resolve_session_generation,
 };
 
 #[derive(Clone, Debug)]
@@ -222,6 +223,7 @@ pub async fn run_worker_async(
     let hub = SubscriptionHub::new();
     crate::plugin_rpc::global_plugin_rpc_manager().attach_hub(hub.clone());
     let watcher_task = hub.spawn_watcher_loop(shutdown_rx.clone());
+    crate::model_switch::warm_model_catalogs();
     let mut hb = tokio::time::interval(cfg.heartbeat_interval);
     hb.tick().await;
 
@@ -323,7 +325,7 @@ pub async fn run_worker_async(
                                 }
                             }
                         });
-                        hub.register_channel(ch, ch_push_tx);
+                        hub.register_channel_with_direct(ch, ch_push_tx, rpc_tx.clone());
                         if cfg.host_static_private.is_none() {
                             if let Some(ref tracker) = cfg.status_tracker {
                                 tracker.mark_channel_connected(&ch, "local", None);
@@ -580,16 +582,21 @@ pub async fn run_worker_async(
                                     Ok(req) => {
                                     let ci = extract_client_instance(&req);
                                     if let Some(tok) = extract_data_plane_bind(&req) {
-                                        let bound = if cfg.host_static_private.is_some() {
-                                            dev_pk.is_some_and(|pk| {
-                                                crate::rpc::consume_data_bind_token(tok, pk)
+                                        let bound_ctrl = if cfg.host_static_private.is_some() {
+                                            dev_pk.and_then(|pk| {
+                                                crate::rpc::consume_data_bind_token_with_control(
+                                                    tok, pk,
+                                                )
                                             })
                                         } else {
-                                            true
+                                            Some(None)
                                         };
-                                        if bound {
+                                        if let Some(ctrl_opt) = bound_ctrl {
                                             if let Some(sess_mut) = channels.get_mut(&ch) {
                                                 sess_mut.is_data_plane = true;
+                                            }
+                                            if let Some(ctrl_ch) = ctrl_opt {
+                                                hub.bind_data_plane(&ch, ctrl_ch);
                                             }
                                         } else {
                                             eprintln!("[corral-worker] rejected invalid data-plane bind token");
@@ -673,8 +680,14 @@ pub async fn run_worker_async(
                                         readonly,
                                     };
                                     tokio::task::spawn_blocking(move || {
-                                        let resp = dispatch_rpc_with_context(&req, &ver, Some(&ctx));
-                                        let _ = tx.send((ch, resp, wants_deflate));
+                                        if let Some(resp) = dispatch_rpc_with_context_and_delivery(
+                                            &req,
+                                            &ver,
+                                            Some(&ctx),
+                                            wants_deflate,
+                                        ) {
+                                            let _ = tx.send((ch, resp, wants_deflate));
+                                        }
                                     });
                                     }
                                     Err(e) => {
@@ -814,6 +827,7 @@ mod tests {
             version: "0.1.0-enc".into(),
             worker_argv: Vec::new(),
             worker_heartbeat_timeout_secs: 10,
+            discovery_json: None,
         };
         let gw = tokio::spawn(run_gateway_async(gw_cfg, sd_rx.clone()));
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1079,6 +1093,7 @@ mod tests {
             version: "1.0.19-test".to_string(),
             worker_argv: Vec::new(),
             worker_heartbeat_timeout_secs: 10,
+            discovery_json: None,
         };
         let wk_cfg = WorkerConfig {
             bridge_socket: sock.clone(),
@@ -1400,6 +1415,7 @@ mod tests {
             version: "1.0.21-test".into(),
             worker_argv: Vec::new(),
             worker_heartbeat_timeout_secs: 10,
+            discovery_json: None,
         };
         let gw = tokio::spawn(run_gateway_async(gw_cfg, sd_rx.clone()));
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1420,17 +1436,29 @@ mod tests {
             let _ = run_worker_async(wk_cfg, wk_sd).await;
         });
 
-        // Wait briefly for worker UDS registration
-        tokio::time::sleep(Duration::from_millis(80)).await;
-
-        let mut req = format!("ws://127.0.0.1:{port}/ws")
-            .into_client_request()
-            .unwrap();
-        req.headers_mut().insert(
-            "Sec-WebSocket-Protocol",
-            HeaderValue::from_static(SUBPROTOCOL),
-        );
-        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        // The gateway waits for worker registration during the upgrade. Wait
+        // for its listener instead of assuming launch completes in 80 ms.
+        let (mut ws, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut req = format!("ws://127.0.0.1:{port}/ws")
+                    .into_client_request()
+                    .unwrap();
+                req.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    HeaderValue::from_static(SUBPROTOCOL),
+                );
+                match tokio_tungstenite::connect_async(req).await {
+                    Err(tokio_tungstenite::tungstenite::Error::Io(e))
+                        if e.kind() == std::io::ErrorKind::ConnectionRefused =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    result => break result.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("gateway did not accept the v3 WebSocket upgrade");
 
         let Some(Ok(Message::Binary(open_raw))) = ws.next().await else {
             panic!("expected FRAME_DEVICE_OPEN");
@@ -1562,6 +1590,7 @@ mod tests {
             version: "1.0.24-test".into(),
             worker_argv: Vec::new(),
             worker_heartbeat_timeout_secs: 10,
+            discovery_json: None,
         };
         let gw = tokio::spawn(run_gateway_async(gw_cfg, sd_rx.clone()));
         tokio::time::sleep(Duration::from_millis(80)).await;

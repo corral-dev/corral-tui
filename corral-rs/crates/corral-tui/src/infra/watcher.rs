@@ -168,18 +168,38 @@ fn run_kqueue_loop(
         );
     }
 
-    let mut last_sent = Instant::now() - Duration::from_secs(1);
+    let coalesce_window = Duration::from_millis(50);
+    let max_coalesce = Duration::from_millis(150);
     let fallback_ts = libc::timespec {
         tv_sec: 2,
         tv_nsec: 0,
     };
-    let timeout_ptr = if wake_rd >= 0 {
+    let idle_timeout_ptr = if wake_rd >= 0 {
         std::ptr::null()
     } else {
         &fallback_ts as *const libc::timespec
     };
 
+    let mut pending = false;
+    let mut first_event_at = Instant::now();
+    let mut last_event_at = Instant::now();
+
     while !stop.load(Ordering::SeqCst) {
+        let mut coalesce_ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let timeout_ptr = if pending {
+            let until_quiet = coalesce_window.saturating_sub(last_event_at.elapsed());
+            let until_cap = max_coalesce.saturating_sub(first_event_at.elapsed());
+            let wait = until_quiet.min(until_cap);
+            coalesce_ts.tv_sec = wait.as_secs() as libc::time_t;
+            coalesce_ts.tv_nsec = wait.subsec_nanos() as libc::c_long;
+            &coalesce_ts as *const libc::timespec
+        } else {
+            idle_timeout_ptr
+        };
+
         let n = unsafe {
             libc::kevent(
                 kq,
@@ -193,8 +213,20 @@ fn run_kqueue_loop(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        if n > 0 && last_sent.elapsed() >= Duration::from_millis(300) {
-            last_sent = Instant::now();
+        let now = Instant::now();
+        if n > 0 {
+            if !pending {
+                pending = true;
+                first_event_at = now;
+            }
+            last_event_at = now;
+        }
+        if pending
+            && (n == 0
+                || last_event_at.elapsed() >= coalesce_window
+                || first_event_at.elapsed() >= max_coalesce)
+        {
+            pending = false;
             if tx.send(WatchEvent::CacheChanged).is_err() {
                 break;
             }

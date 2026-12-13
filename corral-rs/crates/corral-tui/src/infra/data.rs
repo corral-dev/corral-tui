@@ -33,6 +33,49 @@ pub enum AttentionDot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmartHeaderSurface {
+    /// Inline section header inside the scrollable sidebar list.
+    Inline { collapsed: bool },
+    /// Stacked sticky header pinned to the top or bottom dock edge.
+    StackedDock,
+}
+
+impl AttentionDot {
+    /// Precedence rank for Smart List group rollup: Unread (red) > Waiting (yellow) > Working (green) > None.
+    #[inline]
+    pub const fn rollup_rank(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Working => 1,
+            Self::Waiting => 2,
+            Self::Unread => 3,
+        }
+    }
+
+    /// Combine two dots keeping the higher-priority one (red > yellow > green > none).
+    #[inline]
+    pub const fn merge_rollup(self, other: Self) -> Self {
+        if other.rollup_rank() > self.rollup_rank() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Single source of truth for Smart List header status-dot visibility across
+    /// inline headers and top/bottom stacked sticky-docked headers.
+    #[inline]
+    pub const fn header_dot(self, surface: SmartHeaderSurface) -> Self {
+        match surface {
+            SmartHeaderSurface::Inline { collapsed: false } => Self::None,
+            SmartHeaderSurface::Inline { collapsed: true } | SmartHeaderSurface::StackedDock => {
+                self
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickFilterMode {
     Off,
     Focus,
@@ -109,6 +152,7 @@ pub struct WorkspaceData {
     pub sidebar_width: u16,
     pub sidebar_visible: bool,
     pub smart_list_enabled: bool,
+    pub ui_lang_pref: crate::core::i18n::UiLangPref,
     pub layout_revision: i64,
     pub last_focus_key: String,
     pub last_project: String,
@@ -173,12 +217,6 @@ struct RawSession {
     last_msg_role: Option<String>,
     #[serde(default)]
     loop_count: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct TitleEntry {
-    #[serde(default, deserialize_with = "null_as_default")]
-    title: String,
 }
 
 pub use corral_core::paths::cache_dir;
@@ -309,6 +347,7 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
     let mut data = WorkspaceData {
         sidebar_width: 39,
         sidebar_visible: true,
+        smart_list_enabled: true,
         loaded_from: dir.display().to_string(),
         ..Default::default()
     };
@@ -324,6 +363,7 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
                 let mut ws = WorkspaceData {
                     sidebar_width: 39,
                     sidebar_visible: true,
+                    smart_list_enabled: true,
                     ..Default::default()
                 };
                 SidebarLayoutDb::new(dir.join("sidebar-layout.sqlite3")).load_into(&mut ws);
@@ -676,6 +716,7 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
     data.groups = layout_loaded.groups;
     data.sidebar_width = layout_loaded.sidebar_width;
     data.sidebar_visible = layout_loaded.sidebar_visible;
+    data.smart_list_enabled = layout_loaded.smart_list_enabled;
     data.last_focus_key = layout_loaded.last_focus_key;
     data.last_project = layout_loaded.last_project;
     data
@@ -813,6 +854,7 @@ impl SidebarLayoutDb {
     /// Loads revision, pins, split groups, sidebar width, and sidebar visibility in a single
     /// read-only SQLite connection.
     pub fn load_into(&self, data: &mut WorkspaceData) {
+        data.smart_list_enabled = true;
         let Ok(conn) =
             Connection::open_with_flags(self.store.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
         else {
@@ -824,7 +866,7 @@ impl SidebarLayoutDb {
 
         data.layout_revision = 0;
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT key, value FROM layout_meta WHERE key IN ('revision', 'sidebar_width', 'sidebar_visible', 'smart_list_enabled', 'last_focus_key', 'last_project')",
+            "SELECT key, value FROM layout_meta WHERE key IN ('revision', 'sidebar_width', 'sidebar_visible', 'smart_list_enabled', 'ui_lang', 'last_focus_key', 'last_project')",
         ) {
             if let Ok(rows) =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -846,6 +888,9 @@ impl SidebarLayoutDb {
                         }
                         "smart_list_enabled" => {
                             data.smart_list_enabled = val == "1";
+                        }
+                        "ui_lang" => {
+                            data.ui_lang_pref = crate::core::i18n::UiLangPref::from_storage_str(&val);
                         }
                         "last_focus_key" => {
                             data.last_focus_key = val;
@@ -979,6 +1024,10 @@ impl SidebarLayoutDb {
 
     pub fn set_smart_list_enabled(&self, enabled: bool) {
         self.set_meta_key("smart_list_enabled", if enabled { "1" } else { "0" });
+    }
+
+    pub fn set_ui_lang(&self, pref: crate::core::i18n::UiLangPref) {
+        self.set_meta_key("ui_lang", pref.as_storage_str());
     }
 
     pub fn set_focus(&self, project_cwd: &str, focus_key: &str) {
@@ -1550,17 +1599,7 @@ fn load_titles_cached(dir: &Path) -> Arc<HashMap<String, String>> {
         }
     }
 
-    let mut map = HashMap::new();
-    if let Ok(bytes) = std::fs::read(&path) {
-        if let Ok(raw) = serde_json::from_slice::<HashMap<String, TitleEntry>>(&bytes) {
-            map.reserve(raw.len());
-            for (k, v) in raw {
-                if !v.title.trim().is_empty() {
-                    map.insert(k, v.title);
-                }
-            }
-        }
-    }
+    let map = corral_core::snapshot::load_titles(&path);
     let arc = Arc::new(map);
     if let Some((ns, len)) = meta_stamp {
         let lock = CACHE.get_or_init(|| Mutex::new(None));
@@ -1724,28 +1763,28 @@ pub fn format_relative_time_lang(
         3
     };
     if diff < 180.0 {
-        let lbl = if lang.is_zh() {
-            "刚刚".to_string()
-        } else {
-            "just now".to_string()
+        let lbl = match lang {
+            crate::core::i18n::UiLang::En => "just now".to_string(),
+            crate::core::i18n::UiLang::Zh => "刚刚".to_string(),
+            crate::core::i18n::UiLang::Ja => "たった今".to_string(),
         };
         return (lbl, tier, true);
     }
     if diff < 3600.0 {
         let mins = (diff / 60.0) as u64;
-        let lbl = if lang.is_zh() {
-            format!("{mins} 分钟前")
-        } else {
-            format!("{mins}m ago")
+        let lbl = match lang {
+            crate::core::i18n::UiLang::En => format!("{mins}m ago"),
+            crate::core::i18n::UiLang::Zh => format!("{mins} 分钟前"),
+            crate::core::i18n::UiLang::Ja => format!("{mins}分前"),
         };
         return (lbl, tier, false);
     }
     if diff < 86400.0 {
         let hrs = (diff / 3600.0) as u64;
-        let lbl = if lang.is_zh() {
-            format!("{hrs} 小时前")
-        } else {
-            format!("{hrs}h ago")
+        let lbl = match lang {
+            crate::core::i18n::UiLang::En => format!("{hrs}h ago"),
+            crate::core::i18n::UiLang::Zh => format!("{hrs} 小时前"),
+            crate::core::i18n::UiLang::Ja => format!("{hrs}時間前"),
         };
         return (lbl, tier, false);
     }
@@ -1753,10 +1792,10 @@ pub fn format_relative_time_lang(
         return (dt.format("%m-%d %H:%M").to_string(), tier, false);
     }
     (
-        if lang.is_zh() {
-            "更早".to_string()
-        } else {
-            "older".to_string()
+        match lang {
+            crate::core::i18n::UiLang::En => "older".to_string(),
+            crate::core::i18n::UiLang::Zh => "更早".to_string(),
+            crate::core::i18n::UiLang::Ja => "それ以前".to_string(),
         },
         tier,
         false,
@@ -2317,5 +2356,37 @@ mod tests {
             "recent live session must render green dot matching Apple activityMarker(.recent)"
         );
         assert!(needs_recent);
+    }
+
+    #[test]
+    fn attention_dot_merge_rollup_precedence_red_over_yellow_over_green() {
+        assert_eq!(
+            AttentionDot::None.merge_rollup(AttentionDot::None),
+            AttentionDot::None
+        );
+        assert_eq!(
+            AttentionDot::None.merge_rollup(AttentionDot::Working),
+            AttentionDot::Working
+        );
+        assert_eq!(
+            AttentionDot::Working.merge_rollup(AttentionDot::Waiting),
+            AttentionDot::Waiting
+        );
+        assert_eq!(
+            AttentionDot::Waiting.merge_rollup(AttentionDot::Working),
+            AttentionDot::Waiting
+        );
+        assert_eq!(
+            AttentionDot::Waiting.merge_rollup(AttentionDot::Unread),
+            AttentionDot::Unread
+        );
+        assert_eq!(
+            AttentionDot::Unread.merge_rollup(AttentionDot::Waiting),
+            AttentionDot::Unread
+        );
+        assert_eq!(
+            AttentionDot::Unread.merge_rollup(AttentionDot::Working),
+            AttentionDot::Unread
+        );
     }
 }

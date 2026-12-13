@@ -120,6 +120,23 @@ corral
 <tr>
 <td width="44%" valign="middle">
 
+### 智能会话列表（`corral smartlist`）
+
+多仓库并行冲刺时告别按时间平铺的混乱列表：在 TUI 侧栏（以及 Mac / iPhone 客户端）一键开启 **Smart（智能列表）**，即可将跨仓库、跨六大编程助手的活跃会话按真实工作领域自动聚类。**动态领域面积（Dynamic Domain Area）**在单个方向密集推进（`>= 9` 个活跃会话）时自动拆分为子主题、静默后平滑合回父领域，配合 **36 小时活跃窗口 + 14 天休眠记忆**自动过滤陈旧噪音；终端与自动化脚本同样可通过 `corral smartlist list --json` 直接消费结构化分组视图。
+
+[智能列表设计文档 →](docs/design/SMART_SESSION_LIST_DESIGN.md)
+
+</td>
+<td width="56%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/smartlist-dark.png">
+    <img src="docs/screenshots/smartlist-light.png" alt="Corral Rust TUI 智能会话列表：将跨仓库、跨助手的 Claude Code、Codex 与 Pi 会话按语义工作领域自动分组" width="100%">
+  </picture>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+
 ### 悬浮「Your prompts」秒跳与跨助手上下文接力
 
 长会话不再迷路：直接点击实时 Agent TUI 右上角的 **Your prompts** 大纲，点选任意历史提问秒跳回看，点 **`Back to latest`** 即回最新输出。写完想让另一位助手审查或接力？按 `Ctrl+T` 打开 **Session actions**，一键导出、分叉、重启或将完整上下文与工作目录无损交给六大助手中的任意一位。

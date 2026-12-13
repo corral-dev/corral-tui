@@ -5,7 +5,7 @@
 //! - Runtime-specific interrupt key resolution via `seshctl-core`
 //! - Model catalog, workspace files, skills, media read, upload staging, and export helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -58,30 +58,7 @@ pub fn titles_json_path() -> PathBuf {
 
 /// Loads `titles.json` from a specific path (useful for unit tests and production).
 pub fn load_titles_from(path: &Path) -> HashMap<String, String> {
-    let Ok(bytes) = fs::read(path) else {
-        return HashMap::new();
-    };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-        return HashMap::new();
-    };
-    let Some(obj) = val.as_object() else {
-        return HashMap::new();
-    };
-    let mut out = HashMap::with_capacity(obj.len());
-    for (k, v) in obj {
-        let title = if let Some(s) = v.as_str() {
-            s
-        } else if let Some(s) = v.get("title").and_then(Value::as_str) {
-            s
-        } else {
-            continue;
-        };
-        let clean = normalize_single_line_title(title);
-        if !clean.is_empty() {
-            out.insert(k.clone(), clean);
-        }
-    }
-    out
+    corral_core::snapshot::load_titles(path)
 }
 
 /// Returns cached generated titles from `~/.cache/corral/titles.json`, refreshing
@@ -346,11 +323,24 @@ fn option_label(item: &Value) -> String {
     String::new()
 }
 
+fn parse_tool_input_object(input: Option<&Value>) -> Option<serde_json::Map<String, Value>> {
+    let val = input?;
+    if let Some(obj) = val.as_object() {
+        return Some(obj.clone());
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(s) {
+            return Some(obj);
+        }
+    }
+    None
+}
+
 fn extract_question_fields(kind: &str, input: Option<&Value>) -> (Vec<String>, Vec<Value>) {
     if kind != "question" {
         return (Vec::new(), Vec::new());
     }
-    let Some(obj) = input.and_then(Value::as_object) else {
+    let Some(obj) = parse_tool_input_object(input) else {
         return (Vec::new(), Vec::new());
     };
     let mut groups: Vec<Value> = Vec::new();
@@ -362,6 +352,7 @@ fn extract_question_fields(kind: &str, input: Option<&Value>) -> (Vec<String>, V
             let title = qobj
                 .get("question")
                 .or_else(|| qobj.get("prompt"))
+                .or_else(|| qobj.get("title"))
                 .or_else(|| qobj.get("header"))
                 .and_then(Value::as_str)
                 .map(|s| clip_chars(s, 200))
@@ -385,6 +376,7 @@ fn extract_question_fields(kind: &str, input: Option<&Value>) -> (Vec<String>, V
         let title = obj
             .get("question")
             .or_else(|| obj.get("prompt"))
+            .or_else(|| obj.get("title"))
             .and_then(Value::as_str)
             .map(|s| clip_chars(s, 200))
             .unwrap_or_default();
@@ -421,6 +413,218 @@ fn extract_question_fields(kind: &str, input: Option<&Value>) -> (Vec<String>, V
     (Vec::new(), groups)
 }
 
+/// Extracts native per-question metadata (matching legacy Python `richmsg._question_meta`).
+/// Option `id` values are native 0-based positions (`"0"`, `"1"`, ...) for keystroke ordering.
+pub fn extract_question_meta(kind: &str, input: Option<&Value>) -> Vec<Value> {
+    if kind != "question" {
+        return Vec::new();
+    }
+    let Some(obj) = parse_tool_input_object(input) else {
+        return Vec::new();
+    };
+    let items: Vec<serde_json::Map<String, Value>> =
+        match obj.get("questions").and_then(Value::as_array) {
+            Some(arr) if !arr.is_empty() && arr[0].is_object() => {
+                arr.iter().filter_map(|v| v.as_object().cloned()).collect()
+            }
+            _ => vec![obj],
+        };
+    let mut meta = Vec::new();
+    for item in items {
+        let prompt = item
+            .get("question")
+            .or_else(|| item.get("prompt"))
+            .or_else(|| item.get("title"))
+            .or_else(|| item.get("header"))
+            .and_then(Value::as_str)
+            .map(|s| clip_chars(s, 1000))
+            .unwrap_or_default();
+        let raw_header = item
+            .get("header")
+            .and_then(Value::as_str)
+            .map(|s| clip_chars(s, 80))
+            .unwrap_or_default();
+        let header = if raw_header == prompt {
+            String::new()
+        } else {
+            raw_header
+        };
+        let nested = item
+            .get("options")
+            .and_then(Value::as_array)
+            .or_else(|| item.get("choices").and_then(Value::as_array));
+        let mut options = Vec::new();
+        let mut has_preview = false;
+        if let Some(arr) = nested {
+            for (index, entry) in arr.iter().enumerate() {
+                let label = option_label(entry);
+                if label.is_empty() {
+                    continue;
+                }
+                let mut opt = json!({
+                    "id": index.to_string(),
+                    "label": label,
+                });
+                if let Some(eobj) = entry.as_object() {
+                    if let Some(desc) = eobj
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(|s| clip_chars(s, 300))
+                        .filter(|s| !s.is_empty())
+                    {
+                        opt["description"] = json!(desc);
+                    }
+                    if eobj
+                        .get("preview")
+                        .or_else(|| eobj.get("markdown"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        has_preview = true;
+                    }
+                }
+                options.push(opt);
+            }
+        }
+        if prompt.is_empty() && options.is_empty() {
+            continue;
+        }
+        let multi_select = item
+            .get("multiSelect")
+            .or_else(|| item.get("multi_select"))
+            .or_else(|| item.get("is_multi_select"))
+            .or_else(|| item.get("multiple"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let allow_custom = item
+            .get("allowCustom")
+            .or_else(|| item.get("allow_custom"))
+            .or_else(|| item.get("custom"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let is_secret = item
+            .get("isSecret")
+            .or_else(|| item.get("is_secret"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let custom_needs_choice = item
+            .get("custom_needs_choice")
+            .and_then(Value::as_bool)
+            .unwrap_or(has_preview);
+        let qid = item
+            .get("id")
+            .or_else(|| item.get("question_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| meta.len().to_string());
+        meta.push(json!({
+            "id": qid,
+            "prompt": prompt,
+            "header": header,
+            "multi_select": multi_select,
+            "allow_custom": allow_custom,
+            "is_secret": is_secret,
+            "custom_needs_choice": custom_needs_choice,
+            "options": options,
+        }));
+    }
+    meta
+}
+
+fn is_codex_async_acceptance_receipt(val: Option<&Value>) -> bool {
+    let Some(v) = val else {
+        return false;
+    };
+    let parsed: Option<Value> = if let Some(s) = v.as_str() {
+        serde_json::from_str::<Value>(s).ok()
+    } else {
+        Some(v.clone())
+    };
+    let Some(obj) = parsed.as_ref().and_then(Value::as_object) else {
+        return false;
+    };
+    obj.get("accepted").and_then(Value::as_bool) == Some(true) && obj.get("answers").is_none()
+}
+
+fn parse_codex_question_item_id(raw: &str) -> Option<(String, usize)> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+            if arr.len() == 3 && arr[0].as_str() == Some("request_user_input_async") {
+                let cid = arr[1].as_str()?.trim();
+                let idx = arr[2]
+                    .as_u64()
+                    .map(|n| n as usize)
+                    .or_else(|| arr[2].as_str().and_then(|s| s.parse::<usize>().ok()))?;
+                if !cid.is_empty() {
+                    return Some((cid.to_string(), idx));
+                }
+            }
+        }
+    }
+    if let Some((cid, idx_str)) = trimmed.rsplit_once(':') {
+        if !cid.is_empty() {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                return Some((cid.to_string(), idx));
+            }
+        }
+    }
+    None
+}
+
+/// Strips recognized Codex `<send_user_message_question_reply>` JSON envelopes from
+/// `raw_text` (before any display clipping) and returns `(remaining_visible_text, settled_pairs)`.
+fn strip_codex_async_reply_envelopes(raw_text: &str) -> (String, Vec<(String, usize)>) {
+    const OPEN: &str = "<send_user_message_question_reply>";
+    const CLOSE: &str = "</send_user_message_question_reply>";
+    if !raw_text.contains(OPEN) {
+        return (raw_text.to_string(), Vec::new());
+    }
+    let mut visible = String::new();
+    let mut settled = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_start) = raw_text[cursor..].find(OPEN) {
+        let start = cursor + rel_start;
+        visible.push_str(&raw_text[cursor..start]);
+        let body_start = start + OPEN.len();
+        let Some(rel_end) = raw_text[body_start..].find(CLOSE) else {
+            visible.push_str(&raw_text[start..]);
+            cursor = raw_text.len();
+            break;
+        };
+        let body_end = body_start + rel_end;
+        let body = raw_text[body_start..body_end].trim();
+        let mut recognized = false;
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(body) {
+            if !items.is_empty()
+                && items.iter().all(|item| {
+                    item.get("questionItemId").and_then(Value::as_str).is_some()
+                        && item.get("question").and_then(Value::as_str).is_some()
+                        && item.get("answer").and_then(Value::as_str).is_some()
+                })
+            {
+                recognized = true;
+                for item in &items {
+                    if let Some(qid) = item.get("questionItemId").and_then(Value::as_str) {
+                        if let Some(pair) = parse_codex_question_item_id(qid) {
+                            settled.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+        if !recognized {
+            visible.push_str(&raw_text[start..body_end + CLOSE.len()]);
+        }
+        cursor = body_end + CLOSE.len();
+    }
+    if cursor < raw_text.len() {
+        visible.push_str(&raw_text[cursor..]);
+    }
+    (visible, settled)
+}
+
 fn looks_failed(output: &str) -> bool {
     let lower = output.trim_start().to_lowercase();
     lower.starts_with("error:")
@@ -439,6 +643,7 @@ struct ProjectedTool {
     output: String,
     options: Vec<String>,
     questions: Vec<Value>,
+    questions_meta: Vec<Value>,
 }
 
 impl ProjectedTool {
@@ -469,6 +674,9 @@ impl ProjectedTool {
             }
             if !self.output.is_empty() {
                 obj["output"] = json!(self.output);
+            }
+            if !self.questions_meta.is_empty() {
+                obj["questions_meta"] = json!(self.questions_meta);
             }
         }
         obj
@@ -556,6 +764,7 @@ pub fn project_activity_events(
     let mut messages: Vec<ProjectedMessage> = Vec::new();
     let mut groups: HashMap<String, usize> = HashMap::new();
     let mut call_index: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut async_remaining: HashMap<String, HashSet<usize>> = HashMap::new();
     let mut seq: usize = 0;
 
     let get_or_create_host = |messages: &mut Vec<ProjectedMessage>,
@@ -628,9 +837,42 @@ pub fn project_activity_events(
                     continue;
                 }
                 let raw_text = ev.get("text").and_then(Value::as_str).unwrap_or("");
-                let clipped = clip_chars(raw_text, MAX_TEXT_CHARS);
+                let effective_text = if runtime == "codex" {
+                    let (visible, settled) = strip_codex_async_reply_envelopes(raw_text);
+                    for (cid, q_idx) in settled {
+                        if let Some(rem) = async_remaining.get_mut(&cid) {
+                            rem.remove(&q_idx);
+                            if rem.is_empty() {
+                                async_remaining.remove(&cid);
+                                if let Some(&(h_idx, t_idx)) = call_index.get(&cid) {
+                                    if let Some(t) =
+                                        messages.get_mut(h_idx).and_then(|m| m.tools.get_mut(t_idx))
+                                    {
+                                        t.status = "ok".to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    visible
+                } else {
+                    raw_text.to_string()
+                };
+                let clipped = clip_chars(&effective_text, MAX_TEXT_CHARS);
                 if clipped.is_empty() || is_phone_injected_user(&clipped) {
                     continue;
+                }
+                if runtime == "codex" && !async_remaining.is_empty() {
+                    for cid in async_remaining.keys() {
+                        if let Some(&(h_idx, t_idx)) = call_index.get(cid) {
+                            if let Some(t) =
+                                messages.get_mut(h_idx).and_then(|m| m.tools.get_mut(t_idx))
+                            {
+                                t.status = "ok".to_string();
+                            }
+                        }
+                    }
+                    async_remaining.clear();
                 }
                 seq += 1;
                 let msg_idx = messages.len();
@@ -687,10 +929,24 @@ pub fn project_activity_events(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("call-{idx}"));
-                let kind = seshkit_core::transcript::classify_tool(&name).to_string();
+                let mut kind = seshkit_core::transcript::classify_tool(&name).to_string();
+                if kind != "question"
+                    && ev
+                        .get("interaction")
+                        .and_then(|i| i.get("purpose"))
+                        .and_then(Value::as_str)
+                        == Some("question")
+                {
+                    kind = "question".to_string();
+                }
                 let raw_input = ev.get("raw_input").or_else(|| ev.get("input"));
                 let (summary, detail) = summarize_tool_input(&name, raw_input);
                 let (options, questions) = extract_question_fields(&kind, raw_input);
+                let questions_meta = extract_question_meta(&kind, raw_input);
+                if runtime == "codex" && name == "request_user_input_async" {
+                    let q_count = questions_meta.len().max(1);
+                    async_remaining.insert(call_id.clone(), (0..q_count).collect());
+                }
                 let tool = ProjectedTool {
                     id: call_id.clone(),
                     name,
@@ -701,6 +957,7 @@ pub fn project_activity_events(
                     output: String::new(),
                     options,
                     questions,
+                    questions_meta,
                 };
                 let host_idx = if runtime == "codex"
                     && messages.last().is_some_and(|m| m.role == "assistant")
@@ -722,9 +979,8 @@ pub fn project_activity_events(
                 let Some(&(host_idx, tool_idx)) = call_index.get(cid) else {
                     continue;
                 };
-                let raw_out = ev
-                    .get("raw_output")
-                    .or_else(|| ev.get("output"))
+                let raw_out_val = ev.get("raw_output").or_else(|| ev.get("output"));
+                let raw_out = raw_out_val
                     .map(value_to_compact_string)
                     .or_else(|| ev.get("text").and_then(Value::as_str).map(str::to_string))
                     .unwrap_or_default();
@@ -751,7 +1007,40 @@ pub fn project_activity_events(
                     .and_then(|m| m.tools.get_mut(tool_idx))
                 {
                     tool.output = clipped_out;
-                    tool.status = status.to_string();
+                    if tool.name == "request_user_input_async"
+                        && status == "ok"
+                        && is_codex_async_acceptance_receipt(raw_out_val)
+                    {
+                        // Codex async `{"accepted": true}` acknowledges panel display;
+                        // the question remains pending until answered or turn-ended.
+                    } else {
+                        tool.status = status.to_string();
+                        async_remaining.remove(cid);
+                    }
+                }
+            }
+            "lifecycle" if runtime == "codex" => {
+                let lc_kind = ev.get("lifecycle").and_then(Value::as_str).unwrap_or("");
+                let lc_text = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                let has_outcome = ev.get("outcome").is_some_and(|v| !v.is_null());
+                if (lc_kind == "turn_end"
+                    || matches!(lc_text, "task_complete" | "turn_aborted")
+                    || has_outcome)
+                    && !async_remaining.is_empty()
+                {
+                    let is_err =
+                        ev.get("error").is_some_and(|v| !v.is_null()) || lc_text == "turn_aborted";
+                    let settled_status = if is_err { "error" } else { "ok" };
+                    for cid in async_remaining.keys() {
+                        if let Some(&(h_idx, t_idx)) = call_index.get(cid) {
+                            if let Some(t) =
+                                messages.get_mut(h_idx).and_then(|m| m.tools.get_mut(t_idx))
+                            {
+                                t.status = settled_status.to_string();
+                            }
+                        }
+                    }
+                    async_remaining.clear();
                 }
             }
             "lifecycle" if matches!(runtime, "pi" | "antigravity") => {
@@ -904,6 +1193,7 @@ pub fn assemble_rich_messages(
                     .unwrap_or_else(|| seshkit_core::transcript::classify_tool(&name).to_string());
                 let (summary, detail) = summarize_tool_input(&name, ev.input.as_ref());
                 let (options, questions) = extract_question_fields(&kind, ev.input.as_ref());
+                let questions_meta = extract_question_meta(&kind, ev.input.as_ref());
                 let tool = ProjectedTool {
                     id: call_id.clone(),
                     name,
@@ -914,6 +1204,7 @@ pub fn assemble_rich_messages(
                     output: String::new(),
                     options,
                     questions,
+                    questions_meta,
                 };
                 let tool_idx = messages[msg_idx].tools.len();
                 messages[msg_idx].tools.push(tool);
@@ -1135,14 +1426,53 @@ pub fn stage_uploaded_file(filename: &str, bytes: &[u8]) -> Result<PathBuf, Stri
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let dest = dir.join(format!("{ts}-{safe_name}"));
-    fs::write(&dest, bytes).map_err(|e| format!("failed writing upload file: {e}"))?;
-    Ok(dest)
+    write_unique_upload(&dir, ts, &safe_name, bytes)
+}
+
+fn write_unique_upload(
+    dir: &std::path::Path,
+    ts: u128,
+    name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    for suffix in 0..1024 {
+        let dest = if suffix == 0 {
+            dir.join(format!("{ts}-{name}"))
+        } else {
+            dir.join(format!("{ts}-{suffix}-{name}"))
+        };
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed creating upload file: {e}")),
+        };
+        file.write_all(bytes)
+            .map_err(|e| format!("failed writing upload file: {e}"))?;
+        return Ok(dest);
+    }
+    Err("too many concurrent uploads".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_uploads_never_replace_an_earlier_path() {
+        let dir = std::env::temp_dir().join(format!("corral-upload-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let a = write_unique_upload(&dir, 1, "image.jpg", b"first").unwrap();
+        let b = write_unique_upload(&dir, 1, "image.jpg", b"second").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(fs::read(a).unwrap(), b"first");
+        assert_eq!(fs::read(b).unwrap(), b"second");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn wire_projection_caps_tools_and_emits_tools_truncated() {
@@ -1157,6 +1487,7 @@ mod tests {
                 output: format!("out {i}"),
                 options: Vec::new(),
                 questions: Vec::new(),
+                questions_meta: Vec::new(),
             })
             .collect();
         let msg = ProjectedMessage {

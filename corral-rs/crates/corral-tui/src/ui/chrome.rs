@@ -153,6 +153,13 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
         ("^s", lang.footer_settings(), FooterAction::Settings),
         ("^q", lang.footer_quit(), FooterAction::Quit),
     ];
+    let smart_main_items: [(&str, &str, FooterAction); 5] = [
+        ("^n", lang.footer_new(), FooterAction::NewSession),
+        ("^f", lang.footer_search(), FooterAction::Search),
+        ("^t", lang.footer_actions(), FooterAction::Actions),
+        ("^s", lang.footer_settings(), FooterAction::Settings),
+        ("^q", lang.footer_quit(), FooterAction::Quit),
+    ];
     let modal_key = |code: KeyCode| FooterAction::ModalKey(KeyEvent::new(code, KeyModifiers::NONE));
     let delete_items = [
         ("x", "Confirm delete", modal_key(KeyCode::Char('x'))),
@@ -176,6 +183,8 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
             "Plugins" => &plugins_items,
             _ => &default_modal_items,
         }
+    } else if app.is_smart_mode_active() {
+        &smart_main_items
     } else {
         &main_items
     };

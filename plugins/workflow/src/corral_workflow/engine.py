@@ -16,6 +16,7 @@ import json
 import os
 import random
 import signal
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -161,30 +162,165 @@ class AgentBackend:
         return None
 
 
-class LocalControllerBackend(AgentBackend):
-    """Production backend over ``SeshCtl.LocalController`` with Corral adapter profiles.
+class _SeshCtlError(Exception):
+    """Structured error returned by the native Rust ``seshctl`` CLI."""
 
-    Uses ``spawn=False`` so all 20-30 concurrent workflow steps are supervised
-    within the single workflow engine process rather than spawning 30 detached
-    supervisor processes.
+    def __init__(self, code: str, message: str, detail: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.detail = detail or {}
+
+
+_ACP_DISCOVERY_CACHE: dict[str, set[str]] = {}
+
+
+def _default_live_stream_socket_path() -> str:
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".cache")
+    return str(base / "corral" / "live-stream.sock")
+
+
+def _discover_available_acp_runtimes(seshctl_path: str) -> set[str]:
+    cached = _ACP_DISCOVERY_CACHE.get(seshctl_path)
+    if cached is not None:
+        return set(cached)
+    found: set[str] = set()
+    try:
+        proc = subprocess.run(
+            [seshctl_path, "doctor", "--json"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            payload = json.loads(proc.stdout)
+            specs = (payload.get("data") or {}).get("inbound_acp") or []
+            for spec in specs:
+                if (
+                    isinstance(spec, dict)
+                    and spec.get("enabled") is True
+                    and spec.get("available") is True
+                    and spec.get("runtime")
+                ):
+                    found.add(str(spec["runtime"]).strip().lower())
+    except Exception:
+        found = set()
+    _ACP_DISCOVERY_CACHE[seshctl_path] = set(found)
+    return found
+
+
+class LocalControllerBackend(AgentBackend):
+    """Production backend over the native Rust ``seshctl`` CLI.
+
+    Preserves explicit per-task ``actor``, ``--auto-approve`` policy,
+    ``workflow`` namespace under ``<store_root>/control``, exact handle
+    resolution, host lease registration, and fail-closed conflict handling
+    without depending on the legacy Python ``seshctl`` package.
     """
 
-    def __init__(self, store: WorkflowStore) -> None:
+    def __init__(
+        self,
+        store: WorkflowStore,
+        *,
+        seshctl_path: str | None = None,
+        acp_runtimes: set[str] | None = None,
+    ) -> None:
         self._store = store
-        self._controller: Any = None
+        self._seshctl_path = seshctl_path
+        if acp_runtimes is not None:
+            self._acp_runtimes = {r.strip().lower() for r in acp_runtimes if r.strip()}
+        else:
+            raw = os.environ.get("CORRAL_WORKFLOW_ACP_RUNTIMES", "").strip()
+            lower = raw.lower()
+            if lower in ("none", "off", "0", "false"):
+                self._acp_runtimes = set()
+            elif not raw or lower == "auto":
+                self._acp_runtimes = _discover_available_acp_runtimes(self._bin())
+            else:
+                self._acp_runtimes = {r.strip().lower() for r in raw.split(",") if r.strip()}
 
-    def _get_controller(self) -> Any:
-        if self._controller is None:
-            from seshctl.controller import LocalController
+    def _bin(self) -> str:
+        if self._seshctl_path:
+            return self._seshctl_path
+        from corral_workflow.state_bridge import seshctl_bin
 
-            self._controller = LocalController(
-                root=self._store.root / "control",
-                namespace="workflow",
-                runtime_profiles=None,
-                approval_policy={"auto_approve": True},
-                spawn=False,
+        return seshctl_bin()
+
+    def _control_root(self) -> str:
+        return str(self._store.root / "control")
+
+    async def _run_cli(
+        self,
+        args: list[str],
+        *,
+        stdin_text: str | None = None,
+    ) -> dict[str, Any]:
+        cmd = [self._bin(), *args]
+        child_env = os.environ.copy()
+        child_env.setdefault("SESHCTL_LIVE_STREAM_SOCKET", _default_live_stream_socket_path())
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=child_env,
             )
-        return self._controller
+        except OSError as exc:
+            raise _SeshCtlError(
+                "unavailable",
+                f"Unable to launch seshctl binary ({cmd[0]}): {exc}",
+            ) from exc
+
+        try:
+            stdout_b, stderr_b = await proc.communicate(
+                stdin_text.encode("utf-8") if stdin_text is not None else None
+            )
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
+            raise
+
+        stdout_text = stdout_b.decode("utf-8", errors="replace").strip()
+        stderr_text = stderr_b.decode("utf-8", errors="replace").strip()
+        payload: dict[str, Any] | None = None
+        if stdout_text:
+            try:
+                parsed = json.loads(stdout_text)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except ValueError:
+                payload = None
+
+        if payload is not None and payload.get("ok") is True:
+            data = payload.get("data")
+            return data if isinstance(data, dict) else {}
+
+        if payload is not None and isinstance(payload.get("error"), dict):
+            err = payload["error"]
+            raise _SeshCtlError(
+                str(err.get("code") or "control_error"),
+                str(err.get("message") or stderr_text or "seshctl command failed"),
+                err,
+            )
+
+        msg = stderr_text or stdout_text or f"seshctl exited with status {proc.returncode}"
+        raise _SeshCtlError("control_error", msg)
 
     async def create_session(
         self,
@@ -198,18 +334,42 @@ class LocalControllerBackend(AgentBackend):
     ) -> AgentSessionRef:
         from corral_workflow.state_bridge import acquire_host_lease
 
-        controller = self._get_controller()
-        handle = await controller.create(runtime, cwd, model=model, actor=actor)
-        session_ref = f"{runtime}:{handle.native_id}" if getattr(handle, "native_id", None) else handle.id
-        keepalive = getattr(handle, "instance_id", None) or getattr(handle, "id", None)
+        args = [
+            "session",
+            "create",
+            "--json",
+            "--root",
+            self._control_root(),
+            "--namespace",
+            "workflow",
+            "--runtime",
+            runtime,
+            "--cwd",
+            cwd,
+            "--actor",
+            actor,
+            "--auto-approve",
+        ]
+        if model:
+            args.extend(["--model", model])
+        if runtime.lower() in self._acp_runtimes:
+            args.extend(["--backend", "acp"])
+        data = await self._run_cli(args)
+        session = data.get("session") if isinstance(data.get("session"), dict) else {}
+        session_id = str(session.get("id") or "")
+        if not session_id:
+            raise _SeshCtlError("control_error", "seshctl session create returned no session id.")
+        native_id = session.get("native_id")
+        session_ref = f"{runtime}:{native_id}" if native_id else session_id
+        keepalive = str(session.get("instance_id") or session_id)
         if keepalive:
             acquire_host_lease(
                 lease_id=f"{wf_id}:{node_id}",
-                keepalive_name=str(keepalive),
+                keepalive_name=keepalive,
                 store_root=self._store.root,
             )
         return AgentSessionRef(
-            session_id=handle.id,
+            session_id=session_id,
             runtime=runtime,
             session_ref=session_ref,
             keepalive_name=keepalive,
@@ -230,32 +390,68 @@ class LocalControllerBackend(AgentBackend):
     ) -> AgentSessionRef | None:
         from corral_workflow.state_bridge import acquire_host_lease
 
-        controller = self._get_controller()
-        candidates = [c for c in (keepalive_name, session_ref) if c]
+        candidates: list[str] = []
+        for candidate in (keepalive_name, session_ref):
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
         if not candidates:
             return None
-        handle = None
+
+        session: dict[str, Any] | None = None
         for target_id in candidates:
+            args = [
+                "session",
+                "resume",
+                "--json",
+                "--root",
+                self._control_root(),
+                "--namespace",
+                "workflow",
+                "--session-id",
+                target_id,
+                "--cwd",
+                cwd,
+                "--actor",
+                actor,
+                "--auto-approve",
+            ]
             try:
-                handle = await controller.resume(target_id, cwd=cwd, actor=actor)
+                data = await self._run_cli(args)
+            except _SeshCtlError as exc:
+                if exc.code == "not_found":
+                    continue
+                # Fail closed on conflict (cwd mismatch, ambiguous persisted
+                # handle) or control errors instead of falling back to a fresh
+                # session.
+                raise
+            if isinstance(data.get("session"), dict) and data["session"].get("id"):
+                session = data["session"]
                 break
-            except Exception:
-                continue
-        if handle is None:
+
+        if session is None:
             return None
-        resolved_ref = f"{runtime}:{handle.native_id}" if getattr(handle, "native_id", None) else session_ref
-        keepalive = getattr(handle, "instance_id", None) or getattr(handle, "id", None) or keepalive_name
+
+        resolved_runtime = str(session.get("runtime") or "")
+        if resolved_runtime and resolved_runtime != runtime:
+            raise _SeshCtlError(
+                "conflict",
+                f"Persisted session runtime {resolved_runtime!r} does not match requested {runtime!r}.",
+            )
+        session_id = str(session["id"])
+        native_id = session.get("native_id")
+        resolved_ref = f"{runtime}:{native_id}" if native_id else session_ref
+        keepalive = str(session.get("instance_id") or session_id or keepalive_name or "")
         if keepalive:
             acquire_host_lease(
                 lease_id=f"{wf_id}:{node_id}",
-                keepalive_name=str(keepalive),
+                keepalive_name=keepalive,
                 store_root=self._store.root,
             )
         return AgentSessionRef(
-            session_id=handle.id,
+            session_id=session_id,
             runtime=runtime,
             session_ref=resolved_ref,
-            keepalive_name=keepalive,
+            keepalive_name=keepalive or None,
             model=model,
         )
 
@@ -268,20 +464,62 @@ class LocalControllerBackend(AgentBackend):
         timeout: float | None,
         actor: str,
     ) -> BackendTurnOutcome:
-        from seshctl.errors import ControlError
-        from seshctl.models import text_block
-
-        controller = self._get_controller()
         try:
-            run_id = await controller.start_turn(
-                session.session_id,
-                [text_block(prompt)],
-                request_id=request_id,
-                on_busy="queue",
-                actor=actor,
+            submit_data = await self._run_cli(
+                [
+                    "run",
+                    "submit",
+                    "--json",
+                    "--root",
+                    self._control_root(),
+                    "--namespace",
+                    "workflow",
+                    "--session-id",
+                    session.session_id,
+                    "--prompt-file",
+                    "-",
+                    "--request-id",
+                    request_id,
+                    "--on-busy",
+                    "queue",
+                    "--actor",
+                    actor,
+                    "--auto-approve",
+                ],
+                stdin_text=prompt,
             )
-            result = await controller.wait(run_id, timeout=timeout)
-        except ControlError as exc:
+            run_info = submit_data.get("run") if isinstance(submit_data.get("run"), dict) else {}
+            run_id = str(run_info.get("run_id") or "")
+            if not run_id:
+                raise _SeshCtlError("control_error", "seshctl run submit returned no run_id.")
+
+            remaining = float(timeout) if timeout is not None else 300.0
+            wait_data: dict[str, Any] = {}
+            while True:
+                slice_timeout = min(max(remaining, 0.0), 3600.0)
+                try:
+                    wait_data = await self._run_cli(
+                        [
+                            "run",
+                            "wait",
+                            "--json",
+                            "--root",
+                            self._control_root(),
+                            "--namespace",
+                            "workflow",
+                            "--run-id",
+                            run_id,
+                            "--timeout",
+                            f"{slice_timeout:.3f}",
+                        ]
+                    )
+                    break
+                except _SeshCtlError as exc:
+                    if exc.code == "wait_timeout" and remaining > 3600.0:
+                        remaining -= slice_timeout
+                        continue
+                    raise
+        except _SeshCtlError as exc:
             return BackendTurnOutcome(
                 state="failed" if exc.code != "wait_timeout" else "unknown",
                 error_code=exc.code,
@@ -290,18 +528,21 @@ class LocalControllerBackend(AgentBackend):
                 session_ref=session.session_ref,
                 keepalive_name=session.keepalive_name,
             )
-        err = result.error if isinstance(result.error, dict) else {}
+
+        result = wait_data.get("run") if isinstance(wait_data.get("run"), dict) else {}
+        err = result.get("error") if isinstance(result.get("error"), dict) else {}
+        state = str(result.get("state") or "unknown")
         return BackendTurnOutcome(
-            state=result.state,
-            final_response=result.final_response,
+            state=state,
+            final_response=result.get("final_response"),
             error_code=err.get("code") if err else None,
             error_message=err.get("message") if err else None,
             observed_runtime=session.runtime,
             observed_model=session.model,
-            evidence_source=result.evidence or "seshkit",
+            evidence_source=str(result.get("evidence") or "seshkit"),
             session_ref=session.session_ref,
             keepalive_name=session.keepalive_name,
-            had_tool_activity=result.state in {"completed", "failed", "interrupted"},
+            had_tool_activity=state in {"completed", "failed", "interrupted"},
         )
 
     async def close_session(self, session: AgentSessionRef, *, actor: str) -> None:
@@ -309,10 +550,22 @@ class LocalControllerBackend(AgentBackend):
 
         if session.keepalive_name:
             release_host_lease(keepalive_name=session.keepalive_name, store_root=self._store.root)
-        if self._controller is None:
-            return
         try:
-            await self._controller.close_session(session.session_id, actor=actor)
+            await self._run_cli(
+                [
+                    "session",
+                    "close",
+                    "--json",
+                    "--root",
+                    self._control_root(),
+                    "--namespace",
+                    "workflow",
+                    "--session-id",
+                    session.session_id,
+                    "--actor",
+                    actor,
+                ]
+            )
         except Exception:
             pass
 

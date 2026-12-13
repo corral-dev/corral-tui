@@ -23,6 +23,8 @@
 > **2026-09-11**：运行时适配器经 `corral.runtime.seshkit_bridge` 调用 SeshKit 的 `load_session_conversation`（与 SeshKit CLI 同一入口）。Corral 对缺失历史仍软失败返回空列表；SeshKit CLI 则报错。扫描默认仍过滤「项目目录已删」的会话（恢复列表）；归档检索用 SeshKit 的 `--include-missing-cwd` / `include_missing_cwd=True`，Corral 不要打开该开关。
 
 > **2026-12-04 (Rust SeshKit cutover) / 2026-12-06 (Pure-Rust `corral-rs` workspace)**: The Python `seshkit` package, `sys.modules[__name__] = seshkit.parsers.<runtime>` module-alias mechanism, and intermediate Python CLI shim (`cli/src/corral/_seshkit_native.py`) are retired. `corral-core::scanner` (`cli/corral-rs/crates/corral-core/src/scanner.rs`) now embeds the Rust `seshkit-core` crate directly for native session scanning, conversation/transcript loading, activity reading, and process liveness (`seshkit_core::liveness::apply`). Legacy Python wheel pinning steps (`scripts/seshkit_dep.py`, `uv lock --upgrade-package seshkit`) no longer apply; advance the `seshkit-core` git rev in `cli/corral-rs/Cargo.toml` instead.
+>
+> **2026-12-12 (Antigravity startup liveness & layout key migration)**: `seshkit-core` (`315e0f3`) ignores Antigravity `conversations/<uuid>.db*` open FDs during liveness (relying on `presence/<uuid>.lock` and `--conversation` argv) so a newly launched bare `agy` running startup `ListConversations` never claims an unrelated historical session. Alongside `session-attention.sqlite3`, `corral-daemon` promotes resolved provisional keys in `sidebar-layout.sqlite3` (`LayoutStore::migrate_session_key`) and `corral-remote` canonicalizes `layout.setGroup` member/focus keys via resolved aliases so split groups stay intact across key promotion.
 
 corral 的会话扫描负责从本机已安装助手的私有历史中读取可恢复会话，转换成统一的**会话列表项**（`SessionInfo`），供主界面、只读查询和接力编排复用。扫描是只读的：不修改历史、不启动助手，也不把历史同步到业务数据库或远程服务。
 

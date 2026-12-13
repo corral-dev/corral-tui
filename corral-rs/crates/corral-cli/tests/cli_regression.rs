@@ -21,6 +21,7 @@ struct IsolatedEnv {
     config: PathBuf,
     cache: PathBuf,
     project_dir: PathBuf,
+    path: std::ffi::OsString,
 }
 
 impl IsolatedEnv {
@@ -40,6 +41,24 @@ impl IsolatedEnv {
         std::fs::create_dir_all(&config).unwrap();
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::create_dir_all(&project_dir).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["claude", "codex"] {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let stub = bin.join(name);
+                std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            #[cfg(windows)]
+            std::fs::write(bin.join(format!("{name}.cmd")), "@exit /b 0\r\n").unwrap();
+        }
+        let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(bin).chain(std::env::split_paths(&inherited_path)),
+        )
+        .unwrap();
 
         let now = chrono::Utc::now();
         let ts0 = (now - chrono::Duration::seconds(120))
@@ -112,12 +131,14 @@ impl IsolatedEnv {
             config,
             cache,
             project_dir,
+            path,
         }
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(corral_bin());
         c.args(args)
+            .env("PATH", &self.path)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", &self.config)
             .env("XDG_CACHE_HOME", &self.cache)

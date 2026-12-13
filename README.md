@@ -120,6 +120,23 @@ Stay on top of parallel work without touching a mouse: toggle **Focus** to surfa
 <tr>
 <td width="44%" valign="middle">
 
+### Smart Session Lists (`corral smartlist`)
+
+Tame multi-repo parallel work automatically: toggle **Smart** in the TUI sidebar (or native Mac / iPhone clients) to cluster active sessions across all six coding assistants into semantic work domains instead of flat chronological lists. **Dynamic Domain Area** splits high-density sprints (`>= 9` active sessions) into focused sub-domains and collapses quiet ones back together, while a 36-hour live focus window with 14-day dormant memory keeps old noise out of sight—and `corral smartlist list --json` exposes the same structured view to scripts and agents.
+
+[Smart list design →](docs/design/SMART_SESSION_LIST_DESIGN.md)
+
+</td>
+<td width="56%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/smartlist-dark.png">
+    <img src="docs/screenshots/smartlist-light.png" alt="Corral Rust TUI Smart Session List grouping related Claude Code, Codex, and Pi sessions across repositories into semantic work domains" width="100%">
+  </picture>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+
 ### Floating "Your Prompts" Jump & Cross-Agent Handoff
 
 Never lose your place in long agent runs: click **Your prompts** right over a live agent TUI to jump straight to any previous prompt, and snap back with **`Back to latest`**. Ready for another assistant to review or take over? Press `Ctrl+T` for **Session actions**—export, fork, restart, or hand off full context and working directory cleanly across all six assistants.
@@ -156,7 +173,7 @@ Coordinate parallel agents safely from one workspace: discover sibling sessions 
 - **Background workflows (`corral workflow`):** Multi-stage Python DAG playbooks with capability routing, automatic rate-limit fallback (`claude` → `codex`), and resumable checkpoints isolated from your interactive session list.
 - **Weekly activity card (`corral flex`):** Local 7-day token & activity summary across all six assistants (`s` saves a 1200×630 PNG), powered by [agentflex](https://github.com/corral-dev/agentflex).
 - **Scriptable JSON/TSV/JSONL contract:** `corral list --compact`, `corral search "term" --deep`, and `corral show <id>` for automation and coding agents.
-- **Official plugin runtime (`corral plugin`):** Bundles `workflow`, `a2a`, and `subswap` with automatic dependency checks.
+- **Official plugin runtime (`corral plugin`):** Bundles `smartlist`, `workflow`, `a2a`, and `subswap` with automatic dependency checks.
 
 ---
 

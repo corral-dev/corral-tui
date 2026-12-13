@@ -1220,6 +1220,258 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_zero_sessions_refresh_skips_missing_config_failure_and_state_churn(self) -> None:
+        transport = _ScriptedTransport(
+            lambda _t, _p: llm.LlmCallResult(ok=False, error_reason="missing_config"),
+            available=False,
+        )
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=transport,
+            session_fetcher=lambda: [],
+            title_loader=lambda: {},
+            signature_prober=lambda: "sidebar-snapshot.json:missing|session-attention.sqlite3:missing|titles.json:missing",
+            clock=self.clock,
+        )
+        res1 = engine.refresh(force=False)
+        self.assertEqual(res1["actions"]["llm_skipped_reason"], "no_work")
+        self.assertIsNone(res1["snapshot"]["failure_state"]["reason"])
+        self.assertEqual(res1["revision"], 0)
+        self.assertFalse(self.store.groups_path.exists())
+
+        res2 = engine.refresh(force=False)
+        self.assertEqual(res2["actions"]["llm_skipped_reason"], "no_work")
+        self.assertIsNone(res2["snapshot"]["failure_state"]["reason"])
+        self.assertEqual(res2["revision"], 0)
+
+    def test_async_rpc_refresh_emits_completion_event_even_when_snapshot_unchanged(self) -> None:
+        import threading as _threading
+
+        emitted: list[dict[str, Any]] = []
+        done = _threading.Event()
+
+        def on_emit(frame: dict[str, Any]) -> None:
+            emitted.append(frame)
+            if frame.get("event") is True and frame.get("channel") == "smartlist":
+                done.set()
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(
+                lambda _t, _p: llm.LlmCallResult(ok=False, error_reason="missing_config"),
+                available=False,
+            ),
+            session_fetcher=lambda: [],
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        server = SmartlistRpcServer(engine, emit_fn=on_emit, poll_interval_sec=10.0)
+        try:
+            server.handle_request("smartlist.watch", {}, readonly=True)
+            ack = server.handle_request("smartlist.refresh", {"force": False, "async": True}, readonly=False)
+            self.assertTrue(ack["accepted"])
+            self.assertTrue(ack["running"])
+            self.assertTrue(done.wait(timeout=3.0), f"expected completion event for unchanged snapshot, got {emitted}")
+        finally:
+            server.stop()
+
+    def test_host_persisted_stable_order_prevents_mtime_jump_and_force_rebases(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_a"] = state_machine.make_group_record(name="Alpha", desc="A", now=now - 500)
+        state["groups"]["grp_b"] = state_machine.make_group_record(name="Beta", desc="B", now=now - 600)
+        state["assignments"]["pi:a1"] = {
+            "group_id": "grp_a",
+            "input_fp": "v1:a1",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 500,
+        }
+        state["assignments"]["pi:a2"] = {
+            "group_id": "grp_a",
+            "input_fp": "v1:a2",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 550,
+        }
+        state["assignments"]["pi:b1"] = {
+            "group_id": "grp_b",
+            "input_fp": "v1:b1",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 600,
+        }
+        self.store.save_direct(state, now=now - 500, bump_revision=False)
+
+        sessions_box = [
+            [
+                _sess("pi:a1", title="A1", mtime=now - 100, project="Alpha"),
+                _sess("pi:a2", title="A2", mtime=now - 200, project="Alpha"),
+                _sess("pi:b1", title="B1", mtime=now - 300, project="Beta"),
+            ]
+        ]
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(lambda _t, _p: llm.LlmCallResult(ok=True, parsed={}), available=False),
+            session_fetcher=lambda: list(sessions_box[0]),
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        r1 = engine.refresh(force=False)
+        self.assertEqual([g["id"] for g in r1["snapshot"]["groups"]], ["grp_a", "grp_b"])
+        self.assertEqual([s["key"] for s in r1["snapshot"]["groups"][0]["sessions"]], ["pi:a1", "pi:a2"])
+        rev1 = r1["revision"]
+
+        # Live mtime tick: grp_b's b1 and grp_a's a2 become newer and live/working ->
+        # host-persisted order MUST stay locked AND revision MUST NOT churn.
+        self.clock.advance(10.0)
+        sessions_box[0] = [
+            _sess("pi:a1", title="A1", mtime=now - 100, project="Alpha"),
+            _sess("pi:a2", title="A2", mtime=now + 5, project="Alpha", live=True, attention="working"),
+            _sess("pi:b1", title="B1", mtime=now + 9, project="Beta", live=True, attention="working"),
+        ]
+        r2 = engine.refresh(force=False)
+        self.assertEqual([g["id"] for g in r2["snapshot"]["groups"]], ["grp_a", "grp_b"])
+        self.assertEqual([s["key"] for s in r2["snapshot"]["groups"][0]["sessions"]], ["pi:a1", "pi:a2"])
+        self.assertEqual(r2["revision"], rev1)
+
+        # Explicit user refresh (force=True) rebases order to current recency.
+        r3 = engine.refresh(force=True)
+        self.assertEqual([g["id"] for g in r3["snapshot"]["groups"]], ["grp_b", "grp_a"])
+        self.assertEqual([s["key"] for s in r3["snapshot"]["groups"][1]["sessions"]], ["pi:a2", "pi:a1"])
+
+    def test_cooldown_split_streak_does_not_churn_revision_or_disable_fast_path(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        grp = state_machine.make_group_record(name="Corral", desc="Core", now=now - 5000)
+        grp["split_checked_count"] = 10
+        grp["split_cooldown_until"] = now + 10_000
+        state["groups"]["grp_big"] = grp
+        state["split_streaks"] = {
+            "grp_big": {"checks": 99, "first_seen_at": now - 1000, "last_seen_at": now - 10}
+        }
+        raw_sessions = []
+        for i in range(10):
+            skey = f"pi:s{i}"
+            state["assignments"][skey] = {
+                "group_id": "grp_big",
+                "input_fp": f"v1:s{i}",
+                "title_state": "stable",
+                "source": "llm",
+                "pinned": False,
+                "assigned_at": now - 500 - i,
+            }
+            raw_sessions.append(_sess(skey, title=f"Task {i}", mtime=now - 100 - i, project="Corral"))
+        self.store.save_direct(state, now=now - 50, bump_revision=False)
+
+        fetch_calls = 0
+        sig_box = ["sidebar-snapshot.json:100:50:1"]
+
+        def fetch() -> list[dict[str, Any]]:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return list(raw_sessions)
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(lambda _t, _p: llm.LlmCallResult(ok=True, parsed={}), available=False),
+            session_fetcher=fetch,
+            title_loader=lambda: {},
+            signature_prober=lambda: sig_box[0],
+            clock=self.clock,
+        )
+        r1 = engine.refresh(force=False)
+        self.assertEqual(fetch_calls, 1)
+        rev1 = r1["revision"]
+        # Cooldown streak should be cleared rather than incremented forever.
+        self.assertEqual(self.store.load()["split_streaks"], {})
+
+        # Subsequent unchanged poll hits fast path and keeps revision constant.
+        self.clock.advance(10.0)
+        r2 = engine.refresh(force=False)
+        self.assertEqual(fetch_calls, 1)
+        self.assertEqual(r2["actions"]["llm_skipped_reason"], "unchanged")
+        self.assertEqual(r2["revision"], rev1)
+
+    def test_rpc_snapshot_sig_ignores_volatile_mtime_and_last_active_at(self) -> None:
+        import copy as _copy
+
+        base = {
+            "schema_version": 1,
+            "revision": 5,
+            "generated_at": 1000.0,
+            "groups": [
+                {
+                    "id": "grp_a",
+                    "name": "Alpha",
+                    "last_active_at": 900.0,
+                    "sessions": [{"key": "pi:1", "title": "Fix", "mtime": 900.0, "live": True, "attention_kind": "working"}],
+                }
+            ],
+            "staging_new": [],
+            "fallback_recent": [],
+            "pinned_active": [],
+            "failure_state": {"reason": None},
+        }
+        ticked = _copy.deepcopy(base)
+        ticked["generated_at"] = 1010.0
+        ticked["groups"][0]["last_active_at"] = 1009.0
+        ticked["groups"][0]["sessions"][0]["mtime"] = 1009.0
+        self.assertEqual(SmartlistRpcServer._snapshot_sig(base), SmartlistRpcServer._snapshot_sig(ticked))
+
+        # Real status change still changes the signature.
+        status_changed = _copy.deepcopy(ticked)
+        status_changed["groups"][0]["sessions"][0]["attention_kind"] = "unread"
+        self.assertNotEqual(SmartlistRpcServer._snapshot_sig(base), SmartlistRpcServer._snapshot_sig(status_changed))
+
+    def test_unambiguous_project_cwd_preplaces_new_live_session_without_staging_bounce(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_wf"] = state_machine.make_group_record(name="Waterfallnotes", desc="Notes", now=now - 500)
+        state["groups"]["grp_cr"] = state_machine.make_group_record(name="Corral", desc="CLI", now=now - 500)
+        state["assignments"]["pi:wf1"] = {
+            "group_id": "grp_wf",
+            "input_fp": "v1:wf1",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 400,
+        }
+        state["assignments"]["pi:cr1"] = {
+            "group_id": "grp_cr",
+            "input_fp": "v1:cr1",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 400,
+        }
+        state["group_order"] = ["grp_cr", "grp_wf"]
+        state["member_order"] = {"grp_cr": ["pi:cr1"], "grp_wf": ["pi:wf1"]}
+        self.store.save_direct(state, now=now - 300, bump_revision=False)
+
+        raw = [
+            _sess("pi:wf1", title="Optimize canvas", mtime=now - 300, project="Waterfallnotes"),
+            _sess("pi:cr1", title="Fix sidebar", mtime=now - 200, project="Corral"),
+            # Brand-new live session in Waterfallnotes (not yet title-ready, fallback title).
+            _sess(
+                "claude:wf_new",
+                title="Optimize layout",
+                mtime=now - 2,
+                project="Waterfallnotes",
+                live=True,
+                title_state="fallback",
+            ),
+        ]
+        norm_active, norm_pinned = ingest.normalize_and_filter_sessions(raw, now=now)
+        snap = state_machine.project_snapshot(self.store.load(), norm_active, norm_pinned, now=now)
+        self.assertEqual(snap["staging_new"], [])
+        self.assertEqual([g["id"] for g in snap["groups"]], ["grp_cr", "grp_wf"])
+        wf_group = snap["groups"][1]
+        self.assertEqual([s["key"] for s in wf_group["sessions"]], ["claude:wf_new", "pi:wf1"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 ## §0 目录索引
 
 <!-- toc:begin -->
+- [End-to-end completion-to-notification latency (2026-12-13)](#end-to-end-completion-to-notification-latency-2026-12-13)
 - [Scan-worker lifetime during a blocked parse (2026-11-12)](#scan-worker-lifetime-during-a-blocked-parse-2026-11-12)
   - [Installed acceptance and full-gate limits (2026-11-12)](#installed-acceptance-and-full-gate-limits-2026-11-12)
   - [Residual-gate repair requirements (2026-11-12)](#residual-gate-repair-requirements-2026-11-12)
@@ -54,6 +55,27 @@
   - [Rust 的适用边界](#rust-的适用边界)
 - [测量与验收](#测量与验收)
 <!-- toc:end -->
+
+## End-to-end completion-to-notification latency (2026-12-13)
+
+Live profiling (`sample` on `corral serve`, `sidebar-snapshot.json` / `session-attention.sqlite3-wal` cadence, and 24-hour `push-sent.json` vs `file_mtime` deltas, `n=44`) measured baseline completion-to-APNs-accepted lag at **min 2.57 s, p50 8.80 s, p75 11.79 s, p90 31.29 s, max 70.09 s** (with live snapshot gaps of 7.41–12.74 s and TUI/client red-dot delays adding 0–1.5 s+ on top).
+
+Root causes attributed and fixed across all layers:
+
+1. **Event-driven daemon detection & non-blocking housekeeping (`corral-core`, `corral-daemon`)**:
+   - Replaced blind `5 s → 10 s → 15 s` sleeping (`91.7%` of daemon wall time in `nanosleep`) with a single macOS `FSEventStream` (`corral-daemon/src/watcher.rs`, `kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagIgnoreSelf | kFSEventStreamCreateFlagFileEvents`, 80 ms coalescing, mutation-flag filtered, excluding `-shm` and non-session noise) watching all six active runtime roots plus `control/`, waking the daemon in `<1 ms` via `Condvar` (`wait_for_daemon_wake`). Mid-tick burst writes coalesce at 350 ms to bound streaming CPU. Generic macOS `FSEventStream` + SQLite WAL self-trigger prevention rules live in the [Mac performance governance guide](~/.config/agentsync/docs/MAC_PERFORMANCE_GOVERNANCE_GUIDE.md#macos-fseventstream-self-trigger-storms-with-sqlite-wal-readers-2026-12-13).
+   - **Antigravity root-directory watch requirement**: watching only `brain/`, `conversations/`, and `presence/` missed root-level `conversation_summaries.db-wal` flipping `CASCADE_RUN_STATUS_RUNNING → CASCADE_RUN_STATUS_IDLE` after `transcript_full.jsonl` (reproduced live on `antigravity:edaa9091` with a `5.284 s` fallback-poll lag). `runtime_watch_dirs` watches `~/.gemini/antigravity*` roots directly while filtering non-session subdirs (`/browser/`, `/skills/`, `/builtin/`, `/mcp/`, `/daemon/`, `/chunks/`, `/scratch/`, `/images/`, `/media/`, `/history.jsonl`).
+   - Offloaded `titlegen::run_titlegen_pass` (synchronous gateway `curl` calls up to 20 s each, explaining the 31–70 s tail) and `reclaim::reclaim_hosted_sessions_with_snapshot_and_pressure` onto dedicated `QOS_CLASS_UTILITY` background threads guarded by `AtomicBool` flags.
+   - Removed process-wide `libc::nice(5)` from `schedprio::demote_background()` on macOS (which had demoted the entire `corral serve` process to `NI=5`; see [process-wide `nice()` vs thread-scoped QoS](~/.config/agentsync/docs/MAC_PERFORMANCE_GOVERNANCE_GUIDE.md#macos-process-wide-nice-vs-thread-scoped-qos-2026-12-13)) and kept the hot scan/attention/push thread at normal QoS.
+2. **Eliminated redundant per-tick work & instant `SubscriptionHub` push (`corral-daemon`, `corral-remote`, `corral-cli`)**:
+   - Deduplicated alias migrations (`migrated_aliases`), reused `DaemonTickArtifacts` (`attention_map` + `active_runs`) across `snapshot_has_active_attention`, `PushEngine`, and local notification summary building, cached `list_runtime_descriptors()` (30 s TTL keyed by `PATH`) and `load_state_from()` (`remote.json` stat-stamped), pre-populated `SNAPSHOT_CACHE` inside `SidebarSnapshot::write_atomic`, and switched read-only `corral-remote` snapshot lookups (`resolve_canonical_session_key`, `find_hosted_pane_for_key`, `build_messages_page`) to zero-copy `read_cached_from`.
+   - Batched `PushEngine::emit_session` pending persistence to one atomic write + `fsync` before dispatching all eligible device frames (preserving persist-before-send) and filtered token-less devices before fan-out.
+   - Added `corral_remote::push::notify_global_sessions_changed()` (`tokio::sync::watch`) so daemon snapshot/attention writes wake every active LAN + Relay `SubscriptionHub` immediately (`poll_sessions_and_layout_only`) instead of waiting for the 1 s poll timer, and offloaded 15 s `quotas` polling off `poll_once`.
+3. **TUI `CacheWatcher` trailing-edge fix (`corral-tui/src/infra/watcher.rs`)**: replaced the 300 ms leading-edge throttle drop (which dropped `sidebar-snapshot.json` renames arriving ~25 ms after `session-attention.sqlite3-wal`) with a 50 ms coalescing debounce (150 ms cap); see [paired atomic file watchers](~/.config/agentsync/docs/MAC_PERFORMANCE_GOVERNANCE_GUIDE.md#coalescing-debounce-for-paired-atomic-file-watchers-2026-12-13).
+4. **Relay concurrent APNs dispatch (`relay/internal/hub/hub.go`, commit `709c561`)**: dispatched `forwardPush` asynchronously under a bounded 32-slot semaphore so multi-device APNs sends execute in parallel without head-of-line blocking host interaction frames.
+5. **Apple clients (`apple/Shared/UI/Sessions/HostSessionFeed.swift`, `apple/macOS/Notifications/MacNotifications.swift`)**: immediately patch `SessionListStore.applySessionEvent(summary)` on inbound `.notification` events so both standard and SmartList red dots appear in the same frame as the notification, and skip redundant `UNUserNotificationCenter.notificationSettings()` XPC round-trips on `MacNotifications.deliver` once already authorized (re-checking only on failure or non-authorized state).
+
+Post-install live verification on `corral serve` (`NI=0`, steady-state `0.0–1.3%` CPU, `~139–187 MiB` RSS; `ci-test.py` 535/535 passed; Developer ID signed `/Applications/Corral.app` + iPhone `1.0.246 (280)` delivered): real agent transcript write → `session-attention.sqlite3-wal` (`160 ms`) + `sidebar-snapshot.json` + `SubscriptionHub` wake measured **`166 ms`** (down from `8.80 s` median). Upstream note: `seshkit-core::liveness::apply` (`~/Codes/SeshKit/crates/seshkit-core/src/liveness.rs:993-1002`) still calls `canonical_path_str` (`realpath`) across all ~1,000 scanned sessions (~74% of `liveness::apply` samples) even when only a handful of history files are open; optimizing that belongs upstream in `~/Codes/SeshKit`.
 
 ## Scan-worker lifetime during a blocked parse (2026-11-12)
 

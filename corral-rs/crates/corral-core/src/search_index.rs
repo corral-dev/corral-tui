@@ -90,30 +90,162 @@ pub struct IndexedLine {
     pub msg_index: Option<usize>,
 }
 
-/// In-memory indexed representation of one session's conversation body.
+const COMPACT_BLOB_MAGIC: &[u8; 4] = b"CB01";
+const BLOOM_WORDS: usize = 32; // 2,048 bits (256 bytes per session)
+const BLOOM_BYTES: usize = BLOOM_WORDS * 8;
+
+#[inline]
+fn bloom_set_hash(bloom: &mut [u64; BLOOM_WORDS], h: u64) {
+    let bit1 = (h & 2047) as usize;
+    let bit2 = ((h >> 16) & 2047) as usize;
+    bloom[bit1 >> 6] |= 1u64 << (bit1 & 63);
+    bloom[bit2 >> 6] |= 1u64 << (bit2 & 63);
+}
+
+#[inline]
+fn mix_u64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn feed_lowercased_bloom(text: &str, bloom: &mut [u64; BLOOM_WORDS]) {
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        for lc in ch.to_lowercase() {
+            if lc.is_whitespace() {
+                prev = None;
+                continue;
+            }
+            let code = lc as u64;
+            bloom_set_hash(bloom, mix_u64(code ^ 0x517c_c1b7_2722_0a95));
+            if let Some(p) = prev {
+                let pair = ((p as u64) << 32) | code;
+                bloom_set_hash(bloom, mix_u64(pair ^ 0x9e37_79b9_7f4a_7c15));
+            }
+            prev = Some(lc);
+        }
+    }
+}
+
+/// Builds the required 2,048-bit Bloom mask for an already-lowercased non-whitespace query term.
+pub(crate) fn bloom_mask_for_term(lower_term: &str) -> [u64; BLOOM_WORDS] {
+    let mut mask = [0u64; BLOOM_WORDS];
+    let mut prev: Option<char> = None;
+    for lc in lower_term.chars() {
+        if lc.is_whitespace() {
+            prev = None;
+            continue;
+        }
+        let code = lc as u64;
+        bloom_set_hash(&mut mask, mix_u64(code ^ 0x517c_c1b7_2722_0a95));
+        if let Some(p) = prev {
+            let pair = ((p as u64) << 32) | code;
+            bloom_set_hash(&mut mask, mix_u64(pair ^ 0x9e37_79b9_7f4a_7c15));
+        }
+        prev = Some(lc);
+    }
+    mask
+}
+
+#[inline]
+fn bloom_contains_mask(bloom: &[u64; BLOOM_WORDS], mask: &[u64; BLOOM_WORDS]) -> bool {
+    for i in 0..BLOOM_WORDS {
+        if (bloom[i] & mask[i]) != mask[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn encode_compact_cache_blob(bloom: &[u64; BLOOM_WORDS], zlib_payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + BLOOM_BYTES + zlib_payload.len());
+    out.extend_from_slice(COMPACT_BLOB_MAGIC);
+    for &word in bloom {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(zlib_payload);
+    out
+}
+
+fn decode_compact_cache_blob(blob: &[u8]) -> Option<([u64; BLOOM_WORDS], &[u8])> {
+    if blob.len() < 4 + BLOOM_BYTES || &blob[..4] != COMPACT_BLOB_MAGIC {
+        return None;
+    }
+    let mut bloom = [0u64; BLOOM_WORDS];
+    for (i, chunk) in blob[4..4 + BLOOM_BYTES]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        bloom[i] = u64::from_le_bytes(*chunk);
+    }
+    Some((bloom, &blob[4 + BLOOM_BYTES..]))
+}
+
+/// Compact in-memory indexed representation of one session's conversation body:
+/// keeps only a 256-byte Unicode character/bigram Bloom filter + compressed zlib payload
+/// instead of uncompressed `Vec<IndexedLine>` + duplicate lowercased fulltext (~80% RAM reduction).
 #[derive(Clone, Debug)]
 pub struct IndexedEntry {
     pub signature: String,
-    pub lines: Vec<IndexedLine>,
-    /// All cleaned message lines joined with `\n` and lowercased once at index time.
-    pub blob_lower: String,
+    bloom: [u64; BLOOM_WORDS],
+    compressed_lines: Box<[u8]>,
 }
 
 impl IndexedEntry {
     pub fn from_lines(signature: String, lines: Vec<IndexedLine>) -> Self {
-        let approx_len: usize = lines.iter().map(|l| l.text.len() + 1).sum();
-        let mut blob_lower = String::with_capacity(approx_len);
-        for (idx, line) in lines.iter().enumerate() {
-            if idx > 0 {
-                blob_lower.push('\n');
-            }
-            blob_lower.push_str(&line.text.to_lowercase());
+        let compressed = compress_lines(&lines).unwrap_or_default();
+        Self::from_lines_and_zlib(signature, &lines, compressed)
+    }
+
+    pub(crate) fn from_lines_and_zlib(
+        signature: String,
+        lines: &[IndexedLine],
+        zlib_payload: Vec<u8>,
+    ) -> Self {
+        let mut bloom = [0u64; BLOOM_WORDS];
+        for line in lines {
+            feed_lowercased_bloom(&line.text, &mut bloom);
         }
         Self {
             signature,
-            lines,
-            blob_lower,
+            bloom,
+            compressed_lines: zlib_payload.into_boxed_slice(),
         }
+    }
+
+    pub(crate) fn from_cache_blob(signature: String, blob: &[u8]) -> Option<Self> {
+        if let Some((bloom, zlib_slice)) = decode_compact_cache_blob(blob) {
+            return Some(Self {
+                signature,
+                bloom,
+                compressed_lines: zlib_slice.to_vec().into_boxed_slice(),
+            });
+        }
+        // Backward-compatible path for raw v1 zlib payloads already in search-index.sqlite3:
+        // decode once to compute the 256-byte Bloom filter, then retain only compressed bytes.
+        let lines = decompress_lines(blob)?;
+        Some(Self::from_lines_and_zlib(signature, &lines, blob.to_vec()))
+    }
+
+    pub(crate) fn to_cache_blob(&self) -> Vec<u8> {
+        encode_compact_cache_blob(&self.bloom, &self.compressed_lines)
+    }
+
+    #[inline]
+    pub fn may_contain_term_mask(&self, mask: &[u64; BLOOM_WORDS]) -> bool {
+        bloom_contains_mask(&self.bloom, mask)
+    }
+
+    pub fn decode_lines(&self) -> Vec<IndexedLine> {
+        if self.compressed_lines.is_empty() {
+            return Vec::new();
+        }
+        decompress_lines(&self.compressed_lines).unwrap_or_default()
     }
 }
 
@@ -475,8 +607,8 @@ impl SearchCacheDb {
             for row in rows.flatten() {
                 let (key, sig, blob) = row;
                 if expected_sigs.get(&key).is_some_and(|want| want == &sig) {
-                    if let Some(lines) = decompress_lines(&blob) {
-                        out.insert(key, Arc::new(IndexedEntry::from_lines(sig, lines)));
+                    if let Some(entry) = IndexedEntry::from_cache_blob(sig, &blob) {
+                        out.insert(key, Arc::new(entry));
                     }
                 }
             }
@@ -735,7 +867,11 @@ impl SearchSnapshot {
             }
         }
 
-        // Pass 1: filter across all sessions using metadata + pre-lowercased body blob.
+        // Pass 1: filter across all sessions using metadata + 2,048-bit Bloom prefilter,
+        // decompressing compressed body payloads ONLY for the few Bloom-positive candidates.
+        let term_masks: Vec<[u64; BLOOM_WORDS]> =
+            terms.iter().map(|t| bloom_mask_for_term(t)).collect();
+        let mut decoded_cache: HashMap<String, Vec<IndexedLine>> = HashMap::new();
         let mut matched: Vec<(usize, f64, String, String, bool)> = Vec::new();
         for (idx, session) in sessions.iter().enumerate() {
             if !is_active_search_runtime(&session.source) {
@@ -749,13 +885,39 @@ impl SearchSnapshot {
             let key = session.key();
             let title = resolve_display_title(session, titles_map);
             let entry = self.entries.get(&key);
-            let blob = entry.map(|e| e.blob_lower.as_str()).unwrap_or("");
 
-            let all_match = terms.iter().all(|term| {
-                blob.contains(term.as_str()) || session_meta_contains_term(session, &title, term)
-            });
-            if !all_match {
+            let mut need_body_terms: Vec<usize> = Vec::new();
+            let mut possible = true;
+            for (ti, term) in terms.iter().enumerate() {
+                if session_meta_contains_term(session, &title, term) {
+                    continue;
+                }
+                match entry {
+                    Some(e) if e.may_contain_term_mask(&term_masks[ti]) => {
+                        need_body_terms.push(ti);
+                    }
+                    _ => {
+                        possible = false;
+                        break;
+                    }
+                }
+            }
+            if !possible {
                 continue;
+            }
+            if !need_body_terms.is_empty() {
+                let Some(e) = entry else {
+                    continue;
+                };
+                let lines = e.decode_lines();
+                let body_ok = need_body_terms.iter().all(|&ti| {
+                    let term = &terms[ti];
+                    lines.iter().any(|l| text_contains_term(&l.text, term))
+                });
+                if !body_ok {
+                    continue;
+                }
+                decoded_cache.insert(key.clone(), lines);
             }
             let title_matches = text_contains_all_terms(&title, &terms);
             matched.push((idx, session.effective_mtime(), key, title, title_matches));
@@ -777,10 +939,12 @@ impl SearchSnapshot {
         let mut out_matches = Vec::with_capacity(page.len());
         for (idx, mtime, key, title, title_matches) in page {
             let session = &sessions[idx];
-            let entry = self.entries.get(&key);
-            let (mut total_hits, mut lines) = match entry {
-                Some(e) => extract_matched_lines(&e.lines, &terms, max_lines),
-                None => (0, Vec::new()),
+            let decoded_lines = decoded_cache
+                .remove(&key)
+                .or_else(|| self.entries.get(&key).map(|e| e.decode_lines()));
+            let (mut total_hits, mut lines) = match decoded_lines {
+                Some(ref ls) if !ls.is_empty() => extract_matched_lines(ls, &terms, max_lines),
+                _ => (0, Vec::new()),
             };
 
             if total_hits == 0 {
@@ -844,6 +1008,9 @@ impl SearchSnapshot {
         let mut matches: Vec<FulltextSessionMatch> = Vec::new();
         let mut unindexed: Vec<&crate::search::FulltextCandidate> = Vec::new();
 
+        let term_masks: Vec<[u64; BLOOM_WORDS]> =
+            terms.iter().map(|t| bloom_mask_for_term(t)).collect();
+
         for c in candidates {
             if cancel.load(Ordering::Relaxed) {
                 return Vec::new();
@@ -855,21 +1022,43 @@ impl SearchSnapshot {
                 unindexed.push(c);
                 continue;
             };
-            let all_match = terms.iter().all(|term| {
-                entry.blob_lower.contains(term.as_str())
-                    || text_contains_term(&c.title, term)
+            let mut need_body_terms: Vec<usize> = Vec::new();
+            let mut possible = true;
+            for (ti, term) in terms.iter().enumerate() {
+                let meta_hit = text_contains_term(&c.title, term)
                     || text_contains_term(&c.cwd, term)
                     || text_contains_term(&c.id, term)
                     || text_contains_term(&c.first_user_msg, term)
                     || text_contains_term(&c.last_user_msg, term)
-                    || text_contains_term(&c.last_agent_msg, term)
-            });
-            if !all_match {
+                    || text_contains_term(&c.last_agent_msg, term);
+                if meta_hit {
+                    continue;
+                }
+                if entry.may_contain_term_mask(&term_masks[ti]) {
+                    need_body_terms.push(ti);
+                } else {
+                    possible = false;
+                    break;
+                }
+            }
+            if !possible {
                 continue;
+            }
+            let decoded_lines = entry.decode_lines();
+            if !need_body_terms.is_empty() {
+                let body_ok = need_body_terms.iter().all(|&ti| {
+                    let term = &terms[ti];
+                    decoded_lines
+                        .iter()
+                        .any(|l| text_contains_term(&l.text, term))
+                });
+                if !body_ok {
+                    continue;
+                }
             }
             let title_matches = text_contains_all_terms(&c.title, &terms);
             let (mut total_hits, mut lines) =
-                extract_matched_lines(&entry.lines, &terms, max_lines);
+                extract_matched_lines(&decoded_lines, &terms, max_lines);
             if total_hits == 0 {
                 let (role, src) = if !c.title.is_empty()
                     && terms.iter().any(|t| text_contains_term(&c.title, t))
@@ -1105,9 +1294,10 @@ fn parse_session_entry(
     };
 
     let lines = build_indexed_lines(&conv);
-    let compressed = compress_lines(&lines)?;
-    let entry = IndexedEntry::from_lines(signature, lines);
-    Some((entry, compressed))
+    let zlib_bytes = compress_lines(&lines)?;
+    let entry = IndexedEntry::from_lines_and_zlib(signature, &lines, zlib_bytes);
+    let cache_blob = entry.to_cache_blob();
+    Some((entry, cache_blob))
 }
 
 /// Refreshes entries for `sessions` against `previous` + `cache_db`, parsing only missing or
@@ -1886,5 +2076,40 @@ mod tests {
         );
         assert_eq!(sig_a, sig_b);
         assert_ne!(sig_a, sig_c);
+    }
+
+    #[test]
+    fn compact_bloom_entry_upgrades_raw_v1_zlib_and_matches_unicode_exactly() {
+        let lines = vec![
+            IndexedLine {
+                role: "user".into(),
+                text: "排查 MacSidebar 首次滚动 854ms 卡顿".into(),
+                ts: Some(100.0),
+                msg_index: Some(1),
+            },
+            IndexedLine {
+                role: "assistant".into(),
+                text: "定位到 HoverAnchorView 与 SelectionAppearanceView 双桥接开销".into(),
+                ts: Some(105.0),
+                msg_index: Some(2),
+            },
+        ];
+        // Raw v1 zlib payload (no CB01 header) must still restore cleanly.
+        let raw_v1 = compress_lines(&lines).unwrap();
+        assert!(!raw_v1.starts_with(COMPACT_BLOB_MAGIC));
+        let from_v1 = IndexedEntry::from_cache_blob("sig-v1".into(), &raw_v1).unwrap();
+        assert_eq!(from_v1.decode_lines(), lines);
+
+        // CB01 compact blob roundtrips without re-decompressing on load.
+        let cb01 = from_v1.to_cache_blob();
+        assert!(cb01.starts_with(COMPACT_BLOB_MAGIC));
+        let from_cb01 = IndexedEntry::from_cache_blob("sig-v2".into(), &cb01).unwrap();
+        for present in ["854ms", "macsidebar", "桥", "双桥接", "hoveranchorview"] {
+            let mask = bloom_mask_for_term(present);
+            assert!(from_cb01.may_contain_term_mask(&mask), "missing {present}");
+        }
+        let absent_mask = bloom_mask_for_term("completely_absent_token_xyz987");
+        assert!(!from_cb01.may_contain_term_mask(&absent_mask));
+        assert_eq!(from_cb01.decode_lines(), lines);
     }
 }

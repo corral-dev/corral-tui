@@ -82,6 +82,75 @@ Reusable ownership, recovery and reader-lifetime remedies are in the
 fixture confidentiality and failure/skip classification are in the
 [workspace environment guide](~/.config/agentsync/docs/AGENT_WORKSPACE_ENVIRONMENT_GUIDE.md#secret-safe-fixtures-and-external-run-limits).
 
+**Optional inbound ACP: experiment and recommendation (2026-12-11).** This
+is evaluation evidence; the ordinary hosted terminal route and SeshKit's
+offline history reader are unchanged. An opt-in OpenCode ACP client backend in
+SeshCtl is the first candidate for structured headless control. OpenCode 2.5.1
+resumed a native CLI session across processes via raw ACP and
+[acpx](https://github.com/openclaw/acpx) 0.23.0 with loopback inference. A fresh
+session lacked the old context and a missing-ID request failed closed. The
+[shared acceptance method](~/.config/agentsync/docs/AGENT_SESSION_INTEGRATION_GUIDE.md#controlled-execution-ownership-and-recovery)
+separates exact continuation from fresh creation. Do not switch backends on
+uncertain delivery. Authenticated runtime coverage and rollout are separate gates.
+
+[Orca](https://github.com/stablyai/orca) supplies native resume references;
+[T3 Code](https://github.com/pingdotgg/t3code) supplies ACP client and import
+references. Both remain references. In the offline fixture comparison, SeshKit
+0.3.21 matched all six authored positive transcripts.
+[OmniSession](https://github.com/bvolpato/omnisession/releases/tag/v0.10.8)
+matched three: its OpenCode route used the removed `opencode export`, and the
+Cursor and Antigravity rows were limited by synthetic store coverage. Reuse
+format observations and fixtures while keeping SeshKit the only history reader.
+
+### Phased rollout plan: multi-runtime adapter convergence (2026-12-11, planned)
+
+Status: Phase 0, Phase 1, and Phase 2 (5 of 6 runtimes: OpenCode, Codex, Claude
+Code, Pi, Antigravity) complete (2026-12-11) — Rust control/launch convergence,
+workflow plugin cutover onto native Rust `seshctl`, and opt-in inbound ACP
+client support are implemented, verified, and installed; only **Cursor**
+(`agent acp`) remains gated on interactive `agent login` + ACP
+`authenticate(cursor_login)` verification.
+Goal: delegate headless protocol churn to upstream ACP adapters while keeping
+native history in SeshKit, terminal launch and lifecycle in SeshCtl, and product
+policy in Corral.
+
+**Target ownership split:**
+
+| Layer | Owns at steady state | External references / reuse |
+|---|---|---|
+| Upstream ACP adapters | Headless prompt dispatch, streaming, cancel, permission round-trips | ACP Registry / vendor `acp` entrypoints; `acpx` as regression oracle only (never a Rust runtime dependency) |
+| `SeshCtl` | Single execution & lifecycle contract: default native terminal/tmux backend + opt-in inbound ACP client backend (official Rust ACP SDK), plus single-source CLI launch/resume plan generation | Orca launch/resume docs and T3 Code ACP client patterns as references only |
+| `SeshKit` | Sole offline/native history authority (messages, timestamps, turns, completion evidence) | OmniSession & `session-migrate` for format diffs and regression fixtures only |
+| `Corral` | Target selection, handoff/resume policy, managed identity, UI/TUI/Apple clients, remote transport, notifications | Consumes SeshCtl & SeshKit; zero duplicated runtime flag tables or second executors |
+
+**Execution phases and exit gates:**
+
+1. **Phase 0 — Internal deduplication & baseline fixes (Corral + SeshCtl).**
+   - *Corral:* Collapse `cli/corral-rs/Cargo.lock` to a single `seshkit-core` revision; remove remaining hardcoded runtime launch/duplication flags (e.g., TUI session copy) in favor of SeshCtl's plan builder; converge `cli/plugins/workflow` (`corral_workflow/engine.py`) off the legacy Python `seshctl` package onto the Rust `seshctl` contract.
+   - *SeshCtl:* Fix the two Pi 1.9.1 hosted-terminal regressions separately (first-run Radius intro consuming input despite the visible footer; `run wait` timing out with `native_id: null` after native history already records the reply and marker). Guard OpenCode native resume (`opencode run --session <id>`) to verify the source conversation exists before launching so a missing ID never silently creates a blank session.
+   - *Exit gate:* Single `seshkit-core` rev in `Cargo.lock`; no duplicated runtime launch flag tables in Corral; Pi hosted-terminal regression passes in isolated tmux without manual settings edits; OpenCode missing-ID negative test fails closed.
+   - *Launch boundary:* SeshCtl generates native plans; Corral owns terminal selection, package materialization and runtime support decisions. Guard an OpenCode native launch with exact SeshKit history evidence before starting or replacing a terminal. Query-only commands do not launch a runtime. A failed resume never opens a fresh terminal as a fallback.
+   - *Phase 0 completion (2026-12-11):* Corral and SeshCtl share one SeshKit pin; hosted create/resume/initial-prompt/fork and query-only external continuation use SeshCtl plans; TUI feature switches keep shared model and launch-plan crates linked. Real Pi cold-start acceptance passed in isolated tmux with loopback inference (one model call, one run ID for duplicate requests, completed result with native binding, no settings edits), and OpenCode native resume fails closed on missing ID or cwd mismatch. Rust `seshctl` now exposes `--actor` on control/run mutations, `--auto-approve` on `session create`/`resume`, and exact `id`/`instance_id`/`runtime:native_id` lookup in `SessionRegistry::resolve_exact`. `cli/plugins/workflow` (`LocalControllerBackend`) invokes the native Rust `seshctl` CLI over stdio JSON with `--prompt-file -`, explicit per-task `--actor`, `--auto-approve`, fail-closed conflict handling, and zero Python `seshctl` package dependency (83/83 workflow tests passed in a clean venv without Python `seshctl`, plus live `corral plugin install` and multi-process `corral workflow run`/`resume` verification).
+2. **Phase 1 — Opt-in inbound ACP pilot: OpenCode first (SeshCtl → Corral) [completed 2026-12-11].**
+   - *SeshCtl:* Implemented `seshctl_core::acp_client` (`AcpClientProcess`) speaking line-delimited ACP v1 JSON-RPC over stdio to native `opencode acp` with zero Node/`acpx` or async-runtime dependencies. Added `--backend <tmux|acp>` to `session create`/`resume`, `--auto-approve` to `run submit`, and a detached `_acp-worker` per-run executor. Run locks, idempotency keys, audit log, permission policy (`allow_once` vs `reject_once`), live `assistant_delta` event streaming, and `session/cancel` interruption stay in SeshCtl. Missing IDs fail closed (`not_found`), ACP ↔ tmux switching on existing sessions is rejected (`conflict`), non-JSON stdout noise is ignored, and completion evidence is strictly `acp_prompt_response`.
+   - *Corral:* `cli/plugins/workflow` (`LocalControllerBackend`) supports opt-in ACP via `CORRAL_WORKFLOW_ACP_RUNTIMES=opencode` (default empty; tmux interactive takeover unchanged).
+   - *Verification:* 42/42 SeshCtl Rust tests (including deterministic fake-ACP lifecycle/permission/cancel/fail-closed suite) + live isolated verification against real OpenCode 2.5.1 + loopback LLM (native `opencode --standalone run` seed → missing-ID `not_found` → exact native-to-ACP import → cross-process old-context recall → `run interrupt` `interrupted/cancelled` without late post-cancel output).
+3. **Phase 2 — Expand inbound ACP across the active 6-runtime allowlist (SeshCtl).**
+   - *Wave 2a + Antigravity (completed 2026-12-11):* Enabled opt-in `--backend acp` via `AcpRuntimeSpec` (surfaced in `seshctl doctor --json` under `inbound_acp`) for **Codex** (`codex-acp`, filtering adapter model-metadata warnings), **Claude Code** (`claude-agent-acp`), **Pi** (`pi-acp`, `session/load`-only with `supports_silent_resume: false`, `supports_stdio_mcp: false`, and startup version banner filtering), and **Antigravity** (`agy acp` 1.5.29, `supports_stdio_mcp: false`, verified end-to-end with real cross-process `session/new` → turn 1 → missing-ID refusal → `session/resume` → turn 2 context recall). Verified by 43/43 SeshCtl Rust tests.
+   - *Remaining Wave 2b gate (Cursor):* **Cursor** (`agent acp` 2026.12.10-bbb5732) requires interactive `agent login` plus ACP `authenticate(cursor_login)` (timed out in non-interactive probe); it stays honestly gated (`enabled: false` / `unsupported`) until authenticated cross-process verification passes, with the terminal backend as its active path.
+4. **Phase 2.5 — Default ACP activation across Chat Mode, Workflows, and Delegated Runs (2026-12-13, owner-directed).**
+   - *Goal:* Stop leaving verified ACP adapters behind empty opt-in flags; use ACP by default wherever no interactive tmux PTY is needed so Corral gains lower latency, deterministic `session/cancel`, universal live token streaming, and reduced screen-scraping maintenance without breaking live terminal takeover.
+   - *SeshKit (`1635ce3`):* Added `"antigravity"` and universal ACP v1 stream normalization (`session/update` `agent_message_chunk`/`agent_thought_chunk`, `acp/turn_completed`, `acp/error`) to `seshkit_core::stream_native::NativeEventNormalizer`.
+   - *SeshCtl (`09bab30`):* Added host-level availability detection (`acp_runtime_available`, `available_inbound_acp_runtimes`, `"available"` in `seshctl doctor --json`), `agy acp --dangerously-skip-permissions` under `auto_approve`, `AcpClientProcess::is_alive()`, and best-effort `SESHCTL_LIVE_STREAM_SOCKET` Unix-socket streaming (`AcpLiveStreamEmitter`) from ACP runs.
+   - *Corral Chat Mode (`corral-remote/src/acp_chat.rs`):* Plain `input.text` (`submit: true`) into **unhosted** (non-tmux) sessions whose runtime has `enabled && supports_silent_resume && available` ACP (out-of-the-box: Antigravity `agy acp`, OpenCode `opencode acp`; Codex/Claude automatically when installed) runs over a persistent warm `AcpClientProcess` streaming directly into `LiveStreamBroker`, handles `session.interrupt` via ACP `session/cancel`, falls back transparently to tmux on setup/resume error, and cleanly releases via `release_for_handover` on `terminal.attach`, `session.resume`/`restart`/`stop`/`delete`, or non-text terminal inputs. Live tmux panes stay untouched. Escape hatch: `CORRAL_CHAT_ACP=0`.
+   - *Corral Workflows (`cli/plugins/workflow/src/corral_workflow/engine.py`):* Defaults `CORRAL_WORKFLOW_ACP_RUNTIMES` to auto-discovering all `enabled && available` runtimes from `seshctl doctor --json` (overridable via `CORRAL_WORKFLOW_ACP_RUNTIMES=none` or an explicit list) and forwards `SESHCTL_LIVE_STREAM_SOCKET` so workflow ACP runs stream live into the daemon.
+   - *Corral Delegated Runs (`corral-cli/src/supervisor.rs`):* Queued `corral run` / `corral send` targets with no live tmux pane and an eligible silent-resume ACP runtime execute directly over ACP with live streaming and `session/cancel` interrupt handling, falling back transparently to tmux on setup error (escape hatch: `CORRAL_RUN_ACP=0`).
+4. **Phase 3 — Ongoing maintenance playbook for CLI & format drift (SeshKit + SeshCtl).**
+   - *Headless protocol drift:* Bump pinned upstream ACP adapters/CLIs and re-run the isolated compatibility harness instead of maintaining custom wire parsers.
+   - *Native history drift (SeshKit):* When a runtime changes local storage (starting with Antigravity / Cursor / OpenCode diffs), diff against OmniSession and `session-migrate` fixtures first, port only the minimal verified reader fix + regression fixture into SeshKit, bump provider version, and invalidate Corral derived caches.
+   - *Native terminal drift (SeshCtl):* Cross-check Orca's launch/resume notes and OmniSession's adapter notes on CLI flag changes; never adopt runtime-specific hooks or plugins (preserving Corral's middleware boundary).
+   - *Exit gate:* Routine runtime upgrades require only dependency/fixture updates and harness re-verification, with zero ad-hoc parser or flag forks in Corral.
+
 ### Terminal input convergence (2026-12-02, owner-confirmed slice)
 
 The shared library's verified terminal input is now the actual production
@@ -1176,5 +1245,14 @@ Empirical audit of agent sessions from 2026-11-16 through 2026-11-26 identified 
    - `corral run events` adds `--tail N` / `-n N` to inspect the latest `N` events directly.
    - `corral run result --compact` passes `compact=True` to `public_run()` so verbose message histories and host paths are omitted as documented.
 3. **Consistent `ref` field and actionable recovery**: `session_payload()` adds `"ref": "<runtime>:<id>"` alongside `runtime`/`id`. `JSONArgumentParser.error()` routes `next_commands` to the failing subcommand's `describe` entry, gives explicit `search -- <keyword>` guidance on `-`-prefixed keywords, and redirects guessed `session`/`sessions`/`describe skill` subcommands. Zero-hit `search` responses include concrete `next_commands` suggestions (`--any`, `--deep --scope activity`, higher `--limit`). `corral --help` accurately notes `--ask` opt-in for `send` report-back.
+
+### Cold-start readiness and verified submit across all runtimes (2026-12-11)
+
+Investigating `corral run create` leaving the initial prompt stuck in Pi's composer box at 0 steps revealed five compounding gaps in Rust `seshctl-core` and Corral's hosting paths across all six active runtimes (`pi`, `claude`, `codex`, `opencode`, `cursor`, `antigravity`):
+
+1. **Universal composer readiness wait (`seshctl-core/src/terminal.rs`)**: `submit_text_verified()` previously only waited for Pi's composer when `self.binding.is_none()` (always skipped by Corral's `ServerBinding`) and never waited for `claude`, `codex`, `opencode`, `cursor`, or `antigravity`. It now waits up to 15s for the runtime's composer region to render and settle (`400ms` cold quiet / `200ms` warm quiet, `1.5s` cap once visible so live streaming steers never stall) regardless of `binding`.
+2. **Expanded blocking-dialog detection (`blocked_input_cause`)**: Refuses injection before any byte leaves on workspace trust dialogs (Claude, Codex, Antigravity), Codex's "Hooks need review" prompt, Cursor's "Press any key to log in...", OpenCode's "What's new" startup modal, and generic footer confirmation dialogs (`enter to confirm` / `enter confirm`).
+3. **Post-paste visibility and multi-retry Enter confirmation (`ComposerHoldProbe`)**: Matches alphanumeric head/tail (filtering out markers already present in the pre-paste placeholder region) plus paste placeholders (`[Pasted text ...]`, `[paste ...]`), waits for pasted text to land in the composer before sending `Enter`, retries `Enter` up to 3 times if the prompt stays in the composer, and returns `uncertain_delivery` if it remains stuck.
+4. **Corral hosting alignment (`supervisor.rs`, `session_actions.rs`)**: Removed hardcoded `600ms` / `1200ms` startup sleeps in favor of `submit_text_verified()`, passed `owned_terminal_args(runtime)` (e.g., Pi `--tui-mode regular`) on supervisor resume and `session.new` initial-prompt launches, and set `ctrl.marker_namespace = "Corral"` in `make_keepalive_controller()` so `run create` prompts match `HistoryObserver::new("Corral")` and settle cleanly.
 
 <!-- 该文档整理/压缩于 2026-12-05 -->

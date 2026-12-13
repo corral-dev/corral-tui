@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::Value;
 use seshkit_core::models::SessionInfo;
@@ -17,6 +17,23 @@ use seshkit_core::models::SessionInfo;
 use crate::rpc_helpers::load_session_rich_messages;
 
 const DEFAULT_CAPACITY: usize = 64;
+const DEFAULT_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+
+fn estimated_json_bytes(value: &Value) -> usize {
+    std::mem::size_of::<Value>()
+        + match value {
+            Value::String(text) => text.capacity(),
+            Value::Array(items) => items.iter().map(estimated_json_bytes).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| {
+                    // Approximate the string header and the map storage per entry.
+                    2 * std::mem::size_of::<String>() + key.capacity() + estimated_json_bytes(value)
+                })
+                .sum(),
+            _ => 0,
+        }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct FileFingerprint {
@@ -113,10 +130,13 @@ struct CacheEntry {
     fingerprint: FileFingerprint,
     messages: Arc<Vec<Value>>,
     revision: String,
+    bytes: usize,
 }
 
 struct LruInner {
     capacity: usize,
+    max_bytes: usize,
+    retained_bytes: usize,
     entries: HashMap<CacheKey, CacheEntry>,
     order: VecDeque<CacheKey>,
     info_index: HashMap<String, SessionInfo>,
@@ -126,6 +146,8 @@ impl LruInner {
     fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            max_bytes: DEFAULT_RETAINED_BYTES,
+            retained_bytes: 0,
             entries: HashMap::new(),
             order: VecDeque::new(),
             info_index: HashMap::new(),
@@ -139,19 +161,31 @@ impl LruInner {
         self.order.push_back(key.clone());
     }
 
+    fn remove(&mut self, key: &CacheKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.retained_bytes -= entry.bytes;
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+    }
+
     fn insert(&mut self, key: CacheKey, entry: CacheEntry) {
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key.clone(), entry);
-            self.touch(&key);
+        self.remove(&key);
+        if entry.bytes > self.max_bytes {
             return;
         }
-        while self.entries.len() >= self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            } else {
+        while self.entries.len() >= self.capacity
+            || self.retained_bytes > self.max_bytes - entry.bytes
+        {
+            let Some(oldest) = self.order.pop_front() else {
                 break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.retained_bytes -= evicted.bytes;
             }
         }
+        self.retained_bytes += entry.bytes;
         self.entries.insert(key.clone(), entry);
         self.order.push_back(key);
     }
@@ -164,7 +198,44 @@ pub struct MessageCache {
     misses: AtomicU64,
 }
 
+const FRESH_PLACEHOLDER_TTL: Duration = Duration::from_secs(5);
+
+fn fresh_placeholders() -> &'static Mutex<HashMap<String, Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 impl MessageCache {
+    pub fn mark_fresh_placeholder(&self, key: &str) {
+        let mut guard = fresh_placeholders()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        guard.retain(|_, ts| now.duration_since(*ts) < FRESH_PLACEHOLDER_TTL);
+        guard.insert(key.to_string(), now);
+    }
+
+    pub fn clear_fresh_placeholder(&self, key: &str) {
+        let mut guard = fresh_placeholders()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(key);
+    }
+
+    fn is_fresh_placeholder(&self, key: &str) -> bool {
+        let mut guard = fresh_placeholders()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.get(key).copied() {
+            Some(ts) if ts.elapsed() < FRESH_PLACEHOLDER_TTL => true,
+            Some(_) => {
+                guard.remove(key);
+                false
+            }
+            None => false,
+        }
+    }
+
     pub fn new(capacity: usize) -> Self {
         Self {
             inner: Mutex::new(LruInner::new(capacity)),
@@ -191,12 +262,17 @@ impl MessageCache {
             }
             return Ok(info);
         }
+        // Brand-new hosted placeholder keys have no transcript on disk yet;
+        // avoid a 500-session full disk scan on every initial watch/get/models/setModel.
+        if self.is_fresh_placeholder(key) {
+            return Err(("not_found", "fresh placeholder session".to_string()));
+        }
         let opts = seshkit_core::parsers::ScanOptions {
             limit: 500,
             include_missing_cwd: true,
             home: corral_core::paths::home_dir(),
         };
-        let info = seshkit_core::commands::resolve_ref(key, &opts)
+        let info = seshkit_core::commands::resolve_ref_projected(key, &opts, false)
             .map_err(|e| ("not_found", e.message))?;
         if let Ok(mut guard) = self.inner.lock() {
             if guard.info_index.len() >= guard.capacity * 2 {
@@ -239,6 +315,7 @@ impl MessageCache {
         let arc_msgs = Arc::new(msgs);
 
         if fp.exists {
+            let bytes = arc_msgs.iter().map(estimated_json_bytes).sum();
             if let Ok(mut guard) = self.inner.lock() {
                 guard.insert(
                     ckey,
@@ -247,6 +324,7 @@ impl MessageCache {
                         fingerprint: fp,
                         messages: Arc::clone(&arc_msgs),
                         revision: revision.clone(),
+                        bytes,
                     },
                 );
             }
@@ -262,10 +340,7 @@ impl MessageCache {
                     session_key: session_key.to_string(),
                     include_tool_bodies,
                 };
-                guard.entries.remove(&k);
-                if let Some(pos) = guard.order.iter().position(|x| x == &k) {
-                    guard.order.remove(pos);
-                }
+                guard.remove(&k);
             }
             guard.info_index.remove(session_key);
         }
@@ -275,6 +350,7 @@ impl MessageCache {
         if let Ok(mut guard) = self.inner.lock() {
             guard.entries.clear();
             guard.order.clear();
+            guard.retained_bytes = 0;
             guard.info_index.clear();
         }
         self.hits.store(0, Ordering::Relaxed);
@@ -338,6 +414,34 @@ mod tests {
             last_msg_role: None,
             loop_count: None,
         }
+    }
+
+    #[test]
+    fn cache_evicts_by_bytes_and_does_not_retain_oversized_histories() {
+        let mut inner = LruInner::new(16);
+        inner.max_bytes = 100;
+        let key = |name: &str| CacheKey {
+            session_key: name.to_string(),
+            include_tool_bodies: false,
+        };
+        let entry = |bytes| CacheEntry {
+            path: String::new(),
+            fingerprint: FileFingerprint::default(),
+            messages: Arc::new(Vec::new()),
+            revision: String::new(),
+            bytes,
+        };
+        inner.insert(key("older"), entry(60));
+        inner.insert(key("newer"), entry(50));
+        assert!(!inner.entries.contains_key(&key("older")));
+        assert_eq!(inner.retained_bytes, 50);
+        inner.insert(key("oversized"), entry(101));
+        assert_eq!(inner.entries.len(), 1);
+        assert_eq!(inner.retained_bytes, 50);
+        inner.insert(key("newer"), entry(100));
+        assert_eq!(inner.retained_bytes, 100);
+        inner.remove(&key("newer"));
+        assert_eq!(inner.retained_bytes, 0);
     }
 
     #[test]

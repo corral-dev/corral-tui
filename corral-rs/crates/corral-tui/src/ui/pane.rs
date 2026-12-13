@@ -13,9 +13,11 @@ use crate::ui::{
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+const PREVIEW_COMPOSER_HEIGHT: u16 = 3;
 
 pub fn render_right_area(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let pal = app.palette;
@@ -94,10 +96,26 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
         fill_rect(frame.buffer_mut(), area, pal.foreground, pal.background);
         return;
     }
-    let content_rect = Rect::new(area.x, area.y, area.width, area.height - 1);
+    let show_resume =
+        area.height > PREVIEW_COMPOSER_HEIGHT + 1 && app.resumable_preview(idx).is_some();
+    let resume_height = u16::from(show_resume) * PREVIEW_COMPOSER_HEIGHT;
+    let content_rect = Rect::new(area.x, area.y, area.width, area.height - 1 - resume_height);
     let bar_rect = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
 
     app.hits.pane_rects.push(content_rect);
+    if show_resume {
+        render_preview_resume(
+            frame,
+            Rect::new(
+                area.x,
+                bar_rect.y - resume_height,
+                area.width,
+                resume_height,
+            ),
+            app,
+            idx,
+        );
+    }
 
     let is_active_pane = idx == app.active_pane_idx;
     let pane_has_kbd = app.modals.is_empty() && app.base_focus == BaseFocus::Pane(idx);
@@ -376,6 +394,8 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
         }
     } else if is_external_live {
         " External live · preview only "
+    } else if show_resume {
+        ""
     } else {
         " Preview · Enter resume "
     };
@@ -410,6 +430,8 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
         }
     } else if is_external_live {
         " Preview "
+    } else if show_resume {
+        ""
     } else {
         " Enter resume "
     };
@@ -451,6 +473,47 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
         bar_right,
         close_btn,
         CellStyle::plain(pal.foreground, bar_bg),
+    );
+}
+
+fn render_preview_resume(frame: &mut Frame, area: Rect, app: &mut AppState, idx: usize) {
+    let pal = app.palette;
+    fill_rect(frame.buffer_mut(), area, pal.foreground, pal.background);
+    let inset = u16::from(area.width >= 14);
+    let field = Rect::new(area.x + inset, area.y, area.width - inset * 2, area.height);
+    app.hits.preview_resume_rects.push((field, idx));
+    let outline = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(pal.muted).bg(pal.background));
+    let inner = outline.inner(field);
+    frame.render_widget(outline, field);
+
+    let (label, short_label) = app.lang.preview_resume();
+    let right = inner.x + inner.width;
+    let mut x = inner.x;
+    let buf = frame.buffer_mut();
+    if inner.width as usize >= short_label.width() + 3 {
+        x = draw_str(
+            buf,
+            x,
+            inner.y,
+            right,
+            " › ",
+            CellStyle::bold(pal.primary, pal.background),
+        );
+    }
+    let label = if label.width() <= (right - x) as usize {
+        label
+    } else {
+        short_label
+    };
+    draw_str(
+        buf,
+        x,
+        inner.y,
+        right,
+        label,
+        CellStyle::plain(pal.muted, pal.background),
     );
 }
 
@@ -926,6 +989,7 @@ fn build_preview_lines(
         let banner = match lang {
             UiLang::Zh => " ⚠ 该会话正在外部终端运行（只读预览；如需托管请先退出外部终端后按 Enter 恢复）",
             UiLang::En => " ⚠ Running in an external terminal (read-only preview; exit external terminal then press Enter to host)",
+            UiLang::Ja => " ⚠ 外部ターミナルで実行中（読み取り専用プレビュー。管理するには外部ターミナルを終了してから Enter を押してください）",
         };
         out.push(Line::from(Span::styled(
             banner,

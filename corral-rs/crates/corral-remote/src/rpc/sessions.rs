@@ -147,7 +147,7 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
     let pane = find_hosted_pane_for_key(&canonical);
     let att_db = corral_core::paths::attention_db_path();
     let views_map = corral_core::attention::load_views_map(&att_db);
-    let mut snap_sess = corral_core::snapshot::SidebarSnapshot::read_from(
+    let mut snap_sess = corral_core::snapshot::SidebarSnapshot::read_cached_from(
         &corral_core::paths::sidebar_snapshot_path(),
     )
     .ok()
@@ -191,15 +191,10 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
         now,
     );
 
-    let (cur_model, cur_effort) = crate::model_switch::resolve_session_model(
+    let (cur_model, cur_effort, model_catalog) = crate::model_switch::resolve_session_model_state(
         &snap_sess.source,
         &snap_sess.id,
         &snap_sess.path,
-    );
-    let model_catalog = crate::model_switch::discover_runtime_models(
-        &snap_sess.source,
-        cur_model.as_deref(),
-        cur_effort.as_deref(),
         false,
     );
     Ok(json!({
@@ -240,6 +235,123 @@ pub fn handles_sessions_method(method: &str) -> bool {
             | "session.models"
             | "session.setModel"
     )
+}
+
+pub fn handle_sessions_rpc_with_delivery(
+    req_id: Value,
+    method: &str,
+    params: &Value,
+    ctx: Option<&RpcContext>,
+    wants_deflate: bool,
+) -> Option<Value> {
+    if method == "session.watch" {
+        if let Some(c) = ctx {
+            if c.hub.is_chat_streaming(&c.channel_id) {
+                let Some(key) = params.get("key").and_then(Value::as_str) else {
+                    return Some(err_response(
+                        req_id,
+                        "usage_error",
+                        "missing required param: key",
+                    ));
+                };
+                let ctrl_ch = c.hub.control_channel_for(&c.channel_id);
+                let channel = format!("session:{key}");
+                let canonical = crate::rpc::resolve_canonical_session_key(key);
+                let deflate_on_ctrl = ctrl_ch == c.channel_id && wants_deflate;
+                return c.hub.with_channel_baseline(ctrl_ch, &channel, |baseline| {
+                    let attach_active_streams = |page: &mut Value| {
+                        let streams = crate::live_stream::global_live_stream_broker()
+                            .active_streams(&canonical);
+                        if !streams.is_empty() {
+                            if let Some(obj) = page.as_object_mut() {
+                                obj.insert("active_streams".to_string(), json!(streams));
+                            }
+                        }
+                    };
+                    match build_messages_page(key, params) {
+                        Ok(mut page) => {
+                            attach_active_streams(&mut page);
+                            let newest =
+                                page.get("newest_seq").and_then(Value::as_u64).unwrap_or(0);
+                            let gen = page.get("generation").and_then(Value::as_u64).unwrap_or(0);
+                            let live = page.get("live").and_then(Value::as_bool).unwrap_or(false);
+                            let attention = page
+                                .get("attention")
+                                .and_then(Value::as_str)
+                                .unwrap_or("none")
+                                .to_string();
+                            let tail_hash = crate::push::hash_last_message(&page);
+                            c.hub.watch_session(
+                                &ctrl_ch,
+                                key.to_string(),
+                                newest,
+                                gen,
+                                tail_hash,
+                                live,
+                                attention,
+                            );
+                            let resp = ok_response(req_id, page.clone());
+                            if baseline.deliver_response_and_flush(
+                                resp.clone(),
+                                &page,
+                                deflate_on_ctrl,
+                            ) {
+                                None
+                            } else {
+                                Some(resp)
+                            }
+                        }
+                        Err((code, msg)) => {
+                            if code == "not_found" && find_hosted_pane_for_key(key).is_some() {
+                                c.hub.watch_session(
+                                    &ctrl_ch,
+                                    key.to_string(),
+                                    0,
+                                    0,
+                                    0,
+                                    true,
+                                    "none".to_string(),
+                                );
+                                let (rt, sid) = key.split_once(':').unwrap_or(("agent", key));
+                                let (cur_model, cur_effort, model_catalog) =
+                                    crate::model_switch::resolve_session_model_state(
+                                        rt, sid, "", false,
+                                    );
+                                let mut page = json!({
+                                    "version": 1,
+                                    "kind": "snapshot",
+                                    "resume": "tail",
+                                    "generation": 1,
+                                    "oldest_seq": 0,
+                                    "newest_seq": 0,
+                                    "has_more": false,
+                                    "total": 0,
+                                    "live": true,
+                                    "attention": "none",
+                                    "model": cur_model,
+                                    "reasoning_level": cur_effort,
+                                    "model_catalog": model_catalog,
+                                    "messages": [],
+                                });
+                                attach_active_streams(&mut page);
+                                let resp = ok_response(req_id, page.clone());
+                                if baseline.deliver_response_and_flush(
+                                    resp.clone(),
+                                    &page,
+                                    deflate_on_ctrl,
+                                ) {
+                                    return None;
+                                }
+                                return Some(resp);
+                            }
+                            Some(err_response(req_id, code, &msg))
+                        }
+                    }
+                });
+            }
+        }
+    }
+    Some(handle_sessions_rpc(req_id, method, params, ctx))
 }
 
 pub fn handle_sessions_rpc(
@@ -333,23 +445,19 @@ pub fn handle_sessions_rpc(
                     )
                     .is_some());
                     payload["history_path"] = json!(info.path);
-                    let (cur_model, cur_effort) = crate::model_switch::resolve_session_model(
-                        &info.source,
-                        &info.id,
-                        &info.path,
-                    );
+                    let (cur_model, cur_effort, catalog) =
+                        crate::model_switch::resolve_session_model_state(
+                            &info.source,
+                            &info.id,
+                            &info.path,
+                            false,
+                        );
                     if let Some(ref m) = cur_model {
                         payload["model"] = json!(m);
                     }
                     if let Some(ref e) = cur_effort {
                         payload["reasoning_level"] = json!(e);
                     }
-                    let catalog = crate::model_switch::discover_runtime_models(
-                        &info.source,
-                        cur_model.as_deref(),
-                        cur_effort.as_deref(),
-                        false,
-                    );
                     if catalog["can_switch_model"].as_bool() == Some(true)
                         || catalog["can_switch_effort"].as_bool() == Some(true)
                     {
@@ -388,37 +496,48 @@ pub fn handle_sessions_rpc(
                         } else {
                             ""
                         };
-                        return ok_response(
-                            req_id,
-                            json!({
-                                "key": key,
-                                "runtime": rt,
-                                "runtime_name": runtime_display_name(rt),
-                                "id": sid,
-                                "short_id": short,
-                                "corral_id": "",
-                                "title": format!("{} · 新会话", runtime_display_name(rt)),
-                                "cwd": cwd,
-                                "cwd_display": cwd_display,
-                                "mtime": mtime,
-                                "time": "just now",
-                                "size_kb": 0.0,
-                                "status": "⏳待回复",
-                                "status_tag": "⏳待回复",
-                                "live": true,
-                                "hosted": true,
-                                "keepalive_name": pane,
-                                "attention": "none",
-                                "marker": marker,
-                                "needs_attention": marker == "recent",
-                                "last_user": "",
-                                "last_agent": "",
-                                "rich": true,
-                                "pinned": false,
-                                "resumable": false,
-                                "history_path": "",
-                            }),
-                        );
+                        let (cur_model, cur_effort, catalog) =
+                            crate::model_switch::resolve_session_model_state(rt, sid, "", false);
+                        let mut payload = json!({
+                            "key": key,
+                            "runtime": rt,
+                            "runtime_name": runtime_display_name(rt),
+                            "id": sid,
+                            "short_id": short,
+                            "corral_id": "",
+                            "title": format!("{} · 新会话", runtime_display_name(rt)),
+                            "cwd": cwd,
+                            "cwd_display": cwd_display,
+                            "mtime": mtime,
+                            "time": "just now",
+                            "size_kb": 0.0,
+                            "status": "⏳待回复",
+                            "status_tag": "⏳待回复",
+                            "live": true,
+                            "hosted": true,
+                            "keepalive_name": pane,
+                            "attention": "none",
+                            "marker": marker,
+                            "needs_attention": marker == "recent",
+                            "last_user": "",
+                            "last_agent": "",
+                            "rich": true,
+                            "pinned": false,
+                            "resumable": false,
+                            "history_path": "",
+                        });
+                        if let Some(ref m) = cur_model {
+                            payload["model"] = json!(m);
+                        }
+                        if let Some(ref e) = cur_effort {
+                            payload["reasoning_level"] = json!(e);
+                        }
+                        if catalog["can_switch_model"].as_bool() == Some(true)
+                            || catalog["can_switch_effort"].as_bool() == Some(true)
+                        {
+                            payload["model_catalog"] = catalog;
+                        }
+                        return ok_response(req_id, payload);
                     }
                     err_response(req_id, "not_found", &e)
                 }
@@ -470,6 +589,9 @@ pub fn handle_sessions_rpc(
                                 );
                             }
                         }
+                        let (rt, sid) = key.split_once(':').unwrap_or(("agent", key));
+                        let (cur_model, cur_effort, model_catalog) =
+                            crate::model_switch::resolve_session_model_state(rt, sid, "", false);
                         return ok_response(
                             req_id,
                             json!({
@@ -483,6 +605,9 @@ pub fn handle_sessions_rpc(
                                 "total": 0,
                                 "live": true,
                                 "attention": "none",
+                                "model": cur_model,
+                                "reasoning_level": cur_effort,
+                                "model_catalog": model_catalog,
                                 "messages": [],
                             }),
                         );
@@ -523,7 +648,12 @@ pub fn handle_sessions_rpc(
                 tools.retain(|t| t.get("id").and_then(Value::as_str) == Some(tid));
             }
             let total = tools.len();
-            let slice: Vec<Value> = tools.into_iter().skip(offset).take(limit).collect();
+            let mut slice: Vec<Value> = tools.into_iter().skip(offset).take(limit).collect();
+            for tool in &mut slice {
+                if let Some(obj) = tool.as_object_mut() {
+                    obj.remove("questions_meta");
+                }
+            }
             let has_more = offset + slice.len() < total;
             ok_response(
                 req_id,
@@ -624,20 +754,24 @@ pub fn handle_sessions_rpc(
             )
         }
         "session.prompts" => {
-            let Some(key) = params.get("key").and_then(Value::as_str) else {
+            let Some(raw_key) = params.get("key").and_then(Value::as_str) else {
                 return ok_response(req_id, json!({ "prompts": [] }));
             };
+            let canonical = crate::rpc::resolve_canonical_session_key(raw_key);
             let cache = global_message_cache();
             let mut prompts = Vec::new();
-            if let Ok(info) = cache.resolve_session_info(key) {
+            if let Ok(info) = cache.resolve_session_info(&canonical) {
                 if let Ok((msgs, _)) = cache.get_or_load(&info, true) {
+                    let pane = find_hosted_pane_for_key(&canonical)
+                        .or_else(|| find_hosted_pane_for_key(raw_key));
                     let q_session = crate::questions::QuestionSession {
                         key: info.key(),
                         runtime: info.source.clone(),
                         id: info.id.clone(),
                         cwd: info.cwd.clone(),
                         path: info.path.clone(),
-                        pane: find_hosted_pane_for_key(key),
+                        live: info.live || pane.is_some(),
+                        pane,
                     };
                     prompts = crate::questions::pending_prompts(&q_session, &msgs);
                 }
@@ -667,8 +801,13 @@ pub fn handle_sessions_rpc(
                 .map(str::to_string)
                 .or_else(|| {
                     let key = params.get("key").and_then(Value::as_str)?;
+                    if let Ok(info) = global_message_cache().resolve_session_info(key) {
+                        if !info.cwd.trim().is_empty() {
+                            return Some(info.cwd);
+                        }
+                    }
                     let opts = seshkit_core::parsers::ScanOptions {
-                        limit: 500,
+                        limit: 200,
                         include_missing_cwd: true,
                         home: corral_core::paths::home_dir(),
                     };
@@ -697,8 +836,13 @@ pub fn handle_sessions_rpc(
                 .map(str::to_string)
                 .or_else(|| {
                     let key = params.get("key").and_then(Value::as_str)?;
+                    if let Ok(info) = global_message_cache().resolve_session_info(key) {
+                        if !info.cwd.trim().is_empty() {
+                            return Some(info.cwd);
+                        }
+                    }
                     let opts = seshkit_core::parsers::ScanOptions {
-                        limit: 500,
+                        limit: 200,
                         include_missing_cwd: true,
                         home: corral_core::paths::home_dir(),
                     };
@@ -722,9 +866,15 @@ pub fn handle_sessions_rpc(
             let (cur_model, cur_effort) = if !key.is_empty() {
                 if let Ok(info) = global_message_cache().resolve_session_info(key) {
                     crate::model_switch::resolve_session_model(&info.source, &info.id, &info.path)
+                } else if let Some((k_rt, k_sid)) = key.split_once(':') {
+                    crate::model_switch::resolve_session_model(k_rt, k_sid, "")
+                } else if !rt.is_empty() {
+                    crate::model_switch::resolve_runtime_default_model(rt)
                 } else {
                     (None, None)
                 }
+            } else if !rt.is_empty() {
+                crate::model_switch::resolve_runtime_default_model(rt)
             } else {
                 (None, None)
             };
@@ -747,76 +897,226 @@ pub fn handle_sessions_rpc(
                 .get("effort")
                 .or_else(|| params.get("reasoning_level"))
                 .and_then(Value::as_str);
-            let Ok(info) = global_message_cache().resolve_session_info(key) else {
-                return err_response(req_id, "not_found", "session not found");
-            };
-            let pane = find_hosted_pane_for_key(key);
-            let att_db = corral_core::paths::attention_db_path();
-            let attention_map = corral_core::attention::load_attention_map(&att_db);
-            let active_runs = corral_core::control::load_active_runs();
-            let mut snap_sess = corral_core::snapshot::SnapshotSession::from_seshkit(
-                info.clone(),
-                pane.clone(),
-                None,
-            );
-            if pane.is_some() {
-                snap_sess.live = true;
-            }
-            let skey = snap_sess.key();
-            let short_key = format!("{}:{}", snap_sess.source, snap_sess.short_id);
-            let resolved_att = corral_core::attention::resolve_session_attention(
-                &snap_sess,
-                corral_core::attention::lookup_attention_row(&attention_map, &snap_sess),
-                active_runs
-                    .get(&skey)
-                    .or_else(|| active_runs.get(&short_key)),
-                corral_core::attention::now_unix_f64(),
-            );
-            let switch_sess = crate::model_switch::SwitchSession {
-                key: skey,
-                runtime: info.source.clone(),
-                id: info.id.clone(),
-                path: info.path.clone(),
-                pane: pane.clone(),
-                attention: resolved_att.attention.to_string(),
-            };
             let theme = crate::rpc::remember_client_theme(ctx, params);
-            let restart_fn = |extra_argv: &[String]| -> Result<(), String> {
-                if let Some(p) = pane.as_deref() {
-                    let socket = corral_core::paths::socket_for_session_name(p);
-                    let _ = std::process::Command::new("tmux")
-                        .args(["-L", &socket, "kill-session", "-t", p])
-                        .status();
-                }
-                let cwd = if std::path::Path::new(&info.cwd).is_dir() {
-                    info.cwd.clone()
-                } else {
-                    corral_core::paths::home_dir().display().to_string()
-                };
-                let mut argv = corral_core::control::build_resume_argv(
-                    &info.source,
-                    &info.id,
-                    &info.path,
-                    &cwd,
-                )
-                .ok_or_else(|| "cannot build resume argv".to_string())?;
-                argv.extend(extra_argv.iter().cloned());
-                let ident: String = info.id.chars().take(8).collect();
-                crate::rpc::session_actions::spawn_hosted_tmux_pub(
-                    &info.source,
-                    &ident,
-                    &cwd,
-                    &argv,
-                    theme.as_deref(),
-                )
-                .map(|_| ())
-            };
-            match crate::model_switch::set_session_model(&switch_sess, model, effort, &restart_fn) {
+            match apply_session_model_switch(key, model, effort, theme.as_deref()) {
                 Ok(payload) => ok_response(req_id, payload),
                 Err((code, msg)) => err_response(req_id, code, &msg),
             }
         }
         other => err_response(req_id, "not_found", &format!("unknown method: {other}")),
+    }
+}
+
+struct SwitchTarget {
+    session: crate::model_switch::SwitchSession,
+    cwd: String,
+    is_persisted: bool,
+}
+
+/// Resolved attention (`working` / `waiting` / `none` / …) for a session key,
+/// or `None` when the session cannot be resolved.
+pub(crate) fn resolve_input_target(key: &str) -> Option<(String, String)> {
+    resolve_switch_target(key)
+        .ok()
+        .flatten()
+        .map(|target| (target.session.attention, target.session.id))
+}
+
+fn resolve_switch_target(key: &str) -> Result<Option<SwitchTarget>, (&'static str, String)> {
+    if let Ok(info) = global_message_cache().resolve_session_info(key) {
+        let pane = find_hosted_pane_for_key(key);
+        let att_db = corral_core::paths::attention_db_path();
+        let attention_map = corral_core::attention::load_attention_map(&att_db);
+        let active_runs = corral_core::control::load_active_runs();
+        let mut snap_sess =
+            corral_core::snapshot::SnapshotSession::from_seshkit(info.clone(), pane.clone(), None);
+        if pane.is_some() {
+            snap_sess.live = true;
+        }
+        let skey = snap_sess.key();
+        let short_key = format!("{}:{}", snap_sess.source, snap_sess.short_id);
+        let resolved_att = corral_core::attention::resolve_session_attention(
+            &snap_sess,
+            corral_core::attention::lookup_attention_row(&attention_map, &snap_sess),
+            active_runs
+                .get(&skey)
+                .or_else(|| active_runs.get(&short_key)),
+            corral_core::attention::now_unix_f64(),
+        );
+        let cwd = if std::path::Path::new(&info.cwd).is_dir() {
+            info.cwd.clone()
+        } else {
+            corral_core::paths::home_dir().display().to_string()
+        };
+        Ok(Some(SwitchTarget {
+            session: crate::model_switch::SwitchSession {
+                key: skey,
+                runtime: info.source,
+                id: info.id,
+                path: info.path,
+                pane,
+                attention: resolved_att.attention.to_string(),
+            },
+            cwd,
+            is_persisted: true,
+        }))
+    } else if let Some(pane) = find_hosted_pane_for_key(key) {
+        let Some((rt, sid)) = key.split_once(':') else {
+            return Err(("usage_error", "key must be <runtime>:<id>".into()));
+        };
+        let hosted = crate::rpc::cached_hosted_tmux_sessions(false);
+        let cwd = hosted
+            .iter()
+            .find(|h| h.tmux_name == pane)
+            .map(|h| h.cwd.clone())
+            .filter(|c| !c.is_empty() && std::path::Path::new(c).is_dir())
+            .unwrap_or_else(|| corral_core::paths::home_dir().display().to_string());
+        let active_runs = corral_core::control::load_active_runs();
+        let short_id: String = sid.chars().take(8).collect();
+        let short_key = format!("{rt}:{short_id}");
+        let is_busy = crate::rpc::session_actions::is_pane_initial_prompt_busy(&pane)
+            || active_runs.contains_key(key)
+            || active_runs.contains_key(&short_key);
+        Ok(Some(SwitchTarget {
+            session: crate::model_switch::SwitchSession {
+                key: key.to_string(),
+                runtime: rt.to_string(),
+                id: sid.to_string(),
+                path: String::new(),
+                pane: Some(pane),
+                attention: if is_busy { "working" } else { "none" }.to_string(),
+            },
+            cwd,
+            is_persisted: false,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn make_switch_restart_fn<'a>(
+    target: &'a SwitchTarget,
+    theme: Option<&'a [u8]>,
+) -> impl Fn(&[String]) -> Result<(), String> + 'a {
+    let switch_sess = &target.session;
+    let cwd = target.cwd.as_str();
+    let is_persisted = target.is_persisted;
+    move |extra_argv: &[String]| -> Result<(), String> {
+        let base_argv = if is_persisted {
+            corral_core::control::prepare_resume_argv(
+                &switch_sess.runtime,
+                &switch_sess.id,
+                &switch_sess.path,
+                cwd,
+            )
+            .map_err(|error| error.message)?
+        } else {
+            let abs_cwd = std::path::Path::new(cwd).is_absolute().then_some(cwd);
+            seshctl_core::runtime::build_create_plan(
+                &switch_sess.runtime,
+                abs_cwd,
+                &seshctl_core::runtime::CreatePlanOptions {
+                    auto_approve: true,
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .map(|p| p.argv)
+            .or_else(|| corral_core::control::build_create_argv(&switch_sess.runtime, cwd))
+            .ok_or_else(|| {
+                format!(
+                    "unsupported or unavailable runtime: {}",
+                    switch_sess.runtime
+                )
+            })?
+        };
+        if let Some(p) = switch_sess.pane.as_deref() {
+            let socket = corral_core::paths::socket_for_session_name(p);
+            let _ = corral_core::scanner::kill_tmux_session_and_reap(&socket, p);
+        }
+        let argv = crate::model_switch::apply_switch_argv_to_plan(
+            &switch_sess.runtime,
+            base_argv,
+            extra_argv,
+        );
+        let ident: String = switch_sess.id.chars().take(8).collect();
+        crate::rpc::session_actions::spawn_hosted_tmux_fast(
+            &switch_sess.runtime,
+            &ident,
+            cwd,
+            &argv,
+            theme,
+        )
+        .map(|_| ())
+    }
+}
+
+pub(crate) fn apply_session_model_switch(
+    key: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    theme: Option<&[u8]>,
+) -> Result<Value, (&'static str, String)> {
+    let canonical_for_lock = crate::rpc::resolve_canonical_session_key(key);
+    let key_lock = crate::rpc::session_actions::per_key_resume_lock(&canonical_for_lock);
+    let _switch_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(target) = resolve_switch_target(key)? else {
+        return Err(("not_found", "session not found".into()));
+    };
+    let restart_fn = make_switch_restart_fn(&target, theme);
+    crate::model_switch::set_session_model(&target.session, model, effort, &restart_fn)
+}
+
+/// Converges a deferred model/effort switch once the session is no longer `working`.
+/// Safe to call from both background watchers (`push.rs`) and just-in-time before
+/// `input.text`/`input.image`/`input.file`; acquires and drops `per_key_resume_lock`.
+pub(crate) fn flush_pending_model_switch_if_idle(key: &str, theme: Option<&[u8]>) -> bool {
+    let canonical = crate::rpc::resolve_canonical_session_key(key);
+    if !crate::model_switch::has_pending_switch(&canonical) {
+        return false;
+    }
+    let Some((rt, sid)) = canonical.split_once(':') else {
+        return false;
+    };
+    let key_lock = crate::rpc::session_actions::per_key_resume_lock(&canonical);
+    let _switch_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((pending_model, pending_effort)) = crate::model_switch::load_pending_switch(rt, sid)
+    else {
+        return false;
+    };
+    let Ok(Some(target)) = resolve_switch_target(&canonical) else {
+        crate::model_switch::clear_pending_switch(rt, sid);
+        return false;
+    };
+    if target.session.attention == "working" {
+        return false;
+    }
+    let restart_fn = make_switch_restart_fn(&target, theme);
+    match crate::model_switch::set_session_model(
+        &target.session,
+        pending_model.as_deref(),
+        pending_effort.as_deref(),
+        &restart_fn,
+    ) {
+        Ok(_) => true,
+        Err(("usage_error" | "not_found", _)) => {
+            crate::model_switch::clear_pending_switch(rt, sid);
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Flushes any deferred model switches whose sessions have returned to idle.
+/// O(1) no-op when no pending switches exist.
+pub(crate) fn flush_all_idle_pending_model_switches() {
+    let keys = crate::model_switch::pending_switch_keys();
+    if keys.is_empty() {
+        return;
+    }
+    let theme = crate::push::global_last_terminal_theme();
+    for key in keys {
+        flush_pending_model_switch_if_idle(&key, theme.as_deref());
     }
 }
 

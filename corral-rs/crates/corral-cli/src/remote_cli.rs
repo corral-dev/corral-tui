@@ -457,6 +457,11 @@ fn render_launchd_plist(exe: &Path, path_env: &str, home: &Path) -> String {
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>4096</integer>
+	</dict>
 	<key>StandardErrorPath</key>
 	<string>{err_log}</string>
 	<key>StandardOutPath</key>
@@ -820,6 +825,7 @@ pub fn cmd_pair(
         return Ok(());
     }
 
+    let _ = corral_core::plugins::ensure_default_plugins_installed();
     let (state, id_key, _) = ensure_initialized_state(&dir).map_err(|e| CliError {
         exit_code: 1,
         code: "io_error".into(),
@@ -873,6 +879,15 @@ pub fn cmd_pair(
             println!(
                 "Warning: Pairing grants full remote control of this machine to the paired device."
             );
+        }
+        if let Ok(qr) = qrcode::QrCode::new(url.as_bytes()) {
+            let rendered = qr
+                .render::<qrcode::render::unicode::Dense1x2>()
+                .dark_color(qrcode::render::unicode::Dense1x2::Light)
+                .light_color(qrcode::render::unicode::Dense1x2::Dark)
+                .quiet_zone(true)
+                .build();
+            println!("{rendered}");
         }
         println!("Pairing URL ({norm_mode}, {ttl_secs}s):");
         println!("  {url}");
@@ -931,6 +946,7 @@ pub fn cmd_on(
         return Ok(());
     }
 
+    let _ = corral_core::plugins::ensure_default_plugins_installed();
     let (mut state, _, _) = ensure_initialized_state(&dir).map_err(|e| CliError {
         exit_code: 1,
         code: "io_error".into(),
@@ -1560,5 +1576,6 @@ mod tests {
         assert!(xml.contains("<string>/opt/homebrew/bin/corral</string>"));
         assert!(xml.contains("<string>/opt/homebrew/bin:/usr/bin:/bin</string>"));
         assert!(xml.contains("<string>serve</string>"));
+        assert!(xml.contains("<key>SoftResourceLimits</key>\n\t<dict>\n\t\t<key>NumberOfFiles</key>\n\t\t<integer>4096</integer>"));
     }
 }

@@ -6,11 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 description = "Core pure-Rust domain library for Corral (paths, snapshot schema, scanner, seshctl-core control & locking)"
 
+[features]
+default = ["recall"]
+recall = ["dep:model2vec-rs"]
+
 [dependencies]
 anyhow.workspace = true
 seshctl-core.workspace = true
 chrono.workspace = true
 flate2 = "1.1"
+model2vec-rs = { version = "0.6.1", default-features = false, features = ["fancy-regex", "hf-hub"], optional = true }
 libc.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

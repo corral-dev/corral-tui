@@ -11,7 +11,7 @@ pub use modals::filtered_projects;
 use crate::app::action::{Action, Effect, SessionConvStamp};
 use crate::app::modal::{ActionChoice, Modal, NewSessionModalState, SearchHit, SearchMatchLine};
 use crate::core::fuzzy::FuzzyQuery;
-use crate::core::i18n::UiLang;
+use crate::core::i18n::{UiLang, UiLangPref};
 use crate::core::theme::{Palette, ThemeMode};
 use crate::core::vt::VtScreen;
 use crate::infra::data::{
@@ -71,12 +71,15 @@ pub enum SidebarRow {
         count: usize,
         collapsed: bool,
         is_staging: bool,
+        status_dot: AttentionDot,
     },
     SmartShowMore {
         section_id: String,
         hidden_count: usize,
         expanded: bool,
+        status_dot: AttentionDot,
     },
+    Divider,
     Spacer,
 }
 
@@ -86,13 +89,14 @@ impl SidebarRow {
             Self::Separator { .. }
             | Self::SmartSectionHeader { .. }
             | Self::SmartShowMore { .. }
+            | Self::Divider
             | Self::Spacer => 1,
             Self::GroupCard { .. } | Self::SessionCard { .. } | Self::OlderStack { .. } => 3,
         }
     }
 
     pub fn is_selectable(&self) -> bool {
-        !matches!(self, Self::Separator { .. } | Self::Spacer)
+        !matches!(self, Self::Separator { .. } | Self::Divider | Self::Spacer)
     }
 }
 
@@ -149,6 +153,7 @@ pub struct SidebarSectionAnchor {
     pub start_line: usize,
     pub end_line: usize,
     pub first_row_idx: usize,
+    pub status_dot: AttentionDot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +186,7 @@ pub struct HitRegions {
     pub sticky_anchor_rects: Vec<(Rect, usize, usize)>,
     pub pane_rects: Vec<Rect>,
     pub pane_close_rects: Vec<(Rect, usize)>,
+    pub preview_resume_rects: Vec<(Rect, usize)>,
     pub hud_rects: Vec<(Rect, usize)>,
     pub hud_prompt_rects: Vec<(Rect, usize, usize)>,
     pub hud_latest_rects: Vec<(Rect, usize)>,
@@ -233,11 +239,16 @@ pub struct AppState {
     pub smart_enabled: bool,
     pub smart_loading: bool,
     pub smart_refreshing: bool,
-    pub smart_error: Option<String>,
     pub smart_snapshot: Option<SmartListSnapshot>,
     pub smart_fallback_sessions: HashMap<String, SessionItem>,
     pub smart_section_collapsed: HashMap<String, bool>,
     pub smart_expanded_full_groups: HashSet<String>,
+    /// First-seen `(section_id, initial_last_active_at)` order so live mtime ticks never jump groups.
+    pub smart_group_order: Vec<(String, f64)>,
+    /// First-seen `(session_key, initial_mtime)` order so live mtime ticks never jump members within a group.
+    pub smart_member_order: Vec<(String, f64)>,
+    /// First-seen `(session_key, initial_mtime)` order for normal chronological mode (restores legacy Python stability).
+    pub stable_session_order: Vec<(String, f64)>,
 
     // Sidebar
     pub rows: Vec<SidebarRow>,
@@ -269,6 +280,7 @@ pub struct AppState {
     pub cold_scan_triggered: bool,
     pub startup_layout_restored: bool,
     pub direct_launch_pending: bool,
+    pub lang_pref: UiLangPref,
     pub lang: UiLang,
     pub update_offer: Option<UpdateOffer>,
     pub update_dismissed: bool,
@@ -309,6 +321,8 @@ impl AppState {
     ) -> Self {
         let sidebar_width = data.sidebar_width.clamp(28, 72);
         let sidebar_visible = data.sidebar_visible;
+        let lang_pref = data.ui_lang_pref;
+        let lang = UiLang::resolve_startup(lang_pref);
         let smart_available = !is_demo && is_smartlist_available();
         let smart_enabled = smart_available && data.smart_list_enabled;
         let mut conv_stamps = HashMap::with_capacity(conversations.len());
@@ -348,11 +362,13 @@ impl AppState {
             smart_enabled,
             smart_loading: false,
             smart_refreshing: false,
-            smart_error: None,
             smart_snapshot: None,
             smart_fallback_sessions: HashMap::new(),
             smart_section_collapsed: HashMap::new(),
             smart_expanded_full_groups: HashSet::new(),
+            smart_group_order: Vec::new(),
+            smart_member_order: Vec::new(),
+            stable_session_order: Vec::new(),
             rows: Vec::new(),
             row_line_offsets: vec![0],
             section_anchors: Vec::new(),
@@ -376,7 +392,8 @@ impl AppState {
             cold_scan_triggered: false,
             startup_layout_restored: false,
             direct_launch_pending: false,
-            lang: UiLang::detect(),
+            lang_pref,
+            lang,
             update_offer: None,
             update_dismissed: false,
             conversations,
@@ -392,6 +409,7 @@ impl AppState {
             hits: HitRegions::default(),
             demo_ansi,
         };
+        app.sync_stable_session_order();
         app.refresh_cached_projects();
         app.rebuild_rows(None);
         if !app.try_restore_startup_layout() {
@@ -444,7 +462,6 @@ impl AppState {
         self.smart_enabled = !self.smart_enabled;
         if self.smart_enabled {
             self.quick_filter = QuickFilterMode::Off;
-            self.smart_error = None;
             if self.smart_snapshot.is_none() {
                 self.smart_loading = true;
             }
@@ -452,7 +469,8 @@ impl AppState {
         } else {
             self.smart_loading = false;
             self.smart_refreshing = false;
-            self.smart_error = None;
+            self.smart_group_order.clear();
+            self.smart_member_order.clear();
             effects.push(Effect::DeactivateSmartList);
         }
         if !self.read_only && !self.is_demo {
@@ -468,10 +486,84 @@ impl AppState {
         if !self.smart_available || !self.smart_enabled {
             return;
         }
-        self.smart_error = None;
+        if force {
+            self.smart_group_order.clear();
+            self.smart_member_order.clear();
+        }
         self.smart_refreshing = true;
         effects.push(Effect::RefreshSmartList { force });
         self.dirty = true;
+    }
+
+    /// Migrates a provisional session key to its canonical key in place across all stable order tables.
+    pub fn migrate_stable_order_key(&mut self, old_key: &str, new_key: &str) {
+        if old_key.is_empty() || new_key.is_empty() || old_key == new_key {
+            return;
+        }
+        let migrate_vec = |order: &mut Vec<(String, f64)>| {
+            let new_exists = order.iter().any(|(k, _)| k == new_key);
+            if new_exists {
+                order.retain(|(k, _)| k != old_key);
+            } else if let Some(entry) = order.iter_mut().find(|(k, _)| k == old_key) {
+                entry.0 = new_key.to_string();
+            }
+        };
+        migrate_vec(&mut self.stable_session_order);
+        migrate_vec(&mut self.smart_member_order);
+    }
+
+    /// Preserves first-seen positions across background reloads in normal chronological mode,
+    /// inserting genuinely new sessions at their initial recency slot (matching legacy Python SessionStore._order).
+    pub fn sync_stable_session_order(&mut self) {
+        if self.stable_session_order.is_empty() {
+            for key in &self.data.order {
+                if let Some(s) = self.data.sessions.get(key) {
+                    if s.runtime != "shell" && !self.tombstones.contains(key) {
+                        self.stable_session_order.push((key.clone(), s.mtime));
+                    }
+                }
+            }
+            return;
+        }
+        // Keep existing keys that still exist (never reshuffle on mtime ticks).
+        self.stable_session_order.retain(|(k, _)| {
+            !self.tombstones.contains(k)
+                && self
+                    .data
+                    .sessions
+                    .get(k)
+                    .is_some_and(|s| s.runtime != "shell")
+        });
+        let known: HashSet<String> = self
+            .stable_session_order
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut newcomers: Vec<(String, f64)> = Vec::new();
+        for key in &self.data.order {
+            if known.contains(key) || self.tombstones.contains(key) {
+                continue;
+            }
+            if let Some(s) = self.data.sessions.get(key) {
+                if s.runtime != "shell" {
+                    newcomers.push((key.clone(), s.mtime));
+                }
+            }
+        }
+        newcomers.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (key, mtime) in newcomers {
+            let pos = self
+                .stable_session_order
+                .iter()
+                .position(|(_, t)| *t < mtime)
+                .unwrap_or(self.stable_session_order.len());
+            self.stable_session_order.insert(pos, (key, mtime));
+        }
+        self.data.order = self
+            .stable_session_order
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect();
     }
 
     /// Pure TEA state transition: consumes an `Action` and returns side-effect `Effect`s.
@@ -713,6 +805,7 @@ impl AppState {
                 }
                 let pane_count = self.panes.len();
                 let mut dead_shells: Vec<usize> = Vec::new();
+                let mut migrated_keys: Vec<(String, String)> = Vec::new();
                 for (pi, pane) in self.panes.iter_mut().enumerate() {
                     if pane.pending_launch {
                         continue;
@@ -724,6 +817,7 @@ impl AppState {
                         if let Some(canonical) = tmux_to_canonical.get(tn) {
                             if canonical != &pane.session_key {
                                 let old_key = pane.session_key.clone();
+                                migrated_keys.push((old_key.clone(), canonical.clone()));
                                 pane.session_key = canonical.clone();
                                 new_data.sessions.remove(&old_key);
                                 new_data.order.retain(|k| k != &old_key);
@@ -745,10 +839,14 @@ impl AppState {
                         }
                     }
                 }
+                for (old_k, new_k) in migrated_keys {
+                    self.migrate_stable_order_key(&old_k, &new_k);
+                }
                 for pi in dead_shells.into_iter().rev() {
                     self.close_pane(pi);
                 }
                 self.data = new_data;
+                self.sync_stable_session_order();
                 self.refresh_cached_projects();
                 self.rebuild_rows(keep.as_deref());
                 if !self.is_demo
@@ -835,6 +933,10 @@ impl AppState {
                     self.data.sessions.insert(key.clone(), item);
                     if !is_shell {
                         self.data.order.insert(0, key.clone());
+                        if !self.stable_session_order.iter().any(|(k, _)| k == &key) {
+                            self.stable_session_order
+                                .insert(0, (key.clone(), now_epoch()));
+                        }
                     }
                 }
                 if runtime != "shell" {
@@ -1082,7 +1184,6 @@ impl AppState {
                         if !next_avail {
                             self.smart_loading = false;
                             self.smart_refreshing = false;
-                            self.smart_error = None;
                             effects.push(Effect::DeactivateSmartList);
                             self.rebuild_rows(None);
                         } else if self.smart_enabled {
@@ -1112,19 +1213,29 @@ impl AppState {
                 snapshot,
                 refreshing,
             } => {
+                let was_none = self.smart_snapshot.is_none();
+                let needs_catchup = was_none
+                    && !self.read_only
+                    && !self.is_demo
+                    && self.smart_enabled
+                    && snapshot.groups.is_empty()
+                    && (!snapshot.fallback_recent.is_empty() || !snapshot.staging_new.is_empty());
                 self.smart_loading = false;
-                self.smart_refreshing = refreshing;
-                self.smart_error = None;
+                self.smart_refreshing = refreshing || needs_catchup;
                 self.smart_snapshot = Some(snapshot);
+                if needs_catchup {
+                    effects.push(Effect::RefreshSmartList { force: false });
+                }
                 if self.is_smart_mode_active() {
                     self.rebuild_rows(None);
                 }
                 self.dirty = true;
             }
-            Action::SmartListError(msg) => {
+            Action::SmartListError(_msg) => {
+                // Silent self-healing: clear transient loading/refreshing indicators and keep
+                // the last valid snapshot visible without rendering a failure banner.
                 self.smart_loading = false;
                 self.smart_refreshing = false;
-                self.smart_error = Some(msg);
                 self.dirty = true;
             }
             Action::SmartListAvailability(avail) if avail != self.smart_available => {
@@ -1132,7 +1243,6 @@ impl AppState {
                 if !avail {
                     self.smart_loading = false;
                     self.smart_refreshing = false;
-                    self.smart_error = None;
                     effects.push(Effect::DeactivateSmartList);
                 } else if self.smart_enabled {
                     self.smart_loading = self.smart_snapshot.is_none();

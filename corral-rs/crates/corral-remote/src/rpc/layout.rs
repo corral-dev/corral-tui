@@ -249,8 +249,8 @@ pub fn handle_layout_rpc(
         }
         "layout.setGroup" => {
             let project = params.get("project").and_then(Value::as_str).unwrap_or("");
-            let focus = params.get("focus").and_then(Value::as_str);
-            let keys: Vec<String> = params
+            let raw_focus = params.get("focus").and_then(Value::as_str);
+            let raw_keys: Vec<String> = params
                 .get("keys")
                 .and_then(Value::as_array)
                 .map(|arr| {
@@ -260,9 +260,24 @@ pub fn handle_layout_rpc(
                         .collect()
                 })
                 .unwrap_or_default();
-            match corral_core::layout::LayoutStore::default_store()
-                .set_split_group(project, &keys, focus)
-            {
+            // Canonicalize any provisional keys that already resolved on the host so split groups
+            // never store stale provisional identities once the canonical session exists.
+            let aliases =
+                corral_core::scanner::resolve_hosted_aliases(&load_cached_or_fresh_snapshot(200));
+            let mut keys: Vec<String> = Vec::with_capacity(raw_keys.len());
+            for k in raw_keys {
+                let resolved = aliases.get(&k).cloned().unwrap_or(k);
+                if !keys.contains(&resolved) {
+                    keys.push(resolved);
+                }
+            }
+            let focus_owned =
+                raw_focus.map(|f| aliases.get(f).cloned().unwrap_or_else(|| f.to_string()));
+            match corral_core::layout::LayoutStore::default_store().set_split_group(
+                project,
+                &keys,
+                focus_owned.as_deref(),
+            ) {
                 Ok(snap) => {
                     let payload = layout_wire_payload(&snap);
                     if let Some(c) = ctx {

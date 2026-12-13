@@ -2167,12 +2167,7 @@ pub fn close_project_shell(key: &str) -> bool {
         return false;
     };
     let socket = corral_core::paths::socket_for_session_name(&pane);
-    Command::new(tmux_bin())
-        .args(["-L", &socket, "kill-session", "-t", &pane])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    corral_core::scanner::kill_tmux_session_and_reap(&socket, &pane)
 }
 
 #[cfg(test)]

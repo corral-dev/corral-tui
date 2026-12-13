@@ -29,6 +29,7 @@ pub const KIND_COMPLETED: &str = "completed";
 pub const KIND_ABORTED: &str = "aborted";
 pub const KIND_TRANSIENT: &str = "transient";
 pub const KIND_WAITING: &str = "waiting";
+pub const KIND_QUOTA_RECOVERED: &str = "quota_recovered";
 
 const STATUS_DONE: &str = "✅已完成";
 const STATUS_ABORTED: &str = "⚠️已中断";
@@ -52,6 +53,8 @@ pub struct PushDevice {
     pub notify_completed: bool,
     pub notify_aborted: bool,
     pub notify_transient: bool,
+    #[serde(default)]
+    pub notify_quota_recovered: bool,
 }
 
 impl PushDevice {
@@ -68,6 +71,7 @@ impl PushDevice {
             KIND_COMPLETED => self.notify_completed,
             KIND_ABORTED => self.notify_aborted,
             KIND_TRANSIENT => self.notify_transient,
+            KIND_QUOTA_RECOVERED => self.notify_quota_recovered,
             _ => true,
         }
     }
@@ -115,6 +119,8 @@ pub struct PendingPushEntry {
     pub status: u16,
     #[serde(default)]
     pub parked: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plaintext_b64: String,
 }
 
 /// Local notification event emitted whenever a session completes, aborts, hits a
@@ -139,6 +145,12 @@ struct PendingAbortSettle {
     transient_emitted: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct QuotaUnavailableRecord {
+    earliest_reset_unix: Option<f64>,
+    blockers: std::collections::HashSet<String>,
+}
+
 #[derive(Default)]
 struct PushState {
     initialized: bool,
@@ -147,6 +159,9 @@ struct PushState {
     last_waiting_token: HashMap<String, String>,
     /// Retryable aborts waiting `ABORT_SETTLE_SECONDS` before escalating to `aborted`.
     pending_aborts: HashMap<String, PendingAbortSettle>,
+    /// Subswap quota-recovery baseline & unavailable accounts (`"{provider}/{id}"`).
+    quota_initialized: bool,
+    quota_unavailable: HashMap<String, QuotaUnavailableRecord>,
     /// `"{session_key}:{kind}" -> (ts, round_key)`
     throttle: HashMap<String, (f64, String)>,
     /// Persisted in `push-sent.json`: `"{round}\0{device_id}" -> accepted_ts`
@@ -357,6 +372,8 @@ impl PushEngine {
                 last_completion_id: HashMap::new(),
                 last_waiting_token: HashMap::new(),
                 pending_aborts: HashMap::new(),
+                quota_initialized: false,
+                quota_unavailable: HashMap::new(),
                 throttle: HashMap::new(),
                 sent,
                 pending,
@@ -684,34 +701,92 @@ impl PushEngine {
         }
 
         let plaintext = render_notification_plaintext(session, kind, now);
+        // Filter eligible unsent/unparked/non-inflight devices under one lock acquisition,
+        // seal outside the lock, then batch-persist `push-pending.json` ONCE before sending
+        // so multi-device emits avoid N sequential fsyncs while preserving persist-before-send.
+        let targets: Vec<&PushDevice> = {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            eligible
+                .into_iter()
+                .filter(|device| {
+                    let device_id = device.device_key();
+                    !Self::already_sent_locked(&state, &round_key, device_id)
+                        && !Self::is_parked_locked(&state, &round_key, device_id)
+                        && !Self::is_inflight_locked(&state, &round_key, device_id, None, now)
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return 0;
+        }
+
+        let mut prepared: Vec<(String, PendingPushEntry, PushFramePayload)> =
+            Vec::with_capacity(targets.len());
+        for device in targets {
+            let Ok(sealed) = seal_fn(device, &plaintext) else {
+                continue;
+            };
+            let push_id = new_push_id(&format!("{round_key}:{}", device.device_key()));
+            let entry = PendingPushEntry {
+                round: round_key.to_string(),
+                device: device.device_key().to_string(),
+                kind: kind.to_string(),
+                session: session_key.clone(),
+                completion: completion_id.to_string(),
+                ts: now,
+                attempts: 1,
+                last_code: "queued".to_string(),
+                status: 0,
+                parked: false,
+                plaintext_b64: if kind == KIND_QUOTA_RECOVERED {
+                    BASE64_STD.encode(&plaintext)
+                } else {
+                    String::new()
+                },
+            };
+            let frame = PushFramePayload {
+                token: device.push_token.clone(),
+                env: if device.push_env.trim().is_empty() {
+                    "production".to_string()
+                } else {
+                    device.push_env.clone()
+                },
+                payload: BASE64_STD.encode(&sealed),
+                id: push_id.clone(),
+            };
+            prepared.push((push_id, entry, frame));
+        }
+        if prepared.is_empty() {
+            return 0;
+        }
+
+        // Persist all pending entries in a single atomic write BEFORE invoking any network send.
+        {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for (push_id, entry, _) in &prepared {
+                state.pending.insert(push_id.clone(), entry.clone());
+            }
+            self.persist_pending_locked(&mut state);
+        }
+
         let mut queued = 0usize;
-        for device in eligible {
-            let device_id = device.device_key().to_string();
-            {
-                let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if Self::already_sent_locked(&state, &round_key, &device_id)
-                    || Self::is_parked_locked(&state, &round_key, &device_id)
-                    || Self::is_inflight_locked(&state, &round_key, &device_id, None, now)
-                {
-                    continue;
+        let mut failed_ids: Vec<String> = Vec::new();
+        for (push_id, _, frame) in prepared {
+            if send_fn(frame).is_ok() {
+                queued += 1;
+            } else {
+                failed_ids.push(push_id);
+            }
+        }
+        if !failed_ids.is_empty() {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for push_id in failed_ids {
+                if let Some(kept) = state.pending.get_mut(&push_id) {
+                    kept.ts = now;
+                    kept.last_code = "local_send".to_string();
                 }
             }
-            if self.send_to_device(
-                device,
-                &plaintext,
-                kind,
-                &round_key,
-                &session_key,
-                completion_id,
-                0,
-                None,
-                0,
-                now,
-                seal_fn,
-                send_fn,
-            ) {
-                queued += 1;
-            }
+            self.persist_pending_locked(&mut state);
         }
         queued
     }
@@ -751,6 +826,11 @@ impl PushEngine {
             last_code: "queued".to_string(),
             status: status_base,
             parked: false,
+            plaintext_b64: if kind == KIND_QUOTA_RECOVERED {
+                BASE64_STD.encode(plaintext)
+            } else {
+                String::new()
+            },
         };
         // Persist pending BEFORE invoking network send so a synchronous receipt never races.
         {
@@ -858,19 +938,30 @@ impl PushEngine {
 
         let mut resent = 0usize;
         for (push_id, entry) in due {
-            let Some(&session) = live_by_key.get(&entry.session) else {
-                let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                state.pending.remove(&push_id);
-                self.persist_pending_locked(&mut state);
-                continue;
+            let stored_plaintext =
+                if entry.kind == KIND_QUOTA_RECOVERED && !entry.plaintext_b64.is_empty() {
+                    BASE64_STD.decode(&entry.plaintext_b64).ok()
+                } else {
+                    None
+                };
+            let session_opt = if stored_plaintext.is_some() {
+                None
+            } else {
+                let Some(&session) = live_by_key.get(&entry.session) else {
+                    let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    state.pending.remove(&push_id);
+                    self.persist_pending_locked(&mut state);
+                    continue;
+                };
+                let current_cid = derive_completion_id(session);
+                if current_cid != entry.completion {
+                    let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    state.pending.remove(&push_id);
+                    self.persist_pending_locked(&mut state);
+                    continue;
+                }
+                Some(session)
             };
-            let current_cid = derive_completion_id(session);
-            if current_cid != entry.completion {
-                let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                state.pending.remove(&push_id);
-                self.persist_pending_locked(&mut state);
-                continue;
-            }
             if entry.attempts >= MAX_ATTEMPTS {
                 let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(parked) = state.pending.get_mut(&push_id) {
@@ -899,13 +990,21 @@ impl PushEngine {
                     .throttle
                     .remove(&format!("{}:{}", entry.session, entry.kind));
             }
-            let Some(device) = devices.iter().find(|d| d.device_key() == entry.device) else {
+            let Some(device) = devices.iter().find(|d| {
+                d.device_key() == entry.device
+                    && !d.push_token.trim().is_empty()
+                    && d.allows(&entry.kind)
+            }) else {
                 let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 state.pending.remove(&push_id);
                 self.persist_pending_locked(&mut state);
                 continue;
             };
-            let plaintext = render_notification_plaintext(session, &entry.kind, now);
+            let plaintext = match (stored_plaintext, session_opt) {
+                (Some(bytes), _) => bytes,
+                (None, Some(session)) => render_notification_plaintext(session, &entry.kind, now),
+                (None, None) => continue,
+            };
             let ok = self.send_to_device(
                 device,
                 &plaintext,
@@ -949,6 +1048,499 @@ impl PushEngine {
             .sent
             .len()
     }
+
+    /// Returns true when at least one tracked unavailable Subswap account has reached or passed
+    /// its scheduled `reset_at` timestamp, signaling that a bounded live refresh probe should run.
+    pub fn needs_live_quota_refresh(&self, now: f64) -> bool {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .quota_unavailable
+            .values()
+            .any(|r| r.earliest_reset_unix.is_some_and(|t| now >= t))
+    }
+
+    /// Evaluates a `HostQuotaResponse` (`{ available, snapshot: { accounts: [...] } }`)
+    /// from the Subswap plugin. First valid snapshot establishes baseline without notifying;
+    /// subsequent snapshots fire `KIND_QUOTA_RECOVERED` strictly when a previously unavailable
+    /// account is freshly observed as available again.
+    pub fn on_quotas_snapshot<S, F>(
+        &self,
+        payload: &serde_json::Value,
+        devices: &[PushDevice],
+        now: f64,
+        mut seal_fn: S,
+        mut send_fn: F,
+    ) -> (usize, Vec<LocalNotificationEvent>)
+    where
+        S: FnMut(&PushDevice, &[u8]) -> Result<Vec<u8>>,
+        F: FnMut(PushFramePayload) -> Result<()>,
+    {
+        if payload
+            .get("available")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            return (0, Vec::new());
+        }
+        let Some(accounts) = payload
+            .pointer("/snapshot/accounts")
+            .and_then(serde_json::Value::as_array)
+        else {
+            return (0, Vec::new());
+        };
+
+        let parsed_accounts: Vec<EvaluatedQuotaAccount> = accounts
+            .iter()
+            .filter_map(|acc| evaluate_quota_account(acc, now))
+            .collect();
+
+        let mut recovered_events: Vec<LocalNotificationEvent> = Vec::new();
+        {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.quota_initialized {
+                for acc in &parsed_accounts {
+                    if acc.authoritative_observation && acc.is_unavailable {
+                        state.quota_unavailable.insert(
+                            acc.composite_id.clone(),
+                            QuotaUnavailableRecord {
+                                earliest_reset_unix: acc.earliest_exhausted_reset,
+                                blockers: acc.blockers.clone(),
+                            },
+                        );
+                    }
+                }
+                state.quota_initialized = true;
+                return (0, Vec::new());
+            }
+
+            let present_ids: std::collections::HashSet<&str> = parsed_accounts
+                .iter()
+                .map(|a| a.composite_id.as_str())
+                .collect();
+            // Prune accounts deleted from Subswap only when snapshot has real account rows.
+            if !parsed_accounts.is_empty() {
+                state
+                    .quota_unavailable
+                    .retain(|k, _| present_ids.contains(k.as_str()));
+            }
+
+            for acc in parsed_accounts {
+                if !acc.authoritative_observation {
+                    continue;
+                }
+                if acc.is_unavailable {
+                    let record = state.quota_unavailable.entry(acc.composite_id).or_default();
+                    record.earliest_reset_unix = acc.earliest_exhausted_reset;
+                    record.blockers.extend(acc.blockers);
+                } else if let Some(previous) = state.quota_unavailable.get(&acc.composite_id) {
+                    // An omitted serial window cannot prove that its limit cleared.
+                    if !previous.blockers.is_subset(&acc.observed) {
+                        continue;
+                    }
+                    // Only declare recovery when no gating window is sitting on an unrefreshed
+                    // past `reset_at` timestamp (passing wall-clock reset alone never proves recovery).
+                    if acc.has_unrefreshed_due_reset {
+                        continue;
+                    }
+                    state.quota_unavailable.remove(&acc.composite_id);
+                    let obs_anchor = acc.cached_at_unix.unwrap_or(now).round() as i64;
+                    let recovery_id = format!("quota:{}:{obs_anchor}", acc.composite_id);
+                    recovered_events.push(LocalNotificationEvent {
+                        key: format!("quotas:{}:{}", acc.provider, acc.account_id),
+                        title: format!("{} · {}", acc.provider_display, acc.display_label),
+                        runtime: acc.provider_display,
+                        cwd: String::new(),
+                        body: acc.remaining_summary,
+                        kind: KIND_QUOTA_RECOVERED.to_string(),
+                        completion_id: recovery_id,
+                        ts: now,
+                    });
+                }
+            }
+        }
+
+        let mut queued = 0usize;
+        for ev in &recovered_events {
+            queued += self.emit_custom_event(ev, devices, now, &mut seal_fn, &mut send_fn);
+        }
+        (queued, recovered_events)
+    }
+
+    fn emit_custom_event<S, F>(
+        &self,
+        ev: &LocalNotificationEvent,
+        devices: &[PushDevice],
+        now: f64,
+        seal_fn: &mut S,
+        send_fn: &mut F,
+    ) -> usize
+    where
+        S: FnMut(&PushDevice, &[u8]) -> Result<Vec<u8>>,
+        F: FnMut(PushFramePayload) -> Result<()>,
+    {
+        if ev.key.is_empty() {
+            return 0;
+        }
+        let eligible: Vec<&PushDevice> = devices
+            .iter()
+            .filter(|d| !d.push_token.trim().is_empty() && d.allows(&ev.kind))
+            .collect();
+        if eligible.is_empty() {
+            return 0;
+        }
+        let round_key = round_key_for(&ev.key, &ev.completion_id, &ev.kind, &ev.kind);
+        let throttle_key = format!("{}:{}", ev.key, ev.kind);
+        {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((last_ts, last_round)) = state.throttle.get(&throttle_key) {
+                if (now - *last_ts) < THROTTLE_SECONDS && last_round == &round_key {
+                    return 0;
+                }
+            }
+            state
+                .throttle
+                .insert(throttle_key, (now, round_key.clone()));
+        }
+
+        let plaintext = serde_json::to_vec(&json!({
+            "key": ev.key,
+            "title": ev.title,
+            "runtime": ev.runtime,
+            "cwd": ev.cwd,
+            "body": ev.body,
+            "kind": ev.kind,
+            "ts": ev.ts,
+        }))
+        .unwrap_or_default();
+
+        let mut queued = 0usize;
+        for device in eligible {
+            let device_id = device.device_key().to_string();
+            {
+                let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if Self::already_sent_locked(&state, &round_key, &device_id)
+                    || Self::is_parked_locked(&state, &round_key, &device_id)
+                    || Self::is_inflight_locked(&state, &round_key, &device_id, None, now)
+                {
+                    continue;
+                }
+            }
+            if self.send_to_device(
+                device,
+                &plaintext,
+                &ev.kind,
+                &round_key,
+                &ev.key,
+                &ev.completion_id,
+                0,
+                None,
+                0,
+                now,
+                seal_fn,
+                send_fn,
+            ) {
+                queued += 1;
+            }
+        }
+        queued
+    }
+}
+
+struct EvaluatedQuotaAccount {
+    composite_id: String,
+    provider: String,
+    provider_display: String,
+    account_id: String,
+    display_label: String,
+    cached_at_unix: Option<f64>,
+    authoritative_observation: bool,
+    is_unavailable: bool,
+    has_unrefreshed_due_reset: bool,
+    earliest_exhausted_reset: Option<f64>,
+    blockers: std::collections::HashSet<String>,
+    observed: std::collections::HashSet<String>,
+    remaining_summary: String,
+}
+
+fn parse_rfc3339_unix(raw: Option<&str>) -> Option<f64> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let dt = chrono::DateTime::parse_from_rfc3339(s).ok()?;
+    Some(dt.timestamp_millis() as f64 / 1000.0)
+}
+
+fn quota_duration_seconds(window: &str) -> Option<u64> {
+    match window {
+        "five_hour" => Some(18_000),
+        "seven_day" => Some(604_800),
+        "month" => Some(2_592_000),
+        _ => {
+            let unit = window.chars().last()?;
+            let num_str = &window[..window.len().saturating_sub(unit.len_utf8())];
+            let val: u64 = num_str.parse().ok()?;
+            if val == 0 {
+                return None;
+            }
+            let mult = match unit {
+                'd' => 86_400,
+                'h' => 3_600,
+                'm' => 60,
+                's' => 1,
+                _ => return None,
+            };
+            val.checked_mul(mult)
+        }
+    }
+}
+
+fn quota_pool_components(window: &str) -> Option<(String, String)> {
+    if quota_duration_seconds(window).is_some() {
+        return None;
+    }
+    for known in ["five_hour", "seven_day", "month"] {
+        let suffix = format!("_{known}");
+        if let Some(prefix) = window.strip_suffix(&suffix) {
+            if !prefix.is_empty() {
+                return Some((prefix.to_ascii_lowercase(), known.to_string()));
+            }
+        }
+    }
+    let idx = window.rfind('_')?;
+    let prefix = &window[..idx];
+    let token = &window[idx + 1..];
+    if !prefix.is_empty() && quota_duration_seconds(token).is_some() {
+        Some((prefix.to_ascii_lowercase(), token.to_string()))
+    } else {
+        None
+    }
+}
+
+fn quota_pool_key(window: &str, note: Option<&str>) -> Option<String> {
+    if window == "reset_credits" {
+        return None;
+    }
+    if let Some((pk, _)) = quota_pool_components(window) {
+        return Some(pk);
+    }
+    if let Some(raw) = note.map(str::trim) {
+        if let Some((group, _)) = raw.split_once(" · ") {
+            let g = group.trim();
+            if !g.is_empty() {
+                return Some(g.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn short_quota_window_label(window: &str) -> String {
+    let token = quota_pool_components(window)
+        .map(|(_, tok)| tok)
+        .unwrap_or_else(|| window.to_string());
+    match token.as_str() {
+        "five_hour" => "5h".to_string(),
+        "seven_day" => "7d".to_string(),
+        "month" => "30d".to_string(),
+        "first_party_models" => "1st".to_string(),
+        "api" => "API".to_string(),
+        "credits" => "Credits".to_string(),
+        _ => token,
+    }
+}
+
+fn provider_display_name(provider: &str, explicit: Option<&str>) -> String {
+    if let Some(exp) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((first, _)) = exp.split_once(" / ") {
+            return first.trim().to_string();
+        }
+        return exp.to_string();
+    }
+    match provider {
+        "antigravity" => "Antigravity".to_string(),
+        "claude" => "Claude".to_string(),
+        "codex" => "Codex".to_string(),
+        "cursor" => "Cursor".to_string(),
+        "opencode" => "OpenCode".to_string(),
+        "pi" => "Pi".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Subswap".to_string(),
+            }
+        }
+    }
+}
+
+fn evaluate_quota_account(acc: &serde_json::Value, now: f64) -> Option<EvaluatedQuotaAccount> {
+    let provider = acc.get("provider")?.as_str()?.trim().to_ascii_lowercase();
+    let account_id = acc.get("id")?.as_str()?.trim().to_string();
+    if provider.is_empty() || account_id.is_empty() {
+        return None;
+    }
+    let provider_display = provider_display_name(
+        &provider,
+        acc.get("provider_display_name")
+            .and_then(serde_json::Value::as_str),
+    );
+    let display_label = acc
+        .get("display_label")
+        .or_else(|| acc.get("name"))
+        .or_else(|| acc.get("email"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&account_id)
+        .to_string();
+
+    let fetch_state = acc
+        .get("fetch_state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("ready");
+    let has_error = acc
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|e| !e.trim().is_empty());
+    let cached_at_unix =
+        parse_rfc3339_unix(acc.get("cached_at").and_then(serde_json::Value::as_str));
+
+    #[derive(Clone)]
+    struct ParsedQuota {
+        window: String,
+        pool_key: String,
+        known: bool,
+        exhausted: bool,
+        remaining_pct: Option<i64>,
+        reset_unix: Option<f64>,
+    }
+
+    let mut gating = Vec::new();
+    if let Some(arr) = acc.get("quotas").and_then(serde_json::Value::as_array) {
+        for q in arr {
+            let Some(window) = q.get("window").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if window == "reset_credits" {
+                continue;
+            }
+            let status = q
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let usage = q.get("used").and_then(serde_json::Value::as_i64);
+            let used = usage.unwrap_or(0);
+            let limit = q
+                .get("limit")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let note = q.get("note").and_then(serde_json::Value::as_str);
+            let known = limit > 0
+                && (status == "exhausted"
+                    || (!matches!(status, "" | "unknown" | "failed" | "error")
+                        && usage.is_some_and(|v| v >= 0)));
+            let exhausted = known && (status == "exhausted" || used >= limit);
+            let remaining_pct = if known {
+                let frac = (1.0 - (used as f64 / limit as f64)).clamp(0.0, 1.0);
+                Some((frac * 100.0).round() as i64)
+            } else {
+                None
+            };
+            let reset_unix =
+                parse_rfc3339_unix(q.get("reset_at").and_then(serde_json::Value::as_str));
+            let pool_key = quota_pool_key(window, note).unwrap_or_default();
+            gating.push(ParsedQuota {
+                window: window.to_string(),
+                pool_key,
+                known,
+                exhausted,
+                remaining_pct,
+                reset_unix,
+            });
+        }
+    }
+
+    // A serial pool is blocked by one exhausted window, but every window
+    // must be known to prove availability. Parallel pools need one open path.
+    let mut pools: HashMap<&str, Vec<&ParsedQuota>> = HashMap::new();
+    for q in &gating {
+        pools.entry(q.pool_key.as_str()).or_default().push(q);
+    }
+    let named_parallel = pools.keys().filter(|k| !k.is_empty()).count() >= 2;
+    let (blocked, available) = if provider == "cursor" {
+        (
+            gating.iter().all(|q| q.exhausted),
+            gating.iter().any(|q| q.known && !q.exhausted),
+        )
+    } else if named_parallel {
+        (
+            pools
+                .values()
+                .all(|group| group.iter().any(|q| q.exhausted)),
+            pools
+                .values()
+                .any(|group| group.iter().all(|q| q.known && !q.exhausted)),
+        )
+    } else {
+        (
+            gating.iter().any(|q| q.exhausted),
+            gating.iter().all(|q| q.known && !q.exhausted),
+        )
+    };
+    let authoritative_observation = !matches!(fetch_state, "failed" | "unknown")
+        && !has_error
+        && !gating.is_empty()
+        && (blocked || available);
+    let is_unavailable = blocked && authoritative_observation;
+
+    let has_unrefreshed_due_reset = gating.iter().any(|q| {
+        q.reset_unix
+            .is_some_and(|r| now >= r && cached_at_unix.is_none_or(|c| c < r))
+    });
+
+    let earliest_exhausted_reset = gating
+        .iter()
+        .filter(|q| q.exhausted)
+        .filter_map(|q| q.reset_unix)
+        .reduce(f64::min);
+
+    let mut summary_parts = Vec::new();
+    for q in gating.iter().filter(|q| q.known).take(4) {
+        if let Some(rem) = q.remaining_pct {
+            let prefix = if !q.pool_key.is_empty() {
+                format!("{} {}", q.pool_key, short_quota_window_label(&q.window))
+            } else {
+                short_quota_window_label(&q.window)
+            };
+            summary_parts.push(format!("{prefix} {rem}%"));
+        }
+    }
+    let remaining_summary = summary_parts.join(" · ");
+
+    Some(EvaluatedQuotaAccount {
+        composite_id: format!("{provider}/{account_id}"),
+        blockers: gating
+            .iter()
+            .filter(|q| provider != "cursor" && !named_parallel && q.exhausted)
+            .map(|q| q.window.clone())
+            .collect(),
+        observed: gating
+            .iter()
+            .filter(|q| q.known)
+            .map(|q| q.window.clone())
+            .collect(),
+        provider,
+        provider_display,
+        account_id,
+        display_label,
+        cached_at_unix,
+        authoritative_observation,
+        is_unavailable,
+        has_unrefreshed_due_reset,
+        earliest_exhausted_reset,
+        remaining_summary,
+    })
 }
 
 #[cfg(test)]
@@ -1027,6 +1619,7 @@ mod tests {
             notify_completed: completed,
             notify_aborted: aborted,
             notify_transient: false,
+            notify_quota_recovered: false,
         }
     }
 
@@ -1401,6 +1994,227 @@ mod tests {
         assert_eq!(q_esc, 1);
         assert_eq!(ev_esc.len(), 1);
         assert_eq!(ev_esc[0].kind, KIND_ABORTED);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_serial_window_is_not_recovery() {
+        let dir = temp_dir("serial-incomplete");
+        let engine = PushEngine::open(dir.clone());
+        for (i, status) in ["exhausted", "missing", "unknown", "ok"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut quotas = vec![json!({"window":"week","status":"ok","used":1,"limit":100})];
+            if status != "missing" {
+                quotas.push(json!({"window":"day","status":status,"used":5,"limit":100}));
+            }
+            let snapshot = json!({"available":true,"snapshot":{"accounts":[
+                {"id":"a","provider":"codex","quotas":quotas}
+            ]}});
+            let (_, events) = engine.on_quotas_snapshot(
+                &snapshot,
+                &[],
+                1000.0 + i as f64,
+                |_, _| panic!("seal"),
+                |_| panic!("send"),
+            );
+            assert_eq!(events.len(), usize::from(status == "ok"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quota_unknown_does_not_recover_and_retry_respects_current_registration() {
+        let dir = temp_dir("quota-incomplete");
+        let engine = PushEngine::open(dir.clone());
+        let mut devices = [
+            test_device("off", true, true),
+            test_device("no-token", true, true),
+        ];
+        for d in &mut devices {
+            d.notify_quota_recovered = true;
+        }
+        let snapshot = |status: &str| {
+            json!({
+                "available": true, "snapshot": {"accounts": [{
+                    "provider": "cursor", "id": "a", "quotas": [
+                        {"window":"a","status":"exhausted","used":100,"limit":100},
+                        {"window":"b","status":status,"used":10,"limit":100}
+                    ]
+                }]}
+            })
+        };
+        for (i, status) in ["exhausted", "unknown", "ok"].into_iter().enumerate() {
+            let (count, events) = engine.on_quotas_snapshot(
+                &snapshot(status),
+                &devices,
+                1000.0 + i as f64,
+                |_, pt| Ok(pt.to_vec()),
+                |_| Ok(()),
+            );
+            assert_eq!((count, events.len()), if i == 2 { (2, 1) } else { (0, 0) });
+        }
+        assert_eq!(engine.pending_count(), 2);
+        devices[0].notify_quota_recovered = false;
+        devices[1].push_token.clear();
+        engine.retry_due(
+            &[],
+            &devices,
+            3000.0,
+            &mut |_, _| panic!("sealed"),
+            &mut |_| panic!("sent"),
+        );
+        assert_eq!(engine.pending_count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn subswap_quota_recovery_baseline_pool_rules_reset_due_and_device_preference() {
+        let dir = temp_dir("quota-recovery");
+        let engine = PushEngine::open(dir.clone());
+        let mut dev_opted_in = test_device("iphone-quota-on", true, true);
+        dev_opted_in.notify_quota_recovered = true;
+        let dev_opted_out = test_device("iphone-quota-off", true, true);
+        let devices = vec![dev_opted_in, dev_opted_out];
+        let mut frames = Vec::new();
+
+        // T=1000 (2026-12-12T13:00:00Z = 1797080400):
+        // Baseline has codex exhausted (resets at 13:10:00Z = 1797081000) and antigravity
+        // only 1 of 2 named pools exhausted (so antigravity is STILL AVAILABLE).
+        let t0 = 1_797_080_400.0;
+        let snap0 = json!({
+            "available": true,
+            "snapshot": {
+                "accounts": [
+                    {
+                        "id": "dev@example.com",
+                        "provider": "codex",
+                        "fetch_state": "ready",
+                        "cached_at": "2026-12-12T12:59:00Z",
+                        "quotas": [
+                            { "window": "five_hour", "used": 100, "limit": 100, "status": "exhausted", "reset_at": "2026-12-12T13:10:00Z" },
+                            { "window": "seven_day", "used": 20, "limit": 100, "status": "ok", "reset_at": "2026-12-19T00:00:00Z" }
+                        ]
+                    },
+                    {
+                        "id": "multi@example.com",
+                        "provider": "antigravity",
+                        "fetch_state": "ready",
+                        "cached_at": "2026-12-12T12:59:00Z",
+                        "quotas": [
+                            { "window": "gemini_5h", "used": 100, "limit": 100, "status": "exhausted", "note": "Gemini · 5h" },
+                            { "window": "claude_5h", "used": 40, "limit": 100, "status": "ok", "note": "Claude/GPT · 5h" }
+                        ]
+                    }
+                ]
+            }
+        });
+        let (q0, ev0) = engine.on_quotas_snapshot(
+            &snap0,
+            &devices,
+            t0,
+            |_, pt| Ok(pt.to_vec()),
+            |f| {
+                frames.push(f);
+                Ok(())
+            },
+        );
+        assert_eq!(q0, 0, "baseline must never emit historical notifications");
+        assert!(ev0.is_empty());
+        assert!(!engine.needs_live_quota_refresh(t0));
+
+        // T=13:11:00Z (past 13:10:00Z reset_at), BEFORE live refresh:
+        // needs_live_quota_refresh must be true, and even if status flipped without updating cached_at,
+        // unrefreshed due reset must block false recovery.
+        let t1 = 1_797_081_060.0;
+        assert!(engine.needs_live_quota_refresh(t1));
+        let stale_unprobed = json!({
+            "available": true,
+            "snapshot": {
+                "accounts": [
+                    {
+                        "id": "dev@example.com",
+                        "provider": "codex",
+                        "fetch_state": "stale",
+                        "cached_at": "2026-12-12T12:59:00Z",
+                        "quotas": [
+                            { "window": "five_hour", "used": 0, "limit": 100, "status": "ok", "reset_at": "2026-12-12T13:10:00Z" },
+                            { "window": "seven_day", "used": 20, "limit": 100, "status": "ok", "reset_at": "2026-12-19T00:00:00Z" }
+                        ]
+                    }
+                ]
+            }
+        });
+        let (q_stale, ev_stale) = engine.on_quotas_snapshot(
+            &stale_unprobed,
+            &devices,
+            t1,
+            |_, pt| Ok(pt.to_vec()),
+            |f| {
+                frames.push(f);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            q_stale, 0,
+            "cached_at older than reset_at must not fire recovery"
+        );
+        assert!(ev_stale.is_empty());
+
+        // Fresh observation after reset (cached_at = 13:11:05Z, new reset_at = 18:11:05Z):
+        // Fires KIND_QUOTA_RECOVERED ONLY to iphone-quota-on (1 APNs frame + 1 LocalNotificationEvent)!
+        let fresh_recovered = json!({
+            "available": true,
+            "snapshot": {
+                "accounts": [
+                    {
+                        "id": "dev@example.com",
+                        "provider": "codex",
+                        "fetch_state": "ready",
+                        "cached_at": "2026-12-12T13:11:05Z",
+                        "quotas": [
+                            { "window": "five_hour", "used": 0, "limit": 100, "status": "ok", "reset_at": "2026-12-12T18:11:05Z" },
+                            { "window": "seven_day", "used": 20, "limit": 100, "status": "ok", "reset_at": "2026-12-19T00:00:00Z" }
+                        ]
+                    }
+                ]
+            }
+        });
+        let (q2, ev2) = engine.on_quotas_snapshot(
+            &fresh_recovered,
+            &devices,
+            t1 + 5.0,
+            |_, pt| Ok(pt.to_vec()),
+            |f| {
+                frames.push(f);
+                Ok(())
+            },
+        );
+        assert_eq!(q2, 1);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].token, "tok-iphone-quota-on");
+        assert_eq!(ev2.len(), 1);
+        assert_eq!(ev2[0].kind, KIND_QUOTA_RECOVERED);
+        assert_eq!(ev2[0].key, "quotas:codex:dev@example.com");
+        assert_eq!(ev2[0].title, "Codex · dev@example.com");
+        assert!(ev2[0].body.contains("5h 100%"));
+        assert!(!engine.needs_live_quota_refresh(t1 + 5.0));
+
+        // Repeated polling of the recovered snapshot must NOT re-fire.
+        let (q_dup, ev_dup) = engine.on_quotas_snapshot(
+            &fresh_recovered,
+            &devices,
+            t1 + 25.0,
+            |_, pt| Ok(pt.to_vec()),
+            |f| {
+                frames.push(f);
+                Ok(())
+            },
+        );
+        assert_eq!(q_dup, 0);
+        assert!(ev_dup.is_empty());
 
         let _ = fs::remove_dir_all(dir);
     }

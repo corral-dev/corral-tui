@@ -69,6 +69,9 @@ def empty_state(now: float | None = None) -> dict[str, Any]:
         "last_consolidation_at": 0.0,
         "groups": {},
         "group_redirects": {},
+        "group_order": [],
+        "member_order": {},
+        "order_rebased_at": 0.0,
         "assignments": {},
         "unassigned_since": {},
         "unassigned_fp": {},
@@ -98,6 +101,28 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
         if isinstance(raw.get("group_redirects"), dict)
         else {}
     )
+    raw_group_order = raw.get("group_order")
+    if isinstance(raw_group_order, list):
+        seen_g: set[str] = set()
+        out["group_order"] = [
+            gid for item in raw_group_order
+            if isinstance(item, str) and (gid := item.strip()) and not (gid in seen_g or seen_g.add(gid))
+        ]
+    raw_member_order = raw.get("member_order")
+    if isinstance(raw_member_order, dict):
+        norm_members: dict[str, list[str]] = {}
+        for bucket, items in raw_member_order.items():
+            if not isinstance(bucket, str) or not isinstance(items, list):
+                continue
+            seen_m: set[str] = set()
+            clean_items = [
+                skey for item in items
+                if isinstance(item, str) and (skey := item.strip()) and not (skey in seen_m or seen_m.add(skey))
+            ]
+            if clean_items:
+                norm_members[bucket] = clean_items
+        out["member_order"] = norm_members
+    out["order_rebased_at"] = float(raw.get("order_rebased_at") or 0.0)
     out["assignments"] = dict(raw.get("assignments") or {}) if isinstance(raw.get("assignments"), dict) else {}
     out["unassigned_since"] = (
         {str(k): float(v) for k, v in raw.get("unassigned_since", {}).items() if isinstance(v, (int, float))}

@@ -59,15 +59,42 @@ class SmartlistRpcServer:
 
     @staticmethod
     def _snapshot_sig(payload: dict[str, Any]) -> str:
-        # Exclude volatile wall-clock generated_at so unchanged projections do not spam events.
-        stable = {k: v for k, v in payload.items() if k != "generated_at"}
+        # Exclude volatile wall-clock generated_at, group last_active_at, and per-member mtime ticks
+        # so background agent activity does not spam identical taxonomy snapshots every 10s.
+        def _strip_members(items: Any) -> Any:
+            if not isinstance(items, list):
+                return items
+            return [
+                {mk: mv for mk, mv in m.items() if mk != "mtime"} if isinstance(m, dict) else m
+                for m in items
+            ]
+
+        stable: dict[str, Any] = {}
+        for k, v in payload.items():
+            if k == "generated_at":
+                continue
+            if k == "groups" and isinstance(v, list):
+                stable[k] = [
+                    {
+                        gk: (_strip_members(gv) if gk == "sessions" else gv)
+                        for gk, gv in grp.items()
+                        if gk != "last_active_at"
+                    }
+                    if isinstance(grp, dict)
+                    else grp
+                    for grp in v
+                ]
+            elif k in {"staging_new", "fallback_recent", "pinned_active"}:
+                stable[k] = _strip_members(v)
+            else:
+                stable[k] = v
         return json.dumps(stable, sort_keys=True, ensure_ascii=False)
 
-    def _emit_snapshot_if_changed(self, payload: dict[str, Any]) -> None:
+    def _emit_snapshot_if_changed(self, payload: dict[str, Any], *, force: bool = False) -> None:
         sig = self._snapshot_sig(payload)
         emit = False
         with self._watch_lock:
-            if self._watching and sig != self._last_sig:
+            if self._watching and (force or sig != self._last_sig):
                 self._last_sig = sig
                 emit = True
         if emit:
@@ -115,7 +142,7 @@ class SmartlistRpcServer:
                         )
                         snap = result.get("snapshot")
                         if isinstance(snap, dict):
-                            self._emit_snapshot_if_changed(snap)
+                            self._emit_snapshot_if_changed(snap, force=True)
                     except Exception:
                         pass
                     with self._refresh_state_lock:

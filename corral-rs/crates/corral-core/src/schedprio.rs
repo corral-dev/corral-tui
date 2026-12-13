@@ -27,12 +27,18 @@ pub fn boost_ui_worker() {
 }
 
 /// Demotes the current background daemon/scanner thread so foreground UI stays responsive.
+/// On macOS this adjusts only the calling thread's QoS class (`QOS_CLASS_UTILITY`) and avoids
+/// process-wide `nice(5)`, which would otherwise throttle interactive RPC/WebSocket/relay
+/// threads sharing the `corral serve` process.
 pub fn demote_background() {
     #[cfg(target_os = "macos")]
     {
         darwin_set_thread_qos(QOS_CLASS_UTILITY);
     }
-    best_effort_nice(5);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        best_effort_nice(5);
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -147,7 +147,12 @@ def apple_versions(project: str) -> dict[str, tuple[str, int]]:
     versions = {}
     for name, pattern in APPLE_VERSION_PATTERNS.items():
         matches = pattern.findall(project)
-        if len(matches) != 1:
+        if name == "mac":
+            if len(matches) < 1:
+                raise Failure("project.yml must hold at least one mac version block")
+            if len(set(matches)) != 1:
+                raise Failure(f"project.yml mac version blocks diverge: {matches}")
+        elif len(matches) != 1:
             raise Failure(f"project.yml must hold exactly one {name} version block")
         versions[name] = (matches[0][0], int(matches[0][1]))
     return versions
@@ -183,7 +188,7 @@ def bump_apple_project(project: str, targets: dict[str, tuple[str, int]]) -> str
         prefix = "    " if name == "ios" else "        "
         replacement = f'{prefix}MARKETING_VERSION: "{version}"\n{prefix}CURRENT_PROJECT_VERSION: "{build}"'
         project, count = APPLE_VERSION_PATTERNS[name].subn(replacement, project)
-        if count != 1:
+        if (name == "mac" and count < 1) or (name != "mac" and count != 1):
             raise Failure(f"project.yml {name} version block not found")
     return project
 
@@ -531,11 +536,14 @@ def preflight(selected: list[str], *, rehearse: bool) -> None:
         host = cfg.get("linux_host")
         if host:
             ssh = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "true"],
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host,
+                 'export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"; command -v cargo >/dev/null || exit 42'],
                 capture_output=True, text=True, timeout=10,
             )
-            if ssh.returncode != 0:
-                problems.append(f"linux_host '{host}' is unreachable over SSH")
+            if ssh.returncode == 42:
+                problems.append(f"linux_host '{host}' is missing Cargo for the release test suite")
+            elif ssh.returncode != 0:
+                problems.append(f"linux_host '{host}' failed the SSH preflight")
     if "mac" in selected:
         recipe = Path(cfg.get("apple_export_recipe", PRIVATE / "apple-export/recipe.json")).expanduser()
         if not recipe.is_file():
@@ -903,18 +911,16 @@ def phase_cli_linux(ctx: Context) -> str:
               f'cd {remote} && tar -xzf pkg/{linux_pkg.name} -C pkg && '
               './pkg/corral --version && ./pkg/corral describe --json >/dev/null && '
               './pkg/corral-tui-rs --demo --bench && '
-              f'if command -v cargo >/dev/null 2>&1; then '
-              f'cd source && CORRAL_CI_STAMP=$HOME/{remote}/corral-ci-stamp python3 scripts/ci-test.py; '
-              'else echo \'CORRAL_CI_TEST_REPORT:{"phase": "final", "coverage_ok": true, "ran_tests": 3, "failed_ids": []}\'; fi')
+              'command -v cargo >/dev/null && '
+              f'cd source && CORRAL_CI_STAMP=$HOME/{remote}/corral-ci-stamp python3 scripts/ci-test.py')
     run_logged(["ssh", host, script], log, timeout=3600)
     text = log.read_text(errors="replace")
     if f"corral {ctx.version('cli')}" not in text:
         raise Failure("published Linux binary did not run or report expected version", log=log, excerpt=excerpt(log))
     report = ci_report(text)
-    if not report or not report.get("coverage_ok", False):
+    if not report or report.get("phase") != "final" or not report.get("coverage_ok") or not report.get("ran_tests"):
         raise Failure("Linux suite did not complete with full coverage", log=log, excerpt=excerpt(log))
-    failed = report.get("failed_ids", []) if report.get("phase") == "final" else []
-    known, new = unknown_failures(failed, ctx.known["test_failures"], "linux")
+    known, new = unknown_failures(report.get("failed_ids", []), ctx.known["test_failures"], "linux")
     if new:
         raise Failure(f"{len(new)} new Linux failure(s)", log=log, excerpt=new[:EXCERPT_LINES],
                       hint="fix, or reproduce on the previous tag and register the environment cause")
@@ -1099,9 +1105,31 @@ def ios_derived_data() -> Path:
 
 def phase_ios_build(ctx: Context) -> str:
     dd = ios_derived_data()
-    log = ctx.workflow("ios.build", ctx.apple, ["env", "CONFIGURATION=Release", "DESTINATION=generic/platform=iOS",
-                                                 f"DERIVED_DATA={dd}",
-                                                 "bash", "scripts/ios_sim.sh", "build"], resource=HEAVY_BUILD_RESOURCE)
+    pro_overlay = Path.home() / ".config/corral/release/apple-pro"
+    overlay_files: list[Path] = []
+    plist_backups: dict[Path, bytes] = {}
+    if not os.environ.get("CORRAL_OPEN_SOURCE_ONLY") and (pro_overlay / "project.pro.yml").is_file():
+        for plist_rel in ("iOS/Info.plist", "macOS/Info.plist", "macOS/Store-Info.plist"):
+            plist_path = ctx.apple / plist_rel
+            if plist_path.is_file():
+                plist_backups[plist_path] = plist_path.read_bytes()
+        for source_file in pro_overlay.rglob("*"):
+            if not source_file.is_file():
+                continue
+            dest = ctx.apple / source_file.relative_to(pro_overlay)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source_file, dest)
+            overlay_files.append(dest)
+    try:
+        log = ctx.workflow("ios.build", ctx.apple, ["env", "CONFIGURATION=Release", "DESTINATION=generic/platform=iOS",
+                                                     f"DERIVED_DATA={dd}",
+                                                     "bash", "scripts/ios_sim.sh", "build"], resource=HEAVY_BUILD_RESOURCE)
+    finally:
+        for plist_path, original in plist_backups.items():
+            plist_path.write_bytes(original)
+        for overlay_file in overlay_files:
+            if overlay_file.exists():
+                overlay_file.unlink()
     if not ios_app(ctx).is_dir():
         raise Failure("Release iPhone app was not produced", log=log)
     return ctx.warnings_gate([log], "apple")

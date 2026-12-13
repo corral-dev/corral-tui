@@ -961,9 +961,18 @@ struct CodexReaderState {
     pending_map: HashMap<String, String>,
     async_order: Vec<String>,
     async_pending: HashMap<String, HashSet<usize>>,
+    async_questions: HashMap<String, Vec<Value>>,
     activity_token: Option<String>,
     observed_at: f64,
     initialized: bool,
+}
+
+/// Active Codex `request_user_input_async` prompt state for `session.prompts`.
+#[derive(Clone, Debug)]
+pub struct CodexAsyncQuestionState {
+    pub request_id: String,
+    pub questions: Vec<Value>,
+    pub remaining: HashSet<usize>,
 }
 
 type CodexReaderCache = Mutex<(VecDeque<String>, HashMap<String, CodexReaderState>)>;
@@ -1052,14 +1061,15 @@ fn compact_codex_entry(entry: &Value) -> Option<Value> {
                 Some(v.clone())
             }
         });
-        let q_count = args
+        let raw_questions = args
             .as_ref()
             .and_then(|a| a.get("questions"))
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(1)
-            .max(1);
+            .and_then(Value::as_array);
+        let q_count = raw_questions.map(Vec::len).unwrap_or(1).max(1);
         compact.insert("question_count".to_string(), Value::from(q_count));
+        if let Some(qs) = raw_questions {
+            compact.insert("questions".to_string(), Value::Array(qs.clone()));
+        }
     } else if matches!(kind, "function_call_output" | "custom_tool_call_output") {
         compact.insert(
             "output".to_string(),
@@ -1194,7 +1204,8 @@ fn read_codex_attention_delta(path: &Path, state: &mut CodexReaderState) -> Opti
 }
 
 fn inspect_codex_entries(
-    session: &SnapshotSession,
+    live: bool,
+    fallback_observed_at: f64,
     entries: &[Value],
     state: &mut CodexReaderState,
 ) -> AttentionEvidence {
@@ -1206,7 +1217,7 @@ fn inspect_codex_entries(
     let mut observed_at = if state.initialized && state.observed_at > 0.0 {
         state.observed_at
     } else {
-        stable_observed_at(session)
+        fallback_observed_at
     };
     let mut seen_any = state.initialized;
 
@@ -1226,13 +1237,18 @@ fn inspect_codex_entries(
         let mut relevant = false;
         if let Some(text) = codex_user_message_text(entry) {
             settle_codex_async_user_text(&text, &mut state.async_pending);
+            state
+                .async_questions
+                .retain(|id, _| state.async_pending.contains_key(id));
             relevant = true;
         } else if payload_type == "task_started" {
             state.async_pending.clear();
+            state.async_questions.clear();
             phase = "working".to_string();
             relevant = true;
         } else if payload_type == "task_complete" {
             state.async_pending.clear();
+            state.async_questions.clear();
             state.pending_map.clear();
             phase = "idle".to_string();
             if let Some(tok) = native
@@ -1244,6 +1260,7 @@ fn inspect_codex_entries(
             relevant = true;
         } else if payload_type == "turn_aborted" {
             state.async_pending.clear();
+            state.async_questions.clear();
             state.pending_map.clear();
             phase = "idle".to_string();
             if let Some(tok) = native
@@ -1255,15 +1272,13 @@ fn inspect_codex_entries(
             relevant = true;
         } else if payload_type == "error" {
             state.async_pending.clear();
+            state.async_questions.clear();
             phase = "idle".to_string();
             relevant = true;
         } else if payload_type == "item_completed" {
             if let Some(item) = payload.get("item").and_then(Value::as_object) {
-                let q_len = item
-                    .get("questions")
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                    .unwrap_or(0);
+                let raw_qs = item.get("questions").and_then(Value::as_array);
+                let q_len = raw_qs.map(Vec::len).unwrap_or(0);
                 let is_async_q = item.get("type").and_then(Value::as_str) == Some("AgentMessage")
                     && item.get("delivery").and_then(Value::as_str) == Some("async")
                     && q_len > 0;
@@ -1271,6 +1286,9 @@ fn inspect_codex_entries(
                     if let Some(id) = item.get("id").and_then(value_to_native_string) {
                         if !state.async_pending.contains_key(&id) {
                             state.async_order.push(id.clone());
+                        }
+                        if let Some(qs) = raw_qs {
+                            state.async_questions.insert(id.clone(), qs.clone());
                         }
                         state
                             .async_pending
@@ -1287,10 +1305,10 @@ fn inspect_codex_entries(
                 .or_else(|| payload.get("id"))
                 .and_then(value_to_native_string)
             {
-                let q_len = payload
-                    .get("question_count")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
+                let parsed_questions: Option<Vec<Value>> = payload
+                    .get("questions")
+                    .and_then(Value::as_array)
+                    .cloned()
                     .or_else(|| {
                         let args = payload.get("arguments").and_then(|v| {
                             if let Some(s) = v.as_str() {
@@ -1302,12 +1320,20 @@ fn inspect_codex_entries(
                         args.as_ref()
                             .and_then(|a| a.get("questions"))
                             .and_then(Value::as_array)
-                            .map(Vec::len)
-                    })
+                            .cloned()
+                    });
+                let q_len = payload
+                    .get("question_count")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .or_else(|| parsed_questions.as_ref().map(Vec::len))
                     .unwrap_or(1)
                     .max(1);
                 if !state.async_pending.contains_key(&call_id) {
                     state.async_order.push(call_id.clone());
+                }
+                if let Some(qs) = parsed_questions {
+                    state.async_questions.insert(call_id.clone(), qs);
                 }
                 state
                     .async_pending
@@ -1358,6 +1384,7 @@ fn inspect_codex_entries(
                     && !is_codex_async_acceptance_receipt(payload.get("output"))
                 {
                     state.async_pending.remove(call_id);
+                    state.async_questions.remove(call_id);
                 }
             }
             phase = "working".to_string();
@@ -1405,13 +1432,13 @@ fn inspect_codex_entries(
     }
 
     if !seen_any {
-        return AttentionEvidence::unknown(stable_observed_at(session));
+        return AttentionEvidence::unknown(fallback_observed_at);
     }
     state.initialized = true;
     state.phase = phase.clone();
     state.observed_at = observed_at;
 
-    if session.live {
+    if live {
         if let Some(call_id) = state
             .async_order
             .iter()
@@ -1439,7 +1466,7 @@ fn inspect_codex_entries(
             );
         }
     }
-    let final_phase = finalize_history_phase(&phase, session.live);
+    let final_phase = finalize_history_phase(&phase, live);
     AttentionEvidence::history(final_phase, state.activity_token.clone(), None, observed_at)
 }
 
@@ -1451,7 +1478,7 @@ pub fn inspect_codex(session: &SnapshotSession) -> AttentionEvidence {
     if !session.live {
         let entries = read_jsonl_tail(path);
         let mut ephemeral = CodexReaderState::default();
-        return inspect_codex_entries(session, &entries, &mut ephemeral);
+        return inspect_codex_entries(false, stable_observed_at(session), &entries, &mut ephemeral);
     }
     let cache =
         CODEX_ATTENTION_READERS.get_or_init(|| Mutex::new((VecDeque::new(), HashMap::new())));
@@ -1481,7 +1508,67 @@ pub fn inspect_codex(session: &SnapshotSession) -> AttentionEvidence {
         return AttentionEvidence::unknown(stable_observed_at(session));
     };
     let state = guard.1.entry(key).or_default();
-    inspect_codex_entries(session, &entries, state)
+    inspect_codex_entries(true, stable_observed_at(session), &entries, state)
+}
+
+/// Returns the active pending Codex `request_user_input_async` prompt state
+/// (request id, native question list, and remaining unanswered indices) for `path`.
+pub fn codex_async_question_state(path_str: &str) -> Option<CodexAsyncQuestionState> {
+    if path_str.trim().is_empty() {
+        return None;
+    }
+    let path = Path::new(path_str);
+    if !path.is_file() {
+        return None;
+    }
+    let cache =
+        CODEX_ATTENTION_READERS.get_or_init(|| Mutex::new((VecDeque::new(), HashMap::new())));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let key = path_str.to_string();
+    if !guard.1.contains_key(&key) {
+        guard.0.retain(|k| k != &key);
+        guard.0.push_back(key.clone());
+        guard.1.insert(key.clone(), CodexReaderState::default());
+        while guard.0.len() > 32 {
+            if let Some(old) = guard.0.pop_front() {
+                if old != key {
+                    guard.1.remove(&old);
+                }
+            }
+        }
+    }
+    let entries = {
+        let state = guard.1.entry(key.clone()).or_default();
+        read_codex_attention_delta(path, state)
+    };
+    let Some(entries) = entries else {
+        guard.1.remove(&key);
+        guard.0.retain(|k| k != &key);
+        return None;
+    };
+    let state = guard.1.entry(key).or_default();
+    let _ = inspect_codex_entries(true, 0.0, &entries, state);
+    let req_id = state
+        .async_order
+        .iter()
+        .rev()
+        .find(|id| {
+            state
+                .async_pending
+                .get(*id)
+                .is_some_and(|rem| !rem.is_empty())
+        })?
+        .clone();
+    let remaining = state.async_pending.get(&req_id)?.clone();
+    let questions = state.async_questions.get(&req_id)?.clone();
+    if questions.is_empty() {
+        return None;
+    }
+    Some(CodexAsyncQuestionState {
+        request_id: req_id,
+        questions,
+        remaining,
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -251,6 +251,9 @@ pub enum Modal {
     Settings {
         cursor: usize,
     },
+    LanguagePicker {
+        cursor: usize,
+    },
 }
 
 impl Modal {
@@ -265,6 +268,7 @@ impl Modal {
             Self::ProjectPicker { .. } => "Project filter",
             Self::NewPaneMenu { .. } => "New pane",
             Self::Settings { .. } => "Settings",
+            Self::LanguagePicker { .. } => "Language",
         }
     }
 }
