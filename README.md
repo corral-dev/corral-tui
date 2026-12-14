@@ -170,6 +170,7 @@ Coordinate parallel agents safely from one workspace: discover sibling sessions 
 
 **Also built in:**
 
+- **Zero-config cross-network P2P (`corral remote pair`):** Scan once from iPhone or Mac—connects directly over LAN on the same Wi-Fi and automatically punches through NAT over QUIC (`iroh`) with stateless relay fallback when you leave home. Supports self-hosted `iroh-relay` (`--p2p-relay-url`) and `--no-p2p` opt-out.
 - **Background workflows (`corral workflow`):** Multi-stage Python DAG playbooks with capability routing, automatic rate-limit fallback (`claude` → `codex`), and resumable checkpoints isolated from your interactive session list.
 - **Weekly activity card (`corral flex`):** Local 7-day token & activity summary across all six assistants (`s` saves a 1200×630 PNG), powered by [agentflex](https://github.com/corral-dev/agentflex).
 - **Scriptable JSON/TSV/JSONL contract:** `corral list --compact`, `corral search "term" --deep`, and `corral show <id>` for automation and coding agents.
@@ -223,14 +224,14 @@ See [docs/SKILL.md](docs/SKILL.md) for JSON/TSV/JSONL schemas and workflow/A2A c
 
 - Session browsing, full-text search, and `corral flex` read local history strictly on-device.
 - Optional title generation calls your configured gateway or installed assistant login; update checks query GitHub.
-- Paired remote clients use end-to-end encryption. See [PRIVACY.md](PRIVACY.md).
+- Paired remote clients use end-to-end encryption (`X25519 + ChaCha20-Poly1305`, plus post-quantum hybrid `X-Wing ML-KEM-768 + ML-DSA-65` on supported Apple devices) across LAN, built-in P2P NAT traversal, and optional `corral-relay`. Neither public P2P relays nor self-hosted relays can read session content. See [PRIVACY.md](PRIVACY.md).
 - **Links:** [Command reference](docs/SKILL.md) · [Terminal guide](docs/TERMINAL_UI_KNOWLEDGE_BASE.md) · [Remote guide](docs/REMOTE_KNOWLEDGE_BASE.md) · [Contributing](CONTRIBUTING.md) · [Issues](https://github.com/corral-dev/corral-tui/issues/new/choose)
 
 ## Ecosystem & Related Tools
 
 | Repository | Description |
 | :--- | :--- |
-| **[corral-apple](https://github.com/corral-dev/corral-apple)** | Optional native Mac (`macOS 26 (Tahoe)+`, [signed DMG](https://github.com/corral-dev/corral-apple/releases/latest)) and iPhone (`iOS 17+`, Xcode source build) companions · GPL-3.0 |
+| **[corral-apple](https://github.com/corral-dev/corral-apple)** | Optional native Mac (`macOS 26 (Tahoe)+`, [signed DMG](https://github.com/corral-dev/corral-apple/releases/latest)) and iPhone (`iOS 17.5+`, Xcode source build) companions · GPL-3.0 |
 | **[corral-relay](https://github.com/corral-dev/corral-relay)** | Self-hosted, end-to-end encrypted WebSocket relay and optional APNs bridge for away-from-LAN access · AGPL-3.0-only |
 | **[subswap](https://github.com/x0c/subswap)** | Check remaining quota and switch Claude Code, Codex, Cursor, Kimi Code, OpenCode, Command Code, and Antigravity accounts without logging out. |
 | **[agentsync](https://github.com/x0c/agentsync)** | Sync `AGENTS.md`, `CLAUDE.md`, skills, and MCP configs across coding agents from one local source of truth. |

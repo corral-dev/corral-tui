@@ -678,12 +678,18 @@ pub fn handle_sessions_rpc(
             let att_db = corral_core::paths::attention_db_path();
             match corral_core::attention::mark_session_read(&att_db, rt, sid, now) {
                 Ok(()) => {
-                    corral_core::attention::notify_daemon_wake();
-                    // Resolve the actual post-read attention (preserving `working`/`waiting`
-                    // if the session is still actively running or waiting for input).
-                    let attention_map = corral_core::attention::load_attention_map(&att_db);
-                    let active_runs = corral_core::control::load_active_runs();
-                    let post_attention = corral_core::snapshot::SidebarSnapshot::read_from(
+                    // Also clear any provisional hosted identity row that `lookup_attention_row`
+                    // might fall back to before daemon `migrate_session` catches up.
+                    if raw_key != key {
+                        if let Some((raw_rt, raw_sid)) = raw_key.split_once(':') {
+                            if !raw_rt.is_empty() && !raw_sid.is_empty() {
+                                let _ = corral_core::attention::mark_session_read(
+                                    &att_db, raw_rt, raw_sid, now,
+                                );
+                            }
+                        }
+                    }
+                    let snap_session = corral_core::snapshot::SidebarSnapshot::read_from(
                         &corral_core::paths::sidebar_snapshot_path(),
                     )
                     .ok()
@@ -691,27 +697,46 @@ pub fn handle_sessions_rpc(
                         snap.sessions
                             .get(rt)
                             .and_then(|list| list.iter().find(|s| s.id == sid).cloned())
-                    })
-                    .map(|mut s| {
-                        s.viewed_at = Some(now);
-                        let short_key = format!("{}:{}", s.source, s.short_id);
-                        corral_core::attention::resolve_session_attention(
-                            &s,
-                            corral_core::attention::lookup_attention_row(&attention_map, &s),
-                            active_runs
-                                .get(&key)
-                                .or_else(|| active_runs.get(&short_key)),
-                            now,
-                        )
-                        .attention
-                    })
-                    .unwrap_or_else(|| {
-                        match attention_map.get(&key).map(|r| r.phase.as_str()) {
-                            Some("working") => "working",
-                            Some("waiting") => "waiting",
-                            _ => "none",
-                        }
                     });
+                    if let Some(ref s) = snap_session {
+                        if let Some(ref kname) = s.keepalive_name {
+                            if let Some((k_rt, k_ident)) =
+                                corral_core::scanner::parse_hosted_session_name(kname)
+                            {
+                                if k_rt == rt && k_ident != sid {
+                                    let _ = corral_core::attention::mark_session_read(
+                                        &att_db, &k_rt, &k_ident, now,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    corral_core::attention::notify_daemon_wake();
+                    // Resolve the actual post-read attention (preserving `working`/`waiting`
+                    // if the session is still actively running or waiting for input).
+                    let attention_map = corral_core::attention::load_attention_map(&att_db);
+                    let active_runs = corral_core::control::load_active_runs();
+                    let post_attention = snap_session
+                        .map(|mut s| {
+                            s.viewed_at = Some(now);
+                            let short_key = format!("{}:{}", s.source, s.short_id);
+                            corral_core::attention::resolve_session_attention(
+                                &s,
+                                corral_core::attention::lookup_attention_row(&attention_map, &s),
+                                active_runs
+                                    .get(&key)
+                                    .or_else(|| active_runs.get(&short_key)),
+                                now,
+                            )
+                            .attention
+                        })
+                        .unwrap_or_else(|| {
+                            match attention_map.get(&key).map(|r| r.phase.as_str()) {
+                                Some("working") => "working",
+                                Some("waiting") => "waiting",
+                                _ => "none",
+                            }
+                        });
                     if let Some(c) = ctx {
                         let payload = build_sessions_list_payload(&json!({}));
                         if let Some(ver) = payload

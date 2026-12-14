@@ -6,6 +6,24 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.32
+
+### English
+
+- Added built-in zero-config iroh P2P NAT traversal over QUIC and decoupled E2EE APNs push delivery via a stateless HTTP push gateway.
+- Fixed unread status dots lingering on hosted sessions by clearing provisional hosted identity rows and invalidating the in-process attention cache immediately on `session.markRead`.
+- Fixed Agent TUI attach getting stuck on stale or vanished tmux panes by verifying live pane existence, auto-resuming once when eligible, or returning `not_found` instead of looping on `unavailable`.
+- Added the read-only `host.diagnose` RPC with bounded recent RPC error history for remote troubleshooting.
+- Embedded macOS `Info.plist` and signed the CLI binary as `com.caozc.corral.cli`, fixed TUI clean exit after terminal cleanup, and improved Linux/Windows build gating.
+
+### 简体中文
+
+- 新增内置免配置 iroh P2P（QUIC）NAT 穿透，并通过无状态 HTTP 推送网关解耦端到端加密的 APNs 推送投递。
+- 修复托管会话未读红点消不掉的问题：`session.markRead` 现在会同步清理未迁移的临时托管身份行并立即失效内存注意力缓存。
+- 修复 Agent TUI 附着到失效 tmux pane 时卡在 `Connecting` 无限重试的问题：抓屏失败时会强刷实时 pane 列表、自动尝试恢复重建一次，或在无法恢复时返回 `not_found`。
+- 新增只读 `host.diagnose` RPC，支持通过现有加密连接返回脱敏的宿主机状态与最近 RPC 错误记录，方便远程排障。
+- 为 macOS CLI 二进制内嵌 `Info.plist` 并以 `com.caozc.corral.cli` 签名，修复 TUI 退出时偶发等待后台任务的问题，并改进 Linux/Windows 构建条件门控。
+
 ## 1.0.31
 
 ### English

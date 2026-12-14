@@ -162,22 +162,29 @@ def build_formula(version: str, slots: dict[str, tuple[str, str, bool]], repo: s
     ]
     if has_source_fallback:
         install_lines += [
-            '    if File.exist?("corral-rs") && File.exist?("corral-tui-rs")',
-            '      bin.install "corral-rs"',
+            '    if File.exist?("corral") && !File.symlink?("corral") && File.exist?("corral-tui-rs")',
+            '      bin.install "corral"',
+            '      bin.install "corral-tui-rs"',
+            '    elsif File.exist?("corral-rs") && File.exist?("corral-tui-rs")',
+            '      bin.install "corral-rs" => "corral"',
             '      bin.install "corral-tui-rs"',
             "    else",
             '      system "cargo", "build", "--release", "--manifest-path", "corral-rs/Cargo.toml", "--bin", "corral-rs", "--bin", "corral-tui-rs"',
-            '      bin.install "corral-rs/target/release/corral-rs"',
+            '      bin.install "corral-rs/target/release/corral-rs" => "corral"',
             '      bin.install "corral-rs/target/release/corral-tui-rs"',
             "    end",
-            '    bin.install_symlink "corral-rs" => "corral"',
+            '    bin.install_symlink "corral" => "corral-rs"',
             '    pkgshare.install "plugins" if File.directory?("plugins")',
         ]
     else:
         install_lines += [
-            '    bin.install "corral-rs"',
+            '    if File.exist?("corral") && !File.symlink?("corral")',
+            '      bin.install "corral"',
+            "    else",
+            '      bin.install "corral-rs" => "corral"',
+            "    end",
             '    bin.install "corral-tui-rs"',
-            '    bin.install_symlink "corral-rs" => "corral"',
+            '    bin.install_symlink "corral" => "corral-rs"',
             '    pkgshare.install "plugins" if File.directory?("plugins")',
         ]
     install_lines.append("  end")

@@ -45,6 +45,7 @@ const OP_READY: u8 = 0x06;
 
 const MAX_LOOPBACK_CHANNELS: usize = 32;
 const MAX_LAN_CHANNELS: usize = 8;
+const MAX_P2P_CHANNELS: usize = 32;
 const CLIENT_OUTBOX_FRAMES: usize = 256;
 const CLIENT_OUTBOX_BYTES: usize = 8 * 1024 * 1024;
 const WORKER_OUTBOX_FRAMES: usize = 1024;
@@ -64,6 +65,14 @@ pub struct GatewayConfig {
     pub worker_argv: Vec<String>,
     pub worker_heartbeat_timeout_secs: u64,
     pub discovery_json: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct P2pGatewayConfig {
+    pub secret_key: [u8; 32],
+    pub relay_url: Option<String>,
+    pub bind_addr: Option<SocketAddr>,
+    pub status_tracker: Option<crate::status::RemoteStatusTracker>,
 }
 
 struct ClientHandle {
@@ -101,6 +110,7 @@ struct GatewayState {
     bound_port: AtomicU32,
     loopback_channels: AtomicUsize,
     lan_channels: AtomicUsize,
+    p2p_channels: AtomicUsize,
     worker_pid: AtomicU32,
     worker_ready: AtomicBool,
     worker_ready_tx: watch::Sender<bool>,
@@ -117,6 +127,7 @@ impl GatewayState {
             bound_port: AtomicU32::new(0),
             loopback_channels: AtomicUsize::new(0),
             lan_channels: AtomicUsize::new(0),
+            p2p_channels: AtomicUsize::new(0),
             worker_pid: AtomicU32::new(0),
             worker_ready: AtomicBool::new(false),
             worker_ready_tx,
@@ -132,11 +143,12 @@ impl GatewayState {
         let local_port = self.bound_port.load(Ordering::SeqCst);
         let loopback = self.loopback_channels.load(Ordering::SeqCst);
         let lan = self.lan_channels.load(Ordering::SeqCst);
+        let p2p = self.p2p_channels.load(Ordering::SeqCst);
         // Escape version safely for JSON
         let escaped_version = self.version.replace('\\', "\\\\").replace('"', "\\\"");
         format!(
-            "{{\"ok\":true,\"version\":\"{}\",\"gateway_pid\":{},\"worker_ready\":{},\"worker_pid\":{},\"local_port\":{},\"loopback_channels\":{},\"lan_channels\":{}}}",
-            escaped_version, gateway_pid, worker_ready, worker_pid, local_port, loopback, lan
+            "{{\"ok\":true,\"version\":\"{}\",\"gateway_pid\":{},\"worker_ready\":{},\"worker_pid\":{},\"local_port\":{},\"loopback_channels\":{},\"lan_channels\":{},\"p2p_channels\":{}}}",
+            escaped_version, gateway_pid, worker_ready, worker_pid, local_port, loopback, lan, p2p
         )
     }
 
@@ -722,8 +734,335 @@ fn prepare_uds_listener(path: &Path) -> std::io::Result<UnixListener> {
     Ok(listener)
 }
 
+async fn handle_p2p_stream(
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+    remote_id: String,
+    state: Arc<GatewayState>,
+) {
+    // Atomic P2P slot admission
+    loop {
+        let current = state.p2p_channels.load(Ordering::SeqCst);
+        if current >= MAX_P2P_CHANNELS {
+            let _ = send.reset(0u32.into());
+            return;
+        }
+        if state
+            .p2p_channels
+            .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break;
+        }
+    }
+
+    struct SlotGuard<'a>(&'a AtomicUsize);
+    impl Drop for SlotGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _slot_guard = SlotGuard(&state.p2p_channels);
+
+    // Validate the 4-byte client stream preamble ("CRQ2") that materialized this QUIC stream.
+    let mut preamble = [0u8; 4];
+    match tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut preamble)).await {
+        Ok(Ok(())) if &preamble == crate::p2p::P2P_STREAM_PREAMBLE => {}
+        _ => {
+            let _ = send.reset(0u32.into());
+            return;
+        }
+    }
+
+    if !state.wait_for_worker_ready(WORKER_WAIT_READY_TIMEOUT).await {
+        let _ = send.reset(0u32.into());
+        return;
+    }
+
+    let channel_id = random_channel_id();
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(CLIENT_OUTBOX_FRAMES);
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
+    {
+        let mut clients = state.clients.write().await;
+        clients.insert(
+            channel_id,
+            ClientHandle {
+                tx: out_tx,
+                queued_bytes: queued_bytes.clone(),
+            },
+        );
+    }
+
+    let peer_meta = format!("p2p:{remote_id}").into_bytes();
+    if !state
+        .send_to_worker(BridgeMsg {
+            op: OP_OPEN,
+            channel_id,
+            payload: peer_meta,
+        })
+        .await
+    {
+        state.clients.write().await.remove(&channel_id);
+        let _ = send.reset(0u32.into());
+        return;
+    }
+
+    // Emit FRAME_DEVICE_OPEN immediately so E2EE handshake starts with zero delay.
+    let open_frame = encode_v2_frame(FRAME_DEVICE_OPEN, &channel_id, &[]);
+    if crate::p2p::write_framed(&mut send, &open_frame)
+        .await
+        .is_err()
+    {
+        state.clients.write().await.remove(&channel_id);
+        let _ = state
+            .send_to_worker(BridgeMsg {
+                op: OP_CLOSE,
+                channel_id,
+                payload: Vec::new(),
+            })
+            .await;
+        return;
+    }
+
+    // Dedicated sequential reader task keeps multi-step `read_exact` cancellation-safe.
+    let (in_tx, mut in_rx) = mpsc::channel::<std::io::Result<Option<Vec<u8>>>>(64);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let res = crate::p2p::read_framed(&mut recv).await;
+            let done = matches!(res, Ok(None) | Err(_));
+            if in_tx.send(res).await.is_err() || done {
+                break;
+            }
+        }
+    });
+
+    let last_rx = Arc::new(Mutex::new(Instant::now()));
+    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            outbound = out_rx.recv() => {
+                match outbound {
+                    Some(frame) => {
+                        queued_bytes.fetch_sub(frame.len(), Ordering::SeqCst);
+                        if crate::p2p::write_framed(&mut send, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = send.finish();
+                        break;
+                    }
+                }
+            }
+            incoming = in_rx.recv() => {
+                match incoming {
+                    Some(Ok(Some(raw))) => {
+                        *last_rx.lock().await = Instant::now();
+                        if raw.len() < 2 + CHANNEL_ID_LEN || raw[0] != FRAME_VERSION {
+                            break;
+                        }
+                        let frame_type = raw[1];
+                        if frame_type == FRAME_PING {
+                            let pong = encode_v2_frame(FRAME_PONG, &channel_id, &[]);
+                            if crate::p2p::write_framed(&mut send, &pong).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if frame_type == FRAME_PONG {
+                            continue;
+                        }
+                        if (frame_type == FRAME_HELLO || frame_type == FRAME_DATA)
+                            && !state
+                                .send_to_worker(BridgeMsg {
+                                    op: OP_FRAME,
+                                    channel_id,
+                                    payload: raw,
+                                })
+                                .await
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(None)) | Some(Err(_)) | None => {
+                        break;
+                    }
+                }
+            }
+            _ = ping_interval.tick() => {
+                if last_rx.lock().await.elapsed() >= WS_IDLE_TIMEOUT {
+                    break;
+                }
+                let ping = encode_v2_frame(FRAME_PING, &channel_id, &[]);
+                if crate::p2p::write_framed(&mut send, &ping).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    reader_task.abort();
+    let _ = send.finish();
+    state.clients.write().await.remove(&channel_id);
+    let _ = state
+        .send_to_worker(BridgeMsg {
+            op: OP_CLOSE,
+            channel_id,
+            payload: Vec::new(),
+        })
+        .await;
+}
+
+async fn run_p2p_listener(
+    p2p_cfg: P2pGatewayConfig,
+    state: Arc<GatewayState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let endpoint_id = crate::p2p::endpoint_id_from_secret(&p2p_cfg.secret_key);
+    if let Some(ref tracker) = p2p_cfg.status_tracker {
+        tracker.set_p2p_status(false, &endpoint_id, "", "starting");
+    }
+
+    let endpoint = match crate::p2p::bind_host_endpoint(
+        p2p_cfg.secret_key,
+        p2p_cfg.relay_url.as_deref(),
+        p2p_cfg.bind_addr,
+    )
+    .await
+    {
+        Ok(ep) => ep,
+        Err(e) => {
+            eprintln!("[corral-p2p] bind failed: {e}");
+            if let Some(ref tracker) = p2p_cfg.status_tracker {
+                tracker.set_p2p_status(false, &endpoint_id, "", &e.to_string());
+            }
+            return;
+        }
+    };
+
+    // Track online status + live home relay URL asynchronously so accept() starts immediately.
+    let ep_status = endpoint.clone();
+    let tracker_bg = p2p_cfg.status_tracker.clone();
+    let ep_id_bg = endpoint_id.clone();
+    let mut sd_status = shutdown_rx.clone();
+    let relay_disabled = matches!(
+        crate::p2p::parse_relay_mode(p2p_cfg.relay_url.as_deref()),
+        Ok(iroh::RelayMode::Disabled)
+    );
+    let status_watch_task = tokio::spawn(async move {
+        if relay_disabled {
+            if let Some(ref tracker) = tracker_bg {
+                tracker.set_p2p_status(true, &ep_id_bg, "", "");
+            }
+            return;
+        }
+        tokio::select! {
+            _ = ep_status.online() => {
+                let relay_hint = ep_status
+                    .addr()
+                    .relay_urls()
+                    .next()
+                    .map(|u| u.to_string())
+                    .unwrap_or_default();
+                if let Some(ref tracker) = tracker_bg {
+                    tracker.set_p2p_status(true, &ep_id_bg, &relay_hint, "");
+                }
+            }
+            _ = sd_status.changed() => {
+                return;
+            }
+        }
+        // Periodically refresh home relay URL in case the host changes networks.
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let relay_hint = ep_status
+                        .addr()
+                        .relay_urls()
+                        .next()
+                        .map(|u| u.to_string())
+                        .unwrap_or_default();
+                    if let Some(ref tracker) = tracker_bg {
+                        tracker.set_p2p_status(true, &ep_id_bg, &relay_hint, "");
+                    }
+                }
+                _ = sd_status.changed() => {
+                    if *sd_status.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    loop {
+        tokio::select! {
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else {
+                    break;
+                };
+                let conn_state = state.clone();
+                let mut conn_shutdown = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    let conn = match incoming.await {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    };
+                    let remote_id = conn.remote_id().to_string();
+                    loop {
+                        tokio::select! {
+                            bi = conn.accept_bi() => {
+                                match bi {
+                                    Ok((send, recv)) => {
+                                        tokio::spawn(handle_p2p_stream(
+                                            send,
+                                            recv,
+                                            remote_id.clone(),
+                                            conn_state.clone(),
+                                        ));
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            _ = conn_shutdown.changed() => {
+                                if *conn_shutdown.borrow() {
+                                    conn.close(0u32.into(), b"shutdown");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    status_watch_task.abort();
+    endpoint.close().await;
+    if let Some(ref tracker) = p2p_cfg.status_tracker {
+        tracker.set_p2p_status(false, &endpoint_id, "", "stopped");
+    }
+}
+
 pub async fn run_gateway_async(
     config: GatewayConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    run_gateway_async_with_p2p(config, None, shutdown_rx).await
+}
+
+pub async fn run_gateway_async_with_p2p(
+    config: GatewayConfig,
+    p2p: Option<P2pGatewayConfig>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let state = Arc::new(GatewayState::new(
@@ -831,6 +1170,14 @@ pub async fn run_gateway_async(
         }
     });
 
+    let p2p_task = p2p.map(|p2p_cfg| {
+        tokio::spawn(run_p2p_listener(
+            p2p_cfg,
+            state.clone(),
+            shutdown_rx.clone(),
+        ))
+    });
+
     let mut wait_shutdown = shutdown_rx.clone();
     while !*wait_shutdown.borrow() {
         if wait_shutdown.changed().await.is_err() {
@@ -840,6 +1187,9 @@ pub async fn run_gateway_async(
 
     tcp_task.abort();
     uds_task.abort();
+    if let Some(t) = p2p_task {
+        let _ = tokio::time::timeout(Duration::from_secs(3), t).await;
+    }
     let _ = worker_task.await;
     let _ = std::fs::remove_file(&config.bridge_socket);
     Ok(())

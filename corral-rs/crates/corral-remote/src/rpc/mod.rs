@@ -9,7 +9,7 @@ pub mod sessions;
 pub mod terminal;
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -302,6 +302,92 @@ pub fn dispatch_rpc_with_context(msg: &Value, version: &str, ctx: Option<&RpcCon
 /// Dispatches an RPC request, returning `None` when the handler already delivered the
 /// response atomically onto the client's control lane (e.g. `session.watch` with chat
 /// streaming baseline gating).
+/// Bounded in-process ring buffer of recent failed RPCs (sanitized: method,
+/// error code, short message, duration, timestamp; never params or payloads).
+#[derive(Clone)]
+struct RpcErrorSample {
+    ts: f64,
+    method: String,
+    code: String,
+    message: String,
+    duration_ms: u64,
+}
+
+const MAX_RECENT_RPC_ERRORS: usize = 32;
+
+static RECENT_RPC_ERRORS: OnceLock<Mutex<VecDeque<RpcErrorSample>>> = OnceLock::new();
+
+fn record_rpc_error(method: &str, code: &str, message: &str, duration_ms: u64) {
+    let buf = RECENT_RPC_ERRORS
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RECENT_RPC_ERRORS)));
+    if let Ok(mut guard) = buf.lock() {
+        if guard.len() >= MAX_RECENT_RPC_ERRORS {
+            guard.pop_front();
+        }
+        guard.push_back(RpcErrorSample {
+            ts: now_unix_f64(),
+            method: method.to_string(),
+            code: code.to_string(),
+            message: message.chars().take(160).collect(),
+            duration_ms,
+        });
+    }
+}
+
+fn snapshot_recent_rpc_errors() -> Vec<Value> {
+    let Some(buf) = RECENT_RPC_ERRORS.get() else {
+        return Vec::new();
+    };
+    let Ok(guard) = buf.lock() else {
+        return Vec::new();
+    };
+    guard
+        .iter()
+        .map(|s| {
+            json!({
+                "ts": s.ts,
+                "method": s.method,
+                "code": s.code,
+                "message": s.message,
+                "duration_ms": s.duration_ms,
+            })
+        })
+        .collect()
+}
+
+fn handle_host_diagnose(req_id: Value, version: &str) -> Value {
+    let hosted = cached_hosted_tmux_sessions(false);
+    let tmux_ver = std::process::Command::new(corral_tmux::tmux_bin())
+        .arg("-V")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| corral_tmux::parse_tmux_version(&String::from_utf8_lossy(&o.stdout)))
+        .map(|(maj, min)| vec![maj, min]);
+    let socket = corral_core::paths::socket_for_session_name("corral-probe");
+    let keepalive_running = !hosted.is_empty()
+        || corral_tmux::tmux_cmd_for_socket(&socket)
+            .args(["display-message", "-p", "#{pid}"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    let attention_db_exists = corral_core::paths::attention_db_path().is_file();
+    let recent_rpc_errors = snapshot_recent_rpc_errors();
+    ok_response(
+        req_id,
+        json!({
+            "version": version,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "pid": std::process::id(),
+            "tmux_version": tmux_ver,
+            "keepalive_running": keepalive_running,
+            "hosted_tmux_sessions": hosted.len(),
+            "attention_db_exists": attention_db_exists,
+            "recent_rpc_errors": recent_rpc_errors,
+        }),
+    )
+}
+
 pub fn dispatch_rpc_with_context_and_delivery(
     msg: &Value,
     version: &str,
@@ -352,6 +438,7 @@ pub fn dispatch_rpc_with_context_and_delivery(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             eprintln!("[corral-rpc] m={method} ok=false code={code} msg={err_msg} ({ms}ms)");
+            record_rpc_error(method, code, err_msg, ms as u64);
         } else if !is_high_freq {
             eprintln!("[corral-rpc] m={method} ok=true ({ms}ms)");
         }
@@ -507,6 +594,8 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         "session_model_switch",
         "plugin_management",
         "pq_v3",
+        "p2p_iroh",
+        "stateless_http_push",
     ];
     if has_quotas {
         features.push("quotas");
@@ -541,10 +630,37 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         "plugin_management": true,
         "session_model_switch": true,
         "pq_v3": true,
+        "p2p_iroh": state.p2p_enabled,
+        "stateless_http_push": true,
         "planes": ["control", "data"],
         "plugins": plugins_caps,
         "features": features,
     });
+
+    let p2p_endpoint_id = if state.p2p_enabled {
+        crate::config::p2p_endpoint_id_in(&dir).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let p2p_relay_url = if state.p2p_enabled {
+        let configured = crate::config::effective_p2p_relay_url(&state);
+        if !configured.is_empty() && !configured.eq_ignore_ascii_case("disabled") {
+            configured
+        } else {
+            // Fall back to the live home relay URL recorded by the running gateway in remote-status.json
+            std::fs::read_to_string(dir.join("remote-status.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| {
+                    v.get("p2p_relay_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default()
+        }
+    } else {
+        String::new()
+    };
 
     let mut payload = json!({
         "protocol": 2,
@@ -561,6 +677,9 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         "relay_enabled": state.relay_enabled,
         "local_enabled": state.local_enabled,
         "local_hints": local_hints,
+        "p2p_enabled": state.p2p_enabled,
+        "p2p_endpoint_id": p2p_endpoint_id,
+        "p2p_relay_url": p2p_relay_url,
         "runtimes": runtimes,
         "host_pq_public_key": host_pq_public_key,
         "capabilities": capabilities,
@@ -685,6 +804,7 @@ pub fn is_readonly_rpc_method(method: &str) -> bool {
             | "plugin.watch"
             | "plugin.unwatch"
             | "plugin.doctor"
+            | "host.diagnose"
             | "command.status"
     ) || crate::plugin_rpc::is_readonly_plugin_method(method)
 }
@@ -740,6 +860,9 @@ fn handle_pair(req_id: Value, params: &Value, ctx: Option<&RpcContext>) -> Value
         last_seen_at: now,
         push_token: String::new(),
         push_env: String::new(),
+        push_gateway_url: String::new(),
+        push_grant: String::new(),
+        push_bundle_id: String::new(),
         platform,
         access: mode.clone(),
         notify_completed: true,
@@ -836,6 +959,7 @@ fn dispatch_rpc_inner(
     match method {
         "hello" => return Some(handle_hello(req_id, params, version, ctx)),
         "pair" => return Some(handle_pair(req_id, params, ctx)),
+        "host.diagnose" => return Some(handle_host_diagnose(req_id, version)),
         "screen.unwatch" => return Some(ok_response(req_id, json!({ "ok": true }))),
         "command.status" => {
             let cid = params
@@ -879,6 +1003,19 @@ fn dispatch_rpc_inner(
             let notify_quota_recovered = params
                 .get("notify_quota_recovered")
                 .and_then(Value::as_bool);
+            let push_gateway_url_param = params
+                .get("push_gateway_url")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            let push_grant_param = params
+                .get("push_grant")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            let bundle_id_param = params
+                .get("bundle_id")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            let mut http_push_active = false;
             if let Some(pk) = ctx.and_then(|c| c.device_pubkey) {
                 let dir = remote_dir();
                 let mut state = load_state_from(&dir);
@@ -888,6 +1025,21 @@ fn dispatch_rpc_inner(
                         dev.push_token = token.to_string();
                         dev.push_env = push_env.to_string();
                         dev.platform = platform.to_string();
+                        if let Some(raw_url) = push_gateway_url_param {
+                            if raw_url.is_empty() {
+                                dev.push_gateway_url.clear();
+                            } else if let Some(valid) =
+                                crate::http_push::validate_push_gateway_url(raw_url)
+                            {
+                                dev.push_gateway_url = valid;
+                            }
+                        }
+                        if let Some(grant) = push_grant_param {
+                            dev.push_grant = grant.to_string();
+                        }
+                        if let Some(bid) = bundle_id_param {
+                            dev.push_bundle_id = bid.to_string();
+                        }
                         if let Some(v) = notify_completed {
                             dev.notify_completed = v;
                         }
@@ -901,6 +1053,8 @@ fn dispatch_rpc_inner(
                             dev.notify_quota_recovered = v;
                         }
                         dev.last_seen_at = now_unix_f64();
+                        http_push_active =
+                            !dev.push_gateway_url.is_empty() && !dev.push_grant.is_empty();
                         matched = true;
                     }
                 }
@@ -910,7 +1064,11 @@ fn dispatch_rpc_inner(
             }
             return Some(ok_response(
                 req_id,
-                json!({ "ok": true, "registered": !token.is_empty() }),
+                json!({
+                    "ok": true,
+                    "registered": !token.is_empty(),
+                    "http_push": http_push_active,
+                }),
             ));
         }
         _ => {}
@@ -1195,5 +1353,29 @@ mod tests {
             .decode(b64)
             .expect("valid base64 host_pq_public_key");
         assert_eq!(decoded.len(), crate::pq_crypto::MLDSA65_PUBLIC_KEY_LEN);
+    }
+
+    #[test]
+    fn host_diagnose_reports_version_and_recent_rpc_errors() {
+        assert!(is_readonly_rpc_method("host.diagnose"));
+        // Trigger a known failed RPC so the ring buffer captures it.
+        let fail = dispatch_rpc(
+            &json!({ "id": "diag-fail", "m": "session.markRead", "p": {} }),
+            "1.0.32-test",
+        );
+        assert_eq!(fail["ok"], false);
+        let res = dispatch_rpc(
+            &json!({ "id": "diag-ok", "m": "host.diagnose", "p": {} }),
+            "1.0.32-test",
+        );
+        assert_eq!(res["ok"], true);
+        let d = &res["d"];
+        assert_eq!(d["version"], "1.0.32-test");
+        let errs = d["recent_rpc_errors"]
+            .as_array()
+            .expect("recent_rpc_errors array");
+        assert!(errs
+            .iter()
+            .any(|e| { e["method"] == "session.markRead" && e["code"] == "usage_error" }));
     }
 }

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Corral</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.caozc.corral.cli</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Corral</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Corral uses the local network to discover and connect directly with your paired devices.</string>
+</dict>
+</plist>

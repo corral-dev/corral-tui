@@ -68,12 +68,19 @@ package_target() {
   local target_dir="${CARGO_TARGET_DIR:-corral-rs/target}"
   local stage
   stage="$(mktemp -d)"
-  cp "${target_dir}/${target}/release/corral-rs" "$stage/corral-rs"
+  cp "${target_dir}/${target}/release/corral-rs" "$stage/corral"
   cp "${target_dir}/${target}/release/corral-tui-rs" "$stage/corral-tui-rs"
-  chmod 755 "$stage/corral-rs" "$stage/corral-tui-rs"
-  ln -s corral-rs "$stage/corral"
+  chmod 755 "$stage/corral" "$stage/corral-tui-rs"
+  if [[ "$target" == *-apple-darwin ]] && command -v codesign >/dev/null 2>&1; then
+    local sign_id="${CORRAL_CLI_CODESIGN_IDENTITY:-Developer ID Application}"
+    if security find-identity -v -p codesigning 2>/dev/null | grep -q "$sign_id"; then
+      codesign --force --options runtime --timestamp --identifier com.caozc.corral.cli --sign "$sign_id" "$stage/corral"
+      codesign --force --options runtime --timestamp --identifier com.caozc.corral.tui --sign "$sign_id" "$stage/corral-tui-rs"
+    fi
+  fi
+  ln -s corral "$stage/corral-rs"
   stage_official_plugins "$stage"
-  tar -C "$stage" -czf "${OUT}/corral-${VERSION}-${target}.tar.gz" corral-rs corral-tui-rs corral plugins
+  tar -C "$stage" -czf "${OUT}/corral-${VERSION}-${target}.tar.gz" corral corral-rs corral-tui-rs plugins
   rm -rf "$stage"
   BUILT=$((BUILT + 1))
 }

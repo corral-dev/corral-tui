@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 use clap::Subcommand;
 use corral_remote::config::{
-    allow_project_in, build_pairing_url, default_host_name, ensure_initialized_state,
-    find_device_by_id, is_pid_alive, load_state_from, read_live_pid_in, read_pairing_window_in,
-    remote_dir, remove_device_in, rotate_host_key_in, sanitize_display_name, save_state_to,
-    write_pairing_in, AllowProjectError,
+    allow_project_in, build_pairing_url_with_p2p, default_host_name, effective_p2p_relay_url,
+    ensure_initialized_state, find_device_by_id, is_pid_alive, load_state_from, p2p_endpoint_id_in,
+    read_live_pid_in, read_p2p_endpoint_id_in, read_pairing_window_in, remote_dir,
+    remove_device_in, rotate_host_key_in, sanitize_display_name, save_state_to, write_pairing_in,
+    AllowProjectError,
 };
 use corral_remote::crypto::{new_pairing_code, public_key_bytes};
 use corral_remote::status::build_local_hints;
@@ -65,9 +66,18 @@ pub enum RemoteCommands {
         /// Allow plaintext ws:// relay URL
         #[arg(long)]
         insecure_relay: bool,
-        /// Disable relay transport (LAN only)
+        /// Disable relay transport (LAN / P2P only)
         #[arg(long)]
         no_relay: bool,
+        /// Custom iroh-relay URL(s) for P2P NAT traversal (comma-separated https://..., or 'default' to merge public relays)
+        #[arg(long)]
+        p2p_relay_url: Option<String>,
+        /// Disable built-in iroh P2P NAT traversal
+        #[arg(long)]
+        no_p2p: bool,
+        /// Re-enable built-in iroh P2P NAT traversal
+        #[arg(long)]
+        p2p: bool,
         /// Override local WebSocket port
         #[arg(long)]
         port: Option<u16>,
@@ -208,6 +218,9 @@ pub fn dispatch_remote(sub: RemoteCommands) -> (Result<(), CliError>, bool, bool
             relay_url,
             insecure_relay,
             no_relay,
+            p2p_relay_url,
+            no_p2p,
+            p2p,
             port,
             quiet,
             dry_run,
@@ -219,6 +232,9 @@ pub fn dispatch_remote(sub: RemoteCommands) -> (Result<(), CliError>, bool, bool
                 relay_url,
                 insecure_relay,
                 no_relay,
+                p2p_relay_url,
+                no_p2p,
+                p2p,
                 port,
                 quiet,
                 dry_run,
@@ -707,6 +723,26 @@ pub fn cmd_status_with_devices(
         .and_then(|s| s.get("relay_online"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let p2p_online = snapshot
+        .as_ref()
+        .and_then(|s| s.get("p2p_online"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let p2p_endpoint_id = snapshot
+        .as_ref()
+        .and_then(|s| s.get("p2p_endpoint_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| read_p2p_endpoint_id_in(&dir))
+        .unwrap_or_default();
+    let p2p_relay_url = snapshot
+        .as_ref()
+        .and_then(|s| s.get("p2p_relay_url"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| effective_p2p_relay_url(&state));
     let pairing_win = read_pairing_window_in(&dir);
     let pairing_open = pairing_win.is_some();
     let pairing_mode = pairing_win.map(|(_, _, m)| m).unwrap_or_default();
@@ -736,6 +772,10 @@ pub fn cmd_status_with_devices(
         "relay_enabled": state.relay_enabled,
         "relay_url": if state.relay_enabled { state.relay_url.as_str() } else { "" },
         "relay_online": relay_online,
+        "p2p_enabled": state.p2p_enabled,
+        "p2p_online": state.p2p_enabled && p2p_online,
+        "p2p_endpoint_id": if state.p2p_enabled { p2p_endpoint_id.as_str() } else { "" },
+        "p2p_relay_url": if state.p2p_enabled { p2p_relay_url.as_str() } else { "" },
         "local_enabled": state.local_enabled,
         "local_port": effective_port,
         "local_hints": local_hints,
@@ -773,6 +813,19 @@ pub fn cmd_status_with_devices(
             "  relay_enabled  : {} (online={})",
             state.relay_enabled, relay_online
         );
+        println!(
+            "  p2p_enabled    : {} (online={}{})",
+            state.p2p_enabled,
+            state.p2p_enabled && p2p_online,
+            if state.p2p_enabled && !p2p_relay_url.is_empty() {
+                format!(", relay={p2p_relay_url}")
+            } else {
+                String::new()
+            }
+        );
+        if state.p2p_enabled && !p2p_endpoint_id.is_empty() {
+            println!("  p2p_endpoint   : {p2p_endpoint_id}");
+        }
         println!("  local_port     : {}", effective_port);
         println!(
             "  pairing_open   : {}{}",
@@ -855,7 +908,41 @@ pub fn cmd_pair(
     } else {
         Vec::new()
     };
-    let url = build_pairing_url(&state, &code, &pub_bytes, port, &hints);
+    let p2p_ep = if state.p2p_enabled {
+        p2p_endpoint_id_in(&dir)
+    } else {
+        None
+    };
+    let p2p_relay_hint = if state.p2p_enabled {
+        let configured = effective_p2p_relay_url(&state);
+        if !configured.is_empty() && !configured.eq_ignore_ascii_case("disabled") {
+            // Use the first explicit HTTPS relay URL as the fast-dial hint in QR.
+            configured
+                .split(',')
+                .map(str::trim)
+                .find(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .map(str::to_string)
+        } else {
+            read_status_snapshot(&dir)
+                .and_then(|s| {
+                    s.get("p2p_relay_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .filter(|s| !s.is_empty())
+        }
+    } else {
+        None
+    };
+    let url = build_pairing_url_with_p2p(
+        &state,
+        &code,
+        &pub_bytes,
+        port,
+        &hints,
+        p2p_ep.as_deref(),
+        p2p_relay_hint.as_deref(),
+    );
     let payload = json!({
         "url": url,
         "host_id": state.host_id,
@@ -863,6 +950,9 @@ pub fn cmd_pair(
         "code": code,
         "public_key": hex_encode(&pub_bytes),
         "relay_url": if state.relay_enabled { state.relay_url.as_str() } else { "" },
+        "p2p_enabled": state.p2p_enabled,
+        "p2p_endpoint_id": p2p_ep.as_deref().unwrap_or(""),
+        "p2p_relay_url": p2p_relay_hint.as_deref().unwrap_or(""),
         "local_port": port,
         "access": norm_mode,
         "mode": norm_mode,
@@ -902,6 +992,9 @@ pub fn cmd_on(
     relay_url: Option<String>,
     insecure_relay: bool,
     no_relay: bool,
+    p2p_relay_url: Option<String>,
+    no_p2p: bool,
+    p2p: bool,
     port: Option<u16>,
     quiet: bool,
     dry_run: bool,
@@ -914,6 +1007,11 @@ pub fn cmd_on(
             return Err(CliError::usage(
                 "Relay URL must use wss:// (or pass --insecure-relay for ws://)",
             ));
+        }
+    }
+    if let Some(ref spec) = p2p_relay_url {
+        if let Err(e) = corral_remote::p2p::validate_relay_spec(spec) {
+            return Err(CliError::usage(format!("Invalid --p2p-relay-url: {e}")));
         }
     }
     let dir = remote_dir();
@@ -968,6 +1066,23 @@ pub fn cmd_on(
         if state.relay_url != trimmed || !state.relay_enabled {
             state.relay_url = trimmed;
             state.relay_enabled = true;
+            state_changed = true;
+        }
+    }
+    if no_p2p && state.p2p_enabled {
+        state.p2p_enabled = false;
+        state_changed = true;
+    } else if p2p && !state.p2p_enabled {
+        state.p2p_enabled = true;
+        state_changed = true;
+    }
+    if let Some(spec) = p2p_relay_url {
+        let trimmed = spec.trim().to_string();
+        if state.p2p_relay_url != trimmed || (!no_p2p && !state.p2p_enabled) {
+            state.p2p_relay_url = trimmed;
+            if !no_p2p {
+                state.p2p_enabled = true;
+            }
             state_changed = true;
         }
     }

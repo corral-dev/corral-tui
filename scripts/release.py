@@ -952,7 +952,9 @@ def phase_cli_tag(ctx: Context) -> str:
     # cli.gate already verified fmt/clippy/test on this exact commit; skip duplicate pre-push test runs
     # while keeping global leakgate hooks active.
     env = path_env(Path.home() / ".cargo/bin", CORRAL_SKIP_PUSH_GATE="1")
-    push(ctx.cli, "origin", ["main", tag], log, env)
+    remote_tag = git(ctx.cli, "ls-remote", "--tags", "origin", f"refs/tags/{tag}", check=False)
+    if not remote_tag:
+        push(ctx.cli, "origin", ["main", tag], log, env)
     # Publish a sanitized snapshot commit on top of public GitHub main so private
     # development history never reaches the public repository (owner decision 2026-11-27).
     public_tree = ctx.workspace / "cli-public-tree"
@@ -960,11 +962,13 @@ def phase_cli_tag(ctx: Context) -> str:
     public_tree.mkdir(parents=True)
     archive = subprocess.run(["git", "-C", str(ctx.cli), "archive", "HEAD"], capture_output=True, check=True).stdout
     must(["tar", "-xf", "-", "-C", str(public_tree)], log, "cannot export CLI snapshot", input_bytes=archive)
+    if (CLI / ".leakignore").is_file():
+        shutil.copy2(CLI / ".leakignore", public_tree / ".leakignore")
     public = ctx.workspace / "cli-public"
     if not (public / ".git").exists():
         for attempt in range(3):
             shutil.rmtree(public, ignore_errors=True)
-            if not run_logged(["git", "clone", "-q", f"git@github.com:{CLI_REPO}.git", str(public)], log):
+            if not run_logged(["git", "clone", "-q", "--depth", "1", f"git@github.com:{CLI_REPO}.git", str(public)], log):
                 break
             if attempt == 2:
                 raise Failure("cannot clone the public CLI repository", log=log, excerpt=excerpt(log))
