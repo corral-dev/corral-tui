@@ -25,6 +25,7 @@ struct WatchedSessionCursor {
     tail_hash: u64,
     live: bool,
     attention: String,
+    marker: String,
 }
 
 pub fn hash_last_message(page: &Value) -> u64 {
@@ -789,6 +790,7 @@ impl SubscriptionHub {
         tail_hash: u64,
         live: bool,
         attention: String,
+        marker: String,
     ) {
         let ctrl = self.control_channel_for(ch);
         if let Ok(mut guard) = self.channels.lock() {
@@ -801,6 +803,7 @@ impl SubscriptionHub {
                         tail_hash,
                         live,
                         attention,
+                        marker,
                     },
                 );
             }
@@ -950,8 +953,15 @@ impl SubscriptionHub {
         }
     }
 
-    /// Pushes an authoritative `attention` / `live` change for a watched session.
-    pub fn push_session_attention(&self, ch: &ChannelId, key: &str, live: bool, attention: &str) {
+    /// Pushes an authoritative `attention` / `marker` / `live` change for a watched session.
+    pub fn push_session_attention(
+        &self,
+        ch: &ChannelId,
+        key: &str,
+        live: bool,
+        attention: &str,
+        marker: &str,
+    ) {
         let channel = format!("session:{key}");
         let evt = json!({
             "t": "evt",
@@ -960,6 +970,7 @@ impl SubscriptionHub {
                 "kind": "attention",
                 "session": key,
                 "attention": attention,
+                "marker": marker,
                 "live": live,
             }
         });
@@ -968,6 +979,7 @@ impl SubscriptionHub {
                 if let Some(cur) = st.watched_sessions.get_mut(key) {
                     cur.live = live;
                     cur.attention = attention.to_string();
+                    cur.marker = marker.to_string();
                     st.deliver_session_event(*ch, &channel, evt);
                 }
             }
@@ -990,6 +1002,7 @@ impl SubscriptionHub {
         tail_hash: u64,
         live: bool,
         attention: &str,
+        marker: &str,
     ) {
         if messages.is_empty() && kind != "history_reset" {
             return;
@@ -1012,6 +1025,7 @@ impl SubscriptionHub {
                 "total": total,
                 "live": live,
                 "attention": attention,
+                "marker": marker,
                 "messages": messages,
             })
         } else {
@@ -1023,6 +1037,7 @@ impl SubscriptionHub {
                 "newest_seq": newest_seq,
                 "live": live,
                 "attention": attention,
+                "marker": marker,
                 "messages": messages,
             })
         };
@@ -1043,6 +1058,7 @@ impl SubscriptionHub {
                             tail_hash,
                             live,
                             attention: attention.to_string(),
+                            marker: marker.to_string(),
                         },
                     );
                     st.deliver_session_event(*ch, &channel, evt);
@@ -1275,8 +1291,10 @@ impl SubscriptionHub {
                 .get("attention")
                 .and_then(Value::as_str)
                 .unwrap_or("none");
+            let marker = page.get("marker").and_then(Value::as_str).unwrap_or("");
             let tail_hash = hash_last_message(page);
-            let state_changed = live != prev.live || attention != prev.attention;
+            let state_changed =
+                live != prev.live || attention != prev.attention || marker != prev.marker;
 
             if prev.generation > 0 && generation > 0 && generation != prev.generation {
                 let all_tail: Vec<Value> = page
@@ -1298,9 +1316,10 @@ impl SubscriptionHub {
                     tail_hash,
                     live,
                     attention,
+                    marker,
                 );
                 if state_changed {
-                    self.push_session_attention(&ch, &key, live, attention);
+                    self.push_session_attention(&ch, &key, live, attention, marker);
                 }
             } else if newest > prev.newest_seq {
                 let delta: Vec<Value> = page
@@ -1318,10 +1337,10 @@ impl SubscriptionHub {
                 let _ = broker.reconcile_official(&canonical_key, &delta);
                 self.push_session_update(
                     &ch, &key, "messages", delta, oldest, newest, has_more, total, generation,
-                    tail_hash, live, attention,
+                    tail_hash, live, attention, marker,
                 );
                 if state_changed {
-                    self.push_session_attention(&ch, &key, live, attention);
+                    self.push_session_attention(&ch, &key, live, attention, marker);
                 }
             } else if newest > 0 && tail_hash != prev.tail_hash {
                 let last_only: Vec<Value> = page
@@ -1334,13 +1353,13 @@ impl SubscriptionHub {
                 let _ = broker.reconcile_official(&canonical_key, &last_only);
                 self.push_session_update(
                     &ch, &key, "messages", last_only, oldest, newest, has_more, total, generation,
-                    tail_hash, live, attention,
+                    tail_hash, live, attention, marker,
                 );
                 if state_changed {
-                    self.push_session_attention(&ch, &key, live, attention);
+                    self.push_session_attention(&ch, &key, live, attention, marker);
                 }
             } else if state_changed {
-                self.push_session_attention(&ch, &key, live, attention);
+                self.push_session_attention(&ch, &key, live, attention, marker);
             }
             if state_changed {
                 if let Some(summary) = crate::rpc::session_list::build_session_summary_by_key(&key)
@@ -1456,14 +1475,16 @@ mod tests {
             12345,
             true,
             "working".into(),
+            "working".into(),
         );
 
-        // Attention transition working -> none emits `kind: "attention"`
-        hub.push_session_attention(&ch, "antigravity:d6cd5b8a", true, "none");
+        // Attention transition working -> none emits `kind: "attention"` with `marker`
+        hub.push_session_attention(&ch, "antigravity:d6cd5b8a", true, "none", "");
         let e1 = rx.try_recv().expect("expected attention event");
         assert_eq!(e1["c"], "session:antigravity:d6cd5b8a");
         assert_eq!(e1["d"]["kind"], "attention");
         assert_eq!(e1["d"]["attention"], "none");
+        assert_eq!(e1["d"]["marker"], "");
         assert_eq!(e1["d"]["live"], true);
 
         // Generation change emits `kind: "history_reset"` with snapshot fields
@@ -1480,12 +1501,14 @@ mod tests {
             999,
             true,
             "none",
+            "",
         );
         let e2 = rx.try_recv().expect("expected history_reset event");
         assert_eq!(e2["d"]["kind"], "history_reset");
         assert_eq!(e2["d"]["generation"], 101);
         assert_eq!(e2["d"]["oldest_seq"], 1);
         assert_eq!(e2["d"]["newest_seq"], 1);
+        assert_eq!(e2["d"]["marker"], "");
 
         // Input echo emits `echo` + provisional `working` attention
         hub.broadcast_session_input_echo("antigravity:d6cd5b8a", "hello", Some("cmd-1"));
@@ -1519,7 +1542,16 @@ mod tests {
         // Watch initiated on data plane registers under the control plane.
         let key = "codex:stream-handoff-test";
         let channel = format!("session:{key}");
-        hub.watch_session(&data_ch, key.into(), 5, 10, 0, true, "working".into());
+        hub.watch_session(
+            &data_ch,
+            key.into(),
+            5,
+            10,
+            0,
+            true,
+            "working".into(),
+            "working".into(),
+        );
 
         // Simulate baseline gate holding concurrent stream deltas while response is built.
         hub.with_channel_baseline(ctrl_ch, &channel, |baseline| {

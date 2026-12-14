@@ -269,8 +269,8 @@ class DynamicDomainAreaStateMachineTests(unittest.TestCase):
                     parsed={
                         "action": "split",
                         "sub_groups": [
-                            {"subtopic": "Remote", "desc": "Remote protocol", "sids": ["s1", "s2", "s3", "s4", "s5"]},
-                            {"subtopic": "UI", "desc": "Desktop UI", "sids": ["s6", "s7", "s8", "s9", "s10"]},
+                            {"name": "Corral Remote", "desc": "Remote protocol", "sids": ["s1", "s2", "s3", "s4", "s5"]},
+                            {"name": "Corral Desktop UI", "desc": "Desktop UI", "sids": ["s6", "s7", "s8", "s9", "s10"]},
                         ],
                     },
                     model="fake",
@@ -307,7 +307,9 @@ class DynamicDomainAreaStateMachineTests(unittest.TestCase):
         self.assertNotIn(parent_id, snap_ids)
         for grp in r2["snapshot"]["groups"]:
             self.assertEqual(grp["parent_domain_id"], parent_id)
-            self.assertTrue(grp["name"].startswith("Corral · "))
+            self.assertEqual(grp["parent_domain_name"], "Corral")
+            self.assertNotIn("·", grp["name"])
+        self.assertEqual({g["name"] for g in r2["snapshot"]["groups"]}, {"Corral Remote", "Corral Desktop UI"})
 
         # Hard depth cap = 2: even if a child has >= 9 sessions, should_split_group is False.
         state = self.store.load()
@@ -669,7 +671,10 @@ class RpcAndCliTests(unittest.TestCase):
 
     def test_rpc_readonly_enforcement_and_watch_events(self) -> None:
         now = self.clock.now
-        sessions = [_sess("pi:r1", title="RPC test", mtime=now - 10)]
+        sessions = [
+            _sess("pi:r1", title="RPC test 1", mtime=now - 10),
+            _sess("pi:r2", title="RPC test 2", mtime=now - 20),
+        ]
         emitted: list[dict[str, Any]] = []
 
         def handler(track: str, _prompt: str) -> llm.LlmCallResult:
@@ -678,7 +683,7 @@ class RpcAndCliTests(unittest.TestCase):
                     ok=True,
                     parsed={
                         "reactivate": [],
-                        "create": [{"name": "RPC", "desc": "RPC work", "sids": ["s1"]}],
+                        "create": [{"name": "RPC", "desc": "RPC work", "sids": ["s1", "s2"]}],
                         "keep_unassigned": [],
                     },
                     model="fake",
@@ -696,7 +701,7 @@ class RpcAndCliTests(unittest.TestCase):
         try:
             # Readonly client can call snapshot, status, watch, unwatch.
             snap = server.handle_request("smartlist.watch", {}, readonly=True)
-            self.assertEqual(len(snap["fallback_recent"]), 1)
+            self.assertEqual(len(snap["fallback_recent"]), 2)
             st = server.handle_request("smartlist.status", {}, readonly=True)
             self.assertEqual(st["revision"], 0)
 
@@ -910,6 +915,10 @@ class PluginLifecycleAndRpcBridgeIntegrationTests(unittest.TestCase):
         finally:
             if proc.stdin:
                 proc.stdin.close()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
             proc.wait(timeout=5)
 
         dis = self._run_corral("plugin", "disable", "smartlist", "--json")
@@ -1180,7 +1189,10 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
         import threading as _threading
 
         now = self.clock.now
-        sessions = [_sess("pi:a1", title="Async refresh", mtime=now - 10)]
+        sessions = [
+            _sess("pi:a1", title="Async refresh 1", mtime=now - 10),
+            _sess("pi:a2", title="Async refresh 2", mtime=now - 20),
+        ]
         emitted: list[dict[str, Any]] = []
         done = _threading.Event()
 
@@ -1190,7 +1202,7 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
                     ok=True,
                     parsed={
                         "reactivate": [],
-                        "create": [{"name": "AsyncDomain", "desc": "Async", "sids": ["s1"]}],
+                        "create": [{"name": "AsyncDomain", "desc": "Async", "sids": ["s1", "s2"]}],
                         "keep_unassigned": [],
                     },
                     model="fake",
@@ -1515,7 +1527,10 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
         import threading as _threading
 
         now = self.clock.now
-        sessions = [_sess("pi:r1", title="Task 1", mtime=now - 10)]
+        sessions = [
+            _sess("pi:r1", title="Task 1", mtime=now - 10),
+            _sess("pi:r2", title="Task 2", mtime=now - 20),
+        ]
         emitted: list[dict[str, Any]] = []
         done = _threading.Event()
 
@@ -1525,7 +1540,7 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
                     ok=True,
                     parsed={
                         "reactivate": [],
-                        "create": [{"name": "Work", "desc": "Work", "sids": ["s1"]}],
+                        "create": [{"name": "Work", "desc": "Work", "sids": ["s1", "s2"]}],
                         "keep_unassigned": [],
                     },
                     model="fake",
@@ -1560,6 +1575,259 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
             self.assertFalse(final_events[-1]["data"]["refreshing"])
         finally:
             server.stop()
+
+    def test_probe_and_temp_e2e_sessions_filtered_at_ingest(self) -> None:
+        now = self.clock.now
+        raw = [
+            _sess("pi:echo", title="ASTRA-OK echo test", user_intent="Reply with exactly: ASTRA-OK", mtime=now - 10),
+            {
+                **_sess("codex:e2e", title="Verify streaming", user_intent="Check stream", mtime=now - 20),
+                "cwd": "/private/var/folders/vh/xyz/T/corral-e2e-codex-cwd-zo1zbfmn",
+            },
+            {
+                **_sess("pi:steer", title="Delivery test", user_intent="Run delivery", mtime=now - 30),
+                "cwd": "/private/var/folders/vh/xyz/T/cr-steer-accept-qp7s9ljx/pi",
+            },
+            _sess("pi:real", title="Fix sidebar layout", user_intent="Adjust sidebar spacing", mtime=now - 40),
+        ]
+        active, _ = ingest.normalize_and_filter_sessions(raw, now=now)
+        self.assertEqual([s["key"] for s in active], ["pi:real"])
+
+    def test_flush_demotes_singleton_and_rogue_split_creates_without_failing_batch(self) -> None:
+        sid_map = {"s1": "pi:1", "s2": "pi:2", "s3": "pi:3", "s4": "pi:4", "s5": "pi:5"}
+        gid_map = {"g1": "grp_dormant"}
+        validated, err = llm.validate_flush_response(
+            {
+                "reactivate": [{"gid": "g1", "sids": ["s1"]}],
+                "create": [
+                    {"name": "Forenote", "desc": "Forenote app", "sids": ["s2", "s3"]},
+                    {"name": "NeatSwitch Drag", "desc": "Single task", "sids": ["s4"]},
+                    {"name": "Corral · Fake Child", "desc": "Rogue child", "sids": ["s5"]},
+                ],
+                "keep_unassigned": [],
+            },
+            sid_map,
+            gid_map,
+            blocked_parent_prefixes=["Corral"],
+        )
+        self.assertIsNone(err)
+        assert validated is not None
+        self.assertEqual(len(validated["reactivate"]), 1)
+        self.assertEqual([c["name"] for c in validated["create"]], ["Forenote"])
+        self.assertEqual(set(validated["keep_unassigned"]), {"pi:4", "pi:5"})
+
+    def test_flush_trigger_ignores_already_flushed_old_unassigned_sessions(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_a"] = state_machine.make_group_record(name="Corral", desc="Corral", now=now - 5000)
+        state["assignments"]["pi:a1"] = {
+            "group_id": "grp_a",
+            "input_fp": "v1:a1",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 5000,
+        }
+        old1 = _sess("pi:old1", title="Chrome cleanup", mtime=now - 3600)
+        old2 = _sess("pi:old2", title="Shell gate", mtime=now - 3500)
+        norm_old, _ = ingest.normalize_and_filter_sessions([old1, old2], now=now)
+        for s in norm_old:
+            state["unassigned_since"][s["key"]] = now - 3600
+            state["unassigned_fp"][s["key"]] = s["input_fp"]
+            state["unassigned_flushed_fp"][s["key"]] = s["input_fp"]
+        self.store.save_direct(state, now=now - 100)
+
+        sessions = [
+            _sess("pi:a1", title="Corral work", mtime=now - 100),
+            old1,
+            old2,
+            _sess("pi:new1", title="One-off icon design", mtime=now - 60),
+        ]
+        tracks: list[str] = []
+
+        def handler(track: str, _prompt: str) -> llm.LlmCallResult:
+            tracks.append(track)
+            if track == "fast":
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={"decisions": {"s1": {"action": "unassigned", "fit": "no_fit"}}},
+                    model="fake",
+                )
+            return llm.LlmCallResult(
+                ok=True,
+                parsed={"reactivate": [], "create": [], "keep_unassigned": ["s1", "s2", "s3"]},
+                model="fake",
+            )
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: list(sessions),
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        # Only 1 brand-new unflushed session (age 0s): must run fast ONLY, NOT flush immediately.
+        engine.refresh(force=False)
+        self.assertEqual(tracks, ["fast"])
+
+        # After 6 minutes, the single unflushed session ages past FLUSH_MAX_AGE_SECONDS -> flush runs once.
+        self.clock.advance(360)
+        engine.refresh(force=False)
+        self.assertEqual(tracks, ["fast", "flush"])
+
+    def test_consolidate_merges_shrunk_sibling_subgroups_and_collapses_single_child_parent(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_p"] = state_machine.make_group_record(name="Corral", desc="Corral", now=now - 5000)
+        state["groups"]["grp_p"]["status"] = "split"
+        state["groups"]["grp_p"]["last_split_at"] = now - 3600
+        state["groups"]["grp_p"]["split_children"] = ["grp_c1", "grp_c2"]
+        state["groups"]["grp_c1"] = state_machine.make_group_record(
+            name="Corral · UI", desc="UI", now=now - 4000, parent_domain_id="grp_p", parent_domain_name="Corral"
+        )
+        state["groups"]["grp_c2"] = state_machine.make_group_record(
+            name="Corral · Shortcuts", desc="Keys", now=now - 4000, parent_domain_id="grp_p", parent_domain_name="Corral"
+        )
+        for skey, gid in [("pi:s1", "grp_c1"), ("pi:s2", "grp_c1"), ("pi:s3", "grp_c2")]:
+            state["assignments"][skey] = {
+                "group_id": gid,
+                "input_fp": f"v1:{skey}",
+                "title_state": "stable",
+                "source": "llm",
+                "pinned": False,
+                "assigned_at": now - 100,
+            }
+        self.store.save_direct(state, now=now - 50)
+
+        sessions = [
+            _sess("pi:s1", title="UI 1", mtime=now - 10),
+            _sess("pi:s2", title="UI 2", mtime=now - 20),
+            _sess("pi:s3", title="Shortcut fix", mtime=now - 30),
+        ]
+
+        def handler(track: str, prompt: str) -> llm.LlmCallResult:
+            self.assertEqual(track, "consolidate")
+            payload = json.loads(prompt.split("Groups:\n", 1)[-1].strip())
+            gid_by_name = {g["name"]: g["gid"] for g in payload}
+            return llm.LlmCallResult(
+                ok=True,
+                parsed={
+                    "merges": [{"target_gid": gid_by_name["Corral · UI"], "source_gids": [gid_by_name["Corral · Shortcuts"]]}],
+                    "desc_updates": {},
+                    "reassignments": [],
+                },
+                model="fake",
+            )
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        res = engine.refresh(consolidate=True, force=True)
+        self.assertEqual(res["actions"]["merges"], 1)
+        # Only 1 child left after merge -> parent auto-collapses cleanly back to root "Corral".
+        self.assertIn("grp_p", res["actions"]["collapses"])
+        self.assertEqual([g["id"] for g in res["snapshot"]["groups"]], ["grp_p"])
+        self.assertEqual(res["snapshot"]["groups"][0]["session_count"], 3)
+
+    def test_fragmentation_triggers_early_consolidation_and_name_updates(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["last_consolidation_at"] = now - 3600  # 1h ago (< 6h regular, >= 30m fragmentation cooldown)
+        sessions = []
+        for i in range(1, 7):
+            gid = f"grp_{i}"
+            state["groups"][gid] = state_machine.make_group_record(
+                name=f"App{i} Bug Fix", desc=f"Bug {i}", now=now - 1000
+            )
+            skey = f"pi:f{i}"
+            state["assignments"][skey] = {
+                "group_id": gid,
+                "input_fp": f"v1:f{i}",
+                "title_state": "stable",
+                "source": "llm",
+                "pinned": False,
+                "assigned_at": now - 1000,
+            }
+            sessions.append(_sess(skey, title=f"Fix {i}", mtime=now - i * 10))
+        self.store.save_direct(state, now=now - 100)
+
+        tracks: list[str] = []
+
+        def handler(track: str, prompt: str) -> llm.LlmCallResult:
+            tracks.append(track)
+            payload = json.loads(prompt.split("Groups:\n", 1)[-1].strip())
+            g1 = payload[0]["gid"]
+            g2 = payload[1]["gid"]
+            return llm.LlmCallResult(
+                ok=True,
+                parsed={
+                    "merges": [{"target_gid": g1, "source_gids": [g2]}],
+                    "desc_updates": {},
+                    "name_updates": {g1: "App1"},
+                    "reassignments": [],
+                },
+                model="fake",
+            )
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        res = engine.refresh(force=False)
+        self.assertEqual(tracks, ["consolidate"])
+        self.assertEqual(res["actions"]["merges"], 1)
+        self.assertEqual(self.store.load()["groups"]["grp_1"]["name"], "App1")
+
+    def test_post_bootstrap_dissolves_singleton_groups_into_fallback_recent(self) -> None:
+        now = self.clock.now
+        sessions = [_sess(f"claude:b{i}", title=f"Task {i}", mtime=now - i * 30) for i in range(1, 15)]
+
+        def handler(track: str, prompt: str) -> llm.LlmCallResult:
+            if track == "bootstrap":
+                sids = re.findall(r'"sid":\s*"(s\d+)"', prompt)
+                if len(sids) >= 9:
+                    return llm.LlmCallResult(
+                        ok=True,
+                        parsed={
+                            "groups": [
+                                {"name": "Corral", "desc": "Corral work", "sids": sids[:-1]},
+                                {"name": "OneOffSingleton", "desc": "Lone task", "sids": [sids[-1]]},
+                            ],
+                            "unassigned": [],
+                        },
+                        model="fake",
+                    )
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={
+                        "groups": [{"name": "Corral", "desc": "Corral work", "sids": sids}],
+                        "unassigned": [],
+                    },
+                    model="fake",
+                )
+            return llm.LlmCallResult(ok=True, parsed={"merges": [], "desc_updates": {}}, model="fake")
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        res = engine.refresh(force=True)
+        snap = res["snapshot"]
+        self.assertEqual([g["name"] for g in snap["groups"]], ["Corral"])
+        self.assertEqual(snap["groups"][0]["session_count"], 13)
+        self.assertEqual(len(snap["fallback_recent"]), 1)
+        saved = self.store.load()
+        self.assertTrue(all(g["name"] != "OneOffSingleton" for g in saved["groups"].values()))
 
 
 if __name__ == "__main__":

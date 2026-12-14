@@ -36,6 +36,9 @@ _PLACEHOLDER_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _HIDDEN_PROMPT_PREFIXES = ("[corral-smartlist:", "[corral-wf:")
+_PROBE_PROMPT_RE = re.compile(r"^(?:please\s+)?reply\s+(?:with\s+)?exact(?:ly)?\s*[:：]", re.IGNORECASE)
+_TEMP_PATH_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")
+_TEMP_TEST_DIR_MARKERS = ("corral-e2e-", "cr-steer-accept-", "corral-test-")
 
 
 def probe_source_signature(cache_root: Path | None = None) -> str:
@@ -191,14 +194,25 @@ def _is_automation_noise(raw: dict[str, Any]) -> bool:
     return False
 
 
+def _is_temp_test_cwd(raw_cwd: str) -> bool:
+    cwd = raw_cwd.strip().lower()
+    if not cwd or not cwd.startswith(_TEMP_PATH_PREFIXES):
+        return False
+    return any(marker in cwd for marker in _TEMP_TEST_DIR_MARKERS)
+
+
 def _is_low_intent(raw: dict[str, Any], title: str, user_intent: str, title_state: str) -> bool:
     if title_state == "insufficient":
         return True
     if raw.get("is_shell") or str(raw.get("runtime") or "").strip().lower() == "shell":
         return True
+    if _is_temp_test_cwd(str(raw.get("cwd") or raw.get("cwd_display") or "")):
+        return True
     for prefix in _HIDDEN_PROMPT_PREFIXES:
         if title.startswith(prefix) or user_intent.startswith(prefix):
             return True
+    if user_intent.strip() and _PROBE_PROMPT_RE.match(user_intent.strip()):
+        return True
     combined = (user_intent or title).strip()
     if not combined:
         return True

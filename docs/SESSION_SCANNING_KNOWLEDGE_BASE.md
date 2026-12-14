@@ -193,6 +193,13 @@ Antigravity CLI can show a turn-ending quota error in the terminal and persist i
 
 - **Stale running DB guard:** When the transcript tail is cleanly terminal (`tail_ended`, zero non-synthetic `pending_async`, `phase == "idle"`, and no `pending_question`) and `db_ts` is missing or not strictly past the terminal second (`tail_ts > 0 and (db_ts <= 0 or tail_ts + 1.0 > db_ts)`), `_inspect_antigravity()` ignores the stale `CASCADE_RUN_STATUS_RUNNING` / `not_fully_idle=1` state and preserves `phase = "idle"`. A DB write strictly newer than `tail_ts + 1.0` still holds `working` (preserving interim `not_fully_idle = 1` turns).
 
+### Antigravity `/compact` `CHECKPOINT` & `step_count` freshness (2026-12-14)
+
+Manual `/compact` in Antigravity writes `USER_INPUT` (`/compact`) followed by `SYSTEM` `CHECKPOINT` (`status = DONE`) with no subsequent `PLANNER_RESPONSE`. `agy` updates `conversation_summaries.db` to `CASCADE_RUN_STATUS_IDLE` (`not_fully_idle = 0`) and advances `step_count` to `last_step_index + 1`, while leaving `last_modified_time` at the `USER_INPUT` timestamp.
+
+- **Summary `step_count` freshness:** `read_antigravity_summary()` reads `step_count` (with graceful fallback for older/minimal schemas lacking the column). When `step_count >= last_step_index + 1`, `conversation_summaries.db` has already ingested the tail step, so `db_lagging` is `false` even if `last_modified_time` predates the `CHECKPOINT` timestamp. Mid-turn auto-compaction keeps `working` because `conversation_summaries.db` remains `CASCADE_RUN_STATUS_RUNNING` and the preceding step is not a `/compact` `USER_INPUT`.
+- **Transcript fallback:** In `inspect_antigravity()`, a `CHECKPOINT` with terminal status (`DONE`/`ERROR`/`INVALID`/`CANCELED`/`CANCELLED`) immediately closing a `/compact` `USER_INPUT` resolves to `idle` (without mutating `activity_token` to avoid a spurious unread red dot) and counts as `tail_ended`, unless real pending async tasks remain.
+
 ### 2.3 完整对话按需加载
 
 1. 用户选中会话后，`SessionStore.get_conversation()` 以“运行时 + 会话 ID”定位预览缓存。

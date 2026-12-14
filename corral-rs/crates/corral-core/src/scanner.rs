@@ -559,6 +559,15 @@ pub fn find_hosted_pane_via_claims_or_snapshot(
     None
 }
 
+/// Stamps `pid_started_at` from a newly attached hosted tmux pane's creation time when OS
+/// liveness has not yet populated a process start time, so `apply_process_birth_guard`
+/// immediately prunes pre-birth unclosed turns (e.g. stale Pi `toolUse` tails) on resume.
+fn stamp_hosted_birth(s: &mut SnapshotSession, h: &HostedTmuxSession) {
+    if s.pid_started_at.is_none() && h.created_ts > 0.0 && h.created_ts.is_finite() {
+        s.pid_started_at = Some(h.created_ts as u64);
+    }
+}
+
 /// Assigns `keepalive_name` across all scanned sessions using Python `liveness.py::annotate`
 /// 3-tier 1-to-1 precedence:
 /// 1. Explicit identity claims (Pi `PiClaim`, Codex `CodexClaim`, OpenCode `OpenCodeClaim`)
@@ -574,12 +583,21 @@ fn annotate_keepalive_names(
     if hosted.is_empty() || sessions.is_empty() {
         return;
     }
+    let hosted_by_name: std::collections::HashMap<&str, &HostedTmuxSession> =
+        hosted.iter().map(|h| (h.tmux_name.as_str(), h)).collect();
     let mut assigned_panes: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut assigned_pids: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
     // Tier 1: Explicit identity claims (session_id, short_id, or session_file).
     for s in sessions.iter_mut() {
         if s.keepalive_name.is_some() {
+            if let Some(h) = s
+                .keepalive_name
+                .as_deref()
+                .and_then(|n| hosted_by_name.get(n))
+            {
+                stamp_hosted_birth(s, h);
+            }
             continue;
         }
         let matched = claims
@@ -607,6 +625,9 @@ fn annotate_keepalive_names(
             if assigned_panes.insert(name.clone()) {
                 s.keepalive_name = Some(name.clone());
                 s.live = true;
+                if let Some(h) = hosted_by_name.get(name.as_str()) {
+                    stamp_hosted_birth(s, h);
+                }
                 if let Some(pid) = s.pid {
                     assigned_pids.insert(pid);
                 }
@@ -630,6 +651,7 @@ fn annotate_keepalive_names(
         }) {
             s.keepalive_name = Some(h.tmux_name.clone());
             s.live = true;
+            stamp_hosted_birth(s, h);
             assigned_panes.insert(h.tmux_name.clone());
             assigned_pids.insert(pane_pid);
         }
@@ -660,6 +682,7 @@ fn annotate_keepalive_names(
             let pid = s.pid.unwrap();
             s.keepalive_name = Some(h.tmux_name.clone());
             s.live = true;
+            stamp_hosted_birth(s, h);
             assigned_panes.insert(h.tmux_name.clone());
             assigned_pids.insert(pid);
         }
@@ -693,6 +716,7 @@ fn annotate_keepalive_names(
             let s = &mut sessions[matching_indices[0]];
             s.keepalive_name = Some(h.tmux_name.clone());
             s.live = true;
+            stamp_hosted_birth(s, h);
             assigned_panes.insert(h.tmux_name.clone());
         }
     }
@@ -848,7 +872,7 @@ pub fn adopt_unmatched_hosted_sessions(
             status_tag: "⏳待回复".to_string(),
             live: true,
             pid: h.pane_pid,
-            pid_started_at: None,
+            pid_started_at: (created > 0.0 && created.is_finite()).then_some(created as u64),
             first_user_msg: String::new(),
             last_user_msg: String::new(),
             last_agent_msg: String::new(),
@@ -1067,6 +1091,7 @@ fn reconcile_live_hosted_overlay_with_lookup<F>(
                 if formal.pid.is_none() {
                     formal.pid = h.pane_pid;
                 }
+                stamp_hosted_birth(&mut formal, h);
                 formal_claimed.insert(h.tmux_name.clone());
                 flat.push(formal);
             }

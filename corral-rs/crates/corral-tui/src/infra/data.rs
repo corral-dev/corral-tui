@@ -1687,13 +1687,12 @@ fn resolve_tui_attention(
     let run_opt: Option<&corral_core::control::DelegatedRunInfo> = None;
 
     let resolved = corral_core::attention::resolve_session_attention(snap, att, run_opt, now);
-    // Align with Apple `SessionPresentation.activityMarker`:
-    // yellow = waiting, green = working or recent, red = unread, none = idle.
+    // Green dot appears ONLY while an agent is actually executing a turn (`working`),
+    // never from mere hosting or recent timestamps (owner ruling 2026-12-14).
     let dot = match resolved.attention {
         "waiting" => AttentionDot::Waiting,
         "working" => AttentionDot::Working,
         "unread" => AttentionDot::Unread,
-        _ if resolved.marker == "recent" => AttentionDot::Working,
         _ => AttentionDot::None,
     };
     (dot, resolved.needs_attention)
@@ -2348,12 +2347,13 @@ mod tests {
         assert_eq!(dot, AttentionDot::None);
         assert!(!needs);
 
-        // Freshly created provisional hosted session (within RECENT_ACTIVE_SECONDS) -> green dot!
+        // Freshly created idle hosted session (no active agent turn) must NOT show a green dot,
+        // while staying visible in Focus (`needs_attention == true`) within the 30-min window.
         let (dot_recent, needs_recent) = compute_attention(None, true, true, now - 10.0, 0.0, now);
         assert_eq!(
             dot_recent,
-            AttentionDot::Working,
-            "recent live session must render green dot matching Apple activityMarker(.recent)"
+            AttentionDot::None,
+            "idle hosted session must never show a green dot without an active agent turn"
         );
         assert!(needs_recent);
     }

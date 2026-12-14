@@ -851,9 +851,16 @@ fn spawn_session_with_options(
     }
     let (cur_model, cur_effort) = crate::model_switch::resolve_session_model(runtime, &ident, "");
 
+    let has_initial_prompt = initial_prompt.map(str::trim).is_some_and(|s| !s.is_empty());
     let key = format!("{runtime}:{ident}");
     crate::message_cache::global_message_cache().mark_fresh_placeholder(&key);
     let now = now_unix_f64();
+    let initial_attention = if has_initial_prompt {
+        "working"
+    } else {
+        "none"
+    };
+    let initial_marker = if has_initial_prompt { "working" } else { "" };
     Ok(json!({
         "session": {
             "key": key,
@@ -871,8 +878,8 @@ fn spawn_session_with_options(
             "live": true,
             "hosted": true,
             "keepalive_name": tmux_name,
-            "attention": "none",
-            "marker": "recent",
+            "attention": initial_attention,
+            "marker": initial_marker,
             "needs_attention": true,
             "last_user": initial_prompt.unwrap_or(""),
             "last_agent": "",
@@ -1751,6 +1758,7 @@ pub fn handle_session_action_rpc(
                     .unwrap_or(key),
             );
             let theme = crate::rpc::remember_client_theme(ctx, params);
+            let already_hosted = existing.is_some();
             let tmux_name = existing.map_or_else(
                 || spawn_hosted_tmux(runtime, &ident, &cwd, &argv, theme.as_deref()),
                 Ok,
@@ -1758,6 +1766,70 @@ pub fn handle_session_action_rpc(
             match tmux_name {
                 Ok(tmux_name) => {
                     notify_hosted_sessions_mutated(ctx);
+                    let now = now_unix_f64();
+                    let real_mtime = resolved
+                        .as_ref()
+                        .map(|r| r.mtime)
+                        .filter(|&m| m > 0.0 && m.is_finite())
+                        .unwrap_or(now);
+                    let display_time = resolved
+                        .as_ref()
+                        .map(|r| r.display_time.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("just now");
+                    let size_kb = resolved
+                        .as_ref()
+                        .map(|r| (r.size_kb * 10.0).round() / 10.0)
+                        .unwrap_or(0.0);
+                    let status_tag = resolved
+                        .as_ref()
+                        .map(|r| r.status_tag.as_str())
+                        .unwrap_or("");
+                    let last_user: String = resolved
+                        .as_ref()
+                        .map(|r| r.last_user_msg.chars().take(160).collect())
+                        .unwrap_or_default();
+                    let last_agent: String = resolved
+                        .as_ref()
+                        .map(|r| r.last_agent_msg.chars().take(160).collect())
+                        .unwrap_or_default();
+                    // Resuming or restarting a TUI never starts an agent turn on its own;
+                    // green dots only appear when an agent is actually executing.
+                    let (attention, marker, needs_attention) = if already_hosted
+                        && method == "session.resume"
+                    {
+                        let attention_map = corral_core::attention::load_attention_map(
+                            &corral_core::paths::attention_db_path(),
+                        );
+                        let active_runs = corral_core::control::load_active_runs();
+                        let snap = crate::rpc::load_cached_or_fresh_snapshot(200);
+                        if let Some(s) = snap.sessions.get(runtime).and_then(|list| {
+                            list.iter().find(|s| s.id == sid || s.short_id == ident)
+                        }) {
+                            let row =
+                                corral_core::attention::lookup_attention_row(&attention_map, s);
+                            let short_key = format!("{runtime}:{ident}");
+                            let run = active_runs
+                                .get(&canonical)
+                                .or_else(|| active_runs.get(&short_key));
+                            let r =
+                                corral_core::attention::resolve_session_attention(s, row, run, now);
+                            (r.attention, r.marker, r.needs_attention)
+                        } else {
+                            (
+                                "none",
+                                "",
+                                (now - real_mtime)
+                                    <= corral_core::attention::ATTENTION_RECENT_SECONDS,
+                            )
+                        }
+                    } else {
+                        (
+                            "none",
+                            "",
+                            (now - real_mtime) <= corral_core::attention::ATTENTION_RECENT_SECONDS,
+                        )
+                    };
                     ok_response(
                         req_id,
                         json!({
@@ -1770,18 +1842,19 @@ pub fn handle_session_action_rpc(
                                 "title": title,
                                 "cwd": cwd,
                                 "cwd_display": cwd_display_for(&cwd),
-                                "mtime": now_unix_f64(),
-                                "time": "just now",
-                                "size_kb": 0.0,
-                                "status": "",
+                                "mtime": real_mtime,
+                                "time": display_time,
+                                "size_kb": size_kb,
+                                "status": status_tag,
+                                "status_tag": status_tag,
                                 "live": true,
                                 "hosted": true,
                                 "keepalive_name": tmux_name,
-                                "attention": "none",
-                                "marker": "recent",
-                                "needs_attention": true,
-                                "last_user": "",
-                                "last_agent": "",
+                                "attention": attention,
+                                "marker": marker,
+                                "needs_attention": needs_attention,
+                                "last_user": last_user,
+                                "last_agent": last_agent,
                                 "completion_id": resolved
                                     .as_ref()
                                     .map(|r| r.completion_id.as_str())

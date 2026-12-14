@@ -550,14 +550,31 @@ def _group_prompt_rows(groups: dict[str, dict[str, Any]]) -> tuple[list[dict[str
     for idx, (real_id, grp) in enumerate(sorted(groups.items()), start=1):
         short_id = f"g{idx}"
         gid_to_real[short_id] = real_id
-        rows.append(
-            {
-                "gid": short_id,
-                "name": str(grp.get("name") or ""),
-                "desc": str(grp.get("desc") or "")[:160],
-            }
-        )
+        row: dict[str, Any] = {
+            "gid": short_id,
+            "name": str(grp.get("name") or ""),
+            "desc": str(grp.get("desc") or "")[:160],
+        }
+        parent_name = str(grp.get("parent_domain_name") or "").strip()
+        if parent_name:
+            row["parent"] = parent_name
+        rows.append(row)
     return rows, gid_to_real
+
+
+def _matches_blocked_parent_prefix(name: str, blocked_parent_prefixes: list[str] | None) -> bool:
+    if not blocked_parent_prefixes:
+        return False
+    norm = name.strip().lower()
+    if not norm:
+        return False
+    for raw_prefix in blocked_parent_prefixes:
+        prefix = str(raw_prefix or "").strip().lower()
+        if not prefix:
+            continue
+        if norm == prefix or norm.startswith(f"{prefix} ") or norm.startswith(f"{prefix}·") or norm.startswith(f"{prefix}-") or norm.startswith(f"{prefix}:") or norm.startswith(f"{prefix}/"):
+            return True
+    return False
 
 
 def build_fast_track_prompt(
@@ -570,15 +587,12 @@ def build_fast_track_prompt(
     s_rows, sid_map = _session_prompt_rows(pending_sessions, now=now)
     prompt = (
         f"{PROMPT_MARKER}fast]\n"
-        "You classify coding sessions into existing active work-domain groups.\n"
-        "Rules:\n"
-        "1. Classify strictly by the session's PRIMARY work goal/product/topic (weigh title and latest_msg heavily; do NOT match by generic parent folders like Codes, ~, tmp, proj).\n"
-        "2. Do NOT force-match a session to a group merely because a tool, protocol, or buzzword (e.g. MCP, Skill, CLI, Agent, E2E) is mentioned in passing inside pasted background text in user_intent.\n"
-        "3. Use \"unassigned\" for one-off unrelated chores, generic/unclear intents, or whenever no active group genuinely shares the same primary workstream.\n"
-        "4. Use ONLY the provided sid and gid identifiers. Do not invent new groups.\n"
-        "5. Output ONLY compact raw JSON (no markdown fences, no commentary) with key 'decisions' mapping each sid to:\n"
-        "   {\"action\": \"assign_active\", \"gid\": \"gX\", \"fit\": \"fit\"}\n"
-        "   or {\"action\": \"unassigned\", \"fit\": \"no_fit\"}.\n\n"
+        "Assign each pending session to the best matching active group by its primary product/topic (weigh title and latest_msg), or \"unassigned\" if none fits.\n"
+        "When a product is split into sub-groups (shown by 'parent'), pick the closest matching sub-group for that product.\n"
+        "Ignore generic parent folders (Codes, ~, tmp) and incidental keyword mentions in pasted text.\n"
+        "Return raw JSON only:\n"
+        "{\"decisions\": {\"s1\": {\"action\": \"assign_active\", \"gid\": \"g1\", \"fit\": \"fit\"} "
+        "| {\"action\": \"unassigned\", \"fit\": \"no_fit\"}}}\n\n"
         f"Active groups:\n{json.dumps(g_rows, ensure_ascii=False)}\n\n"
         f"Pending sessions:\n{json.dumps(s_rows, ensure_ascii=False)}\n"
     )
@@ -620,25 +634,30 @@ def build_flush_prompt(
     active_root_names: list[str],
     *,
     now: float,
+    split_parent_names: list[str] | None = None,
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     d_rows, gid_map = _group_prompt_rows(dormant_groups)
     s_rows, sid_map = _session_prompt_rows(buffered_sessions, now=now)
+    split_section = ""
+    if split_parent_names:
+        split_section = (
+            f"Already-split parent domains (NEVER create new groups for these):\n"
+            f"{json.dumps(split_parent_names, ensure_ascii=False)}\n\n"
+        )
     prompt = (
         f"{PROMPT_MARKER}flush]\n"
-        "You organize unassigned sessions into dormant or new work-domain groups.\n"
-        "Rules:\n"
-        "1. Reactivate a dormant group ONLY when a session's PRIMARY work goal (weighing title and latest_msg heavily) clearly belongs to that dormant group's exact domain. Do NOT force-fit a session into a dormant group merely because of incidental keywords (e.g. mentioning 'MCP', 'Skill', 'CLI', 'Agent') in pasted background text.\n"
-        "2. Group strictly by shared primary work goal/product/topic, NOT by generic parent folders (e.g. Codes, ~, tmp, proj).\n"
-        "3. Create a new group ONLY for >= 2 genuinely related sessions (or 1 session only if it is a clear standalone product/workstream). Put isolated one-off chores or uncertain sessions into keep_unassigned.\n"
-        "4. Domain names MUST be natural, grammatical, and sidebar-friendly (concise 1-4 word phrase or equivalent length in the sessions' dominant language). Connect multi-facet topics with a natural conjunction rather than stacking bare nouns; keep desc to one short phrase.\n"
-        "5. Avoid duplicating any existing active domain name.\n"
-        "6. Output ONLY compact raw JSON (no markdown fences, no commentary):\n"
-        "   {\"reactivate\": [{\"gid\": \"g1\", \"sids\": [\"s1\"]}],\n"
-        "    \"create\": [{\"name\": \"...\", \"desc\": \"...\", \"sids\": [\"s2\", \"s3\"]}],\n"
-        "    \"keep_unassigned\": [\"s4\"]}\n\n"
-        f"Existing active domain names (do not duplicate):\n{json.dumps(active_root_names, ensure_ascii=False)}\n\n"
+        "Organize unassigned sessions into dormant groups or new work-domain groups (weigh title and latest_msg; ignore generic folders like Codes, ~, tmp).\n"
+        "- Reactivate a dormant group when a session clearly belongs to that domain.\n"
+        "- Create a new group only for >= 2 related sessions sharing a product, project, or workstream; give it a natural, self-explanatory sidebar title in the sessions' language (typically 6-14 Chinese characters or 2-5 English words) with clear product/topic context and a 1-line desc.\n"
+        "- Leave isolated sessions in keep_unassigned; do not duplicate existing or already-split domains.\n"
+        "Return raw JSON only:\n"
+        "{\"reactivate\": [{\"gid\": \"g1\", \"sids\": [\"s1\"]}], "
+        "\"create\": [{\"name\": \"...\", \"desc\": \"...\", \"sids\": [\"s2\", \"s3\"]}], "
+        "\"keep_unassigned\": [\"s4\"]}\n\n"
+        f"Existing active domains:\n{json.dumps(active_root_names, ensure_ascii=False)}\n\n"
+        f"{split_section}"
         f"Dormant groups:\n{json.dumps(d_rows, ensure_ascii=False)}\n\n"
-        f"Buffered unassigned sessions:\n{json.dumps(s_rows, ensure_ascii=False)}\n"
+        f"Unassigned sessions:\n{json.dumps(s_rows, ensure_ascii=False)}\n"
     )
     return prompt, sid_map, gid_map
 
@@ -647,6 +666,9 @@ def validate_flush_response(
     parsed: Any,
     sid_map: dict[str, str],
     gid_map: dict[str, str],
+    *,
+    min_create_sessions: int = 2,
+    blocked_parent_prefixes: list[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if not isinstance(parsed, dict):
         return None, "schema_rejected"
@@ -668,6 +690,7 @@ def validate_flush_response(
         reactivate.append({"group_id": gid_map[gid], "session_keys": keys})
 
     create: list[dict[str, Any]] = []
+    demoted_keep: list[str] = []
     for item in parsed.get("create") or []:
         if not isinstance(item, dict):
             return None, "schema_rejected"
@@ -682,9 +705,16 @@ def validate_flush_response(
                 return None, "schema_rejected"
             seen_sids.add(sid)
             keys.append(sid_map[sid])
+        # Deterministically prevent singleton groups and duplicate split-parent groups without failing the whole batch.
+        if (
+            len(keys) < max(1, int(min_create_sessions))
+            or _matches_blocked_parent_prefix(name, blocked_parent_prefixes)
+        ):
+            demoted_keep.extend(keys)
+            continue
         create.append({"name": name[:80], "desc": desc[:200], "session_keys": keys})
 
-    keep: list[str] = []
+    keep: list[str] = list(demoted_keep)
     for sid in parsed.get("keep_unassigned") or []:
         if sid not in sid_map or sid in seen_sids:
             return None, "schema_rejected"
@@ -704,15 +734,13 @@ def build_split_prompt(
     s_rows, sid_map = _session_prompt_rows(sessions, now=now)
     prompt = (
         f"{PROMPT_MARKER}split]\n"
-        f"Domain '{parent_name}' ({parent_desc}) has grown large ({len(sessions)} active sessions).\n"
-        "Decide whether to split it into 2 to 4 cohesive sub-groups (each with >= 2 sessions) or keep_unified.\n"
-        "Rules:\n"
-        "1. Every provided sid must appear in exactly one sub-group if splitting.\n"
-        "2. Subtopic names MUST be natural, grammatical, and self-explanatory (concise 2-4 word phrase or equivalent length in the sessions' dominant language, without repeating the parent domain name). When covering multiple facets, join them with a natural conjunction in that language rather than stacking bare nouns together.\n"
-        "3. Output ONLY compact raw JSON (no markdown fences, no commentary):\n"
-        "   {\"action\": \"split\", \"sub_groups\": ["
-        "{\"subtopic\": \"...\", \"desc\": \"...\", \"sids\": [\"s1\", \"s2\"]}]}\n"
-        "   or {\"action\": \"keep_unified\"}.\n\n"
+        f"Domain '{parent_name}' ({parent_desc}) has {len(sessions)} active sessions. "
+        "Split it into 2-4 cohesive sub-groups (>= 2 sessions each, covering every sid once), or keep_unified.\n"
+        f"Because sub-groups appear in a flat sidebar, give each a natural, self-explanatory title in the sessions' language "
+        f"(typically 6-14 Chinese characters or 2-5 English words) that includes '{parent_name}' context and the specific focus so its contents are clear at a glance.\n"
+        "Return raw JSON only:\n"
+        "{\"action\": \"split\", \"sub_groups\": [{\"name\": \"...\", \"desc\": \"...\", \"sids\": [\"s1\", \"s2\"]}]} "
+        "or {\"action\": \"keep_unified\"}.\n\n"
         f"Sessions in '{parent_name}':\n{json.dumps(s_rows, ensure_ascii=False)}\n"
     )
     return prompt, sid_map
@@ -737,10 +765,10 @@ def validate_split_response(
     for item in raw_subs:
         if not isinstance(item, dict):
             return None, "schema_rejected"
-        subtopic = str(item.get("subtopic") or item.get("name") or "").strip()
+        name = str(item.get("name") or item.get("subtopic") or "").strip()
         desc = str(item.get("desc") or "").strip()
         sids = item.get("sids")
-        if not subtopic or not isinstance(sids, list) or len(sids) < 2:
+        if not name or not isinstance(sids, list) or len(sids) < 2:
             return None, "schema_rejected"
         keys: list[str] = []
         for sid in sids:
@@ -748,7 +776,7 @@ def validate_split_response(
                 return None, "schema_rejected"
             seen.add(sid)
             keys.append(sid_map[sid])
-        sub_groups.append({"subtopic": subtopic[:60], "desc": desc[:200], "session_keys": keys})
+        sub_groups.append({"name": name[:80], "desc": desc[:200], "session_keys": keys})
     if seen != set(sid_map.keys()):
         return None, "schema_rejected"
     return {"action": "split", "sub_groups": sub_groups}, None
@@ -772,11 +800,14 @@ def build_consolidate_prompt(
             "name": str(grp.get("name") or ""),
             "desc": str(grp.get("desc") or "")[:160],
             "is_root": not bool(grp.get("parent_domain_id")),
+            "parent_domain_id": grp.get("parent_domain_id"),
             "locked_name": bool(grp.get("locked_name", False)),
         }
         if members_by_group is not None:
+            raw_members = members_by_group.get(real_id) or []
+            row["session_count"] = len(raw_members)
             member_rows: list[dict[str, str]] = []
-            for sess in (members_by_group.get(real_id) or [])[:8]:
+            for sess in raw_members[:8]:
                 s_counter += 1
                 sid = f"s{s_counter}"
                 sid_map[sid] = sess["key"]
@@ -791,19 +822,20 @@ def build_consolidate_prompt(
                 member_rows.append(m_row)
             row["members"] = member_rows
         else:
-            row["sample_titles"] = member_titles_by_group.get(real_id, [])[:6]
+            titles = member_titles_by_group.get(real_id, [])
+            row["session_count"] = len(titles)
+            row["sample_titles"] = titles[:6]
         g_rows.append(row)
     prompt = (
         f"{PROMPT_MARKER}consolidate]\n"
-        "Review active work-domain groups for consolidation and clear misfit correction.\n"
-        "Rules:\n"
-        "1. Merge ONLY semantically overlapping root groups (is_root=true). Never merge child sub-groups.\n"
-        "2. Keep high name inertia; NEVER rename groups with locked_name=true.\n"
-        "3. In 'reassignments', move or evict ONLY clear misfit sessions whose primary topic clearly does not belong in their current group (e.g. matched only by an incidental keyword). Use target_gid='gX' to move to a clearly better active group, or target_gid=null to unassign. Leave well-placed sessions untouched.\n"
-        "4. Output ONLY compact raw JSON (no markdown fences, no commentary):\n"
-        "   {\"merges\": [{\"target_gid\": \"g1\", \"source_gids\": [\"g2\"]}],\n"
-        "    \"desc_updates\": {\"g1\": \"updated 1-line description\"},\n"
-        "    \"reassignments\": [{\"sid\": \"s3\", \"target_gid\": \"g1\"}, {\"sid\": \"s4\", \"target_gid\": null}]}\n\n"
+        "Clean up active work-domain groups:\n"
+        "- Merge overlapping root groups, or same-parent sub-groups when shrunk to <= 2 sessions (never across different parents).\n"
+        "- Respect locked_name=true; optionally refine overly narrow/vague non-locked group names (name_updates) or descriptions (desc_updates).\n"
+        "- Reassign clear misfits to a better group, or evict (target_gid: null) isolated one-off chores.\n"
+        "Return raw JSON only:\n"
+        "{\"merges\": [{\"target_gid\": \"g1\", \"source_gids\": [\"g2\"]}], "
+        "\"desc_updates\": {\"g1\": \"...\"}, \"name_updates\": {\"g1\": \"...\"}, "
+        "\"reassignments\": [{\"sid\": \"s3\", \"target_gid\": \"g1\" | null}]}\n\n"
         f"Groups:\n{json.dumps(g_rows, ensure_ascii=False)}\n"
     )
     return prompt, gid_map, sid_map
@@ -830,14 +862,15 @@ def validate_consolidate_response(
         if tgid not in gid_map or not isinstance(sources, list) or not sources:
             return None, "schema_rejected"
         real_target = gid_map[tgid]
-        if active_groups[real_target].get("parent_domain_id"):
-            return None, "schema_rejected"
+        target_parent = active_groups[real_target].get("parent_domain_id") or None
         real_sources: list[str] = []
         for sgid in sources:
             if sgid not in gid_map or sgid == tgid:
                 return None, "schema_rejected"
             real_src = gid_map[sgid]
-            if active_groups[real_src].get("parent_domain_id") or real_src in merged_sources:
+            src_parent = active_groups[real_src].get("parent_domain_id") or None
+            # Allow root+root (both None) OR same-parent sibling+sibling (identical non-null parent).
+            if src_parent != target_parent or real_src in merged_sources:
                 return None, "schema_rejected"
             if active_groups[real_src].get("locked_name") or real_src in protected_sources:
                 return None, "schema_rejected"
@@ -855,6 +888,23 @@ def validate_consolidate_response(
         real_id = gid_map[gid]
         if desc.strip():
             desc_updates[real_id] = desc.strip()[:200]
+
+    name_updates: dict[str, str] = {}
+    raw_names = parsed.get("name_updates")
+    if raw_names is not None:
+        if not isinstance(raw_names, dict):
+            return None, "schema_rejected"
+        for gid, new_name in raw_names.items():
+            if gid not in gid_map or not isinstance(new_name, str):
+                return None, "schema_rejected"
+            real_id = gid_map[gid]
+            cleaned_name = new_name.strip()[:80]
+            if not cleaned_name or real_id in merged_sources:
+                continue
+            grp = active_groups[real_id]
+            if grp.get("locked_name"):
+                return None, "schema_rejected"
+            name_updates[real_id] = cleaned_name
 
     reassignments: list[dict[str, str | None]] = []
     raw_reassignments = parsed.get("reassignments")
@@ -882,7 +932,12 @@ def validate_consolidate_response(
             seen_sids.add(sid)
             reassignments.append({"session_key": valid_sids[sid], "target_id": real_target_id})
 
-    return {"merges": merges, "desc_updates": desc_updates, "reassignments": reassignments}, None
+    return {
+        "merges": merges,
+        "desc_updates": desc_updates,
+        "name_updates": name_updates,
+        "reassignments": reassignments,
+    }, None
 
 
 def build_bootstrap_prompt(
@@ -894,16 +949,12 @@ def build_bootstrap_prompt(
     s_rows, sid_map = _session_prompt_rows(sessions, now=now)
     prompt = (
         f"{PROMPT_MARKER}bootstrap]\n"
-        "Seed coarse active work-domain groups from these recent coding sessions.\n"
-        "Rules:\n"
-        "1. Group strictly by shared PRIMARY work goal/product/topic across repositories (weigh title and latest_msg heavily; do NOT group by generic parent folders like Codes, ~, tmp, proj or incidental tool/protocol keywords like MCP, Skill, CLI).\n"
-        "2. Put isolated one-off chores (e.g. uninstalling an app, checking an email, random lookup) into unassigned rather than forcing them into a catch-all group.\n"
-        "3. Reuse an existing domain name when sessions belong to it.\n"
-        "4. Domain names MUST be natural, grammatical, and sidebar-friendly (concise 1-4 word phrase or equivalent length in the sessions' dominant language). Connect multi-facet topics with a natural conjunction rather than stacking bare nouns; keep desc to one short phrase.\n"
-        "5. Output ONLY compact raw JSON (no markdown fences, no commentary):\n"
-        "   {\"groups\": [{\"name\": \"...\", \"desc\": \"...\", \"sids\": [\"s1\", \"s2\"]}],\n"
-        "    \"unassigned\": [\"s3\"]}\n\n"
-        f"Already seeded domain names:\n{json.dumps(existing_domain_names, ensure_ascii=False)}\n\n"
+        "Group these recent sessions by primary product, project, or ongoing workstream (weigh title and latest_msg; ignore generic folders like Codes, ~, tmp).\n"
+        "Prefer >= 2 related sessions per group (or reuse an already seeded domain name); put isolated one-offs in unassigned.\n"
+        "Give each domain a natural, self-explanatory sidebar title in the sessions' language (typically 6-14 Chinese characters or 2-5 English words) with clear product/topic context and a 1-line desc.\n"
+        "Return raw JSON only:\n"
+        "{\"groups\": [{\"name\": \"...\", \"desc\": \"...\", \"sids\": [\"s1\", \"s2\"]}], \"unassigned\": [\"s3\"]}\n\n"
+        f"Already seeded domains:\n{json.dumps(existing_domain_names, ensure_ascii=False)}\n\n"
         f"Sessions:\n{json.dumps(s_rows, ensure_ascii=False)}\n"
     )
     return prompt, sid_map

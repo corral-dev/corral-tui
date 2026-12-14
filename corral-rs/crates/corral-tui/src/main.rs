@@ -3949,6 +3949,76 @@ mod tests {
     }
 
     #[test]
+    fn resuming_stale_pi_session_never_shows_green_dot_or_clobbers_mtime() {
+        let mut app = make_demo_app();
+        let stale_key = "pi:stale-old-01".to_string();
+        let old_mtime = 1_700_000_000.0;
+        app.data.sessions.insert(
+            stale_key.clone(),
+            data::SessionItem {
+                key: stale_key.clone(),
+                runtime: "pi".into(),
+                id: "stale-old-01".into(),
+                path: "/tmp/stale-old-01.jsonl".into(),
+                cwd: "/Users/dev/webapp".into(),
+                project_label: "webapp".into(),
+                title: "Stale Pi Session".into(),
+                mtime: old_mtime,
+                live: false,
+                hosted_tmux_name: None,
+                loop_count: None,
+                first_user_msg: "old question".into(),
+                last_user_msg: "old question".into(),
+                last_agent_msg: "old answer".into(),
+                status_tag: "✅已完成".into(),
+                dot: data::AttentionDot::None,
+                needs_attention: false,
+                delegated_run: None,
+            },
+        );
+        app.data.order.push(stale_key.clone());
+
+        app.update(Action::HostedCreated {
+            key: stale_key.clone(),
+            pending_key: None,
+            tmux_name: "corral-pi-stale-ol".into(),
+            runtime: "pi".into(),
+            cwd: "/Users/dev/webapp".into(),
+            as_split: false,
+        });
+
+        let resumed = app.data.sessions.get(&stale_key).unwrap();
+        assert!(resumed.live);
+        assert_eq!(
+            resumed.hosted_tmux_name.as_deref(),
+            Some("corral-pi-stale-ol")
+        );
+        assert_eq!(
+            resumed.dot,
+            data::AttentionDot::None,
+            "opening/resuming a stale Pi session TUI must NEVER pop up a green working dot"
+        );
+        assert_eq!(
+            resumed.mtime, old_mtime,
+            "resuming a stale Pi session must preserve its real historical mtime"
+        );
+        assert_eq!(resumed.status_tag, "✅已完成");
+
+        // Brand-new blank hosted session must also start idle (no green dot until agent actually runs).
+        app.update(Action::HostedCreated {
+            key: "pi:brandnew01".into(),
+            pending_key: None,
+            tmux_name: "corral-pi-brandnew".into(),
+            runtime: "pi".into(),
+            cwd: "/Users/dev/webapp".into(),
+            as_split: false,
+        });
+        let created = app.data.sessions.get("pi:brandnew01").unwrap();
+        assert_eq!(created.dot, data::AttentionDot::None);
+        assert_eq!(created.status_tag, "");
+    }
+
+    #[test]
     fn preview_resume_composer_preserves_a_transcript_row_in_short_windows() {
         let mut app = make_demo_app();
         app.open_single_pane("cursor:demo-csv", false);
@@ -6314,6 +6384,55 @@ mod tests {
             found_dot_color,
             Some(app.palette.error),
             "bottom-docked stacked smart header must render its red rollup dot even when logically expanded"
+        );
+        assert_eq!(
+            buf.cell((rect.x + 1, rect.y)).unwrap().symbol(),
+            "▶",
+            "bottom-docked sticky header must render a left-aligned ▶ triangle"
+        );
+        let bottom_row_text: String = (rect.x..(rect.x + rect.width))
+            .map(|x| buf.cell((x, rect.y)).unwrap().symbol())
+            .collect();
+        assert!(
+            bottom_row_text.starts_with(" ▶ Bottom Red") && !bottom_row_text.contains('─'),
+            "bottom sticky header must be left-aligned without centering rules, got: {bottom_row_text:?}"
+        );
+        assert!(
+            bottom_row_text.trim_end().ends_with("● 2"),
+            "bottom sticky header must keep rollup dot + count on the right, got: {bottom_row_text:?}"
+        );
+
+        // Scroll down so grp_top1 docks at the top and verify left-aligned ▶ triangle + count.
+        app.list_scroll_lines = app.section_anchors[2].start_line;
+        app.scroll_to_selected = false;
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let top_anchor = app
+            .hits
+            .sticky_anchor_rects
+            .iter()
+            .find(|(_, _, first_row)| {
+                matches!(
+                    app.rows.get(*first_row),
+                    Some(crate::app::state::SidebarRow::SmartSectionHeader { section_id, .. })
+                        if section_id == "smart.group.grp_top1"
+                )
+            })
+            .expect("expected grp_top1 to be stacked in top sticky dock");
+        let (top_rect, _, _) = *top_anchor;
+        let top_buf = term.backend().buffer();
+        let top_row_text: String = (top_rect.x..(top_rect.x + top_rect.width))
+            .map(|x| top_buf.cell((x, top_rect.y)).unwrap().symbol())
+            .collect();
+        assert!(
+            top_row_text.starts_with(" ▶ Top One") && !top_row_text.contains('─'),
+            "top sticky header must be left-aligned with ▶ triangle and no centering rules, got: {top_row_text:?}"
+        );
+        assert!(
+            top_row_text.trim_end().ends_with(" 3"),
+            "top sticky header must show group count on the right, got: {top_row_text:?}"
         );
     }
 

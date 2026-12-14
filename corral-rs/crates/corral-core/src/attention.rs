@@ -1335,22 +1335,14 @@ pub fn resolve_session_attention(
         "none"
     };
 
-    let natively_terminal = session.status_tag == "⚠️已中断"
-        || (session.status_tag == "✅已完成"
-            && (session.source != "cursor" || !session.completion_id.is_empty()));
-    let explicitly_idle = db_row.is_some_and(|r| r.phase == "idle");
     let marker: &'static str = if matches!(attention, "waiting" | "working" | "unread") {
         attention
-    } else if natively_terminal || explicitly_idle {
-        ""
-    } else if hosted && within_window(mtime, now, RECENT_ACTIVE_SECONDS) {
-        "recent"
     } else {
         ""
     };
 
     let anchor = mtime.max(session.viewed_at.unwrap_or(0.0));
-    let needs_attention = matches!(marker, "waiting" | "working" | "recent")
+    let needs_attention = matches!(marker, "waiting" | "working")
         || (marker == "unread" && within_window(mtime, now, ATTENTION_UNREAD_SECONDS))
         || within_window(anchor, now, ATTENTION_RECENT_SECONDS);
 
@@ -1594,7 +1586,7 @@ mod tests {
         let res_fresh =
             resolve_session_attention(&fresh, None, None, fresh.effective_mtime() + 30.0);
         assert_eq!(res_fresh.attention, "none");
-        assert_eq!(res_fresh.marker, "recent");
+        assert_eq!(res_fresh.marker, "");
         assert!(res_fresh.needs_attention);
 
         let res_stale =
