@@ -522,6 +522,21 @@ pub fn handle_terminal_rpc(
                                     );
                                 }
                             } else {
+                                let socket = corral_core::paths::socket_for_session_name(&pane);
+                                let (c_ver, s_ver) =
+                                    corral_tmux::probe_tmux_client_and_server_version(&socket);
+                                if let (Some(cv), Some(sv)) = (c_ver, s_ver) {
+                                    if cv != sv {
+                                        return err_response(
+                                            req_id,
+                                            "unavailable",
+                                            &format!(
+                                                "{msg} [tmux version mismatch: client {}.{} != server {}.{}]",
+                                                cv.0, cv.1, sv.0, sv.1
+                                            ),
+                                        );
+                                    }
+                                }
                                 return err_response(req_id, "unavailable", &msg);
                             }
                         }

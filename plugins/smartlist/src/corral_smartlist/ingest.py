@@ -15,6 +15,7 @@ from corral_smartlist.errors import EXIT_ERROR, SmartlistError
 from corral_smartlist.storage import cache_dir
 
 DEFAULT_SESSION_TTL_SECONDS = 36 * 3600.0
+DEFAULT_FALLBACK_SESSION_TTL_SECONDS = 14 * 24 * 3600.0
 DEFAULT_MAX_ACTIVE_SESSIONS = 24
 DEFAULT_FETCH_LIMIT = 200
 DEFAULT_FETCH_FIELDS = (
@@ -250,12 +251,17 @@ def normalize_and_filter_sessions(
     *,
     now: float | None = None,
     session_ttl: float = DEFAULT_SESSION_TTL_SECONDS,
+    fallback_session_ttl: float = DEFAULT_FALLBACK_SESSION_TTL_SECONDS,
     max_active_sessions: int | None = DEFAULT_MAX_ACTIVE_SESSIONS,
     title_cache: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Apply Layer 1 eligibility filtering and split into ``(active_sessions, pinned_active)``.
 
     ``active_sessions`` contains eligible human sessions within ``session_ttl`` (default 36 h).
+    When zero eligible sessions fall within ``session_ttl`` (e.g., Monday morning after a weekend
+    or a secondary machine idle > 36 h), automatically falls back to eligible sessions within
+    ``fallback_session_ttl`` (default 14 d, capped at ``max_active_sessions``) so Smart List still
+    organizes recent workstreams rather than dumping everything into ungrouped Recent Other.
     ``pinned_active`` contains stale (> ``session_ttl``) sessions that are actively working or
     waiting for user input, isolated from the LLM taxonomy and split counts. Idle stale live
     panes (``attention_kind == "none"``) are excluded so forgotten keepalive panes do not flood
@@ -264,8 +270,10 @@ def normalize_and_filter_sessions(
     ts = float(time.time() if now is None else now)
     titles_map = title_cache if title_cache is not None else {}
     active: list[dict[str, Any]] = []
+    fallback_window: list[dict[str, Any]] = []
     pinned_active: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
+    effective_fallback_ttl = max(float(session_ttl), float(fallback_session_ttl))
 
     for raw in raw_sessions:
         if not isinstance(raw, dict):
@@ -330,10 +338,19 @@ def normalize_and_filter_sessions(
             "input_fp": compute_input_fingerprint(title, user_intent, project, title_state),
         }
 
-        if (ts - effective_at) <= session_ttl:
+        age = ts - effective_at
+        if age <= session_ttl:
             active.append(record)
-        elif attention in {"working", "waiting"}:
-            pinned_active.append(record)
+        else:
+            if age <= effective_fallback_ttl:
+                fallback_window.append(record)
+            if attention in {"working", "waiting"}:
+                pinned_active.append(record)
+
+    if not active and fallback_window:
+        active = fallback_window
+        promoted_keys = {s["key"] for s in active}
+        pinned_active = [s for s in pinned_active if s["key"] not in promoted_keys]
 
     active.sort(key=lambda item: (-item["effective_active_at"], item["key"]))
     if max_active_sessions is not None and len(active) > max_active_sessions:

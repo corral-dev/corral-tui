@@ -1050,6 +1050,14 @@ impl AppState {
             let count = sec.keys.len();
             total_visible += count;
 
+            let rollup_dot =
+                sec.keys
+                    .iter()
+                    .fold(AttentionDot::None, |acc, k| match self.lookup_session(k) {
+                        Some(s) => acc.merge_rollup(s.dot),
+                        None => acc,
+                    });
+
             let default_collapsed = if has_scope || sec.is_staging || sec.is_pinned_active {
                 false
             } else {
@@ -1073,13 +1081,6 @@ impl AppState {
             if sec_idx > 0 {
                 rows.push(SidebarRow::Divider);
             }
-            let rollup_dot =
-                sec.keys
-                    .iter()
-                    .fold(AttentionDot::None, |acc, k| match self.lookup_session(k) {
-                        Some(s) => acc.merge_rollup(s.dot),
-                        None => acc,
-                    });
             let status_dot =
                 rollup_dot.header_dot(crate::infra::data::SmartHeaderSurface::Inline { collapsed });
             let first_row = rows.len();

@@ -1068,7 +1068,7 @@ pub fn keepalive_launchd_label(socket: &str) -> String {
     format!("{KEEPALIVE_LAUNCHD_PREFIX}.{socket}")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn keepalive_unix_socket_path(socket: &str) -> std::path::PathBuf {
     let uid = corral_core::paths::effective_uid();
     std::path::PathBuf::from("/tmp")
@@ -1076,9 +1076,14 @@ fn keepalive_unix_socket_path(socket: &str) -> std::path::PathBuf {
         .join(socket)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn keepalive_server_connectable(socket: &str) -> bool {
     std::os::unix::net::UnixStream::connect(keepalive_unix_socket_path(socket)).is_ok()
+}
+
+#[cfg(not(unix))]
+fn keepalive_server_connectable(_socket: &str) -> bool {
+    false
 }
 
 fn xml_escape(s: &str) -> String {
@@ -1183,6 +1188,81 @@ pub fn render_keepalive_launchd_plist(
     )
 }
 
+/// Major/minor `tmux` version pair (e.g. `(3, 8)`).
+pub type TmuxVersion = (u32, u32);
+
+/// Probes `(client_version, server_version)` for the given Corral tmux socket.
+pub fn probe_tmux_client_and_server_version(
+    socket: &str,
+) -> (Option<TmuxVersion>, Option<TmuxVersion>) {
+    let client_ver = Command::new(tmux_bin())
+        .arg("-V")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_tmux_version(&String::from_utf8_lossy(&o.stdout)));
+    let server_ver = tmux_cmd_for_socket(socket)
+        .args(["display-message", "-p", "#{version}"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_tmux_version(&String::from_utf8_lossy(&o.stdout)));
+    (client_ver, server_ver)
+}
+
+/// Automatically recycles an idle keepalive tmux server when the installed `tmux`
+/// binary version differs from the running server (e.g. after `brew upgrade tmux`),
+/// preventing cross-version control-mode / capture-pane breakage without ever
+/// disrupting active hosted agent sessions.
+///
+/// Returns `true` if a stale idle server was recycled and restarted.
+pub fn heal_keepalive_server_version_skew(socket_override: Option<&str>) -> bool {
+    let socket = socket_override
+        .map(str::to_string)
+        .unwrap_or_else(tmux_socket_name);
+    if socket != KEEPALIVE_SOCKET
+        || std::env::var("CORRAL_ISOLATE_MANAGED_HOSTS").as_deref() == Ok("1")
+    {
+        return false;
+    }
+    let (Some(client_ver), Some(server_ver)) = probe_tmux_client_and_server_version(&socket) else {
+        return false;
+    };
+    if client_ver == server_ver {
+        return false;
+    }
+    // Never interrupt running agent sessions: only recycle when zero sessions remain.
+    let sessions_out = tmux_cmd_for_socket(&socket)
+        .args(["list-sessions", "-F", "#{session_name}"])
+        .output();
+    let has_sessions = match sessions_out {
+        Ok(out) if out.status.success() => out
+            .stdout
+            .split(|&b| b == b'\n')
+            .any(|line| !line.iter().all(u8::is_ascii_whitespace)),
+        // If `list-sessions` returned non-zero because no sessions exist, it's safe to recycle.
+        Ok(_) => false,
+        Err(_) => return false,
+    };
+    if has_sessions {
+        return false;
+    }
+    eprintln!(
+        "[corral-tmux] recycling idle keepalive server on {socket} after tmux upgrade ({}.{} -> {}.{})",
+        server_ver.0, server_ver.1, client_ver.0, client_ver.1
+    );
+    let _ = tmux_cmd_for_socket(&socket)
+        .arg("kill-server")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && keepalive_server_connectable(&socket) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    ensure_keepalive_server(Some(&socket))
+}
+
 /// Ensures the Corral keepalive tmux server is running (starting it via macOS `launchd`
 /// `ProcessType=Interactive` when applicable, or returning `false` on fallback/already-running).
 /// Never fails or blocks hosting.
@@ -1202,7 +1282,7 @@ pub fn ensure_keepalive_server(socket_override: Option<&str>) -> bool {
             return false;
         }
         if keepalive_server_connectable(&socket) {
-            return false;
+            return heal_keepalive_server_version_skew(Some(&socket));
         }
         let Some(launchctl) = corral_core::shell_env::which("launchctl") else {
             return false;

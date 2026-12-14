@@ -127,8 +127,9 @@ def run_smoke(env: dict[str, str]) -> tuple[int, list[str]]:
             failures.append(label)
             return checks, failures
 
-    corral_bin = CORRAL_RS / "target" / "debug" / "corral-rs"
-    tui_bin = CORRAL_RS / "target" / "debug" / "corral-tui-rs"
+    target_root = Path(env.get("CARGO_TARGET_DIR") or (CORRAL_RS / "target"))
+    corral_bin = target_root / "debug" / "corral-rs"
+    tui_bin = target_root / "debug" / "corral-tui-rs"
 
     smoke_steps = [
         ("smoke: corral-rs --version", [str(corral_bin), "--version"], ROOT),

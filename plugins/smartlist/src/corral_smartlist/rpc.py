@@ -90,15 +90,27 @@ class SmartlistRpcServer:
                 stable[k] = v
         return json.dumps(stable, sort_keys=True, ensure_ascii=False)
 
-    def _emit_snapshot_if_changed(self, payload: dict[str, Any], *, force: bool = False) -> None:
-        sig = self._snapshot_sig(payload)
+    def _with_refreshing(self, payload: dict[str, Any], *, refreshing: bool | None = None) -> dict[str, Any]:
+        out = dict(payload)
+        out["refreshing"] = bool(self._refresh_running if refreshing is None else refreshing)
+        return out
+
+    def _emit_snapshot_if_changed(
+        self,
+        payload: dict[str, Any],
+        *,
+        force: bool = False,
+        refreshing: bool | None = None,
+    ) -> None:
+        enriched = self._with_refreshing(payload, refreshing=refreshing)
+        sig = self._snapshot_sig(enriched)
         emit = False
         with self._watch_lock:
             if self._watching and (force or sig != self._last_sig):
                 self._last_sig = sig
                 emit = True
         if emit:
-            self._emit_frame({"event": True, "channel": "smartlist", "data": payload})
+            self._emit_frame({"event": True, "channel": "smartlist", "data": enriched})
 
     def _poll_loop(self) -> None:
         while not self._stop_event.wait(self._poll_interval):
@@ -132,17 +144,20 @@ class SmartlistRpcServer:
 
         def _worker(init_consolidate: bool, init_force: bool) -> None:
             c, f = init_consolidate, init_force
+            last_snap: dict[str, Any] | None = None
             try:
                 while not self._stop_event.is_set():
                     try:
                         result = self.engine.refresh(
                             consolidate=c,
                             force=f,
-                            on_progress=self._emit_snapshot_if_changed,
+                            on_progress=lambda snap: self._emit_snapshot_if_changed(
+                                snap, force=True, refreshing=True
+                            ),
                         )
                         snap = result.get("snapshot")
                         if isinstance(snap, dict):
-                            self._emit_snapshot_if_changed(snap, force=True)
+                            last_snap = snap
                     except Exception:
                         pass
                     with self._refresh_state_lock:
@@ -150,12 +165,21 @@ class SmartlistRpcServer:
                         self._refresh_rerun = None
                         if nxt is None:
                             self._refresh_running = False
-                            return
+                            break
                         c, f = nxt
             finally:
                 with self._refresh_state_lock:
                     self._refresh_running = False
                     self._refresh_rerun = None
+                if last_snap is None:
+                    try:
+                        with self._watch_lock:
+                            ttl = self._watch_ttl
+                        last_snap = self.engine.snapshot(session_ttl=ttl)
+                    except Exception:
+                        last_snap = None
+                if isinstance(last_snap, dict):
+                    self._emit_snapshot_if_changed(last_snap, force=True, refreshing=False)
                 self._worker_threads.discard(threading.current_thread())
 
         t = threading.Thread(
@@ -173,10 +197,10 @@ class SmartlistRpcServer:
         ttl_sec = float(ttl_hours) * 3600.0 if isinstance(ttl_hours, (int, float)) and ttl_hours > 0 else None
 
         if method == "smartlist.snapshot":
-            return self.engine.snapshot(session_ttl=ttl_sec)
+            return self._with_refreshing(self.engine.snapshot(session_ttl=ttl_sec))
 
         if method == "smartlist.watch":
-            payload = self.engine.snapshot(session_ttl=ttl_sec)
+            payload = self._with_refreshing(self.engine.snapshot(session_ttl=ttl_sec))
             sig = self._snapshot_sig(payload)
             with self._watch_lock:
                 self._watching = True
@@ -207,7 +231,7 @@ class SmartlistRpcServer:
             run_async = bool(params.get("async", False)) or params.get("wait") is False
             if run_async:
                 self._start_async_refresh(consolidate=consolidate, force=force)
-                snap = self.engine.snapshot(session_ttl=ttl_sec)
+                snap = self._with_refreshing(self.engine.snapshot(session_ttl=ttl_sec), refreshing=True)
                 return {
                     "revision": snap["revision"],
                     "snapshot": snap,

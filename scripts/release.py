@@ -555,8 +555,41 @@ def preflight(selected: list[str], *, rehearse: bool) -> None:
             )
             if "Developer ID Application" not in ident.stdout:
                 problems.append("Developer ID Application signing identity not available in Keychain")
+    # Verify leakgate hook health and check for diverged remote branches before building.
+    leakgate = CONFIG_HOME / "agentsync/scripts/leakgate/leakgate.py"
+    if leakgate.is_file():
+        lg = subprocess.run(
+            [sys.executable, str(leakgate), "doctor"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if lg.returncode != 0:
+            problems.append("leakgate doctor failed (run: python3 ~/.config/agentsync/scripts/leakgate/leakgate.py doctor)")
+    repo_checks: list[tuple[str, Path]] = []
+    if "cli" in selected:
+        repo_checks.append(("cli", CLI))
+    if {"mac", "ios"} & set(selected):
+        repo_checks.append(("apple", APPLE))
+    for label, repo_path in repo_checks:
+        if not (repo_path / ".git").exists():
+            continue
+        for remote in ("origin",):
+            ref = f"refs/remotes/{remote}/main"
+            chk = subprocess.run(
+                ["git", "-C", str(repo_path), "show-ref", "--verify", "--quiet", ref],
+                capture_output=True, text=True, timeout=10,
+            )
+            if chk.returncode != 0:
+                continue
+            counts = subprocess.run(
+                ["git", "-C", str(repo_path), "rev-list", "--left-right", "--count", f"HEAD...{remote}/main"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if counts.returncode == 0 and len(counts.stdout.split()) == 2:
+                ahead, behind = (int(x) for x in counts.stdout.split())
+                if ahead > 0 and behind > 0:
+                    problems.append(f"{label} HEAD diverged from {remote}/main (ahead {ahead}, behind {behind})")
     if problems:
-        raise Failure("preflight failed: " + "; ".join(problems), hint="fix credentials/host access before start")
+        raise Failure("preflight failed: " + "; ".join(problems), hint="fix credentials/host access or diverged branches before start")
 
 
 def _resolve_upstream_rev(repo_slug: str, local_dir: Path, *, use_tag: bool, no_fetch: bool) -> tuple[str, str]:
@@ -863,9 +896,11 @@ def phase_cli_env(ctx: Context) -> str:
 
 
 def phase_cli_gate(ctx: Context) -> str:
+    CARGO_TARGET_CACHE.mkdir(parents=True, exist_ok=True)
     cargo_bin = Path.home() / ".cargo/bin"
     log = ctx.workflow("cli.gate", ctx.cli, [
         "env", f"PATH={cargo_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        f"CARGO_TARGET_DIR={CARGO_TARGET_CACHE}",
         sys.executable, "scripts/ci-test.py",
     ], resource="corral-cli-checks")
     report = ci_report(log.read_text(errors="replace")) or {}
@@ -1047,17 +1082,30 @@ def phase_cli_install(ctx: Context) -> str:
     host_target = _host_rust_target()
     prebuilt = (ctx.workspace / "dist" / f"corral-{version}-{host_target}.tar.gz") if host_target else None
     with tempfile.TemporaryDirectory(prefix="corral-install-") as tmp_dir:
+        prebuilt_signed = False
         if prebuilt and prebuilt.is_file():
             with tarfile.open(prebuilt, "r:gz") as tf:
-                for member_name in ("corral-rs", "corral-tui-rs"):
-                    member = tf.getmember(member_name)
-                    if not member.isfile():
-                        raise Failure(f"unexpected archive entry: {member_name}", log=log)
+                cli_member = None
+                for candidate in ("corral", "corral-rs"):
+                    try:
+                        m = tf.getmember(candidate)
+                        if m.isfile():
+                            cli_member = m
+                            break
+                    except KeyError:
+                        continue
+                if cli_member is None:
+                    raise Failure("unexpected archive entry: missing corral binary", log=log)
+                tui_member = tf.getmember("corral-tui-rs")
+                if not tui_member.isfile():
+                    raise Failure("unexpected archive entry: corral-tui-rs", log=log)
+                for member, out_name in ((cli_member, "corral"), (tui_member, "corral-tui-rs")):
                     extracted = tf.extractfile(member)
                     assert extracted is not None
-                    (Path(tmp_dir) / member_name).write_bytes(extracted.read())
+                    (Path(tmp_dir) / out_name).write_bytes(extracted.read())
+            prebuilt_signed = True
             sources = (
-                (Path(tmp_dir) / "corral-rs", "corral-rs"),
+                (Path(tmp_dir) / "corral", "corral"),
                 (Path(tmp_dir) / "corral-tui-rs", "corral-tui-rs"),
             )
         else:
@@ -1065,7 +1113,7 @@ def phase_cli_install(ctx: Context) -> str:
             must(["cargo", "build", "--release", "--manifest-path", "corral-rs/Cargo.toml", "--bin", "corral-rs", "--bin", "corral-tui-rs"],
                  log, "local corral-rs + corral-tui-rs release build failed", cwd=CLI, env=env)
             sources = (
-                (CLI / "corral-rs/target/release/corral-rs", "corral-rs"),
+                (CLI / "corral-rs/target/release/corral-rs", "corral"),
                 (CLI / "corral-rs/target/release/corral-tui-rs", "corral-tui-rs"),
             )
         for src, dst_name in sources:
@@ -1076,15 +1124,21 @@ def phase_cli_install(ctx: Context) -> str:
             shutil.copy2(src, tmp)
             tmp.chmod(0o755)
             if sys.platform == "darwin" and shutil.which("codesign"):
-                must(["codesign", "--force", "--sign", "-", str(tmp)], log, f"ad-hoc codesign failed for {dst_name}")
+                already_signed = prebuilt_signed and subprocess.run(
+                    ["codesign", "--verify", "--strict", str(tmp)],
+                    capture_output=True,
+                ).returncode == 0
+                if not already_signed:
+                    ident = "com.caozc.corral.cli" if dst_name == "corral" else "com.caozc.corral.tui"
+                    must(["codesign", "--force", "--sign", "-", "--identifier", ident, str(tmp)], log, f"ad-hoc codesign failed for {dst_name}")
             if dst.exists() or dst.is_symlink():
                 dst.unlink()
             tmp.replace(dst)
-    link = local_bin / "corral"
+    link = local_bin / "corral-rs"
     if link.exists() or link.is_symlink():
         link.unlink()
-    link.symlink_to(local_bin / "corral-rs")
-    output = subprocess.run([str(link), "--version"], capture_output=True, text=True).stdout.splitlines()
+    link.symlink_to(local_bin / "corral")
+    output = subprocess.run([str(local_bin / "corral"), "--version"], capture_output=True, text=True).stdout.splitlines()
     if not output or version not in output[0]:
         raise Failure(f"installed corral does not report {version}", log=log)
     result = f"local binaries {version}"
@@ -1220,6 +1274,8 @@ def phase_mac_public(ctx: Context) -> str:
 def phase_mac_analyze(ctx: Context) -> str:
     if (ctx.state.get("versions", {}).get("mac") or {}).get("sync_only"):
         raise Skip("version-sync release with no Mac code changes")
+    if os.environ.get("CORRAL_RELEASE_MAC_ANALYZE") != "1":
+        raise Skip("covered by mac.prepare Release warnings gate (set CORRAL_RELEASE_MAC_ANALYZE=1 to run Debug analyze)")
     dd = DERIVED_DATA_CACHE / "mac-debug"
     dd.mkdir(parents=True, exist_ok=True)
     log = ctx.workflow("mac.analyze", ctx.apple, ["bash", "-c", (

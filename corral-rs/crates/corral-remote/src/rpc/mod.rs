@@ -357,19 +357,15 @@ fn snapshot_recent_rpc_errors() -> Vec<Value> {
 
 fn handle_host_diagnose(req_id: Value, version: &str) -> Value {
     let hosted = cached_hosted_tmux_sessions(false);
-    let tmux_ver = std::process::Command::new(corral_tmux::tmux_bin())
-        .arg("-V")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| corral_tmux::parse_tmux_version(&String::from_utf8_lossy(&o.stdout)))
-        .map(|(maj, min)| vec![maj, min]);
     let socket = corral_core::paths::socket_for_session_name("corral-probe");
-    let keepalive_running = !hosted.is_empty()
-        || corral_tmux::tmux_cmd_for_socket(&socket)
-            .args(["display-message", "-p", "#{pid}"])
-            .output()
-            .is_ok_and(|o| o.status.success());
+    let (client_ver, server_ver) = corral_tmux::probe_tmux_client_and_server_version(&socket);
+    let tmux_ver = client_ver.map(|(maj, min)| vec![maj, min]);
+    let tmux_server_ver = server_ver.map(|(maj, min)| vec![maj, min]);
+    let keepalive_running = !hosted.is_empty() || server_ver.is_some();
+    let tmux_version_mismatch = matches!(
+        (client_ver, server_ver),
+        (Some(client), Some(server)) if client != server
+    );
     let attention_db_exists = corral_core::paths::attention_db_path().is_file();
     let recent_rpc_errors = snapshot_recent_rpc_errors();
     ok_response(
@@ -380,6 +376,8 @@ fn handle_host_diagnose(req_id: Value, version: &str) -> Value {
             "arch": std::env::consts::ARCH,
             "pid": std::process::id(),
             "tmux_version": tmux_ver,
+            "tmux_server_version": tmux_server_ver,
+            "tmux_version_mismatch": tmux_version_mismatch,
             "keepalive_running": keepalive_running,
             "hosted_tmux_sessions": hosted.len(),
             "attention_db_exists": attention_db_exists,

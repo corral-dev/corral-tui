@@ -189,6 +189,7 @@ async fn main() -> Result<()> {
         args.read_only,
         args.demo,
     );
+    app.enable_smart_disk_cache();
 
     let mut initial_direct_spawn: Option<(String, String, String)> = None;
     if let Some(ref tmux_target) = args.tmux {
@@ -5668,6 +5669,11 @@ mod tests {
             fallback_recent: vec![mk_member(&keys[5], now - 5.0)],
             failure_state: None,
         };
+        for k in [&keys[3], &keys[4]] {
+            if let Some(s) = app.data.sessions.get_mut(k) {
+                s.dot = data::AttentionDot::None;
+            }
+        }
         app.update(Action::SmartListSnapshot {
             snapshot,
             refreshing: false,
@@ -6732,6 +6738,79 @@ mod tests {
             show_more_dot,
             Some((2, false, data::AttentionDot::Waiting)),
             "collapsed SmartShowMore must roll up hidden member status dots without popping rows out"
+        );
+    }
+
+    #[test]
+    fn smart_group_with_dotted_session_stays_calmly_collapsed_beyond_top_four() {
+        use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
+
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.smart_available = true;
+        app.smart_enabled = true;
+        let now = data::now_epoch();
+        let groups: Vec<SmartListGroup> = (0..6)
+            .map(|idx| SmartListGroup {
+                id: format!("grp_{idx}"),
+                name: format!("Group {idx}"),
+                desc: String::new(),
+                last_active_at: now - (idx as f64) * 60.0,
+                session_count: 1,
+                sessions: vec![SmartListMember {
+                    key: format!("codex:g{idx}"),
+                    ref_id: format!("codex:g{idx}"),
+                    title: format!("Session {idx}"),
+                    runtime: "codex".into(),
+                    mtime: now - (idx as f64) * 60.0,
+                    effective_active_at: now - (idx as f64) * 60.0,
+                    live: idx == 5,
+                    attention_kind: if idx == 5 { "unread" } else { "none" }.into(),
+                    project: "Corral".into(),
+                }],
+                ..Default::default()
+            })
+            .collect();
+
+        app.update(Action::SmartListSnapshot {
+            snapshot: SmartListSnapshot {
+                schema_version: 1,
+                revision: 1,
+                generated_at: now,
+                session_ttl_seconds: 129600.0,
+                staging_new: vec![],
+                pinned_active: vec![],
+                groups,
+                fallback_recent: vec![],
+                failure_state: None,
+            },
+            refreshing: false,
+        });
+
+        let header_of = |id: &str| {
+            app.rows.iter().find_map(|r| match r {
+                crate::app::state::SidebarRow::SmartSectionHeader {
+                    section_id,
+                    collapsed,
+                    status_dot,
+                    ..
+                } if section_id == id => Some((*collapsed, *status_dot)),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            header_of("smart.group.grp_3"),
+            Some((false, data::AttentionDot::None))
+        );
+        assert_eq!(
+            header_of("smart.group.grp_4"),
+            Some((true, data::AttentionDot::None)),
+            "5th undotted group defaults collapsed"
+        );
+        assert_eq!(
+            header_of("smart.group.grp_5"),
+            Some((true, data::AttentionDot::Unread)),
+            "6th group with red unread dot stays calmly collapsed with rolled-up header dot (Mac parity)"
         );
     }
 }

@@ -280,7 +280,17 @@ class SmartlistEngine:
             unassigned_map = initial_state.get("unassigned_since") or {}
             unassigned_flushed = initial_state.get("unassigned_flushed_fp") or {}
             cached_active, cached_pinned = self._cached_sessions
-            cached_by_key = {s["key"]: s for s in cached_active if (now - s["effective_active_at"]) <= self.session_ttl}
+            has_primary_cached = any(
+                (now - s["effective_active_at"]) <= self.session_ttl for s in cached_active
+            )
+            effective_cached_ttl = (
+                self.session_ttl
+                if has_primary_cached
+                else max(self.session_ttl, state_machine.DORMANT_MEMORY_TTL_SECONDS)
+            )
+            cached_by_key = {
+                s["key"]: s for s in cached_active if (now - s["effective_active_at"]) <= effective_cached_ttl
+            }
             buffered_keys = [k for k in unassigned_map if k in cached_by_key]
             has_unflushed = any(
                 unassigned_flushed.get(k) != cached_by_key[k]["input_fp"] for k in buffered_keys

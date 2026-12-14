@@ -731,8 +731,15 @@ impl PushEngine {
         let mut prepared: Vec<(String, PendingPushEntry, PushFramePayload)> =
             Vec::with_capacity(targets.len());
         for device in targets {
-            let Ok(sealed) = seal_fn(device, &plaintext) else {
-                continue;
+            let sealed = match seal_fn(device, &plaintext) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!(
+                        "[corral-push] failed sealing {kind} notification for device {}: {e}",
+                        device.device_key()
+                    );
+                    continue;
+                }
             };
             let push_id = new_push_id(&format!("{round_key}:{}", device.device_key()));
             let entry = PendingPushEntry {
@@ -821,8 +828,15 @@ impl PushEngine {
         S: FnMut(&PushDevice, &[u8]) -> Result<Vec<u8>>,
         F: FnMut(PushFramePayload) -> Result<()>,
     {
-        let Ok(sealed) = seal_fn(device, plaintext) else {
-            return false;
+        let sealed = match seal_fn(device, plaintext) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "[corral-push] failed sealing {kind} notification for device {}: {e}",
+                    device.device_key()
+                );
+                return false;
+            }
         };
         let push_id = new_push_id(&format!("{round_key}:{}", device.device_key()));
         let entry = PendingPushEntry {

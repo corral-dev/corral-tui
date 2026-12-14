@@ -569,9 +569,10 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "corral-cli"
-version = "1.0.32"
+version = "1.0.33"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "corral-core",
@@ -590,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "corral-core"
-version = "1.0.32"
+version = "1.0.33"
 dependencies = [
  "anyhow",
  "chrono",
@@ -607,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "corral-daemon"
-version = "1.0.32"
+version = "1.0.33"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -620,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "corral-remote"
-version = "1.0.32"
+version = "1.0.33"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -648,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "corral-tmux"
-version = "1.0.32"
+version = "1.0.33"
 dependencies = [
  "corral-core",
  "serde_json",
@@ -659,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "corral-tui"
-version = "1.0.32"
+version = "1.0.33"
 dependencies = [
  "anyhow",
  "chrono",

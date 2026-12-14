@@ -94,8 +94,8 @@ pub fn ensure_manual_window_size(socket: &str) {
             return;
         }
     }
-    let ok = Command::new(tmux_bin())
-        .args(["-L", socket, "set-option", "-g", "window-size", "manual"])
+    let ok = corral_tmux::tmux_cmd_for_socket(socket)
+        .args(["set-option", "-g", "window-size", "manual"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -390,24 +390,42 @@ pub fn unescape_tmux_control_output(raw: &str) -> Vec<u8> {
     unescape_tmux_control_output_bytes(raw.as_bytes())
 }
 
-fn run_tmux_lines(socket: &str, args: &[&str]) -> Option<Vec<String>> {
-    let out = Command::new(tmux_bin())
-        .arg("-L")
-        .arg(socket)
+fn first_nonempty_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect()
+}
+
+fn run_tmux_lines_result(socket: &str, args: &[&str]) -> Result<Vec<String>, String> {
+    let out = corral_tmux::tmux_cmd_for_socket(socket)
         .args(args)
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .output()
-        .ok()?;
+        .map_err(|e| format!("spawn tmux failed: {e}"))?;
     if !out.status.success() {
-        return None;
+        let err = first_nonempty_line(&out.stderr);
+        return Err(if err.is_empty() {
+            format!("tmux exited {}", out.status)
+        } else {
+            err
+        });
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    Some(text.lines().map(str::to_string).collect())
+    Ok(text.lines().map(str::to_string).collect())
 }
 
 /// One-shot barrier-verified snapshot with full 19-field `PaneState`, alt-screen,
-/// and scrollback (used by `terminal.peek` and fallback paths).
-pub fn peek_snapshot(pane: &str, history_lines: Option<usize>) -> Option<(u64, u64, Vec<u8>)> {
+/// and scrollback (used by `terminal.peek` and fallback paths), preserving the
+/// exact tmux stderr on failure for diagnostics.
+pub fn peek_snapshot_with_reason(
+    pane: &str,
+    history_lines: Option<usize>,
+) -> Result<(u64, u64, Vec<u8>), String> {
     let socket = corral_core::paths::socket_for_session_name(pane);
     let hist = history_lines
         .unwrap_or(DEFAULT_HISTORY_LINES)
@@ -416,21 +434,29 @@ pub fn peek_snapshot(pane: &str, history_lines: Option<usize>) -> Option<(u64, u
     let mut last_best: Option<(u64, u64, Vec<u8>)> = None;
 
     for _ in 0..4 {
-        let before = run_tmux_lines(
+        let before = run_tmux_lines_result(
             &socket,
             &["display-message", "-p", "-t", pane, STATE_FORMAT],
-        )?;
-        let state_line = before.first()?;
-        let state = PaneState::parse(state_line)?;
+        )
+        .map_err(|e| format!("display-message: {e}"))?;
+        let Some(state_line) = before.first() else {
+            return Err("display-message returned empty output".to_string());
+        };
+        let Some(state) = PaneState::parse(state_line) else {
+            return Err("invalid pane state format".to_string());
+        };
         let (main, alt) = if state.alternate {
-            let main = run_tmux_lines(
+            let main = run_tmux_lines_result(
                 &socket,
                 &["capture-pane", "-p", "-e", "-J", "-a", "-q", "-t", pane],
-            )?;
-            let alt = run_tmux_lines(&socket, &["capture-pane", "-p", "-e", "-J", "-t", pane])?;
+            )
+            .map_err(|e| format!("capture-pane -a: {e}"))?;
+            let alt =
+                run_tmux_lines_result(&socket, &["capture-pane", "-p", "-e", "-J", "-t", pane])
+                    .map_err(|e| format!("capture-pane: {e}"))?;
             (main, Some(alt))
         } else {
-            let main = run_tmux_lines(
+            let main = run_tmux_lines_result(
                 &socket,
                 &[
                     "capture-pane",
@@ -442,20 +468,28 @@ pub fn peek_snapshot(pane: &str, history_lines: Option<usize>) -> Option<(u64, u
                     "-t",
                     pane,
                 ],
-            )?;
+            )
+            .map_err(|e| format!("capture-pane: {e}"))?;
             (main, None)
         };
-        let after = run_tmux_lines(
+        let after = run_tmux_lines_result(
             &socket,
             &["display-message", "-p", "-t", pane, STATE_FORMAT],
-        )?;
+        )
+        .map_err(|e| format!("display-message(after): {e}"))?;
         let data = build_snapshot(&state, &main, alt.as_deref());
         if after == before {
-            return Some((state.cols, state.rows, data));
+            return Ok((state.cols, state.rows, data));
         }
         last_best = Some((state.cols, state.rows, data));
     }
-    last_best
+    last_best.ok_or_else(|| "snapshot unstable".to_string())
+}
+
+/// One-shot barrier-verified snapshot with full 19-field `PaneState`, alt-screen,
+/// and scrollback (used by `terminal.peek` and fallback paths).
+pub fn peek_snapshot(pane: &str, history_lines: Option<usize>) -> Option<(u64, u64, Vec<u8>)> {
+    peek_snapshot_with_reason(pane, history_lines).ok()
 }
 
 /// Legacy helper kept for tests/callers expecting a captured ANSI string.
@@ -467,10 +501,8 @@ pub fn capture_pane_ansi(pane: &str, history_lines: Option<usize>) -> Option<Str
 pub fn resize_tmux_window(pane: &str, cols: u64, rows: u64) -> bool {
     let socket = corral_core::paths::socket_for_session_name(pane);
     ensure_manual_window_size(&socket);
-    Command::new(tmux_bin())
+    corral_tmux::tmux_cmd_for_socket(&socket)
         .args([
-            "-L",
-            &socket,
             "resize-window",
             "-t",
             pane,
@@ -516,6 +548,10 @@ struct TmuxControlChannel {
 
 impl TmuxControlChannel {
     fn open(pane: &str) -> Option<Arc<Self>> {
+        Self::open_with_reason(pane).ok()
+    }
+
+    fn open_with_reason(pane: &str) -> Result<Arc<Self>, String> {
         let socket = corral_core::paths::socket_for_session_name(pane);
         let _ = corral_tmux::ensure_truecolor_on_socket(&socket);
         ensure_manual_window_size(&socket);
@@ -524,12 +560,45 @@ impl TmuxControlChannel {
             .args(["-C", "attach-session", "-t", pane])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .ok()?;
+            .map_err(|e| format!("spawn tmux -C failed: {e}"))?;
 
-        let stdin = child.stdin.take()?;
-        let stdout = child.stdout.take()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "missing stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "missing stdout".to_string())?;
+        let stderr = child.stderr.take();
+        let first_stderr: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        if let Some(stderr_pipe) = stderr {
+            let slot = first_stderr.clone();
+            let _ = thread::Builder::new()
+                .name(format!("tmux-err-{}", &pane[..pane.len().min(14)]))
+                .spawn(move || {
+                    let mut r = BufReader::new(stderr_pipe);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match r.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    if let Ok(mut guard) = slot.lock() {
+                                        if guard.is_none() {
+                                            *guard = Some(trimmed.chars().take(120).collect());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        }
 
         let pending: Arc<Mutex<VecDeque<PendingCmd>>> = Arc::new(Mutex::new(VecDeque::new()));
         let (init_tx, init_rx) = oneshot::channel();
@@ -683,22 +752,33 @@ impl TmuxControlChannel {
                     }
                 }
             })
-            .ok()?;
+            .map_err(|e| format!("spawn tmux reader thread failed: {e}"))?;
 
         // Wait briefly for the initial `attach-session` %begin/%end handshake.
         let deadline = Instant::now() + Duration::from_millis(800);
         let mut init_rx = init_rx;
         loop {
             match init_rx.try_recv() {
-                Ok((Ok(_), _)) => return Some(chan),
-                Ok((Err(_), _)) | Err(oneshot::error::TryRecvError::Closed) => {
+                Ok((Ok(_), _)) => return Ok(chan),
+                Ok((Err(msg), _)) => {
                     chan.close();
-                    return None;
+                    let stderr_note = first_stderr.lock().ok().and_then(|g| g.clone());
+                    return Err(stderr_note.unwrap_or(msg));
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    chan.close();
+                    // Give the stderr drainer a brief moment to capture the exit line.
+                    thread::sleep(Duration::from_millis(10));
+                    let stderr_note = first_stderr.lock().ok().and_then(|g| g.clone());
+                    return Err(stderr_note.unwrap_or_else(|| "control channel closed".to_string()));
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {
                     if Instant::now() >= deadline {
                         chan.close();
-                        return None;
+                        let stderr_note = first_stderr.lock().ok().and_then(|g| g.clone());
+                        return Err(
+                            stderr_note.unwrap_or_else(|| "attach handshake timed out".to_string())
+                        );
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -1128,32 +1208,39 @@ impl TerminalStreamManager {
             .map(|(w, h)| (u64::from(w), u64::from(h)))
             .unwrap_or((cols, rows));
 
-        let Some(ctrl) = TmuxControlChannel::open(&pane) else {
-            // Fallback: one-shot peek if control channel failed to open.
-            // Never fabricate an empty snapshot when capture fails: doing so
-            // tricks clients into `phase = .live` on a blank white screen.
-            if vote && (active || desired.is_some()) {
-                resize_tmux_window(&pane, win_cols, win_rows);
-                thread::sleep(Duration::from_millis(SIGWINCH_SETTLE_MS));
-            }
-            let Some((actual_cols, actual_rows, data)) =
-                peek_snapshot(&pane, Some(DEFAULT_HISTORY_LINES))
-            else {
-                return Err("failed capturing tmux pane".to_string());
-            };
-            let snap_evt = json!({
-                "t": "evt",
-                "c": format!("term:{key}"),
-                "d": {
-                    "kind": "snapshot",
-                    "seq": 1,
-                    "cols": actual_cols,
-                    "rows": actual_rows,
-                    "data": BASE64_STD.encode(&data),
+        let ctrl = match TmuxControlChannel::open_with_reason(&pane) {
+            Ok(c) => c,
+            Err(open_err) => {
+                // Fallback: one-shot peek if control channel failed to open.
+                // Never fabricate an empty snapshot when capture fails: doing so
+                // tricks clients into `phase = .live` on a blank white screen.
+                if vote && (active || desired.is_some()) {
+                    resize_tmux_window(&pane, win_cols, win_rows);
+                    thread::sleep(Duration::from_millis(SIGWINCH_SETTLE_MS));
                 }
-            });
-            let _ = push_tx.send(snap_evt);
-            return Ok((actual_cols, actual_rows, 1, data));
+                let (actual_cols, actual_rows, data) =
+                    match peek_snapshot_with_reason(&pane, Some(DEFAULT_HISTORY_LINES)) {
+                        Ok(res) => res,
+                        Err(peek_err) => {
+                            return Err(format!(
+                                "failed capturing tmux pane (open: {open_err}; peek: {peek_err})"
+                            ));
+                        }
+                    };
+                let snap_evt = json!({
+                    "t": "evt",
+                    "c": format!("term:{key}"),
+                    "d": {
+                        "kind": "snapshot",
+                        "seq": 1,
+                        "cols": actual_cols,
+                        "rows": actual_rows,
+                        "data": BASE64_STD.encode(&data),
+                    }
+                });
+                let _ = push_tx.send(snap_evt);
+                return Ok((actual_cols, actual_rows, 1, data));
+            }
         };
 
         if let Some(ref report) = theme {
