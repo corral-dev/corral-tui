@@ -612,9 +612,15 @@ def project_snapshot(
     staging_new: list[dict[str, Any]] = []
     fallback_recent: list[dict[str, Any]] = []
 
+    has_within_primary = any(
+        (ts - float(sess.get("effective_active_at", sess.get("mtime", 0.0)))) <= session_ttl
+        for sess in active_sessions
+    )
+    effective_ttl = session_ttl if has_within_primary else max(session_ttl, DORMANT_MEMORY_TTL_SECONDS)
+
     for sess in active_sessions:
         eff = float(sess.get("effective_active_at", sess.get("mtime", 0.0)))
-        if (ts - eff) > session_ttl:
+        if (ts - eff) > effective_ttl:
             continue
         if sess.get("is_staging_new"):
             staging_candidates.append(sess)

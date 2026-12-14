@@ -1472,6 +1472,95 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
         wf_group = snap["groups"][1]
         self.assertEqual([s["key"] for s in wf_group["sessions"]], ["claude:wf_new", "pi:wf1"])
 
+    def test_idle_host_fallback_window_groups_weekend_sessions_when_36h_empty(self) -> None:
+        now = self.clock.now
+        # Simulate Monday morning: latest sessions are 65h old (Friday evening),
+        # plus one 20-day-old session outside the 14-day fallback window.
+        raw = [
+            _sess("pi:fri1", title="撰写周报", mtime=now - 65 * 3600, project="Codes"),
+            _sess("pi:fri2", title="检查周报定时任务", mtime=now - 66 * 3600, project="Codes"),
+            _sess("pi:old", title="Ancient task", mtime=now - 20 * 24 * 3600, project="Codes"),
+        ]
+        norm_active, norm_pinned = ingest.normalize_and_filter_sessions(raw, now=now)
+        self.assertEqual([s["key"] for s in norm_active], ["pi:fri1", "pi:fri2"])
+        self.assertEqual(norm_pinned, [])
+
+        def handler(track: str, _prompt: str) -> llm.LlmCallResult:
+            if track == "flush":
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={
+                        "reactivate": [],
+                        "create": [{"name": "周报自动化", "desc": "周报撰写与定时任务", "sids": ["s1", "s2"]}],
+                        "keep_unassigned": [],
+                    },
+                    model="fake",
+                )
+            return llm.LlmCallResult(ok=True, parsed={"decisions": {}}, model="fake")
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: list(raw),
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        res = engine.refresh(force=True)
+        snap = res["snapshot"]
+        self.assertEqual(len(snap["groups"]), 1)
+        self.assertEqual(snap["groups"][0]["name"], "周报自动化")
+        self.assertEqual([s["key"] for s in snap["groups"][0]["sessions"]], ["pi:fri1", "pi:fri2"])
+
+    def test_async_rpc_refresh_emits_refreshing_true_then_false_on_completion(self) -> None:
+        import threading as _threading
+
+        now = self.clock.now
+        sessions = [_sess("pi:r1", title="Task 1", mtime=now - 10)]
+        emitted: list[dict[str, Any]] = []
+        done = _threading.Event()
+
+        def handler(track: str, _prompt: str) -> llm.LlmCallResult:
+            if track == "flush":
+                return llm.LlmCallResult(
+                    ok=True,
+                    parsed={
+                        "reactivate": [],
+                        "create": [{"name": "Work", "desc": "Work", "sids": ["s1"]}],
+                        "keep_unassigned": [],
+                    },
+                    model="fake",
+                )
+            return llm.LlmCallResult(ok=True, parsed={"decisions": {}}, model="fake")
+
+        def on_emit(frame: dict[str, Any]) -> None:
+            emitted.append(frame)
+            if frame.get("event") is True and frame.get("channel") == "smartlist":
+                if frame.get("data", {}).get("refreshing") is False:
+                    done.set()
+
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(handler),
+            session_fetcher=lambda: sessions,
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        server = SmartlistRpcServer(engine, emit_fn=on_emit, poll_interval_sec=10.0)
+        try:
+            watch_snap = server.handle_request("smartlist.watch", {}, readonly=True)
+            self.assertFalse(watch_snap["refreshing"])
+            ack = server.handle_request("smartlist.refresh", {"force": True, "async": True}, readonly=False)
+            self.assertTrue(ack["running"])
+            self.assertTrue(ack["snapshot"]["refreshing"])
+            self.assertTrue(done.wait(timeout=3.0), f"expected final refreshing=false push, got {emitted}")
+            final_events = [
+                f for f in emitted if f.get("event") is True and f.get("channel") == "smartlist"
+            ]
+            self.assertTrue(final_events)
+            self.assertFalse(final_events[-1]["data"]["refreshing"])
+        finally:
+            server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

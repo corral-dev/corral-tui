@@ -171,6 +171,34 @@ pub fn is_smartlist_available() -> bool {
     corral_core::plugins::resolve_remote_namespace_plugin("smartlist.").is_some()
 }
 
+fn cached_snapshot_path() -> PathBuf {
+    corral_core::paths::cache_dir().join("smartlist-tui-snapshot.json")
+}
+
+/// Loads the last persisted `SmartListSnapshot` for instant frame-0 SWR hydration.
+pub fn load_cached_snapshot() -> Option<SmartListSnapshot> {
+    let bytes = std::fs::read(cached_snapshot_path()).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Atomically persists the latest `SmartListSnapshot` for frame-0 hydration on next launch.
+pub fn save_cached_snapshot(snapshot: &SmartListSnapshot) {
+    let path = cached_snapshot_path();
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(snapshot) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 fn resolve_corral_bin() -> String {
     if let Ok(explicit) = std::env::var("CORRAL_BIN") {
         let trimmed = explicit.trim();
@@ -414,9 +442,13 @@ pub fn parse_rpc_frame(line: &str) -> Option<Action> {
         if obj.get("channel").and_then(|v| v.as_str()) == Some("smartlist") {
             if let Some(data) = obj.get("data") {
                 if let Ok(snapshot) = serde_json::from_value::<SmartListSnapshot>(data.clone()) {
+                    let refreshing = data
+                        .get("refreshing")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     return Some(Action::SmartListSnapshot {
                         snapshot,
-                        refreshing: false,
+                        refreshing,
                     });
                 }
             }
@@ -453,9 +485,13 @@ pub fn parse_rpc_frame(line: &str) -> Option<Action> {
         // Snapshot / watch response: {"schema_version": 1, "groups": [...], ...}
         if data.get("groups").is_some() {
             if let Ok(snapshot) = serde_json::from_value::<SmartListSnapshot>(data.clone()) {
+                let refreshing = data
+                    .get("refreshing")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 return Some(Action::SmartListSnapshot {
                     snapshot,
-                    refreshing: false,
+                    refreshing,
                 });
             }
         }

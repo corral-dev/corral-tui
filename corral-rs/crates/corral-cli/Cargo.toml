@@ -26,3 +26,7 @@ serde_json.workspace = true
 seshkit-core.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "signal", "macros"] }
 qrcode = { version = "0.15.0", default-features = false }
+
+[dev-dependencies]
+base64 = "0.22"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }

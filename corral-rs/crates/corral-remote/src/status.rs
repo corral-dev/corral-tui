@@ -109,6 +109,8 @@ struct TrackerInner {
     p2p_endpoint_id: String,
     p2p_relay_url: String,
     p2p_error: String,
+    push_last_error: String,
+    push_seal_errors: u64,
 }
 
 /// Thread-safe shared status tracker updated by the local UDS worker and relay client,
@@ -225,6 +227,27 @@ impl RemoteStatusTracker {
         }
     }
 
+    pub fn record_push_seal_error(&self, device_id: &str, error: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.push_seal_errors = guard.push_seal_errors.saturating_add(1);
+            guard.push_last_error = format!("seal({device_id}): {error}");
+        }
+    }
+
+    pub fn record_push_receipt_outcome(&self, ok: bool, code: &str, reason: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if ok {
+                guard.push_last_error.clear();
+            } else if !code.is_empty() {
+                guard.push_last_error = if reason.is_empty() {
+                    code.to_string()
+                } else {
+                    format!("{code}: {reason}")
+                };
+            }
+        }
+    }
+
     pub fn p2p_relay_url(&self) -> String {
         self.inner
             .lock()
@@ -254,6 +277,8 @@ impl RemoteStatusTracker {
             p2p_endpoint_id,
             p2p_relay_url,
             p2p_error,
+            push_last_error,
+            push_seal_errors,
         ) = self
             .inner
             .lock()
@@ -270,6 +295,8 @@ impl RemoteStatusTracker {
                     g.p2p_endpoint_id.clone(),
                     g.p2p_relay_url.clone(),
                     g.p2p_error.clone(),
+                    g.push_last_error.clone(),
+                    g.push_seal_errors,
                 )
             })
             .unwrap_or_default();
@@ -289,6 +316,8 @@ impl RemoteStatusTracker {
             "p2p_endpoint_id": p2p_endpoint_id,
             "p2p_relay_url": p2p_relay_url,
             "p2p_error": p2p_error,
+            "push_last_error": push_last_error,
+            "push_seal_errors": push_seal_errors,
             "local_port": bind_port,
             "local_hints": local_hints,
             "mdns": mdns_active,

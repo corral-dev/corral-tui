@@ -743,6 +743,17 @@ pub fn cmd_status_with_devices(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| effective_p2p_relay_url(&state));
+    let push_last_error = snapshot
+        .as_ref()
+        .and_then(|s| s.get("push_last_error"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let push_seal_errors = snapshot
+        .as_ref()
+        .and_then(|s| s.get("push_seal_errors"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let pairing_win = read_pairing_window_in(&dir);
     let pairing_open = pairing_win.is_some();
     let pairing_mode = pairing_win.map(|(_, _, m)| m).unwrap_or_default();
@@ -776,6 +787,8 @@ pub fn cmd_status_with_devices(
         "p2p_online": state.p2p_enabled && p2p_online,
         "p2p_endpoint_id": if state.p2p_enabled { p2p_endpoint_id.as_str() } else { "" },
         "p2p_relay_url": if state.p2p_enabled { p2p_relay_url.as_str() } else { "" },
+        "push_last_error": push_last_error,
+        "push_seal_errors": push_seal_errors,
         "local_enabled": state.local_enabled,
         "local_port": effective_port,
         "local_hints": local_hints,

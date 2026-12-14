@@ -6,6 +6,18 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.33
+
+### English
+
+- Added automatic idle keepalive `tmux` server recycling when the installed `tmux` binary upgrades past a running server, unified `tmux` environment sanitization across terminal attach/capture/resize, and preserved real `tmux` stderr plus client/server version mismatch flags in `host.diagnose`.
+- Improved Smart Session List in the CLI and TUI with a 14-day idle-host fallback window, refreshing progress state, SWR cache alignment, zero-height-jump collapse, Show-more status-dot rollup, and automatic expansion for dotted groups.
+
+### 简体中文
+
+- 新增 `tmux` 依赖升级后的空闲 keepalive server 自动回收自愈（不打断在跑会话），统一终端附着/抓屏/调尺寸的 `tmux` 运行环境，并在 `host.diagnose` 与报错中保留真实 `tmux` stderr 及 client/server 版本错配标记。
+- 优化 CLI 与 TUI 智能会话列表：新增 14 天空闲宿主机兜底窗口、整理进度状态、SWR 缓存对齐、无高度跳动折叠、「展开更多」状态圆点汇总，以及带状态圆点分组自动展开。
+
 ## 1.0.32
 
 ### English

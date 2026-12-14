@@ -34,7 +34,6 @@ use corral_daemon::{run_loop, run_loop_with_artifacts_hook, run_once, DaemonConf
 use corral_remote::config::{
     ensure_initialized_state, load_state_from, paired_device_public_keys, remote_dir,
 };
-use corral_remote::crypto::seal_for_device;
 use corral_remote::gateway::{
     run_gateway_async_with_p2p, run_gateway_blocking, GatewayConfig, P2pGatewayConfig,
 };
@@ -977,18 +976,6 @@ enum Commands {
     /// Dynamic routing for installed external plugins (e.g. smartlist, sl, quotas, workflow, wf)
     #[command(external_subcommand)]
     External(Vec<String>),
-}
-
-fn decode_pubkey_32(raw: &str) -> Option<[u8; 32]> {
-    let trimmed = raw.trim();
-    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let mut out = [0u8; 32];
-        for i in 0..32 {
-            out[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).ok()?;
-        }
-        return Some(out);
-    }
-    None
 }
 
 fn find_tui_binary() -> Option<PathBuf> {
@@ -2406,6 +2393,7 @@ fn dispatch_command(command: Commands) -> Result<()> {
                 // background without delaying server readiness.
                 corral_core::plugins::spawn_enabled_plugin_dependency_recovery();
 
+                let status_tracker = corral_remote::status::RemoteStatusTracker::new();
                 let push_engine = Arc::new(PushEngine::open(dir.clone()));
                 let (push_tx, push_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                 let (http_push_tx, http_push_rx) =
@@ -2426,12 +2414,18 @@ fn dispatch_command(command: Commands) -> Result<()> {
                 let push_host_id = state.host_id.clone();
 
                 let pe_receipt = push_engine.clone();
+                let tracker_receipt = status_tracker.clone();
                 let mut sd_rx_receipt = sd_rx.clone();
                 let receipt_task = tokio::spawn(async move {
                     loop {
                         tokio::select! {
                             Some(val) = receipt_rx.recv() => {
                                 if let Ok(r) = serde_json::from_value::<PushReceipt>(val) {
+                                    tracker_receipt.record_push_receipt_outcome(
+                                        r.ok,
+                                        &r.code,
+                                        &r.reason,
+                                    );
                                     pe_receipt.on_push_receipt(&r, push_now_unix_f64());
                                 }
                             }
@@ -2452,6 +2446,7 @@ fn dispatch_command(command: Commands) -> Result<()> {
                     let tx_q = push_tx.clone();
                     let http_tx_q = http_push_tx.clone();
                     let host_id_q = push_host_id.clone();
+                    let tracker_q = status_tracker.clone();
                     corral_remote::rpc::plugins::set_quotas_snapshot_observer(Arc::new(move |payload| {
                         let st = load_state_from(&dir_q);
                         let devices: Vec<PushDevice> = st
@@ -2475,30 +2470,29 @@ fn dispatch_command(command: Commands) -> Result<()> {
                             &devices,
                             push_now_unix_f64(),
                             |dev, pt| {
-                                let pk = decode_pubkey_32(&dev.public_key)
-                                    .ok_or_else(|| anyhow::anyhow!("invalid device pubkey"))?;
-                                seal_for_device(&id_key, &pk, pt)
+                                corral_remote::http_push::seal_for_paired_device(
+                                    &id_key,
+                                    &dev.public_key,
+                                    pt,
+                                )
+                                .inspect_err(|e| {
+                                    tracker_q.record_push_seal_error(dev.device_key(), &e.to_string());
+                                })
                             },
                             |frame| {
-                                if !frame.gateway_url.is_empty() && !frame.grant.is_empty() {
-                                    return http_tx_q
-                                        .send(corral_remote::http_push::HttpPushJob {
-                                            gateway_url: frame.gateway_url,
-                                            grant: frame.grant,
-                                            token: frame.token,
-                                            env: frame.env,
-                                            payload: frame.payload,
-                                            id: frame.id,
-                                            host_id: host_id_q.clone(),
-                                        })
-                                        .map_err(|e| anyhow::anyhow!("http push channel closed: {e}"));
-                                }
-                                if !relay_ws_active {
-                                    return Err(anyhow::anyhow!("no push transport configured"));
-                                }
-                                let body = serde_json::to_vec(&frame)?;
-                                tx_q.send(body)
-                                    .map_err(|e| anyhow::anyhow!("push channel closed: {e}"))
+                                corral_remote::http_push::dispatch_push_payload(
+                                    &frame.gateway_url,
+                                    &frame.grant,
+                                    &frame.token,
+                                    &frame.env,
+                                    &frame.payload,
+                                    &frame.id,
+                                    &host_id_q,
+                                    relay_ws_active,
+                                    &http_tx_q,
+                                    &tx_q,
+                                    || Ok(serde_json::to_vec(&frame)?),
+                                )
                             },
                         );
                         for ev in quota_events {
@@ -2556,6 +2550,7 @@ fn dispatch_command(command: Commands) -> Result<()> {
                     let tx_push = push_tx.clone();
                     let http_tx_push = http_push_tx.clone();
                     let host_id_push = push_host_id.clone();
+                    let tracker_push = status_tracker.clone();
                     Some(std::thread::spawn(move || {
                         let _ = run_loop_with_artifacts_hook(&DaemonConfig::default(), sf, move |artifacts| {
                             let snap = &artifacts.snapshot;
@@ -2601,31 +2596,30 @@ fn dispatch_command(command: Commands) -> Result<()> {
                                 &devices,
                                 now,
                                 |dev, pt| {
-                                    let pk = decode_pubkey_32(&dev.public_key)
-                                        .ok_or_else(|| anyhow::anyhow!("invalid device pubkey"))?;
-                                    seal_for_device(&id_key, &pk, pt)
+                                    corral_remote::http_push::seal_for_paired_device(
+                                        &id_key,
+                                        &dev.public_key,
+                                        pt,
+                                    )
+                                    .inspect_err(|e| {
+                                        tracker_push
+                                            .record_push_seal_error(dev.device_key(), &e.to_string());
+                                    })
                                 },
                                 |frame| {
-                                    if !frame.gateway_url.is_empty() && !frame.grant.is_empty() {
-                                        return http_tx_push
-                                            .send(corral_remote::http_push::HttpPushJob {
-                                                gateway_url: frame.gateway_url,
-                                                grant: frame.grant,
-                                                token: frame.token,
-                                                env: frame.env,
-                                                payload: frame.payload,
-                                                id: frame.id,
-                                                host_id: host_id_push.clone(),
-                                            })
-                                            .map_err(|e| anyhow::anyhow!("http push channel closed: {e}"));
-                                    }
-                                    if !relay_ws_active {
-                                        return Err(anyhow::anyhow!("no push transport configured"));
-                                    }
-                                    let body = serde_json::to_vec(&frame)?;
-                                    tx_push
-                                        .send(body)
-                                        .map_err(|e| anyhow::anyhow!("push channel closed: {e}"))
+                                    corral_remote::http_push::dispatch_push_payload(
+                                        &frame.gateway_url,
+                                        &frame.grant,
+                                        &frame.token,
+                                        &frame.env,
+                                        &frame.payload,
+                                        &frame.id,
+                                        &host_id_push,
+                                        relay_ws_active,
+                                        &http_tx_push,
+                                        &tx_push,
+                                        || Ok(serde_json::to_vec(&frame)?),
+                                    )
                                 },
                             );
                             for ev in local_events {
@@ -2658,7 +2652,6 @@ fn dispatch_command(command: Commands) -> Result<()> {
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect();
-                let status_tracker = corral_remote::status::RemoteStatusTracker::new();
                 let discovery_json = serde_json::json!({
                     "ok": true,
                     "version": version.clone(),
@@ -2776,8 +2769,10 @@ fn dispatch_command(command: Commands) -> Result<()> {
                 let status_path = dir.join("remote-status.json");
                 let _ = std::fs::write(&pid_path, format!("{}\n", std::process::id()));
 
-                // Keep `keepalive.tmux.conf` current and heal TrueColor on any live keepalive server.
+                // Keep `keepalive.tmux.conf` current, heal TrueColor, and recycle any idle
+                // keepalive server whose tmux binary drifted after an out-of-band `tmux` upgrade.
                 let _ = corral_tmux::ensure_keepalive_tmux_conf();
+                let _ = corral_tmux::heal_keepalive_server_version_skew(None);
                 let _ = corral_tmux::ensure_truecolor_on_socket(&corral_tmux::tmux_socket_name());
 
                 // Advertise `_corral._tcp` via macOS native `dns-sd -R` (zero deps)
@@ -2879,6 +2874,14 @@ fn dispatch_command(command: Commands) -> Result<()> {
                                     }
                                 }
                             }
+                        }
+                        // Periodically recycle an idle keepalive server if `tmux` was upgraded
+                        // out-of-band (every ~5 minutes; never touches servers with live panes).
+                        if tick_count.is_multiple_of(100) {
+                            let _ = tokio::task::spawn_blocking(|| {
+                                let _ = corral_tmux::heal_keepalive_server_version_skew(None);
+                            })
+                            .await;
                         }
                         tokio::select! {
                             _ = tick.tick() => {}

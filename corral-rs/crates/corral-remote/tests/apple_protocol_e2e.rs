@@ -627,13 +627,21 @@ fn apple_protocol_media_image_and_file_dispatch() {
                     "quality": 78,
                 }),
             );
-            assert_eq!(img["mime"], "image/png");
+            let mime = img["mime"].as_str().unwrap_or("");
+            assert!(
+                mime == "image/png" || mime == "image/jpeg",
+                "unexpected media.image mime: {mime}"
+            );
             assert!(img["width"].as_u64().unwrap_or(0) > 0);
             assert!(img["height"].as_u64().unwrap_or(0) > 0);
             let raw = BASE64_STD
                 .decode(img["data"].as_str().expect("base64 data"))
                 .expect("valid base64");
-            assert!(raw.starts_with(b"\x89PNG\r\n\x1a\n"));
+            if mime == "image/png" {
+                assert!(raw.starts_with(b"\x89PNG\r\n\x1a\n"));
+            } else {
+                assert!(raw.starts_with(b"\xff\xd8\xff"));
+            }
             println!(
                 "VERIFIED live media.image on {key} seq={seq}: {}x{} ({} bytes)",
                 img["width"],

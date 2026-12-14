@@ -26,6 +26,62 @@ pub struct HttpPushJob {
     pub host_id: String,
 }
 
+/// Seals a push notification plaintext for a paired device using the single
+/// authoritative `config::decode_pubkey_32` decoder (supporting both 43/44-char
+/// Base64URL/Base64 keys created by `pair.claim` and legacy 64-char hex keys).
+pub fn seal_for_paired_device(
+    host_identity_private: &[u8; 32],
+    device_public_key: &str,
+    plaintext: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let pk = crate::config::decode_pubkey_32(device_public_key).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid device pubkey (len={})",
+            device_public_key.trim().len()
+        )
+    })?;
+    crate::crypto::seal_for_device(host_identity_private, &pk, plaintext)
+}
+
+/// Routes a prepared push frame through the stateless HTTP Push Gateway when
+/// `gateway_url` and `grant` are populated, or falls back to the legacy
+/// WebSocket `FRAME_PUSH` channel when `relay_ws_active` is true.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_push_payload(
+    gateway_url: &str,
+    grant: &str,
+    token: &str,
+    env: &str,
+    payload: &str,
+    id: &str,
+    host_id: &str,
+    relay_ws_active: bool,
+    http_tx: &mpsc::UnboundedSender<HttpPushJob>,
+    legacy_ws_tx: &mpsc::UnboundedSender<Vec<u8>>,
+    legacy_wire_json: impl FnOnce() -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<()> {
+    if !gateway_url.is_empty() && !grant.is_empty() {
+        return http_tx
+            .send(HttpPushJob {
+                gateway_url: gateway_url.to_string(),
+                grant: grant.to_string(),
+                token: token.to_string(),
+                env: env.to_string(),
+                payload: payload.to_string(),
+                id: id.to_string(),
+                host_id: host_id.to_string(),
+            })
+            .map_err(|e| anyhow::anyhow!("http push channel closed: {e}"));
+    }
+    if !relay_ws_active {
+        return Err(anyhow::anyhow!("no push transport configured"));
+    }
+    let body = legacy_wire_json()?;
+    legacy_ws_tx
+        .send(body)
+        .map_err(|e| anyhow::anyhow!("push channel closed: {e}"))
+}
+
 /// Validates and normalizes a stateless push gateway base URL.
 ///
 /// Accepts `https://<host>...` for production gateways and `http://127.0.0.1...` /

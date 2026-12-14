@@ -18,7 +18,9 @@ use crate::infra::data::{
     load_recent_combos, now_epoch, recent_day_bounds, AttentionDot, ConversationMessage,
     QuickFilterMode, SessionItem, SplitGroup, WorkspaceData,
 };
-use crate::infra::smartlist::{is_smartlist_available, SmartListSnapshot};
+use crate::infra::smartlist::{
+    is_smartlist_available, load_cached_snapshot, save_cached_snapshot, SmartListSnapshot,
+};
 use crate::infra::tmux::PaneState;
 use crate::infra::updater::UpdateOffer;
 use crossterm::event::{
@@ -240,6 +242,7 @@ pub struct AppState {
     pub smart_loading: bool,
     pub smart_refreshing: bool,
     pub smart_snapshot: Option<SmartListSnapshot>,
+    pub smart_cache_enabled: bool,
     pub smart_fallback_sessions: HashMap<String, SessionItem>,
     pub smart_section_collapsed: HashMap<String, bool>,
     pub smart_expanded_full_groups: HashSet<String>,
@@ -363,6 +366,7 @@ impl AppState {
             smart_loading: false,
             smart_refreshing: false,
             smart_snapshot: None,
+            smart_cache_enabled: false,
             smart_fallback_sessions: HashMap::new(),
             smart_section_collapsed: HashMap::new(),
             smart_expanded_full_groups: HashSet::new(),
@@ -449,6 +453,21 @@ impl AppState {
         }
         self.collect_missing_pane_effects(&mut effects);
         effects
+    }
+
+    /// Enables SWR disk caching for Smart List snapshots and hydrates immediately on startup.
+    pub fn enable_smart_disk_cache(&mut self) {
+        if self.is_demo {
+            return;
+        }
+        self.smart_cache_enabled = true;
+        if self.smart_enabled && self.smart_snapshot.is_none() {
+            if let Some(cached) = load_cached_snapshot() {
+                self.smart_snapshot = Some(cached);
+                self.rebuild_rows(None);
+                self.dirty = true;
+            }
+        }
     }
 
     pub fn is_smart_mode_active(&self) -> bool {
@@ -1222,6 +1241,9 @@ impl AppState {
                     && (!snapshot.fallback_recent.is_empty() || !snapshot.staging_new.is_empty());
                 self.smart_loading = false;
                 self.smart_refreshing = refreshing || needs_catchup;
+                if self.smart_cache_enabled && !self.is_demo {
+                    save_cached_snapshot(&snapshot);
+                }
                 self.smart_snapshot = Some(snapshot);
                 if needs_catchup {
                     effects.push(Effect::RefreshSmartList { force: false });
