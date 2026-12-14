@@ -898,7 +898,7 @@ pub fn mark_session_read(
     session_id: &str,
     now: f64,
 ) -> Result<()> {
-    with_attention_conn(db_path, |conn| {
+    let res = with_attention_conn(db_path, |conn| {
         conn.prepare_cached(
             "INSERT INTO session_views(runtime_id, session_id, viewed_at) VALUES(?1, ?2, ?3)
              ON CONFLICT(runtime_id, session_id) DO UPDATE SET viewed_at=excluded.viewed_at",
@@ -910,7 +910,11 @@ pub fn mark_session_read(
         )?
         .execute(params![runtime_id, session_id, now])?;
         Ok(())
-    })
+    });
+    if res.is_ok() {
+        invalidate_attention_map_cache(db_path);
+    }
+    res
 }
 
 /// Records an immediate `working` observer turn submission (e.g. from `input.text`)

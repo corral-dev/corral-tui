@@ -50,6 +50,10 @@ pub struct PushDevice {
     pub public_key: String,
     pub push_token: String,
     pub push_env: String,
+    #[serde(default)]
+    pub push_gateway_url: String,
+    #[serde(default)]
+    pub push_grant: String,
     pub notify_completed: bool,
     pub notify_aborted: bool,
     pub notify_transient: bool,
@@ -84,6 +88,10 @@ pub struct PushFramePayload {
     pub env: String,
     pub payload: String,
     pub id: String,
+    #[serde(skip)]
+    pub gateway_url: String,
+    #[serde(skip)]
+    pub grant: String,
 }
 
 /// Inbound `FRAME_PUSH_RECEIPT` (`0x09`) wire JSON payload from `Corral/relay`.
@@ -753,6 +761,8 @@ impl PushEngine {
                 },
                 payload: BASE64_STD.encode(&sealed),
                 id: push_id.clone(),
+                gateway_url: device.push_gateway_url.clone(),
+                grant: device.push_grant.clone(),
             };
             prepared.push((push_id, entry, frame));
         }
@@ -851,6 +861,8 @@ impl PushEngine {
             },
             payload: BASE64_STD.encode(&sealed),
             id: push_id.clone(),
+            gateway_url: device.push_gateway_url.clone(),
+            grant: device.push_grant.clone(),
         };
 
         if send_fn(frame).is_err() {
@@ -1616,6 +1628,8 @@ mod tests {
             public_key: "aa".repeat(32),
             push_token: format!("tok-{id}"),
             push_env: "production".into(),
+            push_gateway_url: String::new(),
+            push_grant: String::new(),
             notify_completed: completed,
             notify_aborted: aborted,
             notify_transient: false,

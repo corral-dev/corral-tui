@@ -110,6 +110,7 @@ struct ChannelSession {
     was_paired: bool,
     instance_id: String,
     is_data_plane: bool,
+    transport: &'static str,
 }
 
 const MAX_CLIENT_INSTANCE_LEN: usize = 64;
@@ -303,7 +304,12 @@ pub async fn run_worker_async(
                     None => break,
                 };
                 match incoming_msg {
-                    Some((OP_OPEN, ch, _)) => {
+                    Some((OP_OPEN, ch, peer_meta)) => {
+                        let transport = if peer_meta.starts_with(b"p2p:") {
+                            "p2p"
+                        } else {
+                            "local"
+                        };
                         channels.insert(
                             ch,
                             ChannelSession {
@@ -314,6 +320,7 @@ pub async fn run_worker_async(
                                 was_paired: false,
                                 instance_id: String::new(),
                                 is_data_plane: false,
+                                transport,
                             },
                         );
                         let (ch_push_tx, mut ch_push_rx) = mpsc::unbounded_channel::<Value>();
@@ -328,7 +335,7 @@ pub async fn run_worker_async(
                         hub.register_channel_with_direct(ch, ch_push_tx, rpc_tx.clone());
                         if cfg.host_static_private.is_none() {
                             if let Some(ref tracker) = cfg.status_tracker {
-                                tracker.mark_channel_connected(&ch, "local", None);
+                                tracker.mark_channel_connected(&ch, transport, None);
                             }
                         }
                     }
@@ -447,10 +454,14 @@ pub async fn run_worker_async(
                                                 sess.device_pubkey = Some(pending.device_pubkey);
                                                 sess.was_paired = matches!(pending.access, DeviceAccessState::Paired { .. });
                                             }
+                                            let transport = channels
+                                                .get(&ch)
+                                                .map(|s| s.transport)
+                                                .unwrap_or("local");
                                             if let Some(ref tracker) = cfg.status_tracker {
                                                 tracker.mark_channel_connected(
                                                     &ch,
-                                                    "local",
+                                                    transport,
                                                     Some(&pending.device_pubkey),
                                                 );
                                             }
@@ -504,10 +515,14 @@ pub async fn run_worker_async(
                                             sess.device_pubkey = Some(dev_static);
                                             sess.was_paired = matches!(access, DeviceAccessState::Paired { .. });
                                         }
+                                        let transport = channels
+                                            .get(&ch)
+                                            .map(|s| s.transport)
+                                            .unwrap_or("local");
                                         if let Some(ref tracker) = cfg.status_tracker {
                                             tracker.mark_channel_connected(
                                                 &ch,
-                                                "local",
+                                                transport,
                                                 Some(&dev_static),
                                             );
                                         }

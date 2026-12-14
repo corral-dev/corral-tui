@@ -105,6 +105,10 @@ struct TrackerInner {
     relay_online: bool,
     relay_connected_at: f64,
     relay_error: String,
+    p2p_online: bool,
+    p2p_endpoint_id: String,
+    p2p_relay_url: String,
+    p2p_error: String,
 }
 
 /// Thread-safe shared status tracker updated by the local UDS worker and relay client,
@@ -210,6 +214,24 @@ impl RemoteStatusTracker {
         }
     }
 
+    pub fn set_p2p_status(&self, online: bool, endpoint_id: &str, relay_url: &str, error: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.p2p_online = online;
+            if !endpoint_id.is_empty() {
+                guard.p2p_endpoint_id = endpoint_id.to_string();
+            }
+            guard.p2p_relay_url = relay_url.to_string();
+            guard.p2p_error = error.to_string();
+        }
+    }
+
+    pub fn p2p_relay_url(&self) -> String {
+        self.inner
+            .lock()
+            .map(|g| g.p2p_relay_url.clone())
+            .unwrap_or_default()
+    }
+
     pub fn online_count(&self) -> usize {
         self.inner.lock().map(|g| g.online.len()).unwrap_or(0)
     }
@@ -222,7 +244,17 @@ impl RemoteStatusTracker {
         relay_enabled: bool,
     ) -> Value {
         let now = now_unix_f64();
-        let (online, recent, relay_online, relay_connected_at, relay_error) = self
+        let (
+            online,
+            recent,
+            relay_online,
+            relay_connected_at,
+            relay_error,
+            p2p_online,
+            p2p_endpoint_id,
+            p2p_relay_url,
+            p2p_error,
+        ) = self
             .inner
             .lock()
             .map(|g| {
@@ -234,6 +266,10 @@ impl RemoteStatusTracker {
                     g.relay_online,
                     g.relay_connected_at,
                     g.relay_error.clone(),
+                    g.p2p_online,
+                    g.p2p_endpoint_id.clone(),
+                    g.p2p_relay_url.clone(),
+                    g.p2p_error.clone(),
                 )
             })
             .unwrap_or_default();
@@ -249,6 +285,10 @@ impl RemoteStatusTracker {
             "relay_online": relay_enabled && relay_online,
             "relay_connected_at": if relay_enabled && relay_online { relay_connected_at } else { 0.0 },
             "relay_error": if relay_enabled { relay_error } else { String::new() },
+            "p2p_online": p2p_online,
+            "p2p_endpoint_id": p2p_endpoint_id,
+            "p2p_relay_url": p2p_relay_url,
+            "p2p_error": p2p_error,
             "local_port": bind_port,
             "local_hints": local_hints,
             "mdns": mdns_active,

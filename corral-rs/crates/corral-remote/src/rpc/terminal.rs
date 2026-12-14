@@ -435,7 +435,7 @@ pub fn handle_terminal_rpc(
             } else {
                 None
             };
-            let pane = match find_hosted_pane_for_key(key) {
+            let mut pane = match find_hosted_pane_for_key(key) {
                 Some(p) => p,
                 None if allow_vote && !key.starts_with("shell:") => {
                     let canonical = crate::rpc::resolve_canonical_session_key(key);
@@ -451,7 +451,7 @@ pub fn handle_terminal_rpc(
                 }
                 None => return err_response(req_id, "not_found", "session is not hosted in tmux"),
             };
-            let attach_theme = explicit_theme.or(theme);
+            let attach_theme = explicit_theme.or(theme.clone());
             let (actual_cols, actual_rows, seq, data) = if let Some(c) = ctx {
                 if let Some(push_tx) = c.hub.push_sender_for(&c.channel_id) {
                     match c.hub.terminals().attach(
@@ -462,17 +462,83 @@ pub fn handle_terminal_rpc(
                         rows,
                         active,
                         allow_vote,
-                        attach_theme,
-                        push_tx,
+                        attach_theme.clone(),
+                        push_tx.clone(),
                     ) {
                         Ok(res) => res,
-                        Err(msg) => return err_response(req_id, "unavailable", &msg),
+                        Err(msg) => {
+                            // If the pane vanished between cache lookup and attach, refresh
+                            // the live tmux list so we either auto-resume once or return
+                            // `not_found` instead of trapping clients in an infinite
+                            // `unavailable` retry loop at "Connecting".
+                            let fresh = crate::rpc::cached_hosted_tmux_sessions(true);
+                            let pane_alive = fresh.iter().any(|h| h.tmux_name == pane);
+                            if !pane_alive {
+                                if allow_vote && !key.starts_with("shell:") {
+                                    let canonical = crate::rpc::resolve_canonical_session_key(key);
+                                    crate::acp_chat::global_acp_chat_manager()
+                                        .release_for_handover(&canonical);
+                                    match crate::rpc::session_actions::auto_resume_hosted_session(
+                                        key,
+                                        ctx,
+                                        theme.as_deref(),
+                                    ) {
+                                        Ok(new_pane) => {
+                                            pane = new_pane;
+                                            match c.hub.terminals().attach(
+                                                c.channel_id,
+                                                key.to_string(),
+                                                pane.clone(),
+                                                cols,
+                                                rows,
+                                                active,
+                                                allow_vote,
+                                                attach_theme,
+                                                push_tx,
+                                            ) {
+                                                Ok(res) => res,
+                                                Err(msg2) => {
+                                                    return err_response(
+                                                        req_id,
+                                                        "unavailable",
+                                                        &msg2,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Err(_) => {
+                                            return err_response(
+                                                req_id,
+                                                "not_found",
+                                                "session is not hosted in tmux",
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    return err_response(
+                                        req_id,
+                                        "not_found",
+                                        "session is not hosted in tmux",
+                                    );
+                                }
+                            } else {
+                                return err_response(req_id, "unavailable", &msg);
+                            }
+                        }
                     }
                 } else {
                     if active && allow_vote {
                         resize_tmux_window(&pane, cols, rows);
                     }
                     let Some((c2, r2, d)) = peek_snapshot(&pane, None) else {
+                        let fresh = crate::rpc::cached_hosted_tmux_sessions(true);
+                        if !fresh.iter().any(|h| h.tmux_name == pane) {
+                            return err_response(
+                                req_id,
+                                "not_found",
+                                "session is not hosted in tmux",
+                            );
+                        }
                         return err_response(req_id, "unavailable", "failed capturing tmux pane");
                     };
                     (c2, r2, 1, d)
@@ -482,6 +548,10 @@ pub fn handle_terminal_rpc(
                     resize_tmux_window(&pane, cols, rows);
                 }
                 let Some((c2, r2, d)) = peek_snapshot(&pane, None) else {
+                    let fresh = crate::rpc::cached_hosted_tmux_sessions(true);
+                    if !fresh.iter().any(|h| h.tmux_name == pane) {
+                        return err_response(req_id, "not_found", "session is not hosted in tmux");
+                    }
                     return err_response(req_id, "unavailable", "failed capturing tmux pane");
                 };
                 (c2, r2, 1, d)

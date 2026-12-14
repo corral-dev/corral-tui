@@ -97,6 +97,12 @@ pub struct PairedDevice {
     pub push_token: String,
     #[serde(default)]
     pub push_env: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub push_gateway_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub push_grant: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub push_bundle_id: String,
     #[serde(default)]
     pub platform: String,
     #[serde(default = "default_access")]
@@ -119,7 +125,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteState {
     #[serde(default)]
     pub host_id: String,
@@ -133,12 +139,34 @@ pub struct RemoteState {
     pub local_enabled: bool,
     #[serde(default)]
     pub local_port: u16,
+    #[serde(default = "default_true")]
+    pub p2p_enabled: bool,
+    #[serde(default)]
+    pub p2p_relay_url: String,
     #[serde(default)]
     pub wanted: bool,
     #[serde(default)]
     pub cwd_whitelist: Vec<String>,
     #[serde(default)]
     pub devices: Vec<PairedDevice>,
+}
+
+impl Default for RemoteState {
+    fn default() -> Self {
+        Self {
+            host_id: String::new(),
+            host_name: String::new(),
+            relay_url: String::new(),
+            relay_enabled: false,
+            local_enabled: true,
+            local_port: 0,
+            p2p_enabled: true,
+            p2p_relay_url: String::new(),
+            wanted: false,
+            cwd_whitelist: Vec::new(),
+            devices: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -305,6 +333,56 @@ pub fn load_or_create_mldsa65_seed_in(dir: &Path) -> Result<[u8; 32]> {
         .map_err(|e| anyhow::anyhow!("CSPRNG failed generating ML-DSA-65 seed: {e}"))?;
     atomic_write_bytes(&path, &seed)?;
     Ok(seed)
+}
+
+/// Loads or creates the persistent 32-byte Ed25519 secret key (`p2p.key`, 0600)
+/// used as the host's `iroh::EndpointId`. Kept separate from `host.key` so
+/// relay registration key rotation never invalidates paired P2P identities.
+pub fn load_or_create_p2p_key_in(dir: &Path) -> Result<[u8; 32]> {
+    let path = dir.join("p2p.key");
+    if let Ok(raw) = fs::read(&path) {
+        if raw.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&raw);
+            return Ok(key);
+        }
+    }
+    let mut key = [0u8; 32];
+    getrandom::getrandom(&mut key)
+        .map_err(|e| anyhow::anyhow!("CSPRNG failed generating P2P Ed25519 key: {e}"))?;
+    atomic_write_bytes(&path, &key)?;
+    Ok(key)
+}
+
+/// Returns the host's `iroh` `EndpointId` (64 lowercase hex) if `p2p.key` exists
+/// or can be created in `dir`.
+pub fn p2p_endpoint_id_in(dir: &Path) -> Option<String> {
+    let key = load_or_create_p2p_key_in(dir).ok()?;
+    Some(crate::p2p::endpoint_id_from_secret(&key))
+}
+
+/// Read-only lookup of the host's `iroh` `EndpointId` without creating `p2p.key`.
+pub fn read_p2p_endpoint_id_in(dir: &Path) -> Option<String> {
+    let raw = fs::read(dir.join("p2p.key")).ok()?;
+    if raw.len() != 32 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&raw);
+    Some(crate::p2p::endpoint_id_from_secret(&key))
+}
+
+/// Resolves the effective P2P relay override spec: explicit `state.p2p_relay_url`
+/// wins over `CORRAL_P2P_RELAY_URL` environment variable; empty means upstream n0 default.
+pub fn effective_p2p_relay_url(state: &RemoteState) -> String {
+    let configured = state.p2p_relay_url.trim();
+    if !configured.is_empty() {
+        return configured.to_string();
+    }
+    std::env::var("CORRAL_P2P_RELAY_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default()
 }
 
 pub fn resolve_pinned_device_pq_pubkey(
@@ -489,13 +567,27 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
-/// Builds the Apple-compatible `corral://pair?v=2&n=...&k=...&c=...[&r=...][&l=...]` URL.
+/// Builds the Apple-compatible `corral://pair?v=2&n=...&k=...&c=...[&r=...][&l=...][&p=...][&pr=...]` URL.
 pub fn build_pairing_url(
     state: &RemoteState,
     code: &str,
     public_key: &[u8; 32],
     local_port: u16,
     local_hints: &[String],
+) -> String {
+    build_pairing_url_with_p2p(state, code, public_key, local_port, local_hints, None, None)
+}
+
+/// Builds the Apple-compatible v2 pairing URL with optional `iroh` P2P endpoint ID (`p=`)
+/// and home relay hint (`pr=`). Legacy v2 parsers ignore unknown parameters.
+pub fn build_pairing_url_with_p2p(
+    state: &RemoteState,
+    code: &str,
+    public_key: &[u8; 32],
+    local_port: u16,
+    local_hints: &[String],
+    p2p_endpoint_id: Option<&str>,
+    p2p_relay_hint: Option<&str>,
 ) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -511,6 +603,14 @@ pub fn build_pairing_url(
     }
     if state.local_enabled && local_port > 0 && !local_hints.is_empty() {
         pairs.push(("l", local_hints.join(",")));
+    }
+    if state.p2p_enabled {
+        if let Some(ep) = p2p_endpoint_id.map(str::trim).filter(|s| !s.is_empty()) {
+            pairs.push(("p", ep.to_string()));
+            if let Some(pr) = p2p_relay_hint.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.push(("pr", pr.to_string()));
+            }
+        }
     }
     let query = pairs
         .into_iter()
@@ -737,6 +837,9 @@ mod tests {
             last_seen_at: 100.0,
             push_token: String::new(),
             push_env: String::new(),
+            push_gateway_url: String::new(),
+            push_grant: String::new(),
+            push_bundle_id: String::new(),
             platform: "ios".into(),
             access: "readonly".into(),
             notify_completed: true,
@@ -898,6 +1001,9 @@ mod tests {
             last_seen_at: 100.0,
             push_token: String::new(),
             push_env: String::new(),
+            push_gateway_url: String::new(),
+            push_grant: String::new(),
+            push_bundle_id: String::new(),
             platform: "ios".into(),
             access: "readonly".into(),
             notify_completed: true,

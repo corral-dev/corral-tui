@@ -136,16 +136,20 @@ echo "校验通过，正在安装到 ${LOCAL_BIN} ..."
 mkdir -p "${TMP_DIR}/extract"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}/extract"
 
-CORRAL_RS_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type f -name corral-rs | head -n 1)"
+CORRAL_BIN_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type f -name corral | head -n 1)"
+if [ -z "$CORRAL_BIN_SRC" ]; then
+  CORRAL_BIN_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type f -name corral-rs | head -n 1)"
+fi
 CORRAL_TUI_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type f -name corral-tui-rs | head -n 1)"
-if [ -z "$CORRAL_RS_SRC" ] || [ -z "$CORRAL_TUI_SRC" ]; then
-  echo "错误：压缩包 ${ARCHIVE} 缺少 corral-rs 或 corral-tui-rs 二进制" >&2
+if [ -z "$CORRAL_BIN_SRC" ] || [ -z "$CORRAL_TUI_SRC" ]; then
+  echo "错误：压缩包 ${ARCHIVE} 缺少 corral 或 corral-tui-rs 二进制" >&2
   exit 1
 fi
 
-install -m 755 "$CORRAL_RS_SRC" "${LOCAL_BIN}/corral-rs"
+rm -f "${LOCAL_BIN}/corral" "${LOCAL_BIN}/corral-rs"
+install -m 755 "$CORRAL_BIN_SRC" "${LOCAL_BIN}/corral"
 install -m 755 "$CORRAL_TUI_SRC" "${LOCAL_BIN}/corral-tui-rs"
-ln -sf "${LOCAL_BIN}/corral-rs" "${LOCAL_BIN}/corral"
+ln -sf "${LOCAL_BIN}/corral" "${LOCAL_BIN}/corral-rs"
 
 PLUGINS_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type d -name plugins | head -n 1 || true)"
 if [ -n "$PLUGINS_SRC" ] && [ -d "$PLUGINS_SRC" ]; then

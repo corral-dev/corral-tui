@@ -170,6 +170,7 @@ corral
 
 **更多内建能力：**
 
+- **零配置跨网 P2P 直连（`corral remote pair`）：** 用 iPhone 或 Mac 扫一次码即可连通——同局域网毫秒直连，外出切蜂窝网络自动经内置 QUIC（`iroh`）NAT 打洞端到端直连并在复杂防火墙下自动走无状态中继兜底，无需公网 IP、VPN 或自建服务器；也支持 `--p2p-relay-url` 接入自建 `iroh-relay` 或 `--no-p2p` 关闭。
 - **后台工作流编排（`corral workflow`）：** 多阶段 Python DAG 编排，支持能力路由、触发限流自动跨助手降级切换（如 `claude` → `codex`）及检查点续跑，与主会话列表干净隔离。
 - **每周工作战报（`corral flex`）：** 本地汇总六大助手近 7 天 Token 与活跃热力图（按 `s` 存 1200×630 PNG），由 [agentflex](https://github.com/corral-dev/agentflex) 驱动。
 - **面向脚本与智能体的只读/执行契约：** `corral list --compact`、`corral search "…" --deep` 与 `corral show <id>` 提供稳定 JSON/TSV/JSONL 输出。
@@ -223,14 +224,14 @@ corral remote pair                 # 与可选的原生 Mac / iPhone 客户端�
 
 - 会话浏览、全文检索与 `corral flex` 全部只在本机读取，不上传任何源码与会话内容。
 - 可选自动标题会经本地配置的模型网关或已有助手登录态请求摘要；更新检查请求 GitHub。
-- 与远程客户端间传输全程端到端加密。详情见 [隐私声明](PRIVACY.md)。
+- 与远程客户端间在局域网、内置 P2P NAT 打洞及可选 `corral-relay` 上全程端到端加密（`X25519 + ChaCha20-Poly1305`，并支持后量子混合加密 `X-Wing ML-KEM-768 + ML-DSA-65`），任何中继节点均无法读取会话明文。详情见 [隐私声明](PRIVACY.md)。
 - **文档与反馈：** [命令参考](docs/SKILL.md) · [终端使用指南](docs/TERMINAL_UI_KNOWLEDGE_BASE.md) · [远程指南](docs/REMOTE_KNOWLEDGE_BASE.md) · [参与贡献](CONTRIBUTING.md) · [问题反馈](https://github.com/corral-dev/corral-tui/issues/new/choose)
 
 ## 生态与相关工具
 
 | 仓库 | 说明 |
 | :--- | :--- |
-| **[corral-apple](https://github.com/corral-dev/corral-apple)** | 可选原生 Mac（`macOS 26 (Tahoe)+`，[签名公证 DMG](https://github.com/corral-dev/corral-apple/releases/latest)）与 iPhone（`iOS 17+`，Xcode 源码构建）伴侣客户端 · GPL-3.0 |
+| **[corral-apple](https://github.com/corral-dev/corral-apple)** | 可选原生 Mac（`macOS 26 (Tahoe)+`，[签名公证 DMG](https://github.com/corral-dev/corral-apple/releases/latest)）与 iPhone（`iOS 17.5+`，Xcode 源码构建）伴侣客户端 · GPL-3.0 |
 | **[corral-relay](https://github.com/corral-dev/corral-relay)** | 可自建的端到端加密 WebSocket 中继及 APNs 推送桥接服务，用于外网远程接手 · AGPL-3.0-only |
 | **[subswap](https://github.com/x0c/subswap)** | 无需退出登录，一站式查看剩余额度并切换 Claude Code、Codex、Cursor、Kimi Code、OpenCode、Command Code 与 Antigravity 账号。 |
 | **[agentsync](https://github.com/x0c/agentsync)** | 从单一真实来源向各编程助手统一同步 `AGENTS.md`、`CLAUDE.md`、Skills 与 MCP 配置。 |
