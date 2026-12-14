@@ -822,7 +822,8 @@ fn cursor_weak_done_never_shows_recent_and_non_live_never_shows_working_or_waiti
         ""
     );
 
-    // Cursor heuristic weak-DONE (empty completion_id) hosted within 180s keeps `recent` parity with legacy Python.
+    // Cursor heuristic weak-DONE (empty completion_id) hosted within 180s also gets no green dot:
+    // green dot only appears while an agent is actively running (`working`), never from `recent`.
     let mut s_cur_weak = make_session(
         "cursor",
         "cur-weak",
@@ -834,7 +835,7 @@ fn cursor_weak_done_never_shows_recent_and_non_live_never_shows_working_or_waiti
     s_cur_weak.completion_id = String::new();
     assert_eq!(
         resolve_session_attention(&s_cur_weak, None, None, now).marker,
-        "recent"
+        ""
     );
 
     // Aborted Cursor session suppresses `recent` green dot.
@@ -1313,9 +1314,12 @@ fn explicitly_idle_hosted_session_never_flashes_recent_green_dot() {
     );
     s.keepalive_name = Some("corral-antigravity-idle-rec".into());
 
-    // Without an attention row (brand new session with no history yet), `recent` still applies.
+    // Even without an attention row (freshly launched/idle hosted session), never emit a fake
+    // `recent` green dot; Focus membership (`needs_attention`) stays true via the 30-min window.
     let res_no_row = resolve_session_attention(&s, None, None, now);
-    assert_eq!(res_no_row.marker, "recent");
+    assert_eq!(res_no_row.attention, "none");
+    assert_eq!(res_no_row.marker, "");
+    assert!(res_no_row.needs_attention);
 
     // Once attention explicitly observes `idle` (and it's read), never show a fake `recent` green dot.
     let idle_row = corral_core::attention::AttentionRow {
@@ -1332,6 +1336,72 @@ fn explicitly_idle_hosted_session_never_flashes_recent_green_dot() {
         res_idle.marker, "",
         "explicitly idle hosted session must not show a 3-minute recent green dot"
     );
+}
+
+#[test]
+fn resumed_stale_pi_session_with_unclosed_tool_use_never_shows_green_dot_even_before_claim() {
+    let dir = temp_dir("pi-stale-resume-birth");
+    let db_path = dir.join("session-attention.sqlite3");
+    let pi_path = dir.join("stale-pi.jsonl");
+    let old_ts = 1_796_500_000.0;
+    let resume_ts = old_ts + 86_400.0;
+
+    // Historical Pi JSONL that ended mid-toolCall yesterday (crashed/killed before final stop).
+    fs::write(
+        &pi_path,
+        concat!(
+            r#"{"type":"message","id":"u1","timestamp":1796499990000,"message":{"role":"user","content":[{"type":"text","text":"old prompt"}]}}"#,
+            "\n",
+            r#"{"type":"message","id":"a1","timestamp":1796500000000,"message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"c1","name":"bash"}]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    // Start from a non-live stale Pi session in the cached snapshot (no pid, no pid_started_at).
+    let stale_pi = make_session("pi", "stale001", &pi_path, false, "⏳待回复", old_ts);
+    let mut snap = make_snapshot(vec![stale_pi]);
+
+    // User clicks open the stale Pi session -> fresh tmux pane spawns at `resume_ts`,
+    // BEFORE Pi's identity extension finishes booting and BEFORE SeshKit OS PID matches.
+    let hosted = vec![corral_core::scanner::HostedTmuxSession {
+        tmux_name: "corral-pi-stale001".into(),
+        runtime: "pi".into(),
+        ident: "stale001".into(),
+        cwd: "/tmp".into(),
+        created_ts: resume_ts,
+        activity_ts: resume_ts,
+        pane_pid: Some(42424),
+    }];
+    corral_core::scanner::reconcile_live_hosted_overlay(&mut snap, &hosted, resume_ts);
+
+    let attached = &snap.sessions["pi"][0];
+    assert!(attached.live);
+    assert_eq!(
+        attached.keepalive_name.as_deref(),
+        Some("corral-pi-stale001")
+    );
+    assert_eq!(
+        attached.pid_started_at,
+        Some(resume_ts as u64),
+        "hosted tmux attachment must stamp pid_started_at from created_ts when OS liveness has not matched yet"
+    );
+
+    sync_from_snapshot_with_pi_claims(&db_path, &snap, &HashMap::new(), &[], resume_ts).unwrap();
+    let att_map = load_attention_map(&db_path);
+    let row = att_map.get("pi:stale001").expect("attention row written");
+    assert_eq!(
+        row.phase, "idle",
+        "pre-birth unclosed Pi toolUse must be pruned immediately on resume"
+    );
+    let resolved = resolve_session_attention(attached, Some(row), None, resume_ts);
+    assert_eq!(resolved.attention, "none");
+    assert_eq!(
+        resolved.marker, "",
+        "resuming a stale Pi session must never pop up a green or red dot"
+    );
+
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]

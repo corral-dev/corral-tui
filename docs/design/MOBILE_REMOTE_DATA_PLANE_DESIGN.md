@@ -382,6 +382,8 @@ Prioritize the visible conversation, pending-operation reconciliation, and curre
 
 Apple clients also [warm the conversation tail from unread list updates](../../../apple/docs/PERFORMANCE_KNOWLEDGE_BASE.md#list-to-conversation-freshness) through the existing read-only `session.messages` RPC. This does not register a watch or change the host wire contract. Opening the conversation still uses `session.watch` to reconcile and stream.
 
+Authoritative conversation state (`live`, `attention`, `marker`) rides on `session.watch` responses and `attention` / `messages` / `history_reset` watch events (hosts omit `marker` only on legacy versions). Whenever `ConversationStore` applies authoritative host state from `session.watch` or watch events, it immediately reconciles the bound `SessionListStore` record for that session key (updating `live`, `attention`, and `marker`, or clearing stale `working`/`waiting` markers when a legacy host omits `marker`). This prevents compact iPhone detail views—where `SessionListView` deactivates `HostSessionFeed` while pushed—from remaining stuck on a pre-background `Working...` cue and stop button after reconnecting and receiving the completed turn.
+
 ### 7.6 Command acceptance and outcome reconciliation
 
 Proposed command envelope: unique command ID, canonical target, operation type, immutable payload digest, payload/attachment references, and a host-run-bound execution lease. Device identity comes from the authenticated channel. A request-response correlation ID is separate and may change during a status query.

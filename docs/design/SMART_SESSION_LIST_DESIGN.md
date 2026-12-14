@@ -164,10 +164,10 @@ Instead of duplicating Core's scanner, liveness annotator, or `AttentionStore` i
 |---|---|---|---|
 | **UC1 Cold-Start Bootstrap** | Empty `groups.json` or schema bump with `> 12` active sessions | Two-phase bootstrap: chunked coarse domain seeding → cross-chunk merge → post-bootstrap localized split evaluation. | Yes (bounded batches) |
 | **UC2 Fast-Track Incremental Assignment** | New/eligible sessions detected (on watch poll or `refresh`) | Classify 3–5 pending sessions strictly into `{assign_active, unassigned}` against active groups only. | Yes (lightweight) |
-| **UC3 Unassigned Buffer Flush** | `unassigned >= 2` or buffer age `>= 5–10 min` | Match buffered sessions against 14-day dormant groups (`reactivate`) first, then propose new domains (`create`) only for coherent workstreams. | Yes (lightweight) |
+| **UC3 Unassigned Buffer Flush** | `unflushed >= 2` or oldest unflushed age `>= 5 min` | Match buffered sessions against 14-day dormant groups (`reactivate`) first, then propose new product/domain-level groups (`create`, strictly `>= 2` sessions; singletons and fake `·` sub-group names demoted back to `keep_unassigned`). | Yes (lightweight) |
 | **UC4 Real-Time Recency Decay** | Every `snapshot` / `list` read | Local projection removes sessions older than `session_ttl` (36 h) and hides domains with 0 active members (`dormant`), keeping 14 d memory for reactivation. | No (local) |
 | **UC5 Dynamic Domain Area (Split / Collapse)** | Group hits `>= 9` active human sessions, or sibling sub-groups shrink to `<= 4` | Localized split of the overflowing group into 2–4 sub-groups (or `keep_unified`), or atomic collapse back to parent domain with tombstone redirects. | Split: Yes; Collapse: Local or Slow Track |
-| **UC6 Periodic Consolidation** | Every 6–12 h or fragmentation threshold | Merge semantically overlapping root groups, refine descriptions under high name inertia, GC expired (> 14 d) dormant groups. | Yes (low-frequency) |
+| **UC6 Periodic Consolidation** | Every 6–12 h or fragmentation threshold (30 min cooldown) | Merge overlapping root groups or shrunk same-parent sibling sub-groups, broaden overly narrow task-named groups (`name_updates`, respecting `locked_name`), reassign/evict misfits or isolated one-off singletons, and GC empty/expired dormant groups. | Yes (low-frequency) |
 | **UC7 Title Upgrade & Resurrected Session** | `TitleState` upgrades fallback → stable title, or a > 36 h session becomes active again | Allow one automatic re-classification on fallback→stable title upgrade; resolve resurrected session `group_id` via `group_redirects` (re-classifying into active children if parent split). | Conditional |
 | **UC8 Offline / Channel Failure** | Gateway unreachable, quota exhausted, or local CLI failure | Keep last valid `groups.json` snapshot, continue local 36 h TTL trimming, place new sessions into a local fallback bucket (`Recent / Uncategorized`), record structured failure + cooldown. | No |
 
@@ -180,7 +180,7 @@ Instead of duplicating Core's scanner, liveness annotator, or `AttentionStore` i
 From the `$CORRAL_BIN list --json --limit 200` snapshot, exclude:
 1. **System & automation noise:** Drop `origin.initiated_by == "system"` and non-handoff automation evidenced by `codex.thread_source=subagent`, `seshkit.relation=subagent`, `corral.agent_header`, or `corral.run_marker`. **Keep** human-initiated Corral handoffs (`corral.handoff_wrapper*`).
 2. **Superseded continuations & provisional cards:** Drop Claude sessions with `superseded_by` set (prevents double-counting across continuation chains) and `provisional == true` hosted cards (never persisted into `groups.json`).
-3. **Empty / low-intent sessions:** Exclude shell sessions and sessions whose title/excerpt indicates no actionable intent (`insufficient`, bare commands, empty sessions).
+3. **Empty / low-intent & probe noise sessions:** Exclude shell sessions, sessions whose title/excerpt indicates no actionable intent (`insufficient`, bare commands, empty sessions), synthetic echo/probe prompts (`Reply with exactly: ...`), and isolated E2E scratch directories under system temp paths (`corral-e2e-*`, `cr-steer-accept-*`).
 
 ### 4.2 Recency Timestamp & TTL Windows
 
@@ -198,9 +198,9 @@ A domain group is useful when a user can scan it at a glance (**target density: 
 
 ### 5.1 Structural Invariants
 
-1. **Flat output + lineage metadata:** Projected output is always a single-level list of active groups. Sub-groups carry `parent_domain_id` and `parent_domain_name` (named `<Parent> · <Subtopic>`, e.g. `Corral · Remote Push`).
+1. **Flat output + lineage metadata:** Projected output is always a single-level list of active groups. Sub-groups carry `parent_domain_id` and `parent_domain_name` in metadata, while their display `name` is authored naturally by the LLM (e.g. `Corral 界面交互` or `Corral Remote Push`) with no hardcoded separator template (owner ruling 2026-12-14).
 2. **Hard depth cap = 2:** Only root domains (`parent_domain_id == null`) may split. Sub-groups never split further; a busy sub-group simply orders members by recency.
-3. **Parent/child mutual exclusion:** A root domain `P` and its child sub-groups `P · *` are never active simultaneously.
+3. **Parent/child mutual exclusion:** A root domain `P` and its child sub-groups are never active simultaneously.
 4. **Tombstone & redirect table (`group_redirects: old_id -> current_id`):**
    - When `P` splits into children `{C1..Ck}`, `P` transitions to `status = "split"` (not `dormant`), recording `split_children: [C1..Ck]`.
    - When sibling children collapse back into `P`, every child is marked `status = "collapsed"` with `group_redirects[Ci] = P` and **removed from the dormant reactivation pool** so a later flush can never reactivate a dead child alongside active `P`.
@@ -231,20 +231,20 @@ To stay reliable on `budget-chat` / routed reasoning models and serial local CLI
 
 1. **Fast Track (Incremental Assignment)**
    - **Input:** Active groups only (`gid`, `name`, 1-line `desc`; omit samples when `K > 10`) + micro-batch of **3–5 pending sessions** (`sid`, `title`, peeled `user_intent` from `first_user_msg`, optional `latest_msg` from `last_user` when distinct, `project`, `age`). Short IDs (`s1..s5`, `g1..gK`) prevent UUID hallucination.
-   - **Prompt framing:** Classify strictly by primary work goal/product/topic (weighing `title` and `latest_msg` heavily rather than incidental keyword mentions in pasted background text); generic/empty intents or weak keyword-only overlaps must return `unassigned`.
+   - **Prompt framing:** Classify strictly by primary work goal/product/topic (weighing `title` and `latest_msg` heavily rather than incidental keyword mentions in pasted background text). Active child sub-groups carry their `parent` domain in prompt metadata so new sessions for an already-split product route to the closest active child instead of spilling into `unassigned`; generic/empty intents or unrelated one-off chores return `unassigned`.
    - **Output:** Strict JSON mapping each `sid` to `{action: "assign_active" | "unassigned", gid?, fit: "fit" | "no_fit"}`. Only `"fit"` assigns; omitted `sid`s remain pending for retry rather than silently becoming `unassigned`.
-2. **Unassigned Buffer Flush** (triggered when `len(unassigned) >= 2` or oldest unassigned `>= 5–10 min`)
-   - **Input:** Buffered `unassigned` sessions + 14-day `dormant` root groups (excluding `collapsed`/`split` tombstones) + active assignable group names (to avoid duplicates, including active split children).
-   - **Output:** `{reactivate(dormant_gid, sids[]) | create(name, desc, sids[]) | keep_unassigned(sids[])}`. Reactivate a dormant group only when the session's primary goal genuinely matches that domain (never force-fit on incidental tool/protocol keywords). Requires `>= 2` related sessions or a strong distinct project/workstream signal to `create`.
-3. **Slow Track (Periodic Consolidation, every 6–12 h)**
-   - **Input:** Active groups (`gid`, `parent_domain_id`, `name`, `desc`, `locked_name`, active members with `sid`/`title`/`project`).
-   - **Output:** `merges` (only compatible root-with-root), `desc_updates` (high name inertia; `locked_name == true` immutable), and conservative `reassignments` (`[{sid, target_gid | null}]`) to move or evict clear misfit sessions without touching `pinned` entries.
+2. **Unassigned Buffer Flush** (triggered only when **unflushed/changed** buffered sessions satisfy `len(unflushed) >= 2`, oldest unflushed age `>= 5 min`, or no active groups exist — preventing already-flushed one-offs from re-triggering immediate flushes on every new session)
+   - **Input:** Buffered `unassigned` sessions + 14-day `dormant` root groups (excluding `collapsed`/`split` tombstones) + active assignable group names + any currently `split` parent domain names.
+   - **Output:** `{reactivate(dormant_gid, sids[]) | create(name, desc, sids[]) | keep_unassigned(sids[])}`. Reactivate a dormant group when the session's primary product/workstream matches that domain (never force-fit on incidental tool/protocol keywords). `create` **strictly requires `>= 2` related sessions** and uses **natural product/project/broad-workstream names** (never single-task/bug titles); deterministic validation demotes any 1-session `create` or duplicate of an already-split parent cleanly into `keep_unassigned` instead of failing the batch, and deduplicates exact matches against existing active root groups.
+3. **Slow Track (Periodic & Fragmentation-Triggered Consolidation, every 6 h or when active singletons exceed fragmentation threshold with 30 min cooldown)**
+   - **Input:** Active groups (`gid`, `parent_domain_id`, `session_count`, `name`, `desc`, `locked_name`, active members with `sid`/`title`/`project`).
+   - **Output:** `merges` (compatible root-with-root OR shrunk same-parent sibling sub-groups; collapsing a split parent automatically if merges reduce it to a single child), `desc_updates`, optional `name_updates` (to broaden narrow task-level names on non-locked root groups), and `reassignments` (`[{sid, target_gid | null}]`) to move misfits/rogue groups or dissolve isolated one-off singletons back to `fallback_recent` without touching `pinned` entries. Non-locked dormant groups with zero remaining assignments are retired immediately instead of polluting the 14-day reactivation pool.
 
 ### 6.3 Cold-Start Bootstrap & Stateless Title Readiness
 
 - **Two-phase cold start:** When `groups.json` is empty and active sessions `> 12`, skip incremental fast track and splits:
-  1. Chunk recent sessions into batches of 8–10 (capped at the most recent 20–25 under local CLI fallback to keep wall-clock under ~30 s) to seed coarse root domains.
-  2. Run one consolidation merge pass across chunks.
+  1. Chunk recent sessions into batches of 8–10 (capped at the most recent 20–25 under local CLI fallback to keep wall-clock under ~30 s) to seed coarse product/workstream root domains.
+  2. Run one consolidation merge pass across chunks, then dissolve any remaining non-locked 1-session bootstrap root groups cleanly back into `unassigned` (`fallback_recent`) so cold start never leaves singleton clutter.
   3. Only after bootstrap settles, evaluate localized splits for any domain with `>= 9` active human sessions.
 - **Stateless title readiness (zero sleep under lock):** A session becomes eligible for Fast Track immediately when any of the following holds:
   - `title_state == "stable"`, OR

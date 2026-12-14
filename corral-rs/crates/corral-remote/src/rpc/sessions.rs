@@ -208,6 +208,7 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
         "total": total,
         "live": live,
         "attention": resolved.attention,
+        "marker": resolved.marker,
         "model": cur_model,
         "reasoning_level": cur_effort,
         "model_catalog": model_catalog,
@@ -280,6 +281,11 @@ pub fn handle_sessions_rpc_with_delivery(
                                 .and_then(Value::as_str)
                                 .unwrap_or("none")
                                 .to_string();
+                            let marker = page
+                                .get("marker")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
                             let tail_hash = crate::push::hash_last_message(&page);
                             c.hub.watch_session(
                                 &ctrl_ch,
@@ -289,6 +295,7 @@ pub fn handle_sessions_rpc_with_delivery(
                                 tail_hash,
                                 live,
                                 attention,
+                                marker,
                             );
                             let resp = ok_response(req_id, page.clone());
                             if baseline.deliver_response_and_flush(
@@ -311,6 +318,7 @@ pub fn handle_sessions_rpc_with_delivery(
                                     0,
                                     true,
                                     "none".to_string(),
+                                    String::new(),
                                 );
                                 let (rt, sid) = key.split_once(':').unwrap_or(("agent", key));
                                 let (cur_model, cur_effort, model_catalog) =
@@ -328,6 +336,7 @@ pub fn handle_sessions_rpc_with_delivery(
                                     "total": 0,
                                     "live": true,
                                     "attention": "none",
+                                    "marker": "",
                                     "model": cur_model,
                                     "reasoning_level": cur_effort,
                                     "model_catalog": model_catalog,
@@ -490,12 +499,8 @@ pub fn handle_sessions_rpc(
                                 }
                             })
                             .unwrap_or(now);
-                        let marker = if now - mtime <= corral_core::attention::RECENT_ACTIVE_SECONDS
-                        {
-                            "recent"
-                        } else {
-                            ""
-                        };
+                        let needs_attention =
+                            now - mtime <= corral_core::attention::ATTENTION_RECENT_SECONDS;
                         let (cur_model, cur_effort, catalog) =
                             crate::model_switch::resolve_session_model_state(rt, sid, "", false);
                         let mut payload = json!({
@@ -517,8 +522,8 @@ pub fn handle_sessions_rpc(
                             "hosted": true,
                             "keepalive_name": pane,
                             "attention": "none",
-                            "marker": marker,
-                            "needs_attention": marker == "recent",
+                            "marker": "",
+                            "needs_attention": needs_attention,
                             "last_user": "",
                             "last_agent": "",
                             "rich": true,
@@ -560,6 +565,11 @@ pub fn handle_sessions_rpc(
                                 .and_then(Value::as_str)
                                 .unwrap_or("none")
                                 .to_string();
+                            let marker = page
+                                .get("marker")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
                             let tail_hash = crate::push::hash_last_message(&page);
                             c.hub.watch_session(
                                 &c.channel_id,
@@ -569,6 +579,7 @@ pub fn handle_sessions_rpc(
                                 tail_hash,
                                 live,
                                 attention,
+                                marker,
                             );
                         }
                     }
@@ -586,6 +597,7 @@ pub fn handle_sessions_rpc(
                                     0,
                                     true,
                                     "none".to_string(),
+                                    String::new(),
                                 );
                             }
                         }
@@ -605,6 +617,7 @@ pub fn handle_sessions_rpc(
                                 "total": 0,
                                 "live": true,
                                 "attention": "none",
+                                "marker": "",
                                 "model": cur_model,
                                 "reasoning_level": cur_effort,
                                 "model_catalog": model_catalog,

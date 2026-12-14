@@ -1,7 +1,7 @@
 # Corral Workflow Orchestration Design
 
-Status: **Phase 1 implemented and verified on `main` (`d084661`, `7765508`); Phase 2A/2B/3 pending; live dual-runtime playbook acceptance pending owner authorization.**
-Items under §1 record adopted owner decisions; §§2–7 describe the implemented Phase 1 host engine, capability catalog, circuit-breaker, pure-CLI and session-hiding contracts; §8 specifies the upcoming Mac-first visual flowchart and remote protocol; §9 tracks delivery and verification status.
+Status: **Phase 1, Phase 2A (remote `workflow.*` RPC + Mac DAG canvas), Phase 2.5 (durability & gate identity), and live dual-runtime acceptance are implemented on `main` (isolated in the `workflow` plugin). Phase 2B/3 expansion is intentionally held under the 2026-12-14 complexity-restraint direction below.**
+Section §0 captures the owner's first-principles purpose and UI/architecture restraint; §1 records the earlier 2026-11-27 adopted decisions; §§2–7 describe the implemented host engine, capability catalog, circuit-breaker, pure-CLI and session-hiding contracts; §8 describes the Mac visual flowchart and remote protocol; §9 tracks delivery and verification status.
 
 For single-session delegation primitives and host-neutral control boundaries, see [Agent session delegation](AGENT_SESSION_DELEGATION_DESIGN.md) and `~/Codes/SeshCtl/docs/CONTRACT.md`. For the adjacent human-driven idea canvas, see [Web Task Butler](WEB_TASK_BUTLER_DESIGN.md).
 
@@ -10,6 +10,7 @@ For single-session delegation primitives and host-neutral control boundaries, se
 
 ## Contents
 
+- [0. First-principles purpose and complexity restraint (Owner direction 2026-12-14)](#0-first-principles-purpose-and-complexity-restraint-owner-direction-2026-12-14)
 - [1. Adopted owner decisions (2026-11-27)](#1-adopted-owner-decisions-2026-11-27)
 - [2. Layer ownership and boundaries](#2-layer-ownership-and-boundaries)
 - [3. Capability abstraction, local discovery, cloud registry, and routing metadata (`agent-friendly-cli`)](#3-capability-abstraction-local-discovery-cloud-registry-and-routing-metadata-agent-friendly-cli)
@@ -20,6 +21,29 @@ For single-session delegation primitives and host-neutral control boundaries, se
 - [8. Visual flowchart architecture (Mac-first) and remote protocol](#8-visual-flowchart-architecture-mac-first-and-remote-protocol)
 - [9. Phased delivery and verification gates](#9-phased-delivery-and-verification-gates)
 - [10. References](#10-references)
+
+## 0. First-principles purpose and complexity restraint (Owner direction 2026-12-14)
+
+### Why Workflow exists
+
+Workflow exists solely to compensate for four concrete defects of current LLM coding agents:
+
+1. **Context-window limits:** Long-horizon tasks lose direction and complex multi-part work fails to finish reliably without clean stage boundaries and compressed state handoffs.
+2. **Heterogeneous model specialization:** Different models excel at different tasks (for example, adversarial code review, high-bar visual/UI taste, or obedient execution of a well-scoped plan).
+3. **Single-session attention dilution:** A single conversation loses focus across competing concerns (for example, an agent immersed in backend engineering has degraded attention for UI aesthetics); distinct concerns need isolated, fresh-eyes perspectives.
+4. **Cost reduction:** Intelligent subtask routing automatically matches each step to the most suitable and cost-effective model.
+
+### Design and UX restraint
+
+- **Compensate invisibly; do not turn the user into an orchestration operator.** Because all four motivations above are execution-layer compensations for LLM limitations, orchestration plumbing should stay behind the scenes. Surfacing scheduling, routing tables, multi-pane monitors, or DAG graphs as primary user-facing UI shifts the cost of model defects back onto human cognitive load.
+- **Keep Sessions as the single everyday mental model.** Future workflow work should preserve a lightweight, session-centric experience (start easily, notify only when human judgment is genuinely blocked, present results cleanly) rather than adding orchestration dashboards, bot-team rosters, or multi-column workflow consoles.
+- **Competitor and self-assessment evidence (2026-12-14):**
+  - *T3 Code Workflows* (Labs): durable TypeScript scripts + `Needs you / Running / All` inbox + step list + multi-tab live transcripts + `Settings → Delegation → Roles` matrix — stacks 3–4 simultaneous panes and dense role-routing forms that are visually heavy to parse.
+  - *Orca Orchestration*: CLI coordinator (`run-create` / `task-create` / `worker-start`) + `Bots` team groups + grouped right-pane worker tabs + floating `"N elsewhere"` popovers — fragments attention across overlapping workspace concepts.
+  - *Corral Phase 1–2.5 implementation*: over-engineered relative to real usage (cloud capability registry, optimistic-lock override CLI, shared circuit breaker, multi-day gate-identity machinery, and ~75 KB of Mac zoomable DAG canvas/inspector code vs. minimal everyday usage).
+- **Evolution bias:** Defects #1 (context length) and #4 (token cost) are progressively compressed as base models improve; defects #2 (cross-model specialization) and #3 (attention/perspective isolation) are structurally durable. Favor thin, easily trimmable mechanisms over heavyweight orchestration UI. Keep the existing `workflow` plugin isolated and pause Phase 2B/3 expansion unless concrete daily friction justifies a minimal addition or simplification.
+
+---
 
 ## 1. Adopted owner decisions (2026-11-27)
 
@@ -532,6 +556,10 @@ Target platform: macOS 26, Swift 6, `@Observable` (per `apple/AGENTS.md`).
 - [Agent CLI skill](../SKILL.md)
 - [Web Task Butler](WEB_TASK_BUTLER_DESIGN.md)
 - `~/Codes/SeshCtl/docs/DESIGN.md`, `~/Codes/SeshCtl/docs/CONTRACT.md`, `~/Codes/SeshCtl/src/seshctl/besteffort.py`
+
+### External research consulted (2026-12-14)
+- T3 Code Workflows (Labs) & Orchestrator V2: [T3 Code Workflows docs](https://t3.codes/docs/workflows), [T3 Code Orchestrator V2 guide](https://t3code.org/guides/orchestrator-v2), [T3 Code Discussion #43309](https://github.com/pingdotgg/t3code/discussions/43309)
+- Orca Orchestration & Worktrees: [Orca Orchestration docs](https://orca.dev/docs/cli/orchestration), [Orca Issue #37725](https://github.com/stablyai/orca/issues/37725)
 
 ### External research consulted (2026-11-27)
 - Claude Code Dynamic Workflows (`agent`/`parallel`/`pipeline`/`schema`, `ultracode`) and programmatic tool calling: [Claude Code headless docs](https://code.claude.com/docs/en/headless), [Anthropic engineering](https://www.anthropic.com/engineering/writing-tools-for-agents)

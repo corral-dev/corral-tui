@@ -6,6 +6,22 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.34
+
+### English
+
+- Restricted green activity dots strictly to active agent turns, fixed Antigravity `/compact` `CHECKPOINT` settling to idle, propagated authoritative `marker` updates on `session.watch`, and guarded resumed Pi startup against false working states.
+- Improved Smart Session List grouping quality by preventing singleton fragmentation, fake sub-groups, probe noise, and empty flush loops, while streamlining group titles for sidebar readability.
+- Aligned stacked sticky section headers to the left with a right-pointing `▶` prefix in the TUI.
+- Hardened E2EE HTTP push key decoding with explicit seal error surfacing and fixed Linux/Windows target gating for keepalive server checks.
+
+### 简体中文
+
+- 收紧活跃绿点口径为仅在 Agent 实际执行回合时显示，修复 Antigravity `/compact` `CHECKPOINT` 结束后卡在运行中的问题，在 `session.watch` 中同步权威 `marker`，并防止恢复 Pi 会话时误标为运行中。
+- 优化智能会话列表分组质量：避免单会话碎片化、伪子分组、探测噪声与空刷新循环，并精简侧边栏分组标题表述。
+- 将 TUI 吸顶堆叠分组标题调整为左对齐并统一使用 `▶` 折叠前缀。
+- 统一端到端加密 HTTP 推送公钥解码并显式暴露封装错误，同时修复 Linux/Windows 平台下 keepalive 检测的条件编译门控。
+
 ## 1.0.33
 
 ### English

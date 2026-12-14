@@ -2336,41 +2336,81 @@ struct AntigravitySummaryRow {
     not_fully_idle: bool,
     killed: bool,
     last_modified_time: Option<Value>,
+    step_count: Option<i64>,
+}
+
+fn read_antigravity_summary_row(
+    r: &rusqlite::Row<'_>,
+    has_step_count: bool,
+) -> rusqlite::Result<AntigravitySummaryRow> {
+    let lmt = r
+        .get::<_, Option<String>>(3)
+        .ok()
+        .flatten()
+        .map(Value::String)
+        .or_else(|| {
+            r.get::<_, Option<f64>>(3)
+                .ok()
+                .flatten()
+                .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
+        });
+    let step_count = if has_step_count {
+        r.get::<_, Option<i64>>(4).ok().flatten()
+    } else {
+        None
+    };
+    Ok(AntigravitySummaryRow {
+        status: r
+            .get::<_, Option<String>>(0)
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        not_fully_idle: r.get::<_, i64>(1).unwrap_or(0) != 0,
+        killed: r.get::<_, i64>(2).unwrap_or(0) != 0,
+        last_modified_time: lmt,
+        step_count,
+    })
 }
 
 fn read_antigravity_summary(cid: &str, path: &Path) -> Option<AntigravitySummaryRow> {
     let root = antigravity_root_from_path(path)?;
     let db = root.join("conversation_summaries.db");
     let conn = open_sqlite_ro(&db, false)?;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT status, not_fully_idle, killed, last_modified_time, step_count \
+         FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+    ) {
+        return stmt
+            .query_row([cid], |r| read_antigravity_summary_row(r, true))
+            .ok();
+    }
     conn.query_row(
         "SELECT status, not_fully_idle, killed, last_modified_time \
          FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
         [cid],
-        |r| {
-            let lmt = r
-                .get::<_, Option<String>>(3)
-                .ok()
-                .flatten()
-                .map(Value::String)
-                .or_else(|| {
-                    r.get::<_, Option<f64>>(3)
-                        .ok()
-                        .flatten()
-                        .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
-                });
-            Ok(AntigravitySummaryRow {
-                status: r
-                    .get::<_, Option<String>>(0)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                not_fully_idle: r.get::<_, i64>(1).unwrap_or(0) != 0,
-                killed: r.get::<_, i64>(2).unwrap_or(0) != 0,
-                last_modified_time: lmt,
-            })
-        },
+        |r| read_antigravity_summary_row(r, false),
     )
     .ok()
+}
+
+fn is_antigravity_compact_user_input(entry: &Value) -> bool {
+    let Some(raw) = entry.get("content").and_then(Value::as_str) else {
+        return false;
+    };
+    let body = if let Some(start) = raw.find("<USER_REQUEST>") {
+        let rest = &raw[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = rest.find("</USER_REQUEST>") {
+            rest[..end].trim()
+        } else {
+            rest.trim()
+        }
+    } else {
+        raw.trim()
+    };
+    body == "/compact"
+        || body
+            .strip_prefix("/compact")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
 /// Returns active non-synthetic Antigravity async tokens for control-plane diffing.
@@ -2419,6 +2459,8 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
         effective_process_start_secs(session).map(|ts| ts - PROCESS_BIRTH_SLACK_SECS);
     let mut tracker = AntigravityTurnTracker::new();
     let mut last_entry: Option<&Value> = None;
+    let mut last_user_was_compact = false;
+    let mut tail_compact_checkpoint = false;
 
     for (idx, entry) in entries.iter().enumerate() {
         last_entry = Some(entry);
@@ -2437,8 +2479,11 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
         if etype == "USER_INPUT" {
             pending_question = None;
             open_tools = 0;
+            last_user_was_compact = is_antigravity_compact_user_input(entry);
+            tail_compact_checkpoint = false;
             if matches!(status.as_str(), "ERROR" | "CANCELED" | "CANCELLED") {
                 phase = "idle";
+                last_user_was_compact = false;
                 if let Some(tok) = native
                     .as_deref()
                     .and_then(|n| make_token("antigravity", "error", n))
@@ -2455,6 +2500,8 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
                 }
             }
         } else if etype == "PLANNER_RESPONSE" {
+            last_user_was_compact = false;
+            tail_compact_checkpoint = false;
             let tool_calls = entry
                 .get("tool_calls")
                 .and_then(Value::as_array)
@@ -2523,6 +2570,8 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
                 }
             }
         } else if etype == "GENERIC" {
+            last_user_was_compact = false;
+            tail_compact_checkpoint = false;
             if status == "RUNNING" {
                 phase = "working";
                 if let Some(tok) = native
@@ -2545,6 +2594,8 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
                 }
             }
         } else if etype == "ERROR_MESSAGE" {
+            last_user_was_compact = false;
+            tail_compact_checkpoint = false;
             pending_question = None;
             open_tools = 0;
             phase = "idle";
@@ -2554,6 +2605,24 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
             {
                 activity_token = Some(tok);
             }
+        } else if etype == "CHECKPOINT" {
+            let terminal = matches!(
+                status.as_str(),
+                "DONE" | "ERROR" | "INVALID" | "CANCELED" | "CANCELLED"
+            );
+            if last_user_was_compact && terminal {
+                pending_question = None;
+                open_tools = 0;
+                last_user_was_compact = false;
+                tail_compact_checkpoint = true;
+                if !tracker.has_real_pending_async_since(proc_birth_cutoff) {
+                    phase = "idle";
+                }
+            } else {
+                tail_compact_checkpoint = false;
+            }
+        } else {
+            tail_compact_checkpoint = false;
         }
     }
 
@@ -2571,25 +2640,26 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
         tracker.prune_async_before(cutoff);
     }
     let has_pending_async = tracker.has_real_pending_async();
-    let tail_ended = last_entry.is_some_and(|e| {
-        let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
-        let has_tools = e
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        let st = e
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        (ty == "PLANNER_RESPONSE"
-            && !has_tools
-            && matches!(
-                st.as_str(),
-                "DONE" | "ERROR" | "INVALID" | "CANCELED" | "CANCELLED"
-            ))
-            || ty == "ERROR_MESSAGE"
-    });
+    let tail_ended = tail_compact_checkpoint
+        || last_entry.is_some_and(|e| {
+            let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
+            let has_tools = e
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let st = e
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            (ty == "PLANNER_RESPONSE"
+                && !has_tools
+                && matches!(
+                    st.as_str(),
+                    "DONE" | "ERROR" | "INVALID" | "CANCELED" | "CANCELLED"
+                ))
+                || ty == "ERROR_MESSAGE"
+        });
     let mut background_only = tail_ended && has_pending_async && phase == "working";
 
     if let Some(ref row) = db_row {
@@ -2600,8 +2670,13 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
         let tail_ts = last_entry
             .and_then(|e| parse_timestamp_value(e.get("created_at").or_else(|| e.get("timestamp"))))
             .unwrap_or(0.0);
-        let db_lagging = db_ts <= 0.0
-            || (tail_ts > 0.0 && (tail_ts > db_ts || (!tail_ended && tail_ts + 1.0 > db_ts)));
+        let tail_step_index = last_entry.and_then(|e| e.get("step_index").and_then(Value::as_i64));
+        let db_covers_tail = row
+            .step_count
+            .is_some_and(|cnt| tail_step_index.is_some_and(|si| cnt > si));
+        let db_lagging = !db_covers_tail
+            && (db_ts <= 0.0
+                || (tail_ts > 0.0 && (tail_ts > db_ts || (!tail_ended && tail_ts + 1.0 > db_ts))));
         let stale_running_db = tail_ended
             && !has_pending_async
             && phase == "idle"
@@ -2834,6 +2909,93 @@ mod tests {
         assert_eq!(ev2.question_token, None);
         assert_eq!(ev2.activity_token, make_token("antigravity", "done", "3"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn antigravity_compact_checkpoint_and_summary_step_count_settle_idle_without_regressing_midturn_compaction(
+    ) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("corral-sig-agy-compact-{nanos}"));
+        let logs = root
+            .join("brain")
+            .join("cid-compact")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript_full.jsonl");
+
+        // 1) Manual /compact followed by CHECKPOINT (DONE), with NO summary DB yet:
+        //    must settle idle without minting a brand-new unread activity token.
+        let compact_jsonl = concat!(
+            "{\"step_index\":1173,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-14T03:58:51Z\",\"content\":\"Done\"}\n",
+            "{\"step_index\":1174,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-14T04:00:01Z\",\"content\":\"<USER_REQUEST>\\n/compact\\n</USER_REQUEST>\"}\n",
+            "{\"step_index\":1175,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"created_at\":\"2026-12-14T04:00:05Z\",\"content\":\"# Resuming from a compaction\"}\n"
+        );
+        std::fs::write(&transcript, compact_jsonl).unwrap();
+        let s = stub_session("antigravity", "cid-compact", &transcript, true);
+        let ev_no_db = inspect_antigravity(&s);
+        assert_eq!(ev_no_db.phase, "idle");
+        assert_eq!(
+            ev_no_db.activity_token,
+            make_token("antigravity", "user", "1174")
+        );
+
+        // 2) With conversation_summaries.db updated to CASCADE_RUN_STATUS_IDLE and
+        //    step_count=1176, even though last_modified_time stayed at USER_INPUT (04:00:01):
+        let db_path = root.join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                step_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO conversation_summaries VALUES (
+                'cid-compact', 1176, 'CASCADE_RUN_STATUS_IDLE', 0, 0, '2026-12-14 04:00:01.786427+00:00'
+             );",
+        )
+        .unwrap();
+        let ev_with_db = inspect_antigravity(&s);
+        assert_eq!(ev_with_db.phase, "idle");
+
+        // 3) Even if a non-/compact system step is appended without bumping last_modified_time,
+        //    step_count covering the tail step lets CASCADE_RUN_STATUS_IDLE win;
+        //    whereas if step_count is behind (1175 < 1176) on a new normal user prompt,
+        //    db_lagging still protects the fresher working state.
+        let normal_prompt_jsonl = concat!(
+            "{\"step_index\":1173,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-14T03:58:51Z\",\"content\":\"Done\"}\n",
+            "{\"step_index\":1174,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-14T04:00:01Z\",\"content\":\"<USER_REQUEST>\\n/compact\\n</USER_REQUEST>\"}\n",
+            "{\"step_index\":1175,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"created_at\":\"2026-12-14T04:00:05Z\",\"content\":\"# Resuming from a compaction\"}\n",
+            "{\"step_index\":1176,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-14T04:00:10Z\",\"content\":\"<USER_REQUEST>\\nnext task\\n</USER_REQUEST>\"}\n"
+        );
+        std::fs::write(&transcript, normal_prompt_jsonl).unwrap();
+        let ev_next_prompt = inspect_antigravity(&s);
+        assert_eq!(ev_next_prompt.phase, "working");
+
+        // 4) Mid-turn automatic compaction (GENERIC DONE -> CHECKPOINT DONE while DB is RUNNING):
+        //    must remain working.
+        let midturn_jsonl = concat!(
+            "{\"step_index\":564,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-13T13:21:50Z\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
+            "{\"step_index\":565,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-13T13:21:56Z\",\"content\":\"ok\"}\n",
+            "{\"step_index\":566,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"created_at\":\"2026-12-13T13:21:59Z\",\"content\":\"# Resuming from a compaction\"}\n"
+        );
+        std::fs::write(&transcript, midturn_jsonl).unwrap();
+        conn.execute(
+            "UPDATE conversation_summaries SET step_count = 567, status = 'CASCADE_RUN_STATUS_RUNNING', last_modified_time = '2026-12-13 13:21:56+00:00' WHERE conversation_id = 'cid-compact'",
+            [],
+        )
+        .unwrap();
+        let ev_midturn = inspect_antigravity(&s);
+        assert_eq!(ev_midturn.phase, "working");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

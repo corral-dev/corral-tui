@@ -22,11 +22,70 @@ from corral_smartlist.storage import SmartlistStore
 TITLE_READY_AGE_SECONDS = 45.0
 FAST_TRACK_BATCH_SIZE = 5
 FLUSH_MIN_COUNT = 2
+FLUSH_BATCH_LIMIT = 20
 FLUSH_MAX_AGE_SECONDS = 5 * 60.0
 CONSOLIDATION_INTERVAL_SECONDS = 6 * 3600.0
+FRAGMENTATION_CONSOLIDATION_COOLDOWN_SECONDS = 30 * 60.0
+FRAGMENTATION_MIN_ACTIVE_GROUPS = 6
+FRAGMENTATION_MIN_SINGLETONS = 4
+FRAGMENTATION_SINGLETON_RATIO = 0.4
 BOOTSTRAP_MIN_SESSIONS = 13
 BOOTSTRAP_CHUNK_SIZE = 9
 BOOTSTRAP_LOCAL_CLI_CAP = 24
+
+
+def _is_flush_due(
+    unassigned_since: dict[str, float],
+    unassigned_flushed_fp: dict[str, str],
+    sessions_by_key: dict[str, dict[str, Any]],
+    *,
+    has_assignable_groups: bool,
+    force: bool,
+    now: float,
+) -> tuple[bool, list[str]]:
+    """Evaluate UC3 flush gate using ONLY unflushed/changed sessions for count & age thresholds."""
+    buffered_keys = [k for k in unassigned_since if k in sessions_by_key]
+    if not buffered_keys:
+        return False, []
+    if force:
+        return True, buffered_keys
+    unflushed_keys = [
+        k for k in buffered_keys if unassigned_flushed_fp.get(k) != sessions_by_key[k]["input_fp"]
+    ]
+    if not unflushed_keys:
+        return False, buffered_keys
+    oldest_unflushed_age = max((now - unassigned_since.get(k, now) for k in unflushed_keys), default=0.0)
+    due = (
+        len(unflushed_keys) >= FLUSH_MIN_COUNT
+        or oldest_unflushed_age >= FLUSH_MAX_AGE_SECONDS
+        or not has_assignable_groups
+    )
+    return due, buffered_keys
+
+
+def _should_consolidate_for_fragmentation(
+    state: dict[str, Any],
+    active_counts: dict[str, int],
+    *,
+    now: float,
+) -> bool:
+    """Trigger early consolidation when active groups become heavily fragmented with singletons."""
+    last_cons = float(state.get("last_consolidation_at") or 0.0)
+    if (now - last_cons) < FRAGMENTATION_CONSOLIDATION_COOLDOWN_SECONDS:
+        return False
+    assignable = state_machine.active_assignable_groups(state)
+    populated = [gid for gid in assignable if active_counts.get(gid, 0) > 0]
+    if len(populated) < FRAGMENTATION_MIN_ACTIVE_GROUPS:
+        return False
+    singletons = sum(
+        1
+        for gid in populated
+        if active_counts.get(gid, 0) == 1 and not assignable[gid].get("locked_name")
+    )
+    return (
+        singletons >= FRAGMENTATION_MIN_SINGLETONS
+        or (singletons / len(populated)) > FRAGMENTATION_SINGLETON_RATIO
+    )
 
 
 def _cooldown_seconds(reason: str, consecutive_failures: int) -> float:
@@ -273,12 +332,6 @@ class SmartlistEngine:
             and not (fs.get("reason") and not in_cooldown)
         )
         if can_use_sig_fast_path:
-            due_consolidation = (
-                (now - float(initial_state.get("last_consolidation_at") or 0.0)) >= CONSOLIDATION_INTERVAL_SECONDS
-                and len(state_machine.active_assignable_groups(initial_state)) >= 2
-            )
-            unassigned_map = initial_state.get("unassigned_since") or {}
-            unassigned_flushed = initial_state.get("unassigned_flushed_fp") or {}
             cached_active, cached_pinned = self._cached_sessions
             has_primary_cached = any(
                 (now - s["effective_active_at"]) <= self.session_ttl for s in cached_active
@@ -291,13 +344,21 @@ class SmartlistEngine:
             cached_by_key = {
                 s["key"]: s for s in cached_active if (now - s["effective_active_at"]) <= effective_cached_ttl
             }
-            buffered_keys = [k for k in unassigned_map if k in cached_by_key]
-            has_unflushed = any(
-                unassigned_flushed.get(k) != cached_by_key[k]["input_fp"] for k in buffered_keys
+            cached_counts, _ = self._active_counts(initial_state, list(cached_by_key.values()))
+            assignable_cached = state_machine.active_assignable_groups(initial_state)
+            due_consolidation = len(assignable_cached) >= 2 and (
+                (now - float(initial_state.get("last_consolidation_at") or 0.0)) >= CONSOLIDATION_INTERVAL_SECONDS
+                or _should_consolidate_for_fragmentation(initial_state, cached_counts, now=now)
             )
-            oldest_age = max((now - unassigned_map[k] for k in buffered_keys), default=0.0)
-            due_flush = bool(buffered_keys) and has_unflushed and (
-                len(buffered_keys) >= FLUSH_MIN_COUNT or oldest_age >= FLUSH_MAX_AGE_SECONDS
+            unassigned_map = initial_state.get("unassigned_since") or {}
+            unassigned_flushed = initial_state.get("unassigned_flushed_fp") or {}
+            due_flush, _ = _is_flush_due(
+                unassigned_map,
+                unassigned_flushed,
+                cached_by_key,
+                has_assignable_groups=bool(assignable_cached),
+                force=False,
+                now=now,
             )
             if not due_consolidation and not due_flush:
                 actions["llm_skipped_reason"] = "unchanged"
@@ -421,28 +482,17 @@ class SmartlistEngine:
         would_bootstrap = not groups and len(active_sessions) >= BOOTSTRAP_MIN_SESSIONS
         would_resurrect = bool(resurrected_split_queue)
         would_fast = bool(pending_fast) and bool(assignable_before)
-        projected_unassigned_keys = [k for k in unassigned_since if k in active_by_key]
+        projected_unassigned_since = dict(unassigned_since)
         if pending_fast and not assignable_before:
             for sess in pending_fast:
-                if sess["key"] not in projected_unassigned_keys:
-                    projected_unassigned_keys.append(sess["key"])
-        would_flush = bool(projected_unassigned_keys) and (
-            force
-            or (
-                any(
-                    unassigned_flushed_fp.get(k) != active_by_key[k]["input_fp"]
-                    for k in projected_unassigned_keys
-                )
-                and (
-                    len(projected_unassigned_keys) >= FLUSH_MIN_COUNT
-                    or max(
-                        (now - unassigned_since.get(k, now) for k in projected_unassigned_keys),
-                        default=0.0,
-                    )
-                    >= FLUSH_MAX_AGE_SECONDS
-                    or not assignable_before
-                )
-            )
+                projected_unassigned_since.setdefault(sess["key"], now)
+        would_flush, _ = _is_flush_due(
+            projected_unassigned_since,
+            unassigned_flushed_fp,
+            active_by_key,
+            has_assignable_groups=bool(assignable_before),
+            force=force,
+            now=now,
         )
         would_split = any(
             count >= state_machine.SPLIT_TRIGGER_COUNT
@@ -452,8 +502,10 @@ class SmartlistEngine:
             and groups[gid].get("status") == "active"
             and not groups[gid].get("parent_domain_id")
         )
-        due_consolidation_before = consolidate or (
-            (now - float(working.get("last_consolidation_at") or 0.0)) >= CONSOLIDATION_INTERVAL_SECONDS
+        due_consolidation_before = (
+            consolidate
+            or (now - float(working.get("last_consolidation_at") or 0.0)) >= CONSOLIDATION_INTERVAL_SECONDS
+            or _should_consolidate_for_fragmentation(working, counts_before, now=now)
         )
         would_consolidate = due_consolidation_before and len(assignable_before) >= 2 and bool(active_sessions)
         has_llm_work = (
@@ -479,6 +531,7 @@ class SmartlistEngine:
             actions["llm_skipped_reason"] = "missing_config"
         else:
             llm_failed = False
+            bootstrap_created_gids: set[str] = set()
 
             # UC1: Two-phase Cold-Start Bootstrap when groups are empty and > 12 active sessions.
             if not groups and len(active_sessions) >= BOOTSTRAP_MIN_SESSIONS:
@@ -525,14 +578,16 @@ class SmartlistEngine:
                         break
                     self._clear_failure(working)
                     for g_spec in validated["groups"]:
-                        norm_name = g_spec["name"].strip().lower()
+                        raw_name = g_spec["name"].strip()
+                        norm_name = raw_name.lower()
                         gid = name_to_gid.get(norm_name)
                         if gid is None:
                             gid = state_machine.new_group_id("grp")
                             groups[gid] = state_machine.make_group_record(
-                                name=g_spec["name"], desc=g_spec["desc"], now=now
+                                name=raw_name, desc=g_spec["desc"], now=now
                             )
                             name_to_gid[norm_name] = gid
+                            bootstrap_created_gids.add(gid)
                             actions["bootstrap_created"] += 1
                         for skey in g_spec["session_keys"]:
                             sess = active_by_key[skey]
@@ -549,7 +604,9 @@ class SmartlistEngine:
                             )
                             unassigned_since.pop(skey, None)
                     for skey in validated["unassigned"]:
+                        sess = active_by_key[skey]
                         unassigned_since.setdefault(skey, now)
+                        unassigned_fp[skey] = sess["input_fp"]
                     self._audit(
                         track="bootstrap",
                         result=res,
@@ -700,32 +757,32 @@ class SmartlistEngine:
                             actions_summary={"assigned": batch_assigned},
                         )
 
-            # UC3: Unassigned Buffer Flush (when len >= 2 or oldest >= 5 min or force).
+            # UC3: Unassigned Buffer Flush (when unflushed >= 2 or oldest unflushed >= 5 min or force).
             if not llm_failed and unassigned_since:
-                buffered_keys = [k for k in unassigned_since if k in active_by_key]
-                has_unflushed_change = any(
-                    unassigned_flushed_fp.get(k) != active_by_key[k]["input_fp"] for k in buffered_keys
-                )
-                oldest_age = max((now - unassigned_since[k] for k in buffered_keys), default=0.0)
-                should_flush = bool(buffered_keys) and (
-                    force
-                    or (
-                        has_unflushed_change
-                        and (
-                            len(buffered_keys) >= FLUSH_MIN_COUNT
-                            or oldest_age >= FLUSH_MAX_AGE_SECONDS
-                            or not state_machine.active_assignable_groups(working)
-                        )
-                    )
+                assignable_for_flush = state_machine.active_assignable_groups(working)
+                should_flush, buffered_keys = _is_flush_due(
+                    unassigned_since,
+                    unassigned_flushed_fp,
+                    active_by_key,
+                    has_assignable_groups=bool(assignable_for_flush),
+                    force=force,
+                    now=now,
                 )
                 if should_flush:
-                    buffered_sessions = [active_by_key[k] for k in buffered_keys[:10]]
+                    buffered_sessions = [active_by_key[k] for k in buffered_keys[:FLUSH_BATCH_LIMIT]]
                     dormant_pool = state_machine.dormant_reactivation_pool(working, now=now)
-                    active_names = [
-                        str(g.get("name") or "") for g in state_machine.active_assignable_groups(working).values()
+                    active_names = [str(g.get("name") or "") for g in assignable_for_flush.values()]
+                    split_parent_names = [
+                        str(g.get("name") or "")
+                        for g in groups.values()
+                        if isinstance(g, dict) and g.get("status") == "split" and g.get("name")
                     ]
                     prompt, sid_map, gid_map = llm.build_flush_prompt(
-                        buffered_sessions, dormant_pool, active_names, now=now
+                        buffered_sessions,
+                        dormant_pool,
+                        active_names,
+                        now=now,
+                        split_parent_names=split_parent_names,
                     )
                     res = transport.complete(prompt, track="flush")
                     if not res.ok:
@@ -740,7 +797,12 @@ class SmartlistEngine:
                         )
                         llm_failed = True
                     else:
-                        validated, verr = llm.validate_flush_response(res.parsed, sid_map, gid_map)
+                        validated, verr = llm.validate_flush_response(
+                            res.parsed,
+                            sid_map,
+                            gid_map,
+                            blocked_parent_prefixes=split_parent_names,
+                        )
                         if verr or validated is None:
                             self._record_failure(working, verr or "schema_rejected", now=now)
                             self._audit(
@@ -777,11 +839,23 @@ class SmartlistEngine:
                                     unassigned_since.pop(skey, None)
                                     unassigned_fp.pop(skey, None)
                                     unassigned_flushed_fp.pop(skey, None)
+                            existing_root_by_norm = {
+                                str(g.get("name") or "").strip().lower(): egid
+                                for egid, g in state_machine.active_root_groups(working).items()
+                                if str(g.get("name") or "").strip()
+                            }
                             for item in validated["create"]:
-                                gid = state_machine.new_group_id("grp")
-                                grp = state_machine.make_group_record(name=item["name"], desc=item["desc"], now=now)
-                                groups[gid] = grp
-                                actions["flush_created"] += 1
+                                norm_name = item["name"].strip().lower()
+                                existing_gid = existing_root_by_norm.get(norm_name)
+                                if existing_gid is not None and existing_gid in groups:
+                                    gid = existing_gid
+                                    grp = groups[gid]
+                                else:
+                                    gid = state_machine.new_group_id("grp")
+                                    grp = state_machine.make_group_record(name=item["name"], desc=item["desc"], now=now)
+                                    groups[gid] = grp
+                                    existing_root_by_norm[norm_name] = gid
+                                    actions["flush_created"] += 1
                                 for skey in item["session_keys"]:
                                     sess = active_by_key[skey]
                                     assignments[skey] = {
@@ -877,13 +951,15 @@ class SmartlistEngine:
                             actions_summary={"action": "split", "parent_id": gid, "children": len(child_ids)},
                         )
 
-            # UC6: Periodic Slow-Track Consolidation.
-            due_consolidation = consolidate or (
-                (now - float(working.get("last_consolidation_at") or 0.0)) >= CONSOLIDATION_INTERVAL_SECONDS
+            # UC6: Periodic & Fragmentation-Triggered Slow-Track Consolidation.
+            counts_for_cons, members_by_group = self._active_counts(working, active_sessions)
+            due_consolidation = (
+                consolidate
+                or (now - float(working.get("last_consolidation_at") or 0.0)) >= CONSOLIDATION_INTERVAL_SECONDS
+                or _should_consolidate_for_fragmentation(working, counts_for_cons, now=now)
             )
             assignable_now = state_machine.active_assignable_groups(working)
             if not llm_failed and due_consolidation and len(assignable_now) >= 2:
-                _, members_by_group = self._active_counts(working, active_sessions)
                 titles_by_group = {
                     gid: [s["title"] for s in slist] for gid, slist in members_by_group.items()
                 }
@@ -934,7 +1010,13 @@ class SmartlistEngine:
                                 if src_id not in groups or src_id == target_id:
                                     continue
                                 working.setdefault("group_redirects", {})[src_id] = target_id
+                                src_parent_id = groups[src_id].get("parent_domain_id")
                                 groups[src_id]["status"] = "collapsed"
+                                if src_parent_id and isinstance(groups.get(src_parent_id), dict):
+                                    parent_children = groups[src_parent_id].get("split_children") or []
+                                    groups[src_parent_id]["split_children"] = [
+                                        cid for cid in parent_children if cid != src_id
+                                    ]
                                 for asn in assignments.values():
                                     if (
                                         isinstance(asn, dict)
@@ -943,9 +1025,21 @@ class SmartlistEngine:
                                     ):
                                         asn["group_id"] = target_id
                                 actions["merges"] += 1
+                        extra_collapses = state_machine.collapse_single_child_parents(
+                            working, active_by_key, now=now
+                        )
+                        if extra_collapses:
+                            actions["collapses"].extend(extra_collapses)
                         for gid, new_desc in validated["desc_updates"].items():
                             if gid in groups and isinstance(groups[gid], dict):
                                 groups[gid]["desc"] = new_desc
+                        for gid, new_name in (validated.get("name_updates") or {}).items():
+                            if (
+                                gid in groups
+                                and isinstance(groups[gid], dict)
+                                and not groups[gid].get("locked_name")
+                            ):
+                                groups[gid]["name"] = new_name
                         for move in validated.get("reassignments") or []:
                             skey = move["session_key"]
                             sess = active_by_key.get(skey)
@@ -992,9 +1086,39 @@ class SmartlistEngine:
                             actions_summary={
                                 "merges": actions["merges"],
                                 "desc_updates": len(validated["desc_updates"]),
+                                "name_updates": len(validated.get("name_updates") or {}),
                                 "reassignments": actions["reassignments"],
                             },
                         )
+
+            # Post-bootstrap anti-singleton guard: after cross-chunk consolidation finishes,
+            # dissolve any newly seeded root group still holding < 2 active sessions into fallback_recent.
+            if bootstrap_created_gids:
+                post_boot_counts, post_boot_members = self._active_counts(working, active_sessions)
+                for gid in list(bootstrap_created_gids):
+                    grp = groups.get(gid)
+                    if (
+                        not isinstance(grp, dict)
+                        or grp.get("status") != "active"
+                        or grp.get("locked_name")
+                        or grp.get("parent_domain_id")
+                    ):
+                        continue
+                    if post_boot_counts.get(gid, 0) >= 2:
+                        continue
+                    members = post_boot_members.get(gid, [])
+                    if any(
+                        isinstance(assignments.get(s["key"]), dict) and assignments[s["key"]].get("pinned")
+                        for s in members
+                    ):
+                        continue
+                    for sess in members:
+                        skey = sess["key"]
+                        assignments.pop(skey, None)
+                        unassigned_since[skey] = now
+                        unassigned_fp[skey] = sess["input_fp"]
+                        unassigned_flushed_fp[skey] = sess["input_fp"]
+                    groups.pop(gid, None)
 
         # Finalize active/dormant statuses, GC expired >14d dormant groups, and sync host stable order.
         final_counts, _ = self._active_counts(working, active_sessions)

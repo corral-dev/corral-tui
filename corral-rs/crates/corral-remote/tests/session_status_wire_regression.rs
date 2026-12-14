@@ -70,6 +70,7 @@ fn hub_broadcasts_sessions_notification_and_session_metadata_events() {
         42,
         true,
         "working".into(),
+        "working".into(),
     );
 
     let s = stub_snapshot_session("codex", "wire-12345678", true, "✅已完成");

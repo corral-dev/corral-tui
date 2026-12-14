@@ -419,7 +419,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
         app.hits
             .sticky_anchor_rects
             .push((rect, anchor.start_line, anchor.first_row_idx));
-        draw_sticky_anchor_row(buf, x0, ay, w, right_edge, "↑", anchor, &pal);
+        draw_sticky_anchor_row(buf, x0, ay, w, right_edge, anchor, &pal);
     }
 
     let now = now_epoch();
@@ -1030,7 +1030,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
         app.hits
             .sticky_anchor_rects
             .push((rect, anchor.start_line, anchor.first_row_idx));
-        draw_sticky_anchor_row(buf, x0, ay, w, right_edge, "↓", anchor, &pal);
+        draw_sticky_anchor_row(buf, x0, ay, w, right_edge, anchor, &pal);
     }
 }
 
@@ -1126,10 +1126,10 @@ fn draw_sticky_anchor_row(
     y: u16,
     w: u16,
     right_edge: u16,
-    arrow: &str,
     anchor: &SidebarSectionAnchor,
     pal: &crate::core::theme::Palette,
 ) {
+    fill_row(buf, x0, y, w, pal.primary, pal.surface);
     let dot_color = match anchor
         .status_dot
         .header_dot(crate::infra::data::SmartHeaderSurface::StackedDock)
@@ -1139,66 +1139,56 @@ fn draw_sticky_anchor_row(
         AttentionDot::Working => Some(pal.success),
         AttentionDot::None => None,
     };
+    let count_txt = format!(" {} ", anchor.count);
+    let count_w = count_txt.width() as u16;
+    let dot_w: u16 = if dot_color.is_some() { 2 } else { 0 }; // " ●"
+    let count_x = right_edge.saturating_sub(count_w);
+    let right_cluster_x = count_x.saturating_sub(dot_w);
+
+    let mut hx = draw_str(
+        buf,
+        x0,
+        y,
+        right_edge,
+        " ",
+        CellStyle::plain(pal.muted, pal.surface),
+    );
+    hx = draw_str(
+        buf,
+        hx,
+        y,
+        right_cluster_x,
+        "▶ ",
+        CellStyle::plain(pal.primary, pal.surface),
+    );
+    let title_max = right_cluster_x.saturating_sub(hx) as usize;
+    let shown = truncate_ellipsis(&anchor.label, title_max);
+    draw_str(
+        buf,
+        hx,
+        y,
+        right_cluster_x,
+        &shown,
+        CellStyle::bold(pal.primary, pal.surface),
+    );
     if let Some(col) = dot_color {
-        fill_row(buf, x0, y, w, pal.primary, pal.surface);
-        let right_txt = format!(" {} {arrow}", anchor.count);
-        let right_w = right_txt.width() as u16;
-        let dot_w: u16 = 2; // " ●"
-        let right_x = right_edge.saturating_sub(right_w);
-        let dot_x = right_x.saturating_sub(dot_w);
-        let max_name_w = (dot_x.saturating_sub(x0 + 2)) as usize;
-        let name = truncate_ellipsis(&anchor.label, max_name_w);
-        let mut hx = draw_str(
-            buf,
-            x0,
-            y,
-            dot_x,
-            " ",
-            CellStyle::plain(pal.muted, pal.surface),
-        );
-        hx = draw_str(
-            buf,
-            hx,
-            y,
-            dot_x,
-            &name,
-            CellStyle::bold(pal.primary, pal.surface),
-        );
-        if hx + 2 < dot_x {
-            let rule_start = hx + 1;
-            let rule_len = dot_x.saturating_sub(rule_start);
-            draw_repeat_sym(
-                buf,
-                rule_start,
-                y,
-                dot_x,
-                rule_len,
-                "─",
-                CellStyle::plain(pal.muted, pal.surface),
-            );
-        }
         draw_str(
             buf,
-            dot_x,
+            right_cluster_x,
             y,
-            right_x,
+            count_x,
             " ●",
             CellStyle::plain(col, pal.surface),
         );
-        draw_str(
-            buf,
-            right_x,
-            y,
-            right_edge,
-            &right_txt,
-            CellStyle::plain(pal.primary, pal.surface),
-        );
-    } else {
-        let max_name_w = (w as usize).saturating_sub(arrow.width() + 4);
-        let name = truncate_ellipsis(&anchor.label, max_name_w);
-        let text = format!("{name}{arrow}");
-        draw_section_divider_row(buf, x0, y, w, right_edge, &text, pal);
     }
+    draw_str(
+        buf,
+        count_x,
+        y,
+        right_edge,
+        &count_txt,
+        CellStyle::plain(pal.primary, pal.surface),
+    );
 }
 
 #[inline]

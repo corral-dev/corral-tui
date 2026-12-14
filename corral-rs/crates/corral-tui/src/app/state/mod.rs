@@ -903,11 +903,14 @@ impl AppState {
                 self.direct_launch_pending = false;
                 let is_existing = self.data.sessions.contains_key(&key);
                 if let Some(existing) = self.data.sessions.get_mut(&key) {
+                    let was_live = existing.live;
                     existing.live = true;
                     existing.hosted_tmux_name = Some(tmux_name.clone());
-                    existing.mtime = now_epoch();
-                    existing.status_tag = "running".to_string();
-                    existing.dot = AttentionDot::Working;
+                    // Launching/resuming a stale session's TUI must NEVER fabricate a green dot
+                    // or overwrite its historical mtime/status_tag (owner ruling 2026-12-14).
+                    if !was_live {
+                        existing.dot = AttentionDot::None;
+                    }
                     existing.needs_attention = true;
                 } else {
                     let project_label = cwd
@@ -940,12 +943,8 @@ impl AppState {
                         first_user_msg: String::new(),
                         last_user_msg: String::new(),
                         last_agent_msg: String::new(),
-                        status_tag: "running".to_string(),
-                        dot: if is_shell {
-                            AttentionDot::None
-                        } else {
-                            AttentionDot::Working
-                        },
+                        status_tag: String::new(),
+                        dot: AttentionDot::None,
                         needs_attention: !is_shell,
                         delegated_run: None,
                     };

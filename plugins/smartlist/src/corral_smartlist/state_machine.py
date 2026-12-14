@@ -273,7 +273,7 @@ def apply_split(
     Enforces:
     - Depth cap = 2 (parent must be a root domain)
     - Parent/child mutual exclusion (parent transitions to ``status="split"``)
-    - Every child named ``<Parent> · <Subtopic>`` with ``parent_domain_id = parent_id``
+    - Lineage tracked in ``parent_domain_id`` / ``parent_domain_name`` with natural LLM-authored display names
     """
     groups = state.setdefault("groups", {})
     assignments = state.setdefault("assignments", {})
@@ -296,14 +296,12 @@ def apply_split(
 
     child_ids: list[str] = []
     for sg in sub_groups:
-        raw_sub = str(sg.get("subtopic") or sg.get("name") or "").strip()
+        raw_sub = str(sg.get("name") or sg.get("subtopic") or "").strip()
         if not raw_sub:
-            raise ValueError("Split sub-group requires a non-empty subtopic name.")
-        prefix = f"{parent_name} · "
-        full_name = raw_sub if raw_sub.startswith(prefix) else f"{prefix}{raw_sub}"
+            raise ValueError("Split sub-group requires a non-empty name.")
         cid = new_group_id("grp")
         groups[cid] = make_group_record(
-            name=full_name,
+            name=raw_sub[:80],
             desc=str(sg.get("desc") or parent.get("desc") or "").strip(),
             now=now,
             parent_domain_id=parent_id,
@@ -348,6 +346,66 @@ def apply_split(
     return child_ids
 
 
+def _collapse_parent_children(
+    state: dict[str, Any],
+    pid: str,
+    parent: dict[str, Any],
+    children: list[str],
+    active_in_children: list[str],
+    active_sessions_by_key: dict[str, dict[str, Any]],
+    *,
+    now: float,
+) -> None:
+    groups = state.get("groups") or {}
+    assignments = state.get("assignments") or {}
+    redirects = state.setdefault("group_redirects", {})
+    child_set = set(children)
+
+    parent["status"] = "active" if active_in_children else "dormant"
+    parent["split_children"] = []
+    parent["last_collapse_at"] = float(now)
+    if active_in_children:
+        parent["last_active_at"] = max(
+            float(active_sessions_by_key[skey]["effective_active_at"]) for skey in active_in_children
+        )
+
+    for cid in children:
+        redirects[cid] = pid
+        child_grp = groups.get(cid)
+        if isinstance(child_grp, dict):
+            child_grp["status"] = "collapsed"
+
+    for _skey, asn in assignments.items():
+        if not isinstance(asn, dict):
+            continue
+        if resolve_redirect(str(asn.get("group_id") or ""), redirects) == pid and asn.get("group_id") in child_set:
+            asn["group_id"] = pid
+
+    # Preserve spatial constancy: parent takes the earliest child slot in group_order.
+    group_order = list(state.get("group_order") or [])
+    first_idx: int | None = None
+    next_order: list[str] = []
+    for gid in group_order:
+        if gid in child_set or gid == pid:
+            if first_idx is None:
+                first_idx = len(next_order)
+                next_order.append(pid)
+        else:
+            next_order.append(gid)
+    if first_idx is not None:
+        state["group_order"] = next_order
+    member_order = state.setdefault("member_order", {})
+    merged_members: list[str] = []
+    seen_m: set[str] = set()
+    for cid in children:
+        for skey in member_order.pop(cid, []) or []:
+            if skey not in seen_m:
+                seen_m.add(skey)
+                merged_members.append(skey)
+    if merged_members:
+        member_order[pid] = merged_members
+
+
 def evaluate_collapses(
     state: dict[str, Any],
     active_sessions_by_key: dict[str, dict[str, Any]],
@@ -383,51 +441,49 @@ def evaluate_collapses(
         if len(active_in_children) > COLLAPSE_TRIGGER_COUNT:
             continue
 
-        # Atomic collapse-back: reactivate parent, retire children with tombstones & redirects.
-        parent["status"] = "active" if active_in_children else "dormant"
-        parent["split_children"] = []
-        parent["last_collapse_at"] = float(now)
-        if active_in_children:
-            parent["last_active_at"] = max(
-                float(active_sessions_by_key[skey]["effective_active_at"]) for skey in active_in_children
-            )
+        _collapse_parent_children(
+            state, pid, parent, children, active_in_children, active_sessions_by_key, now=now
+        )
+        collapsed_parents.append(pid)
 
-        for cid in children:
-            redirects[cid] = pid
-            child_grp = groups.get(cid)
-            if isinstance(child_grp, dict):
-                child_grp["status"] = "collapsed"
+    return collapsed_parents
 
-        for _skey, asn in assignments.items():
+
+def collapse_single_child_parents(
+    state: dict[str, Any],
+    active_sessions_by_key: dict[str, dict[str, Any]],
+    *,
+    now: float,
+) -> list[str]:
+    """Collapse any split parent whose remaining non-collapsed children dropped to <= 1 (e.g. after sibling merge)."""
+    groups = state.get("groups") or {}
+    assignments = state.get("assignments") or {}
+    redirects = state.setdefault("group_redirects", {})
+    collapsed_parents: list[str] = []
+
+    for pid, parent in list(groups.items()):
+        if not isinstance(parent, dict) or parent.get("status") != "split":
+            continue
+        children = [str(cid) for cid in (parent.get("split_children") or []) if isinstance(cid, str)]
+        live_children = [
+            cid
+            for cid in children
+            if isinstance(groups.get(cid), dict) and groups[cid].get("status") != "collapsed"
+        ]
+        if len(live_children) > 1:
+            continue
+        child_set = set(children)
+        active_in_children: list[str] = []
+        for skey in active_sessions_by_key:
+            asn = assignments.get(skey)
             if not isinstance(asn, dict):
                 continue
-            if resolve_redirect(str(asn.get("group_id") or ""), redirects) == pid and asn.get("group_id") in child_set:
-                asn["group_id"] = pid
-
-        # Preserve spatial constancy: parent takes the earliest child slot in group_order.
-        group_order = list(state.get("group_order") or [])
-        first_idx: int | None = None
-        next_order: list[str] = []
-        for gid in group_order:
-            if gid in child_set or gid == pid:
-                if first_idx is None:
-                    first_idx = len(next_order)
-                    next_order.append(pid)
-            else:
-                next_order.append(gid)
-        if first_idx is not None:
-            state["group_order"] = next_order
-        member_order = state.setdefault("member_order", {})
-        merged_members: list[str] = []
-        seen_m: set[str] = set()
-        for cid in children:
-            for skey in member_order.pop(cid, []) or []:
-                if skey not in seen_m:
-                    seen_m.add(skey)
-                    merged_members.append(skey)
-        if merged_members:
-            member_order[pid] = merged_members
-
+            resolved_gid = resolve_redirect(str(asn.get("group_id") or ""), redirects)
+            if resolved_gid in child_set:
+                active_in_children.append(skey)
+        _collapse_parent_children(
+            state, pid, parent, children, active_in_children, active_sessions_by_key, now=now
+        )
         collapsed_parents.append(pid)
 
     return collapsed_parents
@@ -460,12 +516,17 @@ def sync_dormant_statuses(
             grp["status"] = "dormant"
             demoted += 1
 
-    # Garbage-collect expired dormant groups (> 14 days inactive) unless locked.
+    # Garbage-collect expired (> 14 days inactive) or zero-assignment orphaned dormant groups unless locked.
+    referenced_gids = {
+        resolve_redirect(str(asn.get("group_id") or ""), redirects)
+        for asn in assignments.values()
+        if isinstance(asn, dict) and asn.get("group_id")
+    }
     for gid, grp in list(groups.items()):
         if not isinstance(grp, dict) or grp.get("status") != "dormant" or grp.get("locked_name"):
             continue
         last_active = float(grp.get("last_active_at") or grp.get("created_at") or 0.0)
-        if (now - last_active) > dormant_memory_ttl:
+        if (now - last_active) > dormant_memory_ttl or gid not in referenced_gids:
             groups.pop(gid, None)
             gc_removed += 1
             for old_id, target in list(redirects.items()):
