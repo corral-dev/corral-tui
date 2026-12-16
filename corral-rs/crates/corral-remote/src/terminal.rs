@@ -356,6 +356,72 @@ pub fn send_raw_terminal_bytes(pane: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Pastes text directly into a hosted tmux pane using a unique buffer and
+/// `paste-buffer -p -d` so tmux honors the pane's live bracketed-paste mode
+/// without waiting on chat-composer readiness or dialog heuristics.
+pub fn paste_raw_terminal_text(pane: &str, text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    static PASTE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let buf_name = format!("corral-paste-{}-{seq}", std::process::id());
+    let socket = corral_core::paths::socket_for_session_name(pane);
+
+    let mut load = Command::new(tmux_bin())
+        .args(["-L", &socket, "load-buffer", "-b", &buf_name, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed invoking tmux load-buffer: {e}"))?;
+    if let Some(mut stdin) = load.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("failed writing tmux paste buffer: {e}"))?;
+    }
+    let load_out = load
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting on tmux load-buffer: {e}"))?;
+    if !load_out.status.success() {
+        let stderr = String::from_utf8_lossy(&load_out.stderr);
+        return Err(format!(
+            "tmux load-buffer failed for pane {pane}: {}",
+            stderr.trim()
+        ));
+    }
+
+    let paste_out = Command::new(tmux_bin())
+        .args([
+            "-L",
+            &socket,
+            "paste-buffer",
+            "-p",
+            "-d",
+            "-b",
+            &buf_name,
+            "-t",
+            pane,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed invoking tmux paste-buffer: {e}"))?;
+    if !paste_out.status.success() {
+        let _ = Command::new(tmux_bin())
+            .args(["-L", &socket, "delete-buffer", "-b", &buf_name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let stderr = String::from_utf8_lossy(&paste_out.stderr);
+        return Err(format!(
+            "tmux paste-buffer failed for pane {pane}: {}",
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Unescapes a raw tmux control-mode `%output` / `%extended-output` byte payload.
 /// Tmux encodes characters < 0x20 and `\` as 3-digit octal sequences `\ooo` while
 /// passing bytes >= 0x80 (such as UTF-8 multi-byte sequences) through verbatim.
@@ -2374,6 +2440,36 @@ mod tests {
         assert!(
             screen.contains("RAW_OK_123"),
             "expected RAW_OK_123 in captured pane, got: {screen}"
+        );
+    }
+
+    #[test]
+    fn paste_raw_terminal_text_works_without_composer_readiness_on_live_tmux() {
+        let mut rand_bytes = [0u8; 4];
+        let _ = getrandom::getrandom(&mut rand_bytes);
+        let name = format!("corral-test-paste-{:08x}", u32::from_be_bytes(rand_bytes));
+        let socket = corral_core::paths::socket_for_session_name(&name);
+        let conf_path = corral_tmux::prepare_keepalive_server(&socket);
+        let spawned = corral_tmux::tmux_cmd_for_socket(&socket)
+            .arg("-f")
+            .arg(&conf_path)
+            .args(["new-session", "-d", "-s", &name, "/bin/sh"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !spawned {
+            return;
+        }
+        thread::sleep(Duration::from_millis(120));
+        assert!(paste_raw_terminal_text(&name, "echo PASTE_中文_OK").is_ok());
+        assert!(send_raw_terminal_bytes(&name, b"\r").is_ok());
+        thread::sleep(Duration::from_millis(200));
+        let screen = capture_pane_ansi(&name, None).unwrap_or_default();
+        let _ = Command::new(tmux_bin())
+            .args(["-L", &socket, "kill-session", "-t", &name])
+            .status();
+        assert!(
+            screen.contains("PASTE_中文_OK"),
+            "expected PASTE_中文_OK in captured pane, got: {screen}"
         );
     }
 

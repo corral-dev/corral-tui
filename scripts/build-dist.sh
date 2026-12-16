@@ -41,7 +41,7 @@ BUILT=0
 stage_official_plugins() {
   local dest="$1/plugins"
   mkdir -p "$dest"
-  for name in workflow smartlist subswap a2a; do
+  for name in smartlist subswap a2a; do
     if [ -f "plugins/${name}/plugin.json" ]; then
       mkdir -p "${dest}/${name}"
       tar -C "plugins/${name}" \

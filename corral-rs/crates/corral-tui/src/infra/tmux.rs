@@ -1615,6 +1615,84 @@ pub fn kill_session_and_wait(tmux_name: &str, max_wait: Duration) {
     }
 }
 
+/// Restarts a hosted tmux session in-place with model/effort switch extra argv,
+/// using the full Corral tmux environment (resolved binary, keepalive config,
+/// truecolor, identity bindings, and proper pane dimensions).
+#[allow(clippy::too_many_arguments)]
+pub fn restart_hosted_session_with_extra_argv(
+    runtime: &str,
+    session_id: &str,
+    session_path: &str,
+    cwd: &str,
+    pane_name: &str,
+    width: u16,
+    height: u16,
+    extra_argv: &[String],
+) -> Result<(), String> {
+    let effective_cwd = if Path::new(cwd).is_dir() { cwd } else { "." };
+    let base_argv = if !session_path.trim().is_empty() {
+        corral_core::control::prepare_resume_argv(runtime, session_id, session_path, effective_cwd)
+            .ok()
+            .or_else(|| build_resume_argv(runtime, session_id, session_path, effective_cwd))
+            .ok_or_else(|| format!("unable to build resume command for {runtime}"))?
+    } else {
+        build_create_argv(runtime, effective_cwd)
+            .ok_or_else(|| format!("unable to build create command for {runtime}"))?
+    };
+    let argv = corral_core::model_switch::apply_switch_argv_to_plan(runtime, base_argv, extra_argv);
+    kill_session_and_wait(pane_name, Duration::from_millis(1500));
+
+    let ident = if !session_id.trim().is_empty() {
+        session_id
+    } else {
+        pane_name.rsplit('-').next().unwrap_or(pane_name)
+    };
+    let socket = corral_tmux::tmux_socket_name();
+    let conf = corral_tmux::prepare_keepalive_server(&socket);
+    let (bound_argv, identity_env) =
+        corral_core::identity::hosted_identity_bindings(runtime, &argv, effective_cwd, ident);
+    #[cfg(windows)]
+    let bound_argv = normalize_windows_spawn_argv(bound_argv);
+    let w = width.max(40).to_string();
+    let h = height.max(12).to_string();
+    let mut cmd = tmux_cmd();
+    cmd.arg("-f").arg(&conf);
+    cmd.args([
+        "new-session",
+        "-d",
+        "-s",
+        pane_name,
+        "-x",
+        &w,
+        "-y",
+        &h,
+        "-c",
+        effective_cwd,
+        "-e",
+        &format!("CORRAL_RUNTIME={runtime}"),
+        "-e",
+        &format!("CORRAL_SESSION_ID={ident}"),
+        "-e",
+        "COLORTERM=truecolor",
+    ]);
+    cmd.args(&identity_env);
+    cmd.arg("--");
+    cmd.args(&bound_argv);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to spawn tmux: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("tmux new-session exited with {}", out.status)
+        } else {
+            format!("tmux new-session failed: {stderr}")
+        });
+    }
+    corral_tmux::ensure_truecolor_on_socket(&socket);
+    Ok(())
+}
+
 fn tmux_modifier_prefix(ctrl: bool, alt: bool, shift: bool) -> String {
     let mut prefix = String::new();
     if ctrl {
@@ -1696,6 +1774,63 @@ pub fn forward_key_event(tmux_name: &str, key: KeyEvent) {
         Some(name) if !name.is_empty() => send_key_name(tmux_name, &name),
         Some(_) => {}
     }
+}
+
+/// Sends a chat message to an existing hosted tmux pane using Corral's shared
+/// `seshctl-core` verified submission path (matching `corral-remote`'s `input.text`).
+pub fn send_chat_message_to_pane(tmux_name: &str, runtime: &str, text: &str) -> Result<(), String> {
+    let backend = corral_core::control::bound_asc_backend(tmux_name);
+    backend
+        .submit_text_verified_with_key(tmux_name, text, runtime, true, "Enter")
+        .map_err(|e| e.message)
+}
+
+/// Resumes an ended session into a hosted tmux pane, waits briefly for its TUI
+/// prompt to settle, and delivers the chat message.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_and_send_chat_message(
+    runtime: &str,
+    session_id: &str,
+    path: &str,
+    cwd: &str,
+    text: &str,
+    width: u16,
+    height: u16,
+) -> Result<(String, String), String> {
+    let (key, tmux_name) = host_resume_session(runtime, session_id, path, cwd, width, height)
+        .ok_or_else(|| format!("Failed to resume {runtime}"))?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let min_settle = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        if Instant::now() >= min_settle {
+            if let Some((cap, _)) = capture_pane(&tmux_name, 0, height) {
+                let has_visible = cap.lines().any(|l| !l.trim().is_empty());
+                if has_visible {
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    send_chat_message_to_pane(&tmux_name, runtime, text)?;
+    Ok((key, tmux_name))
+}
+
+/// Sends the runtime-appropriate interrupt sequence (`Escape` / `Escape Escape` / `C-c`)
+/// to a hosted tmux pane.
+pub fn interrupt_hosted_session(tmux_name: &str, runtime: &str) -> Result<(), String> {
+    let keys = seshctl_core::runtime::default_registry()
+        .get(runtime)
+        .ok()
+        .map(|p| p.interrupt_keys.clone())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| match runtime {
+            "opencode" => vec!["Escape".to_string(), "Escape".to_string()],
+            "cursor" => vec!["C-c".to_string()],
+            _ => vec!["Escape".to_string()],
+        });
+    let backend = corral_core::control::bound_asc_backend(tmux_name);
+    backend.interrupt(tmux_name, &keys).map_err(|e| e.message)
 }
 
 #[cfg(test)]

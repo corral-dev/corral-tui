@@ -34,6 +34,11 @@ pub struct Palette {
     pub hud_active_bg: Color,
     pub hud_stripe: Color,
     pub selection_bg: Color,
+    pub chat_user_bg: Color,
+    pub chat_user_fg: Color,
+    pub chat_code_bg: Color,
+    pub chat_capsule_bg: Color,
+    pub chat_capsule_active_bg: Color,
     pub time_tiers: [Color; 4],
 }
 
@@ -72,6 +77,12 @@ impl Palette {
             hud_active_bg: Color::Rgb(41, 46, 48), // #292E30
             hud_stripe: Color::Rgb(48, 54, 56),   // #303638
             selection_bg: Color::Rgb(62, 84, 74), // #3E544A
+            // Mac-aligned Pine Slate / Cool Charcoal chat tokens (zero muddy olive cast)
+            chat_user_bg: Color::Rgb(28, 56, 46),    // #1C382E
+            chat_user_fg: Color::Rgb(235, 243, 239), // #EBF3EF
+            chat_code_bg: Color::Rgb(30, 34, 37),    // #1E2225
+            chat_capsule_bg: Color::Rgb(35, 40, 43), // #23282B
+            chat_capsule_active_bg: Color::Rgb(48, 56, 60), // #30383C
             time_tiers: [
                 Color::Rgb(180, 190, 188), // fresh (80% fg)
                 Color::Rgb(142, 150, 148), // recent (58% fg)
@@ -108,6 +119,11 @@ impl Palette {
             hud_active_bg: Color::Rgb(231, 236, 232), // #E7ECE8
             hud_stripe: Color::Rgb(224, 230, 226),   // #E0E6E2
             selection_bg: Color::Rgb(195, 218, 205), // #C3DACD
+            chat_user_bg: Color::Rgb(215, 234, 222), // #D7EADE
+            chat_user_fg: Color::Rgb(27, 38, 33),    // #1B2621
+            chat_code_bg: Color::Rgb(238, 241, 240), // #EEF1F0
+            chat_capsule_bg: Color::Rgb(233, 237, 236), // #E9EDEC
+            chat_capsule_active_bg: Color::Rgb(218, 226, 223), // #DAE2DF
             time_tiers: [
                 Color::Rgb(55, 62, 63),    // fresh (80% fg)
                 Color::Rgb(105, 112, 113), // recent (58% fg)

@@ -841,11 +841,419 @@ impl UiLang {
         }
     }
 
+    pub fn plugins_hints_with_open(self) -> &'static str {
+        match self {
+            Self::En => {
+                " o Open Quotas · Space Toggle · u Upgrade · x Remove · d Doctor · r Refresh · Esc Close"
+            }
+            Self::Zh => " o 查看额度 · Space 开关 · u 升级 · x 移除 · d 诊断 · r 刷新 · Esc 关闭",
+            Self::Ja => " o 残量表示 · Space 切替 · u 更新 · x 削除 · d 診断 · r 再読込 · Esc 閉じる",
+        }
+    }
+
+    pub fn footer_quotas(self) -> &'static str {
+        match self {
+            Self::En => "Quotas",
+            Self::Zh => "额度",
+            Self::Ja => "クォータ",
+        }
+    }
+
+    pub fn settings_quotas_label(self) -> &'static str {
+        match self {
+            Self::En => "Account Quotas",
+            Self::Zh => "账号额度",
+            Self::Ja => "アカウント残量",
+        }
+    }
+
+    pub fn settings_quotas_value(self) -> &'static str {
+        match self {
+            Self::En => "Subswap ▸",
+            Self::Zh => "Subswap ▸",
+            Self::Ja => "Subswap ▸",
+        }
+    }
+
+    pub fn quotas_title(self) -> &'static str {
+        match self {
+            Self::En => "Account Quotas",
+            Self::Zh => "账号额度",
+            Self::Ja => "アカウント残量",
+        }
+    }
+
+    pub fn quotas_updated_just_now(self) -> &'static str {
+        match self {
+            Self::En => "Updated just now",
+            Self::Zh => "刚刚更新",
+            Self::Ja => "たった今更新",
+        }
+    }
+
+    pub fn quotas_updated_minutes_ago(self, mins: i64) -> String {
+        match self {
+            Self::En => format!("Updated {mins}m ago"),
+            Self::Zh => format!("{mins} 分钟前更新"),
+            Self::Ja => format!("{mins}分前に更新"),
+        }
+    }
+
+    pub fn quotas_updated_hours_ago(self, hours: i64) -> String {
+        match self {
+            Self::En => format!("Updated {hours}h ago"),
+            Self::Zh => format!("{hours} 小时前更新"),
+            Self::Ja => format!("{hours}時間前に更新"),
+        }
+    }
+
+    pub fn quotas_auto_swap(self, pct: u8) -> String {
+        match self {
+            Self::En => format!("Auto-swap {pct}%"),
+            Self::Zh => format!("自动切换 {pct}%"),
+            Self::Ja => format!("自動切替 {pct}%"),
+        }
+    }
+
+    pub fn quotas_metered_manual(self) -> &'static str {
+        match self {
+            Self::En => "metered · manual only",
+            Self::Zh => "按量计费 · 手动切换",
+            Self::Ja => "従量課金 · 手動切替",
+        }
+    }
+
+    pub fn quotas_metered(self) -> &'static str {
+        match self {
+            Self::En => "metered",
+            Self::Zh => "按量计费",
+            Self::Ja => "従量課金",
+        }
+    }
+
+    pub fn quotas_needs_attention(self) -> &'static str {
+        match self {
+            Self::En => "needs attention",
+            Self::Zh => "需要关注",
+            Self::Ja => "要確認",
+        }
+    }
+
+    pub fn quotas_no_windows(self) -> &'static str {
+        match self {
+            Self::En => "no quota data",
+            Self::Zh => "暂无额度数据",
+            Self::Ja => "残量データなし",
+        }
+    }
+
+    pub fn quotas_empty_title(self) -> &'static str {
+        match self {
+            Self::En => "No accounts configured in Subswap",
+            Self::Zh => "Subswap 中暂无已配置账号",
+            Self::Ja => "Subswap に登録されたアカウントがありません",
+        }
+    }
+
+    pub fn quotas_empty_hint(self) -> &'static str {
+        match self {
+            Self::En => "Run `subswap add` in a terminal to add accounts.",
+            Self::Zh => "可在终端运行 `subswap add` 添加账号。",
+            Self::Ja => "ターミナルで `subswap add` を実行して追加してください。",
+        }
+    }
+
+    pub fn quotas_not_installed_title(self) -> &'static str {
+        match self {
+            Self::En => "Subswap CLI is not installed",
+            Self::Zh => "尚未安装 Subswap CLI",
+            Self::Ja => "Subswap CLI が未インストールです",
+        }
+    }
+
+    pub fn quotas_not_installed_hint(self) -> &'static str {
+        match self {
+            Self::En => "Press c to copy the install command, then r to retry.",
+            Self::Zh => "按 c 复制安装命令，安装完成后按 r 重试。",
+            Self::Ja => "c でインストールコマンドをコピーし、r で再試行できます。",
+        }
+    }
+
+    pub fn quotas_error_title(self) -> &'static str {
+        match self {
+            Self::En => "Unable to load Subswap quotas",
+            Self::Zh => "无法获取 Subswap 额度",
+            Self::Ja => "Subswap 残量を読み込めません",
+        }
+    }
+
+    pub fn quotas_retry_hint(self) -> &'static str {
+        match self {
+            Self::En => "Press r to retry.",
+            Self::Zh => "按 r 重试。",
+            Self::Ja => "r で再試行できます。",
+        }
+    }
+
+    pub fn quotas_hint(self) -> &'static str {
+        match self {
+            Self::En => " ↑/↓ Scroll · r Refresh · Esc Close",
+            Self::Zh => " ↑/↓ 滚动 · r 刷新 · Esc 关闭",
+            Self::Ja => " ↑/↓ スクロール · r 更新 · Esc 閉じる",
+        }
+    }
+
+    pub fn quotas_copied_install_toast(self) -> &'static str {
+        match self {
+            Self::En => "Copied install command",
+            Self::Zh => "已复制安装命令",
+            Self::Ja => "インストールコマンドをコピーしました",
+        }
+    }
+
+    pub fn quotas_col_account(self) -> &'static str {
+        match self {
+            Self::En => "ACCOUNT",
+            Self::Zh => "账号",
+            Self::Ja => "アカウント",
+        }
+    }
+
+    pub fn quotas_col_window(self) -> &'static str {
+        match self {
+            Self::En => "WIN",
+            Self::Zh => "窗口",
+            Self::Ja => "枠",
+        }
+    }
+
+    pub fn quotas_col_remaining(self) -> &'static str {
+        match self {
+            Self::En => "REMAINING",
+            Self::Zh => "剩余额度",
+            Self::Ja => "残量",
+        }
+    }
+
+    pub fn quotas_col_resets(self) -> &'static str {
+        match self {
+            Self::En => "RESETS",
+            Self::Zh => "重置",
+            Self::Ja => "リセット",
+        }
+    }
+
+    pub fn quotas_key_scroll(self) -> &'static str {
+        match self {
+            Self::En => "Scroll",
+            Self::Zh => "滚动",
+            Self::Ja => "スクロール",
+        }
+    }
+
+    pub fn quotas_key_refresh(self) -> &'static str {
+        match self {
+            Self::En => "Refresh",
+            Self::Zh => "刷新",
+            Self::Ja => "更新",
+        }
+    }
+
+    pub fn quotas_key_close(self) -> &'static str {
+        match self {
+            Self::En => "Close",
+            Self::Zh => "关闭",
+            Self::Ja => "閉じる",
+        }
+    }
+
     pub fn smart_refreshing(self) -> &'static str {
         match self {
             Self::En => "Refreshing Smart Groups…",
             Self::Zh => "正在整理智能分组…",
             Self::Ja => "スマートグループを更新中…",
+        }
+    }
+
+    pub fn chat_mode_label(self) -> &'static str {
+        match self {
+            Self::En => "Chat",
+            Self::Zh => "聊天",
+            Self::Ja => "チャット",
+        }
+    }
+
+    pub fn tui_mode_label(self) -> &'static str {
+        match self {
+            Self::En => "TUI",
+            Self::Zh => "终端",
+            Self::Ja => "端末",
+        }
+    }
+
+    pub fn switch_to_terminal_action(self) -> &'static str {
+        match self {
+            Self::En => "Switch to Agent Terminal",
+            Self::Zh => "切换到 Agent 终端",
+            Self::Ja => "Agent 端末に切り替え",
+        }
+    }
+
+    pub fn switch_to_chat_action(self) -> &'static str {
+        match self {
+            Self::En => "Switch to Chat View",
+            Self::Zh => "切换到聊天模式",
+            Self::Ja => "チャット表示に切り替え",
+        }
+    }
+
+    pub fn settings_default_view_label(self) -> &'static str {
+        match self {
+            Self::En => "Default view",
+            Self::Zh => "默认视图",
+            Self::Ja => "既定の表示",
+        }
+    }
+
+    pub fn settings_show_activity_label(self) -> &'static str {
+        match self {
+            Self::En => "Agent activity",
+            Self::Zh => "助手操作记录",
+            Self::Ja => "ツール操作表示",
+        }
+    }
+
+    pub fn toggle_on_label(self) -> &'static str {
+        match self {
+            Self::En => "Shown",
+            Self::Zh => "显示",
+            Self::Ja => "表示",
+        }
+    }
+
+    pub fn toggle_off_label(self) -> &'static str {
+        match self {
+            Self::En => "Hidden",
+            Self::Zh => "隐藏",
+            Self::Ja => "非表示",
+        }
+    }
+
+    pub fn chat_composer_placeholder(self, runtime: &str) -> String {
+        match self {
+            Self::En => format!("Message {runtime}… (Enter send · Alt+Enter newline)"),
+            Self::Zh => format!("给 {runtime} 发消息… (Enter 发送 · Alt+Enter 换行)"),
+            Self::Ja => format!("{runtime} にメッセージ… (Enter 送信)"),
+        }
+    }
+
+    pub fn chat_composer_short_placeholder(self, runtime: &str) -> String {
+        match self {
+            Self::En => format!("Message {runtime}…"),
+            Self::Zh => format!("给 {runtime} 发消息…"),
+            Self::Ja => format!("{runtime} へ入力…"),
+        }
+    }
+
+    pub fn chat_external_readonly_hint(self) -> &'static str {
+        match self {
+            Self::En => "Running in another terminal · Read-only",
+            Self::Zh => "正在外部终端运行 · 只读",
+            Self::Ja => "外部ターミナルで実行中 · 読み取り専用",
+        }
+    }
+
+    pub fn chat_stop_btn(self) -> &'static str {
+        match self {
+            Self::En => "■ Stop",
+            Self::Zh => "■ 停止",
+            Self::Ja => "■ 停止",
+        }
+    }
+
+    pub fn chat_latest_btn(self) -> &'static str {
+        match self {
+            Self::En => "↓ Latest",
+            Self::Zh => "↓ 回到最新",
+            Self::Ja => "↓ 最新へ",
+        }
+    }
+
+    pub fn chat_activity_working(self) -> &'static str {
+        match self {
+            Self::En => "Working…",
+            Self::Zh => "处理中…",
+            Self::Ja => "処理中…",
+        }
+    }
+
+    pub fn chat_activity_waiting(self) -> &'static str {
+        match self {
+            Self::En => "Waiting for your reply",
+            Self::Zh => "等待你的回复",
+            Self::Ja => "返信待ち",
+        }
+    }
+
+    pub fn chat_tool_steps_label(self, count: usize) -> String {
+        match self {
+            Self::En => {
+                if count == 1 {
+                    "1 step".to_string()
+                } else {
+                    format!("{count} steps")
+                }
+            }
+            Self::Zh => format!("{count} 步操作"),
+            Self::Ja => format!("{count} ステップ"),
+        }
+    }
+
+    pub fn chat_tool_modal_title(self, count: usize) -> String {
+        match self {
+            Self::En => format!("Agent activity ({})", self.chat_tool_steps_label(count)),
+            Self::Zh => format!("助手操作 ({})", self.chat_tool_steps_label(count)),
+            Self::Ja => format!("操作履歴 ({})", self.chat_tool_steps_label(count)),
+        }
+    }
+
+    pub fn chat_tool_back_label(self) -> &'static str {
+        match self {
+            Self::En => "← Back",
+            Self::Zh => "← 返回列表",
+            Self::Ja => "← 戻る",
+        }
+    }
+
+    pub fn chat_tool_list_hint(self) -> &'static str {
+        match self {
+            Self::En => " ↑/↓ Select · Enter Details · y Copy · Esc Close",
+            Self::Zh => " ↑/↓ 选择 · Enter 详情 · y 复制 · Esc 关闭",
+            Self::Ja => " ↑/↓ 選択 · Enter 詳細 · y コピー · Esc 閉じる",
+        }
+    }
+
+    pub fn chat_tool_detail_hint(self) -> &'static str {
+        match self {
+            Self::En => " ↑/↓ Scroll · y Copy · Esc Back",
+            Self::Zh => " ↑/↓ 滚动 · y 复制 · Esc 返回",
+            Self::Ja => " ↑/↓ スクロール · y コピー · Esc 戻る",
+        }
+    }
+
+    pub fn chat_empty_conversation(self) -> &'static str {
+        match self {
+            Self::En => "Send a message below to start the conversation.",
+            Self::Zh => "在下方输入消息即可开始对话。",
+            Self::Ja => "下の入力欄からメッセージを送信してください。",
+        }
+    }
+
+    pub fn chat_transcript_mode_hint(self) -> &'static str {
+        match self {
+            Self::En => "Browse: ↑/↓ Scroll · Tab Tools · i Type · Esc Sidebar",
+            Self::Zh => "浏览中: ↑/↓ 滚动 · Tab 选工具 · i 输入 · Esc 侧栏",
+            Self::Ja => "閲覧中: ↑/↓ スクロール · Tab ツール · i 入力 · Esc サイドバー",
         }
     }
 }

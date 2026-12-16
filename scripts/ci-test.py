@@ -169,7 +169,7 @@ def run_plugin_tests(env: dict[str, str]) -> tuple[int, list[str]]:
     uv_bin = shutil.which("uv", path=env.get("PATH"))
     if not uv_bin:
         return 0, []
-    for name in ("smartlist", "workflow"):
+    for name in ("smartlist",):
         pdir = ROOT / "plugins" / name
         if not (pdir / "tests").is_dir():
             continue
@@ -219,7 +219,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lint-only", action="store_true", help="只跑 rustfmt + clippy")
     parser.add_argument("--skip-lint", action="store_true", help="跳过 rustfmt + clippy，只跑测试与冒烟")
     parser.add_argument("--skip-smoke", action="store_true", help="跳过二进制冒烟与 TUI --bench/--render-test")
-    parser.add_argument("--skip-plugins", action="store_true", help="跳过官方 Python 插件（smartlist/workflow）测试")
+    parser.add_argument("--skip-plugins", action="store_true", help="跳过官方 Python 插件（smartlist）测试")
     parser.add_argument("--skip-tui-e2e", action="store_true", help="跳过真实 PTY 端到端交互测试（tui_e2e.py）")
     parser.add_argument("--with-win-e2e", action="store_true", help="额外在远程 Windows 测试机（ssh:win）跑一遍 tui_e2e.py")
     parser.add_argument("--check-stamp", action="store_true", help="检查本工作区完整检查戳是否有效")

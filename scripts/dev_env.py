@@ -205,7 +205,7 @@ def doctor(repo_arg: str) -> tuple[dict[str, Any], bool]:
     lock_state = "current" if cargo_lock.is_file() else "missing"
 
     plugins_info: dict[str, Any] = {}
-    for name in ("smartlist", "workflow", "a2a"):
+    for name in ("smartlist", "a2a"):
         pdir = repo / "plugins" / name
         plugins_info[name] = {
             "present": pdir.is_dir(),
@@ -222,7 +222,7 @@ def doctor(repo_arg: str) -> tuple[dict[str, Any], bool]:
         if not tools[lint_tool]["available"]:
             warnings.append(f"missing Rust lint component: {lint_tool}")
     if not tools["uv"]["available"]:
-        warnings.append("uv is not installed; plugin pytest runs (smartlist/workflow) will be skipped")
+        warnings.append("uv is not installed; plugin pytest runs (smartlist) will be skipped")
     if not cargo_lock.is_file():
         warnings.append("corral-rs/Cargo.lock is missing")
 
@@ -258,7 +258,7 @@ def _plan_prepare(repo: Path) -> tuple[list[str], list[str]]:
     else:
         steps.append("fetch Rust workspace dependencies (cargo fetch --manifest-path corral-rs/Cargo.toml)")
     if shutil.which("uv", path=env.get("PATH")):
-        for name in ("smartlist", "workflow"):
+        for name in ("smartlist",):
             if (repo / "plugins" / name / "pyproject.toml").is_file():
                 steps.append(f"verify plugin/{name} pytest environment via uv")
     return steps, reasons

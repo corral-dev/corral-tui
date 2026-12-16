@@ -121,41 +121,54 @@ impl AppState {
 
         let in_live_pane = matches!(
             self.base_focus,
-            BaseFocus::Pane(idx) if self.panes.get(idx).and_then(|p| p.tmux_name.as_deref()).is_some_and(|t| t != "__demo_live__")
+            BaseFocus::Pane(idx) if self.panes.get(idx).is_some_and(|p| p.is_terminal_view() && p.tmux_name.as_deref() != Some("__demo_live__"))
         );
 
-        // Non-live-pane static preview scroll keys (owner ruling 2026-12-08: Ctrl+G, F2, F8,
+        // Chat / non-terminal pane scroll keys (owner ruling 2026-12-08: Ctrl+G, F2, F8,
         // F12, Alt+Left/Right, and Ctrl+\ are removed; theme & plugins live inside Settings).
-        if !in_live_pane {
-            // Static preview scroll keys (`priority=True` in Python MainScreen when sidebar/preview focused)
-            if self.base_focus != BaseFocus::FilterInput {
-                if let Some(pane) = self.panes.get_mut(self.active_pane_idx) {
-                    if pane.tmux_name.is_none() {
-                        match key.code {
-                            KeyCode::PageUp => {
+        if !in_live_pane && self.base_focus != BaseFocus::FilterInput {
+            let in_chat_composer = matches!(
+                self.base_focus,
+                BaseFocus::Pane(idx) if self.panes.get(idx).is_some_and(|p| p.is_chat_view() && p.chat_focus == ChatFocus::Composer)
+            );
+            let active_idx = self.active_pane_idx;
+            let active_view_h = self
+                .hits
+                .pane_rects
+                .get(active_idx)
+                .map_or(0, |r| r.height as usize);
+            if let Some(pane) = self.panes.get_mut(active_idx) {
+                if !pane.is_terminal_view() {
+                    let max_scroll = pane.preview_total_lines.saturating_sub(active_view_h);
+                    match key.code {
+                        KeyCode::PageUp => {
+                            if max_scroll > 0 && pane.detail_offset > 0 {
                                 pane.detail_stick_bottom = false;
                                 pane.detail_offset = pane.detail_offset.saturating_sub(15);
-                                return;
                             }
-                            KeyCode::PageDown => {
-                                pane.detail_offset = pane.detail_offset.saturating_add(15);
-                                if pane.detail_offset >= pane.preview_total_lines {
-                                    pane.detail_stick_bottom = true;
-                                }
-                                return;
+                            return;
+                        }
+                        KeyCode::PageDown => {
+                            pane.detail_offset = pane.detail_offset.saturating_add(15);
+                            if pane.detail_offset >= max_scroll {
+                                pane.detail_offset = max_scroll;
+                                pane.detail_stick_bottom = true;
                             }
-                            KeyCode::Home => {
+                            return;
+                        }
+                        KeyCode::Home if !in_chat_composer => {
+                            if max_scroll > 0 {
                                 pane.detail_stick_bottom = false;
                                 pane.detail_offset = 0;
-                                return;
                             }
-                            KeyCode::End => {
-                                pane.detail_stick_bottom = true;
-                                pane.detail_offset = pane.preview_total_lines;
-                                return;
-                            }
-                            _ => {}
+                            return;
                         }
+                        KeyCode::End if !in_chat_composer => {
+                            pane.detail_stick_bottom = true;
+                            pane.detail_offset = max_scroll;
+                            return;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -176,68 +189,55 @@ impl AppState {
                         flag.store(true, Ordering::Relaxed);
                         pane.hud_locating = None;
                     }
-                    if let Some(ref tname) = pane.tmux_name {
-                        if tname != "__demo_live__" {
-                            let was_scrolled = pane.history_offset > 0;
-                            pane.history_offset = 0;
-                            if was_scrolled && matches!(key.code, KeyCode::Up | KeyCode::Down) {
-                                let h = self
-                                    .hits
-                                    .pane_rects
-                                    .get(idx)
-                                    .map(|r| r.height)
-                                    .unwrap_or(28);
-                                effects.push(Effect::CaptureSnapshot {
-                                    tmux_name: tname.clone(),
-                                    history_offset: 0,
-                                    height: h,
-                                });
-                                return;
-                            }
-                            effects.push(Effect::ForwardKey {
-                                tmux_name: tname.clone(),
-                                key,
-                            });
-                        }
-                    } else {
-                        match key.code {
-                            KeyCode::Up | KeyCode::Char('k') => {
-                                pane.detail_stick_bottom = false;
-                                pane.detail_offset = pane.detail_offset.saturating_sub(2);
-                            }
-                            KeyCode::Down | KeyCode::Char('j') => {
-                                pane.detail_offset = pane.detail_offset.saturating_add(2);
-                                if pane.detail_offset >= pane.preview_total_lines {
-                                    pane.detail_stick_bottom = true;
+                    if pane.is_terminal_view() {
+                        if let Some(ref tname) = pane.tmux_name {
+                            if tname != "__demo_live__" {
+                                let was_scrolled = pane.history_offset > 0;
+                                pane.history_offset = 0;
+                                if was_scrolled && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                                    let h = self
+                                        .hits
+                                        .pane_rects
+                                        .get(idx)
+                                        .map(|r| r.height)
+                                        .unwrap_or(28);
+                                    effects.push(Effect::CaptureSnapshot {
+                                        tmux_name: tname.clone(),
+                                        history_offset: 0,
+                                        height: h,
+                                    });
+                                    return;
                                 }
+                                effects.push(Effect::ForwardKey {
+                                    tmux_name: tname.clone(),
+                                    key,
+                                });
                             }
+                        }
+                    } else if pane.startup_failure.is_some() {
+                        match key.code {
                             KeyCode::Enter => {
                                 let sk = pane.session_key.clone();
-                                let has_failure = pane.startup_failure.is_some();
                                 let pending_rt = pane.pending_runtime.clone();
                                 if let Some(s) = self.lookup_session(&sk).cloned() {
-                                    if has_failure {
+                                    if let Some(p) = self.panes.get_mut(idx) {
+                                        p.startup_failure = None;
+                                    }
+                                    self.spawn_hosted_effect(s.runtime, s.cwd, false, effects);
+                                } else if let Some(rt) = pending_rt {
+                                    if let Some(cwd) = self.current_or_fallback_cwd() {
                                         if let Some(p) = self.panes.get_mut(idx) {
                                             p.startup_failure = None;
                                         }
-                                        self.spawn_hosted_effect(s.runtime, s.cwd, false, effects);
-                                    } else {
-                                        self.resume_session_effect(s, effects);
-                                    }
-                                } else if has_failure {
-                                    if let Some(rt) = pending_rt {
-                                        if let Some(cwd) = self.current_or_fallback_cwd() {
-                                            if let Some(p) = self.panes.get_mut(idx) {
-                                                p.startup_failure = None;
-                                            }
-                                            self.spawn_hosted_effect(rt, cwd, false, effects);
-                                        }
+                                        self.spawn_hosted_effect(rt, cwd, false, effects);
                                     }
                                 }
                             }
                             KeyCode::Esc => self.base_focus = BaseFocus::Sidebar,
                             _ => {}
                         }
+                    } else {
+                        self.handle_chat_pane_key(idx, key, effects);
                     }
                 }
             }
@@ -406,12 +406,20 @@ impl AppState {
                             self.rebuild_rows(None);
                         }
                         Some(SidebarRow::SessionCard { session_key, .. }) => {
+                            let is_shell = session_key.starts_with("shell:");
                             let is_live = self
                                 .data
                                 .sessions
                                 .get(&session_key)
                                 .is_some_and(|s| s.hosted_tmux_name.is_some());
-                            if is_live {
+                            let prefer_terminal = is_shell
+                                || self
+                                    .session_view_modes
+                                    .get(&session_key)
+                                    .copied()
+                                    .unwrap_or(self.default_pane_mode)
+                                    == PaneViewMode::Terminal;
+                            if is_live || !prefer_terminal {
                                 self.open_session_or_group(&session_key, true);
                             } else if let Some(s) = self.data.sessions.get(&session_key).cloned() {
                                 self.open_session_or_group(&session_key, false);
@@ -455,6 +463,18 @@ impl AppState {
                 if pending_remove.is_some() {
                     *pending_remove = None;
                     *status = "Cancelled".to_string();
+                    return;
+                }
+            }
+            if let Some(Modal::ToolActivity {
+                selected_idx,
+                detail_scroll,
+                ..
+            }) = self.modals.last_mut()
+            {
+                if selected_idx.is_some() {
+                    *selected_idx = None;
+                    *detail_scroll = 0;
                     return;
                 }
             }
@@ -880,6 +900,21 @@ impl AppState {
                             if let Some(key) = target_key {
                                 if let Some(session) = self.data.sessions.get(&key).cloned() {
                                     match ch {
+                                        ActionChoice::SwitchPaneMode {
+                                            to_terminal,
+                                            available,
+                                            ..
+                                        } => {
+                                            if available {
+                                                let idx = self.active_pane_idx;
+                                                let target = if to_terminal {
+                                                    PaneViewMode::Terminal
+                                                } else {
+                                                    PaneViewMode::Chat
+                                                };
+                                                self.set_pane_view_mode(idx, target, effects);
+                                            }
+                                        }
                                         ActionChoice::ExportJsonl => {
                                             let msgs = self
                                                 .conversations
@@ -1034,6 +1069,18 @@ impl AppState {
                             *status = "Refreshing plugins…".to_string();
                             effects.push(Effect::RefreshPlugins);
                         }
+                        KeyCode::Char('o') | KeyCode::Char('O') => {
+                            if let Some(row) = rows.get(*cursor) {
+                                if row.kind == crate::app::modal::PluginRowKind::Installed
+                                    && row.enabled
+                                    && (row.name == "subswap"
+                                        || row.commands.iter().any(|c| c == "quotas"))
+                                {
+                                    keep_modal = false;
+                                    self.open_quotas_modal(effects);
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1122,10 +1169,10 @@ impl AppState {
                 }
             }
             Modal::Settings { ref mut cursor } => {
-                const SETTINGS_COUNT: usize = 3;
+                let settings_count = if self.quotas_available { 6 } else { 5 };
                 match key.code {
                     KeyCode::Up => *cursor = cursor.saturating_sub(1),
-                    KeyCode::Down if *cursor + 1 < SETTINGS_COUNT => {
+                    KeyCode::Down if *cursor + 1 < settings_count => {
                         *cursor += 1;
                     }
                     KeyCode::Left | KeyCode::Right if *cursor == 0 => {
@@ -1136,6 +1183,12 @@ impl AppState {
                         self.open_language_picker_modal();
                         return;
                     }
+                    KeyCode::Left | KeyCode::Right if *cursor == 2 => {
+                        self.toggle_default_pane_mode(effects);
+                    }
+                    KeyCode::Left | KeyCode::Right if *cursor == 3 => {
+                        self.toggle_show_agent_activity(effects);
+                    }
                     KeyCode::Enter | KeyCode::Char(' ') => match *cursor {
                         0 => self.toggle_theme(effects),
                         1 => {
@@ -1143,13 +1196,182 @@ impl AppState {
                             self.open_language_picker_modal();
                             return;
                         }
-                        2 => {
+                        2 => self.toggle_default_pane_mode(effects),
+                        3 => self.toggle_show_agent_activity(effects),
+                        4 => {
                             keep_modal = false;
                             self.open_plugins_modal(effects);
+                        }
+                        5 if self.quotas_available => {
+                            keep_modal = false;
+                            self.open_quotas_modal(effects);
                         }
                         _ => {}
                     },
                     _ => {}
+                }
+            }
+            Modal::ToolActivity {
+                ref tools,
+                ref mut cursor,
+                ref mut selected_idx,
+                ref mut detail_scroll,
+                max_detail_scroll,
+            } => {
+                if let Some(si) = *selected_idx {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            *detail_scroll = detail_scroll.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            *detail_scroll =
+                                detail_scroll.saturating_add(1).min(*max_detail_scroll);
+                        }
+                        KeyCode::PageUp => {
+                            *detail_scroll = detail_scroll.saturating_sub(10);
+                        }
+                        KeyCode::PageDown => {
+                            *detail_scroll =
+                                detail_scroll.saturating_add(10).min(*max_detail_scroll);
+                        }
+                        KeyCode::Home | KeyCode::Char('g') => *detail_scroll = 0,
+                        KeyCode::End | KeyCode::Char('G') => *detail_scroll = *max_detail_scroll,
+                        KeyCode::Backspace | KeyCode::Left => {
+                            *selected_idx = None;
+                            *detail_scroll = 0;
+                        }
+                        KeyCode::Char('y') => {
+                            if let Some(t) = tools.get(si) {
+                                let mut copied = format!("{} — {}", t.name, t.summary);
+                                if !t.detail.is_empty() {
+                                    copied.push_str(
+                                        "
+
+Input:
+",
+                                    );
+                                    copied.push_str(&t.detail);
+                                }
+                                if !t.output.is_empty() {
+                                    copied.push_str(
+                                        "
+
+Output:
+",
+                                    );
+                                    copied.push_str(&t.output);
+                                }
+                                effects.push(Effect::CopyClipboard(copied));
+                                self.status_toast = Some("Copied tool detail (OSC 52)".into());
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            *cursor = cursor.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if *cursor + 1 < tools.len() {
+                                *cursor += 1;
+                            }
+                        }
+                        KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right => {
+                            if !tools.is_empty() {
+                                *selected_idx = Some((*cursor).min(tools.len() - 1));
+                                *detail_scroll = 0;
+                            }
+                        }
+                        KeyCode::Char('y') => {
+                            if let Some(t) = tools.get(*cursor) {
+                                let text = if t.summary.is_empty() {
+                                    t.name.clone()
+                                } else {
+                                    format!("{}: {}", t.name, t.summary)
+                                };
+                                effects.push(Effect::CopyClipboard(text));
+                                self.status_toast = Some("Copied tool step (OSC 52)".into());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Modal::ModelPicker {
+                ref session_key,
+                runtime: _,
+                ref models,
+                ref mut model_cursor,
+                ref mut effort_cursor,
+                current_model: _,
+                current_effort: _,
+            } => {
+                let mut chosen: Option<(String, Option<String>, Option<String>)> = None;
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *model_cursor = model_cursor.saturating_sub(1);
+                        let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
+                        if eff_len > 0 && *effort_cursor >= eff_len {
+                            *effort_cursor = eff_len - 1;
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *model_cursor + 1 < models.len() {
+                            *model_cursor += 1;
+                            let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
+                            if eff_len > 0 && *effort_cursor >= eff_len {
+                                *effort_cursor = eff_len - 1;
+                            }
+                        }
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        *effort_cursor = effort_cursor.saturating_sub(1);
+                    }
+                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                        let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
+                        if eff_len > 0 {
+                            *effort_cursor = (*effort_cursor + 1) % eff_len;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(m) = models.get(*model_cursor) {
+                            let eff = m.efforts.get(*effort_cursor).cloned();
+                            chosen = Some((session_key.clone(), Some(m.id.clone()), eff));
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some((sk, model_id, effort)) = chosen {
+                    keep_modal = false;
+                    if self.is_demo {
+                        if let Some(info) = self.session_models.get_mut(&sk) {
+                            info.model = model_id;
+                            info.effort = effort;
+                            if let Some(lbl) = info.format_badge(false) {
+                                self.status_toast = Some(format!("Model: {lbl} (demo)"));
+                            }
+                        }
+                    } else if let Some(session) = self.lookup_session(&sk).cloned() {
+                        let tmux_name = self
+                            .panes
+                            .iter()
+                            .find(|p| p.session_key == sk)
+                            .and_then(|p| p.tmux_name.clone())
+                            .or_else(|| session.hosted_tmux_name.clone());
+                        if let Some(info) = self.session_models.get_mut(&sk) {
+                            info.switching = true;
+                        }
+                        let (width, height) = self.default_pane_size();
+                        effects.push(Effect::SwitchSessionModel {
+                            session,
+                            tmux_name,
+                            model: model_id,
+                            effort,
+                            width,
+                            height,
+                        });
+                    }
                 }
             }
             Modal::LanguagePicker { ref mut cursor } => {
@@ -1168,6 +1390,39 @@ impl AppState {
                     _ => {}
                 }
             }
+            Modal::Quotas { ref mut scroll } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1).min(self.quotas_max_scroll);
+                }
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10).min(self.quotas_max_scroll);
+                }
+                KeyCode::Home => *scroll = 0,
+                KeyCode::End => *scroll = self.quotas_max_scroll,
+                KeyCode::Char('r') | KeyCode::Char('R')
+                    if !self.is_demo && !self.quotas_loading && !self.quotas_refreshing =>
+                {
+                    if self.quotas_snapshot.is_none() {
+                        self.quotas_loading = true;
+                    } else {
+                        self.quotas_refreshing = true;
+                    }
+                    self.quotas_error = None;
+                    effects.push(Effect::LoadQuotas { refresh: true });
+                }
+                KeyCode::Char('c') | KeyCode::Char('C')
+                    if self.quotas_snapshot.is_none()
+                        && self.quotas_error.as_ref().is_some_and(|(reason, _)| {
+                            reason == "subswap_not_installed" || reason == "subswap_unavailable"
+                        }) =>
+                {
+                    effects.push(Effect::CopyClipboard(SUBSWAP_INSTALL_CMD.to_string()));
+                    self.status_toast = Some(self.lang.quotas_copied_install_toast().into());
+                }
+                _ => {}
+            },
         }
 
         if keep_modal {
@@ -1352,10 +1607,56 @@ impl AppState {
                         }
                         return true;
                     }
+                    if let Some(Modal::ToolActivity {
+                        selected_idx,
+                        detail_scroll,
+                        ..
+                    }) = self.modals.last_mut()
+                    {
+                        if selected_idx.is_some() && hit(self.hits.tool_modal_back_rect, x, y) {
+                            *selected_idx = None;
+                            *detail_scroll = 0;
+                            return true;
+                        }
+                    }
+                    // Support clicking reasoning effort pills inside ModelPicker without closing modal
+                    for &(r, eff_idx) in &self.hits.model_effort_rects.clone() {
+                        if hit(r, x, y) {
+                            if let Some(Modal::ModelPicker {
+                                models,
+                                model_cursor,
+                                effort_cursor,
+                                ..
+                            }) = self.modals.last_mut()
+                            {
+                                let eff_len =
+                                    models.get(*model_cursor).map_or(0, |m| m.efforts.len());
+                                if eff_idx < eff_len {
+                                    *effort_cursor = eff_idx;
+                                }
+                            }
+                            return true;
+                        }
+                    }
                     // Support direct mouse click selection inside active modals
                     for &(r, item_idx) in &self.hits.modal_item_rects.clone() {
                         if hit(r, x, y) {
-                            if let Some(
+                            if let Some(Modal::ModelPicker {
+                                models,
+                                model_cursor,
+                                effort_cursor,
+                                ..
+                            }) = self.modals.last_mut()
+                            {
+                                *model_cursor = item_idx;
+                                let eff_len =
+                                    models.get(*model_cursor).map_or(0, |m| m.efforts.len());
+                                if eff_len == 0 {
+                                    *effort_cursor = 0;
+                                } else if *effort_cursor >= eff_len {
+                                    *effort_cursor = eff_len - 1;
+                                }
+                            } else if let Some(
                                 Modal::Search { cursor, .. }
                                 | Modal::Actions { cursor, .. }
                                 | Modal::Plugins { cursor, .. }
@@ -1363,7 +1664,8 @@ impl AppState {
                                 | Modal::ProjectPicker { cursor, .. }
                                 | Modal::NewPaneMenu { cursor }
                                 | Modal::Settings { cursor }
-                                | Modal::LanguagePicker { cursor },
+                                | Modal::LanguagePicker { cursor }
+                                | Modal::ToolActivity { cursor, .. },
                             ) = self.modals.last_mut()
                             {
                                 *cursor = item_idx;
@@ -1403,6 +1705,7 @@ impl AppState {
                             FooterAction::Pin => self.trigger_toggle_pin(effects),
                             FooterAction::Actions => self.open_actions_modal(),
                             FooterAction::Settings => self.open_settings_modal(),
+                            FooterAction::Quotas => self.open_quotas_modal(effects),
                             FooterAction::Quit => effects.push(Effect::Quit),
                             FooterAction::ModalKey(_) => {}
                         }
@@ -1518,67 +1821,73 @@ impl AppState {
                 for &(r, pane_idx, prompt_idx) in &self.hits.hud_prompt_rects.clone() {
                     if hit(r, x, y) {
                         if let Some(p) = self.panes.get_mut(pane_idx) {
-                            if let Some(ref tname) = p.tmux_name {
-                                if tname != "__demo_live__" {
-                                    let runtime = self
-                                        .data
-                                        .sessions
-                                        .get(&p.session_key)
-                                        .map(|s| s.runtime.clone())
-                                        .unwrap_or_default();
-                                    let prompt_lookup =
-                                        self.conversations.get(&p.session_key).and_then(|msgs| {
-                                            let prompts: Vec<String> = msgs
-                                                .iter()
-                                                .filter(|m| {
-                                                    crate::ui::pane::is_human_user_prompt(
-                                                        &m.role, &m.text,
-                                                    )
-                                                })
-                                                .map(|m| {
-                                                    m.text
-                                                        .split_whitespace()
-                                                        .collect::<Vec<_>>()
-                                                        .join(" ")
-                                                })
-                                                .collect();
-                                            let target = prompts.get(prompt_idx)?.clone();
-                                            let occ = prompts[..prompt_idx]
-                                                .iter()
-                                                .filter(|t| *t == &target)
-                                                .count();
-                                            let total =
-                                                prompts.iter().filter(|t| *t == &target).count();
-                                            Some((target, occ, total, prompts))
-                                        });
-                                    if let Some((pt, occurrence, total, prompt_texts)) =
-                                        prompt_lookup
-                                    {
-                                        if let Some(prev_cancel) = p.prompt_cancel.take() {
-                                            prev_cancel.store(true, Ordering::Relaxed);
+                            if p.is_terminal_view() {
+                                if let Some(ref tname) = p.tmux_name {
+                                    if tname != "__demo_live__" {
+                                        let runtime = self
+                                            .data
+                                            .sessions
+                                            .get(&p.session_key)
+                                            .map(|s| s.runtime.clone())
+                                            .unwrap_or_default();
+                                        let prompt_lookup = self
+                                            .conversations
+                                            .get(&p.session_key)
+                                            .and_then(|msgs| {
+                                                let prompts: Vec<String> = msgs
+                                                    .iter()
+                                                    .filter(|m| {
+                                                        crate::ui::pane::is_human_user_prompt(
+                                                            &m.role, &m.text,
+                                                        )
+                                                    })
+                                                    .map(|m| {
+                                                        m.text
+                                                            .split_whitespace()
+                                                            .collect::<Vec<_>>()
+                                                            .join(" ")
+                                                    })
+                                                    .collect();
+                                                let target = prompts.get(prompt_idx)?.clone();
+                                                let occ = prompts[..prompt_idx]
+                                                    .iter()
+                                                    .filter(|t| *t == &target)
+                                                    .count();
+                                                let total = prompts
+                                                    .iter()
+                                                    .filter(|t| *t == &target)
+                                                    .count();
+                                                Some((target, occ, total, prompts))
+                                            });
+                                        if let Some((pt, occurrence, total, prompt_texts)) =
+                                            prompt_lookup
+                                        {
+                                            if let Some(prev_cancel) = p.prompt_cancel.take() {
+                                                prev_cancel.store(true, Ordering::Relaxed);
+                                            }
+                                            let cancel = Arc::new(AtomicBool::new(false));
+                                            p.prompt_cancel = Some(cancel.clone());
+                                            p.hud_locating =
+                                                Some((prompt_idx, std::time::Instant::now()));
+                                            p.hud_locate_error = None;
+                                            let h = self
+                                                .hits
+                                                .pane_rects
+                                                .get(pane_idx)
+                                                .map(|pr| pr.height)
+                                                .unwrap_or(28);
+                                            effects.push(Effect::JumpToPrompt {
+                                                tmux_name: tname.clone(),
+                                                runtime,
+                                                prompt_idx,
+                                                prompt_text: pt,
+                                                occurrence,
+                                                total,
+                                                prompt_texts,
+                                                height: h,
+                                                cancel,
+                                            });
                                         }
-                                        let cancel = Arc::new(AtomicBool::new(false));
-                                        p.prompt_cancel = Some(cancel.clone());
-                                        p.hud_locating =
-                                            Some((prompt_idx, std::time::Instant::now()));
-                                        p.hud_locate_error = None;
-                                        let h = self
-                                            .hits
-                                            .pane_rects
-                                            .get(pane_idx)
-                                            .map(|pr| pr.height)
-                                            .unwrap_or(28);
-                                        effects.push(Effect::JumpToPrompt {
-                                            tmux_name: tname.clone(),
-                                            runtime,
-                                            prompt_idx,
-                                            prompt_text: pt,
-                                            occurrence,
-                                            total,
-                                            prompt_texts,
-                                            height: h,
-                                            cancel,
-                                        });
                                     }
                                 }
                             } else if let Some(&anchor) = p.preview_prompt_anchors.get(prompt_idx) {
@@ -1595,25 +1904,27 @@ impl AppState {
                             p.history_offset = 0;
                             p.detail_stick_bottom = true;
                             p.detail_offset = p.preview_total_lines;
-                            if let Some(ref tname) = p.tmux_name {
-                                if tname != "__demo_live__" {
-                                    let runtime = self
-                                        .data
-                                        .sessions
-                                        .get(&p.session_key)
-                                        .map(|s| s.runtime.clone())
-                                        .unwrap_or_default();
-                                    let h = self
-                                        .hits
-                                        .pane_rects
-                                        .get(pane_idx)
-                                        .map(|pr| pr.height)
-                                        .unwrap_or(28);
-                                    effects.push(Effect::ReturnToLatest {
-                                        tmux_name: tname.clone(),
-                                        runtime,
-                                        height: h,
-                                    });
+                            if p.is_terminal_view() {
+                                if let Some(ref tname) = p.tmux_name {
+                                    if tname != "__demo_live__" {
+                                        let runtime = self
+                                            .data
+                                            .sessions
+                                            .get(&p.session_key)
+                                            .map(|s| s.runtime.clone())
+                                            .unwrap_or_default();
+                                        let h = self
+                                            .hits
+                                            .pane_rects
+                                            .get(pane_idx)
+                                            .map(|pr| pr.height)
+                                            .unwrap_or(28);
+                                        effects.push(Effect::ReturnToLatest {
+                                            tmux_name: tname.clone(),
+                                            runtime,
+                                            height: h,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -1634,26 +1945,92 @@ impl AppState {
                         return true;
                     }
                 }
+                for &(r, pane_idx, item_idx) in &self.hits.chat_completion_rects.clone() {
+                    if hit(r, x, y) {
+                        self.active_pane_idx = pane_idx;
+                        self.base_focus = BaseFocus::Pane(pane_idx);
+                        self.accept_composer_completion(pane_idx, Some(item_idx));
+                        return true;
+                    }
+                }
+                for &(r, pane_idx) in &self.hits.pane_model_rects.clone() {
+                    if hit(r, x, y) {
+                        self.active_pane_idx = pane_idx;
+                        self.base_focus = BaseFocus::Pane(pane_idx);
+                        self.open_model_picker_for_pane(pane_idx, effects);
+                        return true;
+                    }
+                }
+                for &(r, pane_idx, target_mode) in &self.hits.pane_mode_toggle_rects.clone() {
+                    if hit(r, x, y) {
+                        self.active_pane_idx = pane_idx;
+                        self.set_pane_view_mode(pane_idx, target_mode, effects);
+                        return true;
+                    }
+                }
                 for &(r, pane_idx) in &self.hits.pane_close_rects {
                     if hit(r, x, y) {
                         self.close_pane(pane_idx);
                         return true;
                     }
                 }
-                if let Some((_, idx)) = self
-                    .hits
-                    .preview_resume_rects
-                    .iter()
-                    .copied()
-                    .find(|(r, _)| hit(*r, x, y))
-                {
-                    if let Some(session) = self.resumable_preview(idx).cloned() {
-                        self.active_pane_idx = idx;
-                        self.base_focus = BaseFocus::Pane(idx);
-                        self.selection = None;
-                        self.resume_session_effect(session, effects);
+                for &(r, pane_idx) in &self.hits.chat_stop_rects.clone() {
+                    if hit(r, x, y) {
+                        self.active_pane_idx = pane_idx;
+                        self.interrupt_chat_session(pane_idx, effects);
+                        return true;
                     }
-                    return true;
+                }
+                for &(r, pane_idx) in &self.hits.chat_latest_rects.clone() {
+                    if hit(r, x, y) {
+                        if let Some(p) = self.panes.get_mut(pane_idx) {
+                            p.detail_stick_bottom = true;
+                            p.detail_offset = p.preview_total_lines;
+                        }
+                        self.active_pane_idx = pane_idx;
+                        self.base_focus = BaseFocus::Pane(pane_idx);
+                        return true;
+                    }
+                }
+                for &(r, pane_idx, group_idx) in &self.hits.chat_tool_capsule_rects.clone() {
+                    if hit(r, x, y) {
+                        self.active_pane_idx = pane_idx;
+                        self.base_focus = BaseFocus::Pane(pane_idx);
+                        let tools = self.panes.get_mut(pane_idx).and_then(|p| {
+                            p.chat_focus = ChatFocus::Transcript;
+                            p.chat_selected_tool_group = Some(group_idx);
+                            p.chat_tool_groups.get(group_idx).map(|g| g.tools.clone())
+                        });
+                        if let Some(tools) = tools {
+                            if !tools.is_empty() {
+                                self.push_modal(Modal::ToolActivity {
+                                    tools,
+                                    cursor: 0,
+                                    selected_idx: None,
+                                    detail_scroll: 0,
+                                    max_detail_scroll: 0,
+                                });
+                            }
+                        }
+                        return true;
+                    }
+                }
+                for &(r, pane_idx) in &self.hits.chat_composer_rects.clone() {
+                    if hit(r, x, y) {
+                        self.active_pane_idx = pane_idx;
+                        self.base_focus = BaseFocus::Pane(pane_idx);
+                        self.selection = None;
+                        let readonly = self.is_pane_external_readonly(pane_idx);
+                        if let Some(p) = self.panes.get_mut(pane_idx) {
+                            p.chat_focus = if readonly {
+                                ChatFocus::Transcript
+                            } else {
+                                ChatFocus::Composer
+                            };
+                            p.chat_selected_tool_group = None;
+                        }
+                        return true;
+                    }
                 }
                 for (idx, &r) in self.hits.pane_rects.iter().enumerate() {
                     if hit(r, x, y) {
@@ -1666,7 +2043,7 @@ impl AppState {
                                     .lookup_session(&p.session_key)
                                     .map(|s| s.cwd.clone())
                                     .unwrap_or_default();
-                                let row_text = if p.tmux_name.is_some() {
+                                let row_text = if p.is_terminal_view() {
                                     p.vt.plain_lines().get(rel_r).cloned()
                                 } else {
                                     p.rendered_plain_lines.get(rel_r).cloned()
@@ -1698,20 +2075,22 @@ impl AppState {
                         self.mouse_down_in_pane =
                             Some((idx, x.saturating_sub(r.x), y.saturating_sub(r.y)));
                         if let Some(p) = self.panes.get(idx) {
-                            if let Some(ref tname) = p.tmux_name {
-                                if tname != "__demo_live__"
-                                    && p.history_offset == 0
-                                    && p.pane_state.mouse_any_flag
-                                    && !mouse.modifiers.contains(KeyModifiers::SHIFT)
-                                {
-                                    effects.push(Effect::ForwardMouseButton {
-                                        tmux_name: tname.clone(),
-                                        button: MouseButton::Left,
-                                        kind: mouse.kind,
-                                        mods: mouse.modifiers,
-                                        col: x.saturating_sub(r.x),
-                                        row: y.saturating_sub(r.y),
-                                    });
+                            if p.is_terminal_view() {
+                                if let Some(ref tname) = p.tmux_name {
+                                    if tname != "__demo_live__"
+                                        && p.history_offset == 0
+                                        && p.pane_state.mouse_any_flag
+                                        && !mouse.modifiers.contains(KeyModifiers::SHIFT)
+                                    {
+                                        effects.push(Effect::ForwardMouseButton {
+                                            tmux_name: tname.clone(),
+                                            button: MouseButton::Left,
+                                            kind: mouse.kind,
+                                            mods: mouse.modifiers,
+                                            col: x.saturating_sub(r.x),
+                                            row: y.saturating_sub(r.y),
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -1838,21 +2217,23 @@ impl AppState {
                         let ex = x.saturating_sub(r.x).min(r.width.saturating_sub(1));
                         let ey = y.saturating_sub(r.y).min(r.height.saturating_sub(1));
                         if let Some(p) = self.panes.get(idx) {
-                            if let Some(ref tname) = p.tmux_name {
-                                if tname != "__demo_live__"
-                                    && p.history_offset == 0
-                                    && p.pane_state.mouse_any_flag
-                                    && !mouse.modifiers.contains(KeyModifiers::SHIFT)
-                                {
-                                    effects.push(Effect::ForwardMouseButton {
-                                        tmux_name: tname.clone(),
-                                        button: MouseButton::Left,
-                                        kind: mouse.kind,
-                                        mods: mouse.modifiers,
-                                        col: ex,
-                                        row: ey,
-                                    });
-                                    return false;
+                            if p.is_terminal_view() {
+                                if let Some(ref tname) = p.tmux_name {
+                                    if tname != "__demo_live__"
+                                        && p.history_offset == 0
+                                        && p.pane_state.mouse_any_flag
+                                        && !mouse.modifiers.contains(KeyModifiers::SHIFT)
+                                    {
+                                        effects.push(Effect::ForwardMouseButton {
+                                            tmux_name: tname.clone(),
+                                            button: MouseButton::Left,
+                                            kind: mouse.kind,
+                                            mods: mouse.modifiers,
+                                            col: ex,
+                                            row: ey,
+                                        });
+                                        return false;
+                                    }
                                 }
                             }
                         }
@@ -1893,19 +2274,21 @@ impl AppState {
                                 .is_some_and(|p| p.pane_state.mouse_any_flag)
                         {
                             if let Some(p) = self.panes.get(idx) {
-                                if let Some(ref tname) = p.tmux_name {
-                                    if tname != "__demo_live__"
-                                        && p.history_offset == 0
-                                        && p.pane_state.mouse_any_flag
-                                    {
-                                        effects.push(Effect::ForwardMouseButton {
-                                            tmux_name: tname.clone(),
-                                            button: MouseButton::Left,
-                                            kind: mouse.kind,
-                                            mods: mouse.modifiers,
-                                            col: ex,
-                                            row: ey,
-                                        });
+                                if p.is_terminal_view() {
+                                    if let Some(ref tname) = p.tmux_name {
+                                        if tname != "__demo_live__"
+                                            && p.history_offset == 0
+                                            && p.pane_state.mouse_any_flag
+                                        {
+                                            effects.push(Effect::ForwardMouseButton {
+                                                tmux_name: tname.clone(),
+                                                button: MouseButton::Left,
+                                                kind: mouse.kind,
+                                                mods: mouse.modifiers,
+                                                col: ex,
+                                                row: ey,
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -1942,20 +2325,22 @@ impl AppState {
                 for (idx, &r) in self.hits.pane_rects.iter().enumerate() {
                     if hit(r, x, y) {
                         if let Some(p) = self.panes.get(idx) {
-                            if let Some(ref tname) = p.tmux_name {
-                                if tname != "__demo_live__"
-                                    && p.history_offset == 0
-                                    && p.pane_state.mouse_any_flag
-                                {
-                                    effects.push(Effect::ForwardMouseButton {
-                                        tmux_name: tname.clone(),
-                                        button: btn,
-                                        kind: mouse.kind,
-                                        mods: mouse.modifiers,
-                                        col: x.saturating_sub(r.x),
-                                        row: y.saturating_sub(r.y),
-                                    });
-                                    return false;
+                            if p.is_terminal_view() {
+                                if let Some(ref tname) = p.tmux_name {
+                                    if tname != "__demo_live__"
+                                        && p.history_offset == 0
+                                        && p.pane_state.mouse_any_flag
+                                    {
+                                        effects.push(Effect::ForwardMouseButton {
+                                            tmux_name: tname.clone(),
+                                            button: btn,
+                                            kind: mouse.kind,
+                                            mods: mouse.modifiers,
+                                            col: x.saturating_sub(r.x),
+                                            row: y.saturating_sub(r.y),
+                                        });
+                                        return false;
+                                    }
                                 }
                             }
                         }
@@ -1985,6 +2370,55 @@ impl AppState {
         up: bool,
         effects: &mut Vec<Effect>,
     ) -> bool {
+        if !self.modals.is_empty() {
+            if let Some(Modal::Quotas { ref mut scroll }) = self.modals.last_mut() {
+                let max_s = self.quotas_max_scroll;
+                *scroll = if up {
+                    scroll.saturating_sub(3)
+                } else {
+                    scroll.saturating_add(3).min(max_s)
+                };
+                return true;
+            }
+            if let Some(Modal::ToolActivity {
+                selected_idx: Some(_),
+                ref mut detail_scroll,
+                max_detail_scroll,
+                ..
+            }) = self.modals.last_mut()
+            {
+                let max_s = *max_detail_scroll;
+                *detail_scroll = if up {
+                    detail_scroll.saturating_sub(3)
+                } else {
+                    detail_scroll.saturating_add(3).min(max_s)
+                };
+                return true;
+            }
+            if let Some(Modal::ModelPicker {
+                models,
+                ref mut model_cursor,
+                ref mut effort_cursor,
+                ..
+            }) = self.modals.last_mut()
+            {
+                if !models.is_empty() {
+                    if up {
+                        *model_cursor = model_cursor.saturating_sub(1);
+                    } else if *model_cursor + 1 < models.len() {
+                        *model_cursor += 1;
+                    }
+                    let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
+                    if eff_len == 0 {
+                        *effort_cursor = 0;
+                    } else if *effort_cursor >= eff_len {
+                        *effort_cursor = eff_len - 1;
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
         for &(r, pane_idx) in &self.hits.hud_rects {
             if hit(r, x, y) {
                 if let Some(p) = self.panes.get_mut(pane_idx) {
@@ -2010,39 +2444,45 @@ impl AppState {
         for (idx, &r) in self.hits.pane_rects.iter().enumerate() {
             if hit(r, x, y) {
                 if let Some(p) = self.panes.get_mut(idx) {
-                    if let Some(ref tname) = p.tmux_name {
-                        if tname != "__demo_live__" {
-                            if p.pane_state.mouse_any_flag {
-                                effects.push(Effect::ForwardMouseWheel {
-                                    tmux_name: tname.clone(),
-                                    up,
-                                    col: x.saturating_sub(r.x),
-                                    row: y.saturating_sub(r.y),
-                                });
-                                return false;
-                            } else {
-                                p.history_offset = if up {
-                                    p.history_offset
-                                        .saturating_add(3)
-                                        .min(p.pane_state.history_size)
+                    if p.is_terminal_view() {
+                        if let Some(ref tname) = p.tmux_name {
+                            if tname != "__demo_live__" {
+                                if p.pane_state.mouse_any_flag {
+                                    effects.push(Effect::ForwardMouseWheel {
+                                        tmux_name: tname.clone(),
+                                        up,
+                                        col: x.saturating_sub(r.x),
+                                        row: y.saturating_sub(r.y),
+                                    });
+                                    return false;
                                 } else {
-                                    p.history_offset.saturating_sub(3)
-                                };
-                                effects.push(Effect::CaptureSnapshot {
-                                    tmux_name: tname.clone(),
-                                    history_offset: p.history_offset,
-                                    height: r.height,
-                                });
-                                return true;
+                                    p.history_offset = if up {
+                                        p.history_offset
+                                            .saturating_add(3)
+                                            .min(p.pane_state.history_size)
+                                    } else {
+                                        p.history_offset.saturating_sub(3)
+                                    };
+                                    effects.push(Effect::CaptureSnapshot {
+                                        tmux_name: tname.clone(),
+                                        history_offset: p.history_offset,
+                                        height: r.height,
+                                    });
+                                    return true;
+                                }
                             }
                         }
                     } else {
+                        let max_scroll = p.preview_total_lines.saturating_sub(r.height as usize);
                         if up {
-                            p.detail_stick_bottom = false;
-                            p.detail_offset = p.detail_offset.saturating_sub(3);
+                            if max_scroll > 0 && p.detail_offset > 0 {
+                                p.detail_stick_bottom = false;
+                                p.detail_offset = p.detail_offset.saturating_sub(3);
+                            }
                         } else {
                             p.detail_offset = p.detail_offset.saturating_add(3);
-                            if p.detail_offset >= p.preview_total_lines {
+                            if p.detail_offset >= max_scroll {
+                                p.detail_offset = max_scroll;
                                 p.detail_stick_bottom = true;
                             }
                         }
@@ -2053,6 +2493,333 @@ impl AppState {
             }
         }
         false
+    }
+    fn handle_chat_pane_key(&mut self, idx: usize, key: KeyEvent, effects: &mut Vec<Effect>) {
+        let readonly = self.is_pane_external_readonly(idx);
+        let Some((sk, mut focus, group_count)) = self.panes.get(idx).map(|p| {
+            (
+                p.session_key.clone(),
+                p.chat_focus,
+                p.chat_tool_groups.len(),
+            )
+        }) else {
+            return;
+        };
+        if readonly && focus == ChatFocus::Composer {
+            focus = ChatFocus::Transcript;
+            if let Some(p) = self.panes.get_mut(idx) {
+                p.chat_focus = ChatFocus::Transcript;
+            }
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        let has_comp = self
+            .composer_completion
+            .as_ref()
+            .is_some_and(|c| c.pane_idx == idx && !c.items.is_empty());
+
+        if matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O')) && ctrl {
+            self.open_model_picker_for_pane(idx, effects);
+            return;
+        }
+
+        match focus {
+            ChatFocus::Composer => match key.code {
+                KeyCode::Esc => {
+                    if let Some(comp) = self.composer_completion.take() {
+                        if let Some(d) = self.chat_drafts.get(&comp.session_key) {
+                            let s0 = comp.token_start.min(d.text.len());
+                            let s1 = comp.token_end.min(d.text.len());
+                            if s0 <= s1
+                                && d.text.is_char_boundary(s0)
+                                && d.text.is_char_boundary(s1)
+                            {
+                                self.composer_completion_dismissed =
+                                    Some(d.text[s0..s1].to_string());
+                            }
+                        }
+                    } else if let Some(p) = self.panes.get_mut(idx) {
+                        p.chat_focus = ChatFocus::Transcript;
+                        p.chat_selected_tool_group = None;
+                    }
+                }
+                KeyCode::Enter => {
+                    if has_comp && !shift && !alt {
+                        self.accept_composer_completion(idx, None);
+                    } else if shift || alt {
+                        let draft = self.chat_drafts.entry(sk).or_default();
+                        draft.insert_char('\n');
+                        draft.history_idx = None;
+                        self.composer_completion = None;
+                    } else {
+                        self.composer_completion = None;
+                        self.send_chat_message(idx, effects);
+                    }
+                }
+                KeyCode::Char('j') | KeyCode::Char('J') if ctrl => {
+                    let draft = self.chat_drafts.entry(sk).or_default();
+                    draft.insert_char('\n');
+                    draft.history_idx = None;
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') if ctrl => {
+                    self.interrupt_chat_session(idx, effects);
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') if ctrl => {
+                    self.chat_drafts.entry(sk).or_default().move_line_start();
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') if ctrl => {
+                    self.chat_drafts.entry(sk).or_default().move_line_end();
+                }
+                KeyCode::Home => {
+                    self.chat_drafts.entry(sk).or_default().move_line_start();
+                }
+                KeyCode::End => {
+                    self.chat_drafts.entry(sk).or_default().move_line_end();
+                }
+                KeyCode::Char('u') | KeyCode::Char('U') if ctrl => {
+                    let draft = self.chat_drafts.entry(sk).or_default();
+                    draft.kill_to_line_start();
+                    draft.history_idx = None;
+                }
+                KeyCode::Char('k') | KeyCode::Char('K') if ctrl => {
+                    let draft = self.chat_drafts.entry(sk).or_default();
+                    draft.kill_to_line_end();
+                    draft.history_idx = None;
+                }
+                KeyCode::Char('w') | KeyCode::Char('W') if ctrl => {
+                    let draft = self.chat_drafts.entry(sk).or_default();
+                    draft.delete_word_back();
+                    draft.history_idx = None;
+                }
+                KeyCode::Backspace => {
+                    let draft = self.chat_drafts.entry(sk).or_default();
+                    draft.backspace();
+                    draft.history_idx = None;
+                    self.refresh_composer_completion(idx, effects);
+                }
+                KeyCode::Delete => {
+                    let draft = self.chat_drafts.entry(sk).or_default();
+                    draft.delete();
+                    draft.history_idx = None;
+                    self.refresh_composer_completion(idx, effects);
+                }
+                KeyCode::Left => {
+                    self.chat_drafts.entry(sk).or_default().move_left();
+                }
+                KeyCode::Right => {
+                    self.chat_drafts.entry(sk).or_default().move_right();
+                }
+                KeyCode::Up => {
+                    if has_comp {
+                        if let Some(comp) = self.composer_completion.as_mut() {
+                            comp.cursor = comp.cursor.saturating_sub(1);
+                        }
+                        return;
+                    }
+                    let prompts: Vec<String> = self
+                        .conversations
+                        .get(&sk)
+                        .map(|msgs| {
+                            msgs.iter()
+                                .filter(|m| crate::ui::pane::is_human_user_prompt(&m.role, &m.text))
+                                .map(|m| m.text.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let draft = self.chat_drafts.entry(sk).or_default();
+                    if !prompts.is_empty() && (draft.text.is_empty() || draft.history_idx.is_some())
+                    {
+                        let next_idx = match draft.history_idx {
+                            None => prompts.len().saturating_sub(1),
+                            Some(cur) => cur.saturating_sub(1),
+                        };
+                        draft.set_text_end(prompts[next_idx].clone());
+                        draft.history_idx = Some(next_idx);
+                    }
+                }
+                KeyCode::Down => {
+                    if has_comp {
+                        if let Some(comp) = self.composer_completion.as_mut() {
+                            if comp.cursor + 1 < comp.items.len() {
+                                comp.cursor += 1;
+                            }
+                        }
+                        return;
+                    }
+                    let prompts: Vec<String> = self
+                        .conversations
+                        .get(&sk)
+                        .map(|msgs| {
+                            msgs.iter()
+                                .filter(|m| crate::ui::pane::is_human_user_prompt(&m.role, &m.text))
+                                .map(|m| m.text.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let draft = self.chat_drafts.entry(sk).or_default();
+                    if let Some(cur) = draft.history_idx {
+                        if cur + 1 < prompts.len() {
+                            let next_idx = cur + 1;
+                            draft.set_text_end(prompts[next_idx].clone());
+                            draft.history_idx = Some(next_idx);
+                        } else {
+                            draft.clear();
+                        }
+                    }
+                }
+                KeyCode::Tab => {
+                    if has_comp {
+                        self.accept_composer_completion(idx, None);
+                        return;
+                    }
+                    if group_count > 0 {
+                        if let Some(p) = self.panes.get_mut(idx) {
+                            let target = group_count - 1;
+                            p.chat_focus = ChatFocus::Transcript;
+                            p.chat_selected_tool_group = Some(target);
+                            if let Some(g) = p.chat_tool_groups.get(target) {
+                                p.detail_stick_bottom = false;
+                                p.detail_offset = g.line_start.saturating_sub(2);
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    let draft = self.chat_drafts.entry(sk).or_default();
+                    draft.insert_char(c);
+                    draft.history_idx = None;
+                    self.refresh_composer_completion(idx, effects);
+                }
+                _ => {}
+            },
+            ChatFocus::Transcript => match key.code {
+                KeyCode::Esc => {
+                    if let Some(p) = self.panes.get_mut(idx) {
+                        p.chat_selected_tool_group = None;
+                    }
+                    self.base_focus = BaseFocus::Sidebar;
+                }
+                KeyCode::Char('i') | KeyCode::Char('a') if !readonly => {
+                    if let Some(p) = self.panes.get_mut(idx) {
+                        p.chat_focus = ChatFocus::Composer;
+                        p.chat_selected_tool_group = None;
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    let view_h = self
+                        .hits
+                        .pane_rects
+                        .get(idx)
+                        .map_or(0, |r| r.height as usize);
+                    if let Some(p) = self.panes.get_mut(idx) {
+                        let max_scroll = p.preview_total_lines.saturating_sub(view_h);
+                        if max_scroll > 0 && p.detail_offset > 0 {
+                            p.detail_stick_bottom = false;
+                            p.detail_offset = p.detail_offset.saturating_sub(2);
+                        }
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let view_h = self
+                        .hits
+                        .pane_rects
+                        .get(idx)
+                        .map_or(0, |r| r.height as usize);
+                    if let Some(p) = self.panes.get_mut(idx) {
+                        let max_scroll = p.preview_total_lines.saturating_sub(view_h);
+                        p.detail_offset = p.detail_offset.saturating_add(2);
+                        if p.detail_offset >= max_scroll {
+                            p.detail_offset = max_scroll;
+                            p.detail_stick_bottom = true;
+                        }
+                    }
+                }
+                KeyCode::Char('g') | KeyCode::Home => {
+                    let view_h = self
+                        .hits
+                        .pane_rects
+                        .get(idx)
+                        .map_or(0, |r| r.height as usize);
+                    if let Some(p) = self.panes.get_mut(idx) {
+                        let max_scroll = p.preview_total_lines.saturating_sub(view_h);
+                        if max_scroll > 0 {
+                            p.detail_stick_bottom = false;
+                            p.detail_offset = 0;
+                        }
+                    }
+                }
+                KeyCode::Char('G') | KeyCode::End => {
+                    let view_h = self
+                        .hits
+                        .pane_rects
+                        .get(idx)
+                        .map_or(0, |r| r.height as usize);
+                    if let Some(p) = self.panes.get_mut(idx) {
+                        let max_scroll = p.preview_total_lines.saturating_sub(view_h);
+                        p.detail_stick_bottom = true;
+                        p.detail_offset = max_scroll;
+                    }
+                }
+                KeyCode::Tab => {
+                    if group_count > 0 {
+                        if let Some(p) = self.panes.get_mut(idx) {
+                            let next = match p.chat_selected_tool_group {
+                                None => 0,
+                                Some(cur) => (cur + 1) % group_count,
+                            };
+                            p.chat_selected_tool_group = Some(next);
+                            if let Some(g) = p.chat_tool_groups.get(next) {
+                                p.detail_stick_bottom = false;
+                                p.detail_offset = g.line_start.saturating_sub(2);
+                            }
+                        }
+                    }
+                }
+                KeyCode::BackTab => {
+                    if group_count > 0 {
+                        if let Some(p) = self.panes.get_mut(idx) {
+                            let next = match p.chat_selected_tool_group {
+                                None => group_count - 1,
+                                Some(0) => group_count - 1,
+                                Some(cur) => cur - 1,
+                            };
+                            p.chat_selected_tool_group = Some(next);
+                            if let Some(g) = p.chat_tool_groups.get(next) {
+                                p.detail_stick_bottom = false;
+                                p.detail_offset = g.line_start.saturating_sub(2);
+                            }
+                        }
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let tools = self.panes.get(idx).and_then(|p| {
+                        let gi = p.chat_selected_tool_group?;
+                        p.chat_tool_groups.get(gi).map(|g| g.tools.clone())
+                    });
+                    if let Some(tools) = tools {
+                        if !tools.is_empty() {
+                            self.push_modal(Modal::ToolActivity {
+                                tools,
+                                cursor: 0,
+                                selected_idx: None,
+                                detail_scroll: 0,
+                                max_detail_scroll: 0,
+                            });
+                            return;
+                        }
+                    }
+                    if !readonly {
+                        if let Some(p) = self.panes.get_mut(idx) {
+                            p.chat_focus = ChatFocus::Composer;
+                            p.chat_selected_tool_group = None;
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
     }
 }
 

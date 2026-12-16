@@ -4,14 +4,14 @@
 
 终端会话接力 CLI，支持跨 Claude Code / Codex / OpenCode / Cursor / Pi / Antigravity 会话恢复与接力（Kimi 兼容实现 dormant：保留、不维护、无界面入口）。
 
-通用工程规范：[Swift 规范](~/Codes/_standards/swift.md) · [Go 规范](~/Codes/_standards/go.md) · [Python 规范](~/Codes/_standards/python.md)（脚本与 workflow 插件）
+通用工程规范：[Swift 规范](~/Codes/_standards/swift.md) · [Go 规范](~/Codes/_standards/go.md) · [Python 规范](~/Codes/_standards/python.md)（脚本与 Python 插件）
 
 ## 文档导航
 
 Read only the relevant section (via TOC/anchor) of documents whose described content applies before deciding or changing behavior; do not read 200+ KB knowledge bases end-to-end for localized fixes.
 
 - [Agent workflow](~/Codes/Corral/cli/docs/AGENT_WORKFLOW_GUIDE.md): Readiness, resource ownership, resumable delivery and checkpoints.
-- [Corral workflow orchestration](~/Codes/Corral/cli/docs/design/CORRAL_WORKFLOW_DESIGN.md): Python orchestration, approval/checkpoint recovery, structured output, routing/degradation, session-list isolation and Mac flowchart.
+- [Corral workflow orchestration](~/Codes/Corral/cli/docs/design/CORRAL_WORKFLOW_DESIGN.md): **Removed** workflow direction (plugin + Mac DAG UI deleted 2026-12-14), Skill-style capability-to-model index, and sleep-time memory pivot notes.
 - [Plugin architecture & core decoupling](~/Codes/Corral/cli/docs/design/PLUGIN_ARCHITECTURE_DESIGN.md): External plugin model (`plugin.json`, `corral plugin`, Homebrew-safe storage), Core extension contracts, client UI and `plugin.*` RPC.
 - [Smart session list plugin](~/Codes/Corral/cli/docs/design/SMART_SESSION_LIST_DESIGN.md): `smartlist` external plugin backend, dynamic domain areas with hysteresis, three-tier LLM pipeline and `smartlist.*` stdio RPC.
 - [Product task routing](~/Codes/Corral/cli/docs/PROJECT_TASK_ROUTING_GUIDE.md): Cross-component preconditions and investigation routes.
@@ -62,7 +62,7 @@ Read only the relevant section (via TOC/anchor) of documents whose described con
 | 跨助手接力与直启 | `cli/corral-rs/crates/corral-core/src/{handoff.rs,direct_launch.rs}` · `cli/corral-rs/crates/corral-cli/src/main.rs` |
 | 托管会话身份与控制 | `cli/corral-rs/crates/corral-core/src/{identity.rs,control.rs,a2a.rs}` · `cli/corral-rs/crates/corral-cli/src/runs.rs` · `cli/docs/design/PI_SESSION_IDENTITY_EXTENSION_DESIGN.md` |
 | 路径、缓存与标题补全 | `cli/corral-rs/crates/corral-core/src/paths.rs` · `cli/corral-rs/crates/corral-daemon/src/{titlegen.rs,reclaim.rs,push.rs}` |
-| 插件系统与工作流编排 | `cli/corral-rs/crates/corral-core/src/plugins.rs` · `cli/plugins/workflow/src/corral_workflow/` · `cli/docs/design/CORRAL_WORKFLOW_DESIGN.md` |
+| 插件系统 | `cli/corral-rs/crates/corral-core/src/plugins.rs` · `cli/docs/design/PLUGIN_ARCHITECTURE_DESIGN.md` |
 | 手机远程接力（开发机侧） | `cli/corral-rs/crates/corral-remote/src/` · `cli/docs/REMOTE_KNOWLEDGE_BASE.md`（公开默认关中继、无维护者域名） |
 | Apple 客户端（iPhone + Mac） | `apple/` · `apple/AGENTS.md` · `apple/{Shared/,macOS/}` · `apple/docs/UI_DESIGN_KNOWLEDGE_BASE.md` · `apple/docs/design/MACOS_CLIENT_DESIGN.md`（局域网优先；开源/自编译版禁内置共享中继） |
 | 零知识中继与 APNs | `relay/` · `relay/docs/PROTOCOL_V2.md` · 自建见 `relay/README.md`；多租户公网运维仅在私有 agentsync |
@@ -76,20 +76,19 @@ Read only the relevant section (via TOC/anchor) of documents whose described con
 （当前无待补充项；开源自建中继看 `relay/README.md`；维护者公网运维只在私有 agentsync，禁止当开源默认地址。覆盖度扫描必须跳过 `apple/.derivedData*`。）
 
 <!-- project-owned: runtime-support -->
-## 分级闭环与跨端缺陷修复（2026-12-13 分级更新）
+## 三端行为同步与分级闭环
 
-按改动影响面分两档执行验收，避免单端小修背全套三端与全运行时开销：
+Mac、iPhone、TUI 三端共享同一套产品行为契约。按改动影响面分两档执行同步与验收：
 
-- **T1 单端外壳 / 局部样式修复**（仅改 `apple/macOS/`、`apple/iOS/`、`corral-tui/` 单个外壳视图或纯局部样式，不涉及共享逻辑、协议或状态机）：仅对受影响端做编译、对应单测与真实窗口路径验收并交付（Mac 优先走 `dev-run plan --intent build` + `python3 scripts/mac_verify.py --scenario <name>`），免除跨三端复查与全 6 运行时矩阵验。
-- **T2 共享层 / 协议 / 状态机 / 跨端行为修复**（改 `cli/`、`SeshKit`、`apple/Shared/` 或核心输入/会话/模型/同步状态机）：按同场景排查其余两端，同样存在的一并修复并逐端验收，交付写明每端结论（已修 / 不复现 / 无此功能）：
-  - **开发机侧**（`cli/` / SeshKit）：修一处三端受益，仍须在受影响端验收。
-  - **`apple/Shared/`**：修一处覆盖 iPhone 与 Mac，两端均须真机/真窗验收并一起安装（iPhone 走 `ios-deliver`，Mac 本机安装）；`#if os(...)` 与 `Shared/UI/Platform/` 仅影响单端。
-  - **各端外壳**（`apple/iOS/`、`apple/macOS/`、TUI）：同类跨端功能缺陷须逐端对照行为。
+- **T1 纯单端外壳 / 局部样式改动**（仅改 `apple/macOS/`、`apple/iOS/`、`corral-tui/` 单个外壳视图的布局、配色或平台专属交互，不改变任何跨端产品规则、共享逻辑、协议或状态机）：仅对受影响端编译、跑对应单测并做真实窗口验收交付（Mac 优先走 `dev-run plan --intent build` + `python3 scripts/mac_verify.py --scenario <name>`），免除三端同步与全 6 运行时矩阵验。
+- **T2 跨端行为、共享层、协议与状态机改动**（凡新增/修改/重构/修复任一端的功能逻辑、列表投影/排序/分组/折叠/筛选、状态圆点、关注与未读、会话/分屏操作，或改动 `cli/`、`SeshKit`、`apple/Shared/`）：**默认必须在同回合同步覆盖 Mac、iPhone、TUI 三端**，仅在用户显式限定单端或某端无此能力时例外：
+  - **逐端代码对照与回归**：Apple（`apple/Shared/`、`apple/macOS/`、`apple/iOS/`）与 TUI（`cli/corral-rs/crates/corral-tui/`）分属两套实现，改动或重构一端时必须打开另一端对应实现逐项核对行为等价性，并在各改动端补齐对应回归测试，禁止只改一端或假设另一端天然一致。
+  - **分层交付与逐端结论**：`cli/` / `SeshKit` 改动须在受影响端验收；`apple/Shared/` 改动覆盖 iPhone 与 Mac，两端均须真机/真窗验收并一起安装（iPhone 走 `ios-deliver`，Mac 本机安装；`#if os(...)` 与 `Shared/UI/Platform/` 仅影响单端）。所有 T2 交付必须逐一写明 **Mac / iPhone / TUI** 三端结论（已同步 / 已一致 / 无此功能 / 用户限定单端）。
 
 ## 运行时支持（Corral 产品边界，永久）
 
 - **活跃 allowlist（仅 6 个）**：Claude Code、Codex、OpenCode、Cursor、Pi、Antigravity；新增须用户显式决策。
-- **全运行时闭环验收（适用于 T2 运行时控制/扫描/投递/模型切换改动）**：涉及多运行时控制或会话解析的修复完成后，须对全部已安装的活跃运行时逐一做实机端到端验证；纯单端外壳 UI 修复（T1）不触发全运行时矩阵。个别运行时无对应能力或未安装时写明原因。
+- **全运行时排查、修复与闭环验收（适用于 T2 运行时控制/扫描/投递/模型切换改动）**：Corral 中任一运行时出现同类问题时，必须先全量排查全部 6 个活跃运行时并一并修复，修复完成后对全部已安装的活跃运行时逐一做实机端到端验证；纯单端外壳 UI 修复（T1）不触发全运行时矩阵。个别运行时无对应能力或未安装时写明原因。
 - **Kimi dormant**：源码/磁盘/历史文件保留不删，但不维护、不新增功能、不在任何用户可见入口出现（新建/选择器/筛选/接力/恢复/列表/详情均隐藏）；程序化兼容调用可保留。
 - **中间层边界（永久，2026-11-27 机主裁定）**：Corral 作为运行时无关中间层，**禁止把 Corral 能力做成各运行时的插件、Hook 或扩展**（Claude Code Hook / Pi Extension / OpenCode Plugin 等）；唯一存量例外是 Pi 的 `corral-session-identity`（见 `PI_SESSION_IDENTITY_EXTENSION_DESIGN.md`）。
 
@@ -126,13 +125,13 @@ Read the documents whose described content is relevant before deciding or editin
 
 ## 开发、验证与发版
 
-- **当前实现**：纯 Rust 单一 Workspace（`corral-rs/`，含 `corral-core` / `corral-tmux` / `corral-daemon` / `corral-remote` / `corral-cli` / `corral-tui`）；Python 仅保留于 `scripts/` 与 `plugins/workflow/`。旧 Python `src/corral/` 与 `pickup` 入口已移除（禁加回 `pickup` 入口）。
+- **当前实现**：纯 Rust 单一 Workspace（`corral-rs/`，含 `corral-core` / `corral-tmux` / `corral-daemon` / `corral-remote` / `corral-cli` / `corral-tui`）；Python 仅保留于 `scripts/` 与 `plugins/smartlist/`。旧 Python `src/corral/`、`pickup` 入口与 `workflow` 插件已移除（禁加回）。
 - **门禁验证**：改动后运行 `python3 scripts/ci-test.py`（执行 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、二进制冒烟与 `corral-tui-rs --demo --render-test 80x24 / --bench`；含源码+环境双指纹完整戳）。用户可见 UI / 终端 / 扫描改动须走真实界面/tmux/真实记录验收，截图与日志禁含真实会话正文。
 - **提交与发版**：验证后提交推送自己改动至 `origin` 与 `github`，禁动其他 Agent 未提交文件；确认本机 `corral --version` 已加载新构建并在受影响端验收。发版一律走 `scripts/release.py`（[发版手册](docs/RELEASE_RUNBOOK.md)），禁手改版本文件或以 CI 队列代实际发布。
 
 ## 领域地图（doc-init）
 
-<!-- 覆盖度复核基线：2026-12-05 · 纯 Rust 单一 Workspace（corral-rs）+ workflow Python 插件 -->
+<!-- 覆盖度复核基线：2026-12-14 · 纯 Rust 单一 Workspace（corral-rs）+ smartlist Python 插件 -->
 
 | 领域 | 入口锚点 |
 |------|---------|
@@ -144,7 +143,7 @@ Read the documents whose described content is relevant before deciding or editin
 | 跨助手接力、直启与控制 | `corral-rs/crates/corral-core/src/{handoff.rs,direct_launch.rs,identity.rs,control.rs,a2a.rs}` · `corral-rs/crates/corral-cli/src/{main.rs,runs.rs}` |
 | 远程服务与协议 | `corral-rs/crates/corral-remote/src/` · `docs/REMOTE_KNOWLEDGE_BASE.md` |
 | 后台守护（标题/回收/推送） | `corral-rs/crates/corral-daemon/src/{titlegen.rs,reclaim.rs,push.rs}` · `corral-rs/crates/corral-core/src/paths.rs` |
-| 插件与工作流编排 | `corral-rs/crates/corral-core/src/plugins.rs` · `plugins/workflow/src/corral_workflow/` · `docs/design/CORRAL_WORKFLOW_DESIGN.md` |
+| 插件系统 | `corral-rs/crates/corral-core/src/plugins.rs` · `docs/design/PLUGIN_ARCHITECTURE_DESIGN.md` |
 | 开源发布、CI 与隐私 | `scripts/{release.py,ci-test.py,build-dist.sh}` · `docs/RELEASE_RUNBOOK.md` · `.github/workflows/test.yml` · `PRIVACY.md` |
 
 ## 待补充知识库（doc-init backlog）

@@ -264,11 +264,9 @@ fn apple_protocol_batch1_rpcs_and_local_hints() {
         assert!(skills["skills"].is_array());
     }
 
-    // 5. Batch 2 plugin/workflow/quotas read-only endpoints return graceful structured responses
+    // 5. Batch 2 plugin/quotas read-only endpoints return graceful structured responses
     let pl = call("plugin.list", json!({}));
     assert!(pl["plugins"].is_array());
-    let wf = call("workflow.list", json!({}));
-    assert!(wf["workflows"].is_array());
     let q = call("quotas.snapshot", json!({}));
     assert!(q["available"].is_boolean());
     assert!(q["fetched_at"].is_number());

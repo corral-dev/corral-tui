@@ -1,12 +1,17 @@
 //! Composable Modal Stack for overlays, pickers, session actions, and plugins.
 
-use crate::infra::data::RecentCombo;
+use crate::infra::data::{RecentCombo, ToolCallItem};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
 pub enum ActionChoice {
     Header(String),
+    SwitchPaneMode {
+        to_terminal: bool,
+        available: bool,
+        unavailable_text: Option<String>,
+    },
     ExportJsonl,
     CopySession {
         available: bool,
@@ -33,7 +38,8 @@ impl ActionChoice {
         match self {
             Self::Header(_) => false,
             Self::ExportJsonl | Self::DeleteSession | Self::NewFromHistory { .. } => true,
-            Self::CopySession { available, .. }
+            Self::SwitchPaneMode { available, .. }
+            | Self::CopySession { available, .. }
             | Self::RestartSession { available, .. }
             | Self::CopyCorralId { available, .. } => *available,
         }
@@ -254,6 +260,25 @@ pub enum Modal {
     LanguagePicker {
         cursor: usize,
     },
+    Quotas {
+        scroll: usize,
+    },
+    ToolActivity {
+        tools: Vec<ToolCallItem>,
+        cursor: usize,
+        selected_idx: Option<usize>,
+        detail_scroll: usize,
+        max_detail_scroll: usize,
+    },
+    ModelPicker {
+        session_key: String,
+        runtime: String,
+        models: Vec<corral_core::model_switch::ModelOption>,
+        model_cursor: usize,
+        effort_cursor: usize,
+        current_model: Option<String>,
+        current_effort: Option<String>,
+    },
 }
 
 impl Modal {
@@ -269,6 +294,9 @@ impl Modal {
             Self::NewPaneMenu { .. } => "New pane",
             Self::Settings { .. } => "Settings",
             Self::LanguagePicker { .. } => "Language",
+            Self::Quotas { .. } => "Quotas",
+            Self::ToolActivity { .. } => "ToolActivity",
+            Self::ModelPicker { .. } => "ModelPicker",
         }
     }
 }

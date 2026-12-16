@@ -171,10 +171,9 @@ Coordinate parallel agents safely from one workspace: discover sibling sessions 
 **Also built in:**
 
 - **Zero-config cross-network P2P (`corral remote pair`):** Scan once from iPhone or Mac—connects directly over LAN on the same Wi-Fi and automatically punches through NAT over QUIC (`iroh`) with stateless relay fallback when you leave home. Supports self-hosted `iroh-relay` (`--p2p-relay-url`) and `--no-p2p` opt-out.
-- **Background workflows (`corral workflow`):** Multi-stage Python DAG playbooks with capability routing, automatic rate-limit fallback (`claude` → `codex`), and resumable checkpoints isolated from your interactive session list.
 - **Weekly activity card (`corral flex`):** Local 7-day token & activity summary across all six assistants (`s` saves a 1200×630 PNG), powered by [agentflex](https://github.com/corral-dev/agentflex).
 - **Scriptable JSON/TSV/JSONL contract:** `corral list --compact`, `corral search "term" --deep`, and `corral show <id>` for automation and coding agents.
-- **Official plugin runtime (`corral plugin`):** Bundles `smartlist`, `workflow`, `a2a`, and `subswap` with automatic dependency checks.
+- **Official plugin runtime (`corral plugin`):** Bundles `smartlist`, `a2a`, and `subswap` with automatic dependency checks.
 
 ---
 
@@ -216,7 +215,7 @@ corral flex                        # animated 7-day activity card (`s` saves PNG
 corral remote pair                 # pair with optional native Mac / iPhone clients
 ```
 
-See [docs/SKILL.md](docs/SKILL.md) for JSON/TSV/JSONL schemas and workflow/A2A contracts.
+See [docs/SKILL.md](docs/SKILL.md) for JSON/TSV/JSONL schemas and A2A contracts.
 
 ---
 

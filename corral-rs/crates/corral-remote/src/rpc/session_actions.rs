@@ -1160,13 +1160,23 @@ pub fn handle_session_action_rpc(
             } else {
                 None
             };
-            let delivery = match target {
-                Some((state, id)) if state == "working" => {
-                    corral_core::control::steering::steer(&backend, &pane, runtime, &id, text)
+            let delivery = if !submit {
+                // Interactive terminal paste (`⌘V` / dictation): paste immediately
+                // via `tmux paste-buffer -p` under the pane lock without chat-composer
+                // readiness waits or dialog heuristics.
+                backend.acquire_pane_lock(&pane).and_then(|_lock| {
+                    crate::terminal::paste_raw_terminal_text(&pane, text)
+                        .map_err(seshctl_core::errors::ControlError::unavailable)
+                })
+            } else {
+                match target {
+                    Some((state, id)) if state == "working" => {
+                        corral_core::control::steering::steer(&backend, &pane, runtime, &id, text)
+                    }
+                    other => submit_input_text(&backend, &pane, text, runtime, submit, || {
+                        other.map(|(state, _)| state)
+                    }),
                 }
-                other => submit_input_text(&backend, &pane, text, runtime, submit, || {
-                    other.map(|(state, _)| state)
-                }),
             };
             match delivery {
                 Ok(()) => {

@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::paths::plugins_dir;
 
@@ -428,19 +429,89 @@ pub fn set_plugin_enabled_in(
         .context("plugin disappeared after index rebuild")
 }
 
+fn should_skip_plugin_entry(name: &std::ffi::OsStr, is_dir: bool) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    if matches!(s, ".venv" | "__pycache__" | ".pytest_cache" | ".DS_Store") {
+        return true;
+    }
+    if is_dir && s == "tests" {
+        return true;
+    }
+    !is_dir && s.ends_with(".pyc")
+}
+
+fn collect_plugin_files_for_hash(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if should_skip_plugin_entry(&entry.file_name(), ty.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        if ty.is_dir() {
+            collect_plugin_files_for_hash(root, &path, out)?;
+        } else if ty.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+/// Computes a deterministic SHA-256 content fingerprint over a bundled plugin source directory.
+pub fn compute_plugin_dir_fingerprint(src_dir: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    collect_plugin_files_for_hash(src_dir, src_dir, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (rel, path) in files {
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("failed reading plugin file {}", path.display()))?;
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update([0u8]);
+        hasher.update(&bytes);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(7 + digest.len() * 2);
+    hex.push_str("sha256:");
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Returns the recorded bundled content fingerprint for an installed plugin entry, if any.
+pub fn bundle_fingerprint_of(entry: &PluginIndexEntry) -> Option<&str> {
+    entry
+        .source
+        .as_ref()
+        .and_then(|s| s.get("bundle_fingerprint"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
-        let fname = entry.file_name();
-        if matches!(
-            fname.to_str(),
-            Some(".venv" | "__pycache__" | ".pytest_cache" | ".DS_Store")
-        ) {
+        let ty = entry.file_type()?;
+        if should_skip_plugin_entry(&entry.file_name(), ty.is_dir()) {
             continue;
         }
-        let ty = entry.file_type()?;
-        let dst_path = dst.join(fname);
+        let dst_path = dst.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &dst_path)?;
         } else if ty.is_file() {
@@ -494,12 +565,22 @@ pub fn install_plugin_from_dir(
     Ok((name, entry))
 }
 
-/// Installs a plugin from a local directory and writes/overrides `source` metadata.
+/// Installs a plugin from a local directory and writes/overrides `source` metadata atomically.
 fn install_plugin_from_dir_with_source(
     src_dir: &Path,
     plugins_root: &Path,
     name_override: Option<&str>,
     source_meta: Value,
+) -> Result<(String, PluginIndexEntry)> {
+    install_plugin_from_dir_with_options(src_dir, plugins_root, name_override, source_meta, None)
+}
+
+fn install_plugin_from_dir_with_options(
+    src_dir: &Path,
+    plugins_root: &Path,
+    name_override: Option<&str>,
+    source_meta: Value,
+    enabled_override: Option<bool>,
 ) -> Result<(String, PluginIndexEntry)> {
     let manifest_path = src_dir.join("plugin.json");
     if !manifest_path.is_file() {
@@ -507,6 +588,12 @@ fn install_plugin_from_dir_with_source(
     }
     let raw = std::fs::read_to_string(&manifest_path)?;
     let mut val: Value = serde_json::from_str(&raw)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("source".to_string(), source_meta);
+        if let Some(flag) = enabled_override {
+            obj.insert("enabled".to_string(), Value::Bool(flag));
+        }
+    }
     let manifest: PluginManifest = serde_json::from_value(val.clone())?;
     let name = name_override
         .map(str::trim)
@@ -516,22 +603,67 @@ fn install_plugin_from_dir_with_source(
     if name.is_empty() || name.contains('/') || name.contains("..") {
         bail!("invalid plugin name: {name}");
     }
+    std::fs::create_dir_all(plugins_root)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
     let dst_dir = plugins_root.join(&name);
-    if dst_dir.exists() {
-        std::fs::remove_dir_all(&dst_dir)?;
+    let staging_dir = plugins_root.join(format!(".staging-{name}-{pid}-{nanos}"));
+    let backup_dir = plugins_root.join(format!(".backup-{name}-{pid}-{nanos}"));
+
+    if let Err(err) = copy_dir_recursive(src_dir, &staging_dir) {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
     }
-    copy_dir_recursive(src_dir, &dst_dir)?;
-    if let Some(obj) = val.as_object_mut() {
-        if !obj.contains_key("source") {
-            obj.insert("source".to_string(), source_meta);
-            let _ = std::fs::write(
-                dst_dir.join("plugin.json"),
-                serde_json::to_vec_pretty(&val)?,
-            );
+    if let Err(err) = std::fs::write(
+        staging_dir.join("plugin.json"),
+        serde_json::to_vec_pretty(&val)?,
+    ) {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err.into());
+    }
+
+    let preserve_venv = dst_dir.join(".venv").is_dir()
+        && std::fs::read(dst_dir.join("pyproject.toml")).ok()
+            == std::fs::read(staging_dir.join("pyproject.toml")).ok();
+
+    let had_existing = dst_dir.exists();
+    if had_existing {
+        if let Err(err) = std::fs::rename(&dst_dir, &backup_dir) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(err.into());
         }
     }
+    if let Err(err) = std::fs::rename(&staging_dir, &dst_dir) {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        if had_existing {
+            let _ = std::fs::rename(&backup_dir, &dst_dir);
+        }
+        return Err(err.into());
+    }
+    if preserve_venv && backup_dir.join(".venv").is_dir() && !dst_dir.join(".venv").exists() {
+        let _ = std::fs::rename(backup_dir.join(".venv"), dst_dir.join(".venv"));
+    }
     provision_python_venv_if_needed(&dst_dir, &manifest);
-    let idx = rebuild_plugin_index_in(plugins_root)?;
+
+    let idx = match rebuild_plugin_index_in(plugins_root) {
+        Ok(idx) => idx,
+        Err(err) => {
+            if had_existing {
+                if preserve_venv && dst_dir.join(".venv").is_dir() {
+                    let _ = std::fs::rename(dst_dir.join(".venv"), backup_dir.join(".venv"));
+                }
+                let _ = std::fs::remove_dir_all(&dst_dir);
+                let _ = std::fs::rename(&backup_dir, &dst_dir);
+            }
+            return Err(err);
+        }
+    };
+    if had_existing {
+        let _ = std::fs::remove_dir_all(&backup_dir);
+    }
     let entry = idx
         .plugins
         .get(&name)
@@ -895,7 +1027,7 @@ fn provision_python_venv_if_needed(dst_dir: &Path, manifest: &PluginManifest) {
     }
 }
 
-pub const OFFICIAL_CATALOG_NAMES: &[&str] = &["workflow", "smartlist", "subswap", "a2a"];
+pub const OFFICIAL_CATALOG_NAMES: &[&str] = &["smartlist", "subswap", "a2a"];
 /// Official plugins automatically provisioned once on fresh setups so brand-new users get
 /// them enabled out of the box without overriding later user disable/remove decisions.
 pub const DEFAULT_ENABLED_OFFICIAL_PLUGINS: &[&str] = &["smartlist"];
@@ -946,15 +1078,110 @@ fn mark_default_plugin_bootstrapped_in(plugins_root: &Path, name: &str) {
     }
 }
 
+fn official_source_meta(name: &str, src: &Path, bundle_fp: Option<&str>) -> Value {
+    let mut meta = json!({
+        "type": "official",
+        "official_name": name,
+        "path": src,
+    });
+    if let Some(fp) = bundle_fp {
+        meta["bundle_fingerprint"] = Value::String(fp.to_string());
+    }
+    meta
+}
+
+fn is_official_managed_install(name: &str, entry: &PluginIndexEntry, bundled_src: &Path) -> bool {
+    if !OFFICIAL_CATALOG_NAMES.contains(&name) {
+        return false;
+    }
+    let Some(src_val) = entry.source.as_ref() else {
+        return true;
+    };
+    let kind = src_val.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind != "local" {
+        return true;
+    }
+    let Some(recorded_path) = src_val.get("path").and_then(Value::as_str) else {
+        return true;
+    };
+    let rec = Path::new(recorded_path);
+    if !rec.exists() {
+        return true;
+    }
+    let norm_rec = recorded_path.replace('\\', "/").to_ascii_lowercase();
+    if norm_rec.contains("/share/corral/plugins/") || norm_rec.contains("/cellar/corral/") {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(rec),
+        std::fs::canonicalize(bundled_src),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => rec == bundled_src,
+    }
+}
+
+/// Resolves bundled official plugin source directory, manifest, and content fingerprint.
+pub fn bundled_official_plugin_info(name: &str) -> Option<(PathBuf, PluginManifest, String)> {
+    let src = find_official_plugin_source(name)?;
+    let raw = std::fs::read_to_string(src.join("plugin.json")).ok()?;
+    let manifest: PluginManifest = serde_json::from_str(&raw).ok()?;
+    let fp = compute_plugin_dir_fingerprint(&src).ok()?;
+    Some((src, manifest, fp))
+}
+
+/// Synchronizes already-installed official-managed plugins (`smartlist`, `subswap`, `a2a`)
+/// whenever the bundled official plugin source's content fingerprint changed across a Corral
+/// upgrade. Preserves each plugin's `enabled` state and ignores explicit user custom forks.
+pub fn sync_official_plugins_in(plugins_root: &Path) -> Vec<String> {
+    let idx = load_plugin_index_from(plugins_root);
+    let mut synced = Vec::new();
+    for &name in OFFICIAL_CATALOG_NAMES {
+        let Some(entry) = idx.plugins.get(name) else {
+            continue;
+        };
+        let Some(src) = find_official_plugin_source(name) else {
+            continue;
+        };
+        if !is_official_managed_install(name, entry, &src) {
+            continue;
+        }
+        let Ok(src_fp) = compute_plugin_dir_fingerprint(&src) else {
+            continue;
+        };
+        if bundle_fingerprint_of(entry) == Some(src_fp.as_str()) {
+            continue;
+        }
+        let meta = official_source_meta(name, &src, Some(&src_fp));
+        if install_plugin_from_dir_with_options(
+            &src,
+            plugins_root,
+            Some(name),
+            meta,
+            Some(entry.enabled),
+        )
+        .is_ok()
+        {
+            synced.push(name.to_string());
+        }
+    }
+    synced
+}
+
+pub fn sync_official_plugins() -> Vec<String> {
+    sync_official_plugins_in(&plugins_dir())
+}
+
 /// Ensures default-enabled official plugins (currently `smartlist`) are installed once on fresh
-/// setups while preserving any later explicit user `disable` or `remove`.
+/// setups while preserving any later explicit user `disable` or `remove`, and automatically
+/// synchronizes already-installed official-managed plugins when bundled sources change.
 pub fn ensure_default_plugins_installed_in(plugins_root: &Path) -> Vec<String> {
     if crate::paths::corral_env("DISABLE_DEFAULT_PLUGIN_BOOTSTRAP").as_deref() == Some("1") {
         return Vec::new();
     }
     let mut state = load_bootstrap_state_from(plugins_root);
     let idx = load_plugin_index_from(plugins_root);
-    let mut installed = Vec::new();
+    let mut changed = Vec::new();
     let mut state_dirty = false;
 
     for &name in DEFAULT_ENABLED_OFFICIAL_PLUGINS {
@@ -967,17 +1194,12 @@ pub fn ensure_default_plugins_installed_in(plugins_root: &Path) -> Vec<String> {
             continue;
         }
         if let Some(src) = find_official_plugin_source(name) {
-            if install_plugin_from_dir_with_source(
-                &src,
-                plugins_root,
-                Some(name),
-                json!({"type": "official", "official_name": name, "path": src}),
-            )
-            .is_ok()
-            {
+            let src_fp = compute_plugin_dir_fingerprint(&src).ok();
+            let meta = official_source_meta(name, &src, src_fp.as_deref());
+            if install_plugin_from_dir_with_source(&src, plugins_root, Some(name), meta).is_ok() {
                 state.bootstrapped.insert(name.to_string());
                 state_dirty = true;
-                installed.push(name.to_string());
+                changed.push(name.to_string());
             }
         }
     }
@@ -986,14 +1208,20 @@ pub fn ensure_default_plugins_installed_in(plugins_root: &Path) -> Vec<String> {
         state.schema_version = PLUGIN_INDEX_SCHEMA_VERSION;
         save_bootstrap_state_in(plugins_root, &state);
     }
-    installed
+
+    for name in sync_official_plugins_in(plugins_root) {
+        if !changed.contains(&name) {
+            changed.push(name);
+        }
+    }
+    changed
 }
 
 pub fn ensure_default_plugins_installed() -> Vec<String> {
     ensure_default_plugins_installed_in(&plugins_dir())
 }
 
-fn find_official_plugin_source(name: &str) -> Option<PathBuf> {
+pub fn find_official_plugin_source(name: &str) -> Option<PathBuf> {
     if !OFFICIAL_CATALOG_NAMES.contains(&name) {
         return None;
     }
@@ -1057,11 +1285,12 @@ pub fn install_plugin_spec(
         );
     }
     if let Some(cand) = find_official_plugin_source(trimmed) {
+        let src_fp = compute_plugin_dir_fingerprint(&cand).ok();
         return install_plugin_from_dir_with_source(
             &cand,
             plugins_root,
             name_override.or(Some(trimmed)),
-            json!({"type": "official", "official_name": trimmed, "path": cand}),
+            official_source_meta(trimmed, &cand, src_fp.as_deref()),
         );
     }
     bail!("plugin source directory not found for spec: {trimmed}")
@@ -1132,11 +1361,12 @@ pub fn bootstrap_plugins_in(plugins_root: &Path) -> Result<Vec<(String, PluginIn
             continue;
         }
         if let Some(src) = find_official_plugin_source(name) {
+            let src_fp = compute_plugin_dir_fingerprint(&src).ok();
             installed.push(install_plugin_from_dir_with_source(
                 &src,
                 plugins_root,
                 Some(name),
-                json!({"type": "official", "official_name": name, "path": src}),
+                official_source_meta(name, &src, src_fp.as_deref()),
             )?);
         }
     }
@@ -1361,6 +1591,77 @@ mod tests {
         assert!(!load_plugin_index_from(&plugins_root)
             .plugins
             .contains_key("smartlist"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sync_official_plugins_upgrades_stale_install_preserves_disabled_and_skips_custom_fork() {
+        let root = temp_dir("official-sync");
+        let plugins_root = root.join("plugins");
+
+        // 1. Fresh install records bundle_fingerprint.
+        let first = ensure_default_plugins_installed_in(&plugins_root);
+        assert_eq!(first, vec!["smartlist".to_string()]);
+        let idx1 = load_plugin_index_from(&plugins_root);
+        let fp1 = bundle_fingerprint_of(&idx1.plugins["smartlist"])
+            .expect("bundle_fingerprint recorded")
+            .to_string();
+        assert!(fp1.starts_with("sha256:"));
+
+        // 2. Simulate legacy pre-1.0.35 install: strip bundle_fingerprint & inject stale marker file.
+        let manifest_path = plugins_root.join("smartlist/plugin.json");
+        let mut val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        val["source"] = json!({"type": "official", "official_name": "smartlist", "path": "/nonexistent/Cellar/1.0.33/smartlist"});
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+        std::fs::write(plugins_root.join("smartlist/STALE_OLD_CODE"), "old").unwrap();
+        rebuild_plugin_index_in(&plugins_root).unwrap();
+
+        let synced = ensure_default_plugins_installed_in(&plugins_root);
+        assert_eq!(synced, vec!["smartlist".to_string()]);
+        assert!(!plugins_root.join("smartlist/STALE_OLD_CODE").exists());
+        let idx2 = load_plugin_index_from(&plugins_root);
+        assert!(idx2.plugins["smartlist"].enabled);
+        assert_eq!(
+            bundle_fingerprint_of(&idx2.plugins["smartlist"]),
+            Some(fp1.as_str())
+        );
+
+        // 3. Stale fingerprint while disabled upgrades code WITHOUT re-enabling.
+        set_plugin_enabled_in(&plugins_root, "smartlist", false).unwrap();
+        let mut val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        val["source"]["bundle_fingerprint"] = json!("sha256:0000stale");
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+        std::fs::write(plugins_root.join("smartlist/STALE_DISABLED"), "old").unwrap();
+        rebuild_plugin_index_in(&plugins_root).unwrap();
+
+        let synced_disabled = ensure_default_plugins_installed_in(&plugins_root);
+        assert_eq!(synced_disabled, vec!["smartlist".to_string()]);
+        assert!(!plugins_root.join("smartlist/STALE_DISABLED").exists());
+        let idx3 = load_plugin_index_from(&plugins_root);
+        assert!(
+            !idx3.plugins["smartlist"].enabled,
+            "auto-sync must preserve disabled state"
+        );
+        assert_eq!(
+            bundle_fingerprint_of(&idx3.plugins["smartlist"]),
+            Some(fp1.as_str())
+        );
+
+        // 4. Custom user-local fork directory is NOT overwritten by auto-sync.
+        let custom_fork = root.join("my-custom-smartlist");
+        std::fs::create_dir_all(&custom_fork).unwrap();
+        let mut val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        val["source"] = json!({"type": "local", "path": custom_fork});
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+        std::fs::write(plugins_root.join("smartlist/CUSTOM_MARKER"), "keep").unwrap();
+        rebuild_plugin_index_in(&plugins_root).unwrap();
+
+        assert!(ensure_default_plugins_installed_in(&plugins_root).is_empty());
+        assert!(plugins_root.join("smartlist/CUSTOM_MARKER").exists());
 
         let _ = std::fs::remove_dir_all(root);
     }

@@ -1,7 +1,7 @@
 # Corral Workflow Orchestration Design
 
-Status: **Phase 1, Phase 2A (remote `workflow.*` RPC + Mac DAG canvas), Phase 2.5 (durability & gate identity), and live dual-runtime acceptance are implemented on `main` (isolated in the `workflow` plugin). Phase 2B/3 expansion is intentionally held under the 2026-12-14 complexity-restraint direction below.**
-Section §0 captures the owner's first-principles purpose and UI/architecture restraint; §1 records the earlier 2026-11-27 adopted decisions; §§2–7 describe the implemented host engine, capability catalog, circuit-breaker, pure-CLI and session-hiding contracts; §8 describes the Mac visual flowchart and remote protocol; §9 tracks delivery and verification status.
+Status: **Removed from codebase (owner decision 2026-12-14).** The `workflow` plugin (`cli/plugins/workflow/`), `workflow.*` remote RPC fallbacks, and Mac/Shared workflow UI (`apple/macOS/Workflows/`, `apple/Shared/*/Workflows/`, `RemoteClient+Workflows.swift`) have been deleted from `cli/` and `apple/`.
+Section §0 records the formal removal decision, the four first-principles LLM limitations, the Skill-style capability-to-model index direction, and the exploratory pivot toward sleep-time memory / user profiling / preferred expression style; §§1–9 are retained solely as historical reference for the removed design.
 
 For single-session delegation primitives and host-neutral control boundaries, see [Agent session delegation](AGENT_SESSION_DELEGATION_DESIGN.md) and `~/Codes/SeshCtl/docs/CONTRACT.md`. For the adjacent human-driven idea canvas, see [Web Task Butler](WEB_TASK_BUTLER_DESIGN.md).
 
@@ -10,7 +10,7 @@ For single-session delegation primitives and host-neutral control boundaries, se
 
 ## Contents
 
-- [0. First-principles purpose and complexity restraint (Owner direction 2026-12-14)](#0-first-principles-purpose-and-complexity-restraint-owner-direction-2026-12-14)
+- [0. Retirement of Workflow direction and strategic pivot (Owner decision 2026-12-14)](#0-retirement-of-workflow-direction-and-strategic-pivot-owner-decision-2026-12-14)
 - [1. Adopted owner decisions (2026-11-27)](#1-adopted-owner-decisions-2026-11-27)
 - [2. Layer ownership and boundaries](#2-layer-ownership-and-boundaries)
 - [3. Capability abstraction, local discovery, cloud registry, and routing metadata (`agent-friendly-cli`)](#3-capability-abstraction-local-discovery-cloud-registry-and-routing-metadata-agent-friendly-cli)
@@ -22,26 +22,47 @@ For single-session delegation primitives and host-neutral control boundaries, se
 - [9. Phased delivery and verification gates](#9-phased-delivery-and-verification-gates)
 - [10. References](#10-references)
 
-## 0. First-principles purpose and complexity restraint (Owner direction 2026-12-14)
+## 0. Retirement of Workflow direction and strategic pivot (Owner decision 2026-12-14)
 
-### Why Workflow exists
+### Decision: retire `Workflow` as a Corral product concept
 
-Workflow exists solely to compensate for four concrete defects of current LLM coding agents:
+- **Owner ruling:** Corral formally retires the `Workflow` orchestration direction. Explicit workflow/DAG orchestration forces legacy software-engineering abstractions onto modern LLM agents and adds conceptual and UI weight that is not justified in everyday use.
+- **Removed scope:** The `workflow` plugin (`cli/plugins/workflow/`), `workflow.*` remote RPC special-cases, Mac DAG canvas/inspector (`apple/macOS/Workflows/`), Shared workflow models/feed (`apple/Shared/*/Workflows/`), and workflow localizations have been removed from the repositories. Do not reintroduce heavy workflow/DAG orchestration UI or Phase 2B/3 features.
 
-1. **Context-window limits:** Long-horizon tasks lose direction and complex multi-part work fails to finish reliably without clean stage boundaries and compressed state handoffs.
+### First-principles root analysis (the four LLM defects)
+
+The original motivation for multi-agent orchestration reduces to compensating for four concrete limitations of current LLM coding agents:
+
+1. **Context-window limits:** Long-horizon tasks lose direction and complex multi-part work fails to finish reliably without clean stage boundaries and compressed handoffs.
 2. **Heterogeneous model specialization:** Different models excel at different tasks (for example, adversarial code review, high-bar visual/UI taste, or obedient execution of a well-scoped plan).
 3. **Single-session attention dilution:** A single conversation loses focus across competing concerns (for example, an agent immersed in backend engineering has degraded attention for UI aesthetics); distinct concerns need isolated, fresh-eyes perspectives.
 4. **Cost reduction:** Intelligent subtask routing automatically matches each step to the most suitable and cost-effective model.
 
-### Design and UX restraint
+Why a dedicated `Workflow` concept fails this test:
 
-- **Compensate invisibly; do not turn the user into an orchestration operator.** Because all four motivations above are execution-layer compensations for LLM limitations, orchestration plumbing should stay behind the scenes. Surfacing scheduling, routing tables, multi-pane monitors, or DAG graphs as primary user-facing UI shifts the cost of model defects back onto human cognitive load.
-- **Keep Sessions as the single everyday mental model.** Future workflow work should preserve a lightweight, session-centric experience (start easily, notify only when human judgment is genuinely blocked, present results cleanly) rather than adding orchestration dashboards, bot-team rosters, or multi-column workflow consoles.
 - **Competitor and self-assessment evidence (2026-12-14):**
-  - *T3 Code Workflows* (Labs): durable TypeScript scripts + `Needs you / Running / All` inbox + step list + multi-tab live transcripts + `Settings → Delegation → Roles` matrix — stacks 3–4 simultaneous panes and dense role-routing forms that are visually heavy to parse.
+  - *T3 Code Workflows* (Labs): durable TypeScript scripts + `Needs you / Running / All` inbox + step list + multi-tab live transcripts + `Settings → Delegation → Roles` matrix — stacks 3–4 simultaneous panes and dense role-routing forms.
   - *Orca Orchestration*: CLI coordinator (`run-create` / `task-create` / `worker-start`) + `Bots` team groups + grouped right-pane worker tabs + floating `"N elsewhere"` popovers — fragments attention across overlapping workspace concepts.
-  - *Corral Phase 1–2.5 implementation*: over-engineered relative to real usage (cloud capability registry, optimistic-lock override CLI, shared circuit breaker, multi-day gate-identity machinery, and ~75 KB of Mac zoomable DAG canvas/inspector code vs. minimal everyday usage).
-- **Evolution bias:** Defects #1 (context length) and #4 (token cost) are progressively compressed as base models improve; defects #2 (cross-model specialization) and #3 (attention/perspective isolation) are structurally durable. Favor thin, easily trimmable mechanisms over heavyweight orchestration UI. Keep the existing `workflow` plugin isolated and pause Phase 2B/3 expansion unless concrete daily friction justifies a minimal addition or simplification.
+  - *Corral Phase 1–2.5 implementation*: over-engineered relative to real usage (cloud capability registry, optimistic-lock override CLI, shared circuit breaker, multi-day gate-identity machinery, and ~75 KB of Mac zoomable DAG canvas/inspector code vs. 5 local acceptance runs and zero routine daily use).
+- **Reduces to Skills + thin delegation:** Even stripped down to a user-facing butler agent coordinating sub-agents via plain Markdown SOPs and task-directory files for context handoff, the procedure is indistinguishable from an ordinary **Skill** plus thin cross-runtime delegation. Keeping a separate `Workflow` abstraction creates unnecessary conceptual overhead.
+- **Evolution bias:** Defects #1 (context length) and #4 (token cost) are progressively compressed as base models improve; defects #2 (cross-model specialization) and #3 (attention/perspective isolation) are structurally durable.
+
+### Durable reusable direction: Skill-style capability-to-model index (open design)
+
+- **Core idea:** Rather than rigid enum capability tags (`strengths`, `avoid_for`, `cost_tier`) and multi-layer `profile → candidates` ranking indirection (§3), model routing should use a flat **Skill-`description`-style semantic index** mapping concrete AgentRuntime model handles to concise natural-language routing descriptions.
+- **Minimal entry shape:**
+  - **Executable handle:** `(runtime, model, optional effort)` — reasoning effort materially changes capability and cost. Expose only entries installed and usable on the host.
+  - **Skill-style `description`:** High-signal natural language stating **niche strengths, conversational quality, cost/speed profile, triggering preconditions, and anti-patterns**, capturing real-world nuance rigid enums cannot express:
+    - *User-facing butler quality ("speaks natural human language"):* explicitly encode communication naturalness so robotic-sounding models (e.g., the GPT-6.2 series) are excluded from user-facing coordinator roles.
+    - *Niche technical superpowers:* e.g., Codex `astra 6.3 medium` excels at graphics reverse-engineering, 3D modeling reasoning, and rigorous code review.
+    - *Conditional low-cost execution:* e.g., Pi `opencode/deepseek-v4.1` is very cheap and fits code-implementation tasks **once the plan is already clearly specified** (not open-ended exploration or visual taste).
+- **Decoupled reuse:** Belongs to Corral's shared routing layer (user-owned, refined from real usage) so ordinary Skills and single-session delegation (`corral run`) can consume it directly without any workflow engine. Schema and curation mechanism remain undecided.
+
+### Exploratory product pivot (2026-12-14, not yet designed for implementation)
+
+- **Direction:** Instead of investing in workflow orchestration, explore shifting Corral's personal-agent effort toward **sleep-time memory consolidation, local user profiling, and preferred expression/communication style** across Corral's 6 runtimes (building on SeshKit's cross-runtime session history and `corral recall`).
+- **Strategic differentiation:** Vendor personal agents (OpenAI `dots`, Meta `Muse`, xAI `Grok Bot`) lock memory and persona inside single-vendor cloud silos; Corral uniquely sees the user's real multi-runtime working history locally and could provide one transparent, user-controlled personal context layer across runtimes.
+- **Governance boundary:** Any future Corral-owned memory/profile design must remain transparent, local, and explicitly user-controlled, respecting the global prohibition on opaque runtime built-in auto-memory (`MEMORY.md` / `autoMemoryEnabled=false`). Detailed design requires explicit owner direction before implementation.
 
 ---
 
@@ -560,6 +581,7 @@ Target platform: macOS 26, Swift 6, `@Observable` (per `apple/AGENTS.md`).
 ### External research consulted (2026-12-14)
 - T3 Code Workflows (Labs) & Orchestrator V2: [T3 Code Workflows docs](https://t3.codes/docs/workflows), [T3 Code Orchestrator V2 guide](https://t3code.org/guides/orchestrator-v2), [T3 Code Discussion #43309](https://github.com/pingdotgg/t3code/discussions/43309)
 - Orca Orchestration & Worktrees: [Orca Orchestration docs](https://orca.dev/docs/cli/orchestration), [Orca Issue #37725](https://github.com/stablyai/orca/issues/37725)
+- Always-on personal AI agents & vendor memory silos: [OpenAI dots explainer](https://www.mindstudio.ai/blog/chatgpt-dots-explained), [Grok Bot vs Meta Muse comparison](https://codepick.dev/en/compare/grok-bot-vs-muse-ai-2026), [Personal AI agent memory comparison (Dec 2026)](https://www.maximem.ai/blog/personal-ai-agents-memory)
 
 ### External research consulted (2026-11-27)
 - Claude Code Dynamic Workflows (`agent`/`parallel`/`pipeline`/`schema`, `ultracode`) and programmatic tool calling: [Claude Code headless docs](https://code.claude.com/docs/en/headless), [Anthropic engineering](https://www.anthropic.com/engineering/writing-tools-for-agents)

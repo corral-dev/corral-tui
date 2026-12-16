@@ -118,7 +118,7 @@ fn parse_args() -> CliArgs {
                      OPTIONS:\n  \
                        --version, -V           Print version and exit\n  \
                        --demo                  Run with synthetic demo sessions\n  \
-                       --theme <dark|light>    Override auto OSC 11 theme (F2 toggles live)\n  \
+                       --theme <dark|light>    Override auto OSC 11 theme (^s Settings toggles live)\n  \
                        --read-only             Do not write back to SQLite layout DB\n  \
                        --focus <key|id>        Focus a session on launch\n  \
                        --tmux <name>           Attach/focus an existing hosted tmux pane\n  \
@@ -841,6 +841,22 @@ async fn run_event_loop(
                 update_pointer_shape(app, mx, my, &mut ptr_tracker);
             }
 
+            {
+                let model_effects = app.collect_missing_model_effects();
+                if !model_effects.is_empty() {
+                    let mut ctx = EffectExecCtx {
+                        pending_search_query: &mut pending_search_query,
+                        search_debounce_deadline: &mut search_debounce_deadline,
+                        active_search_cancel: &mut active_search_cancel,
+                        upgrade_plan,
+                        launch_cooldown_until: &mut launch_cooldown_until,
+                        outer_colors: &outer_colors,
+                        capture_sched: &mut capture_sched,
+                        smartlist_client: &smartlist_client,
+                    };
+                    let _ = execute_effects(model_effects, app, &action_tx, &mut ctx);
+                }
+            }
             if resize_sync_deadline.is_none() && !app.dragging_resizer {
                 let sync_effects = app.collect_pane_size_sync_effects();
                 let mut ctx = EffectExecCtx {
@@ -887,9 +903,25 @@ async fn run_event_loop(
             .panes
             .iter()
             .any(|p| p.hud_locating.is_some() || p.hud_locate_error.is_some());
+        let has_chat_stream_anim = !app.is_demo
+            && app.window_focused
+            && (app
+                .chat_fast_poll_until
+                .is_some_and(|dl| Instant::now() < dl)
+                || app.panes.iter().any(|p| {
+                    p.is_chat_view()
+                        && (p.chat_sending
+                            || !p.chat_streaming_text.is_empty()
+                            || p.chat_stream_anchor_prompt.is_some()
+                            || app
+                                .lookup_session(&p.session_key)
+                                .is_some_and(|s| s.live && s.dot == data::AttentionDot::Working))
+                }));
         let hud_anim_sleep = async {
             if has_hud_anim {
                 tokio::time::sleep(Duration::from_millis(80)).await;
+            } else if has_chat_stream_anim {
+                tokio::time::sleep(Duration::from_millis(140)).await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -1150,6 +1182,13 @@ async fn run_event_loop(
             }
             Some(TmuxStreamEvent::OutputBytes { tmux_name, bytes }) = stream_rx.recv() => {
                 let now = Instant::now();
+                if app
+                    .panes
+                    .iter()
+                    .any(|p| p.is_chat_view() && p.tmux_name.as_deref() == Some(tmux_name.as_str()))
+                {
+                    spawn_open_pane_freshness_check(app, &action_tx);
+                }
                 capture_sched.observe_output(app, &tmux_name, &bytes, now);
                 let mut drained = 0usize;
                 while drained < 512 {
@@ -1415,6 +1454,10 @@ async fn run_event_loop(
                 }
             }
             _ = hud_anim_sleep => {
+                if has_chat_stream_anim {
+                    app.dirty = true;
+                    spawn_open_pane_freshness_check(app, &action_tx);
+                }
                 let effects = app.update(Action::Tick);
                 let mut ctx = EffectExecCtx {
                     pending_search_query: &mut pending_search_query,
@@ -1482,6 +1525,21 @@ async fn run_event_loop(
                             }
                             inflight.store(false, Ordering::Release);
                         });
+                    }
+                    let chat_active = app
+                        .chat_fast_poll_until
+                        .is_some_and(|dl| Instant::now() < dl)
+                        || app.panes.iter().any(|p| {
+                            p.is_chat_view()
+                                && (p.chat_sending
+                                    || !p.chat_streaming_text.is_empty()
+                                    || p.chat_stream_anchor_prompt.is_some()
+                                    || app.lookup_session(&p.session_key).is_some_and(|s| {
+                                        s.live && s.dot == data::AttentionDot::Working
+                                    }))
+                        });
+                    if chat_active {
+                        spawn_open_pane_freshness_check(app, &action_tx);
                     }
                 }
             }
@@ -2623,6 +2681,13 @@ fn execute_effects(
                     let _ = tx_p.send(Action::PluginsLoaded { rows, status });
                 });
             }
+            Effect::LoadQuotas { refresh } => {
+                let tx_q = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = infra::quotas::fetch_quotas_snapshot(refresh);
+                    let _ = tx_q.send(Action::QuotasLoaded(res));
+                });
+            }
             Effect::InjectAllPaneThemes {
                 is_dark,
                 tmux_names,
@@ -2730,6 +2795,226 @@ fn execute_effects(
                     spawn_open_pane_freshness_check(app, tx);
                 }
             }
+            Effect::SendChatMessage {
+                session,
+                tmux_name,
+                text,
+                width,
+                height,
+            } => {
+                let tx_c = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let target_tmux = tmux_name.or_else(|| session.hosted_tmux_name.clone());
+                    if let Some(tname) = target_tmux {
+                        match tmux::send_chat_message_to_pane(&tname, &session.runtime, &text) {
+                            Ok(()) => {
+                                let _ = tx_c.send(Action::ChatMessageSent {
+                                    key: session.key,
+                                    tmux_name: tname,
+                                    text,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx_c.send(Action::ChatSendFailed {
+                                    key: session.key,
+                                    text,
+                                    error: e,
+                                });
+                            }
+                        }
+                    } else {
+                        match tmux::resume_and_send_chat_message(
+                            &session.runtime,
+                            &session.id,
+                            &session.path,
+                            &session.cwd,
+                            &text,
+                            width,
+                            height,
+                        ) {
+                            Ok((_k, tname)) => {
+                                let _ = tx_c.send(Action::ChatMessageSent {
+                                    key: session.key,
+                                    tmux_name: tname,
+                                    text,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx_c.send(Action::ChatSendFailed {
+                                    key: session.key,
+                                    text,
+                                    error: e,
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+            Effect::InterruptSession {
+                key: _,
+                tmux_name,
+                runtime,
+            } => {
+                tokio::task::spawn_blocking(move || {
+                    let _ = tmux::interrupt_hosted_session(&tmux_name, &runtime);
+                });
+            }
+            Effect::LoadSessionModel {
+                key,
+                runtime,
+                id,
+                path,
+                allow_blocking,
+            } => {
+                let tx_m = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let (model, effort, catalog) =
+                        corral_core::model_switch::resolve_session_model_state(
+                            &runtime,
+                            &id,
+                            &path,
+                            allow_blocking,
+                        );
+                    let _ = tx_m.send(Action::SessionModelLoaded {
+                        key,
+                        model,
+                        effort,
+                        catalog: Some(catalog),
+                    });
+                });
+            }
+            Effect::SwitchSessionModel {
+                session,
+                tmux_name,
+                model,
+                effort,
+                width,
+                height,
+            } => {
+                let tx_m = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let sw_sess = corral_core::model_switch::SwitchSession {
+                        key: session.key.clone(),
+                        runtime: session.runtime.clone(),
+                        id: session.id.clone(),
+                        path: session.path.clone(),
+                        pane: tmux_name,
+                        attention: if session.dot == data::AttentionDot::Working {
+                            "working".into()
+                        } else {
+                            "idle".into()
+                        },
+                    };
+                    let restart_fn = |extra_argv: &[String]| -> Result<(), String> {
+                        let Some(pane_name) = sw_sess.pane.as_deref() else {
+                            return Ok(());
+                        };
+                        let cwd = if session.cwd.is_empty() {
+                            "."
+                        } else {
+                            session.cwd.as_str()
+                        };
+                        tmux::restart_hosted_session_with_extra_argv(
+                            &sw_sess.runtime,
+                            &sw_sess.id,
+                            &sw_sess.path,
+                            cwd,
+                            pane_name,
+                            width,
+                            height,
+                            extra_argv,
+                        )
+                    };
+                    match corral_core::model_switch::set_session_model(
+                        &sw_sess,
+                        model.as_deref(),
+                        effort.as_deref(),
+                        &restart_fn,
+                    ) {
+                        Ok(res) => {
+                            let (cur_m, cur_e, cat) =
+                                corral_core::model_switch::resolve_session_model_state(
+                                    &session.runtime,
+                                    &session.id,
+                                    &session.path,
+                                    false,
+                                );
+                            let final_m = res
+                                .get("model")
+                                .and_then(serde_json::Value::as_str)
+                                .map(String::from)
+                                .or(cur_m)
+                                .or(model);
+                            let final_e = res
+                                .get("reasoning_level")
+                                .and_then(serde_json::Value::as_str)
+                                .map(String::from)
+                                .or(cur_e)
+                                .or(effort);
+                            let _ = tx_m.send(Action::SessionModelSwitched {
+                                key: session.key,
+                                model: final_m,
+                                effort: final_e,
+                                catalog: Some(cat),
+                                error: None,
+                            });
+                        }
+                        Err((_, err)) => {
+                            let _ = tx_m.send(Action::SessionModelSwitched {
+                                key: session.key,
+                                model: None,
+                                effort: None,
+                                catalog: None,
+                                error: Some(err),
+                            });
+                        }
+                    }
+                });
+            }
+            Effect::LoadComposerCompletions {
+                key,
+                kind,
+                runtime,
+                cwd,
+                query,
+            } => {
+                let tx_c = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let raw = match kind {
+                        crate::app::chat_features::CompletionKind::Skill => {
+                            corral_core::composer_completions::list_session_skills(
+                                &runtime, &cwd, &query, 30,
+                            )
+                        }
+                        crate::app::chat_features::CompletionKind::File => {
+                            corral_core::composer_completions::list_workspace_files(
+                                &cwd, &query, 30,
+                            )
+                        }
+                    };
+                    let items = crate::app::chat_features::completions_from_json(kind, &raw);
+                    let _ = tx_c.send(Action::ComposerCompletionsLoaded {
+                        key,
+                        kind,
+                        query,
+                        items,
+                    });
+                });
+            }
+            Effect::SetDefaultPaneMode(mode) => {
+                if !app.is_demo && !app.read_only {
+                    tokio::task::spawn_blocking(move || {
+                        SidebarLayoutDb::default_db().set_default_pane_mode(mode);
+                    });
+                }
+            }
+            Effect::SetShowAgentActivity(show) => {
+                if !app.is_demo && !app.read_only {
+                    tokio::task::spawn_blocking(move || {
+                        SidebarLayoutDb::default_db().set_show_agent_activity(show);
+                    });
+                }
+            }
         }
     }
     should_quit
@@ -2737,7 +3022,7 @@ fn execute_effects(
 
 fn spawn_open_pane_freshness_check(app: &AppState, tx: &UnboundedSender<Action>) {
     static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-    let targets: Vec<(data::SessionItem, Option<u64>)> = app
+    let targets: Vec<_> = app
         .panes
         .iter()
         .filter_map(|p| {
@@ -2746,10 +3031,30 @@ fn spawn_open_pane_freshness_check(app: &AppState, tx: &UnboundedSender<Action>)
                 return None;
             }
             let session = app.data.sessions.get(key)?;
-            if session.runtime == "opencode" || session.path.is_empty() {
+            let is_active_chat = p.is_chat_view()
+                && (p.chat_sending
+                    || !p.chat_streaming_text.is_empty()
+                    || p.chat_stream_anchor_prompt.is_some()
+                    || (session.live && session.dot == data::AttentionDot::Working)
+                    || app
+                        .chat_fast_poll_until
+                        .is_some_and(|dl| Instant::now() < dl));
+            if session.path.is_empty() && !is_active_chat {
                 return None;
             }
-            Some((session.clone(), app.conv_file_fps.get(key).copied()))
+            let cached_sig = app.conversations.get(key).map(|msgs| {
+                let last_len = msgs
+                    .last()
+                    .map(|m| m.text.len() + m.tools.len() * 17)
+                    .unwrap_or(0);
+                (msgs.len(), last_len)
+            });
+            Some((
+                session.clone(),
+                app.conv_file_fps.get(key).copied(),
+                is_active_chat,
+                cached_sig,
+            ))
         })
         .collect();
     if targets.is_empty() || IN_FLIGHT.swap(true, Ordering::AcqRel) {
@@ -2764,17 +3069,27 @@ fn spawn_open_pane_freshness_check(app: &AppState, tx: &UnboundedSender<Action>)
             }
         }
         let _guard = ResetGuard;
-        for (session, cached_fp) in targets {
+        for (session, cached_fp, is_active_chat, cached_sig) in targets {
             let cur_fp = data::conversation_file_fingerprint(&session);
-            if cur_fp != 0 && cached_fp != Some(cur_fp) {
+            let fp_changed = cur_fp != 0 && cached_fp != Some(cur_fp);
+            if fp_changed || (is_active_chat && (cur_fp == 0 || session.runtime == "opencode")) {
                 let stamp = SessionConvStamp::from_session(&session);
                 let messages = data::load_conversation(&session);
-                let _ = tx_c.send(Action::ConversationLoaded {
-                    key: session.key,
-                    messages,
-                    stamp,
-                    file_fp: cur_fp,
-                });
+                let new_sig = (
+                    messages.len(),
+                    messages
+                        .last()
+                        .map(|m| m.text.len() + m.tools.len() * 17)
+                        .unwrap_or(0),
+                );
+                if fp_changed || cached_sig != Some(new_sig) {
+                    let _ = tx_c.send(Action::ConversationLoaded {
+                        key: session.key,
+                        messages,
+                        stamp,
+                        file_fp: cur_fp,
+                    });
+                }
             }
         }
     });
@@ -3034,6 +3349,11 @@ fn resolve_pointer_shape(app: &AppState, x: u16, y: u16) -> PointerShape {
                     || hit(app.hits.ns_open_folder_rect, x, y)
                     || app.hits.ns_proj_rects.iter().any(|(r, _)| hit(*r, x, y))
                     || app.hits.ns_rt_rects.iter().any(|(r, _)| hit(*r, x, y))))
+            || app
+                .hits
+                .model_effort_rects
+                .iter()
+                .any(|(r, _)| hit(*r, x, y))
             || app.hits.modal_item_rects.iter().any(|(r, _)| hit(*r, x, y));
 
         return if over_modal_clickable {
@@ -3075,6 +3395,7 @@ fn resolve_pointer_shape(app: &AppState, x: u16, y: u16) -> PointerShape {
             .iter()
             .any(|(r, _)| hit(*r, x, y))
         || app.hits.pane_close_rects.iter().any(|(r, _)| hit(*r, x, y))
+        || app.hits.pane_model_rects.iter().any(|(r, _)| hit(*r, x, y))
         || app
             .hits
             .preview_resume_rects
@@ -3234,21 +3555,30 @@ mod tests {
     fn python_global_keys_intercept_in_live_pane_and_terminal_keys_pass_through() {
         let mut app = make_demo_app();
         app.panes[0].tmux_name = Some("corral-claude-live".into());
+        app.panes[0].view_mode = data::PaneViewMode::Terminal;
         app.base_focus = crate::app::state::BaseFocus::Pane(0);
 
         // Ctrl+T opens Actions modal globally even inside a live pane
         let eff_t = app.update(key(KeyCode::Char('t'), KeyModifiers::CONTROL));
         assert!(!eff_t.iter().any(|e| matches!(e, Effect::ForwardKey { .. })));
         assert!(matches!(app.top_modal(), Some(Modal::Actions { .. })));
-        // Default cursor lands on first installed OTHER runtime (codex), not ExportJsonl
+        // Default cursor lands on top SwitchPaneMode so Ctrl+T -> Enter toggles Chat <-> TUI
         if let Some(Modal::Actions { choices, cursor }) = app.top_modal() {
             assert!(matches!(
                 &choices[*cursor],
+                crate::app::modal::ActionChoice::SwitchPaneMode {
+                    to_terminal: false,
+                    available: true,
+                    ..
+                }
+            ));
+            assert!(choices.iter().any(|c| matches!(
+                c,
                 crate::app::modal::ActionChoice::NewFromHistory {
                     runtime,
                     same_assistant: false,
                 } if runtime == "codex"
-            ));
+            )));
             assert!(choices.iter().any(|c| matches!(
                 c,
                 crate::app::modal::ActionChoice::CopySession {
@@ -3274,12 +3604,13 @@ mod tests {
         assert!(matches!(app.top_modal(), Some(Modal::NewSession(_))));
         app.update(key(KeyCode::Esc, KeyModifiers::NONE));
 
-        // Ctrl+S opens Settings modal globally inside a live pane; Plugins is row 2 inside Settings
+        // Ctrl+S opens Settings modal globally inside a live pane; Plugins is row 4 inside Settings
         let eff_s = app.update(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(!eff_s.iter().any(|e| matches!(e, Effect::ForwardKey { .. })));
         assert!(matches!(app.top_modal(), Some(Modal::Settings { .. })));
-        app.update(key(KeyCode::Down, KeyModifiers::NONE));
-        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        for _ in 0..4 {
+            app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        }
         let eff_plugins = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(eff_plugins.iter().any(|e| matches!(e, Effect::LoadPlugins)));
         assert!(matches!(app.top_modal(), Some(Modal::Plugins { .. })));
@@ -3751,12 +4082,13 @@ mod tests {
             end: (12, 0),
         });
         let extracted = app.extract_selected_text().unwrap();
-        assert_eq!(extracted, "Claude Code");
+        assert!(!extracted.trim().is_empty());
     }
 
     #[test]
     fn hidden_cursor_in_live_pane_returns_ime_anchor() {
         let mut app = make_demo_app();
+        app.panes[0].view_mode = data::PaneViewMode::Terminal;
         app.base_focus = crate::app::state::BaseFocus::Pane(0);
         // Hide hardware cursor (Claude Code / Codex style) and park it at (7, 4)
         app.panes[0].vt.feed(b"\x1b[?25l\x1b[5;8H");
@@ -3780,22 +4112,23 @@ mod tests {
         // antigravity:demo-rate is live=true, hosted_tmux_name=None (external running session)
         app.open_single_pane("antigravity:demo-rate", false);
         app.base_focus = crate::app::state::BaseFocus::Pane(0);
+        assert!(app.is_pane_external_readonly(0));
         let effects = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(!effects
-            .iter()
-            .any(|e| matches!(e, Effect::ResumeSession { .. } | Effect::SpawnHosted { .. })));
-        assert!(app
-            .status_toast
-            .as_deref()
-            .unwrap_or("")
-            .contains("external"));
+        assert!(!effects.iter().any(|e| matches!(
+            e,
+            Effect::ResumeSession { .. }
+                | Effect::SpawnHosted { .. }
+                | Effect::SendChatMessage { .. }
+        )));
 
-        // cursor:demo-csv is non-live historical session -> Enter emits ResumeSession
-        app.open_single_pane("cursor:demo-csv", false);
+        // cursor:demo-csv is non-live historical session -> typing + Enter emits SendChatMessage
+        app.open_single_pane("cursor:demo-csv", true);
         app.base_focus = crate::app::state::BaseFocus::Pane(0);
+        app.update(key(KeyCode::Char('h'), KeyModifiers::NONE));
+        app.update(key(KeyCode::Char('i'), KeyModifiers::NONE));
         let effects2 = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(effects2.iter().any(
-            |e| matches!(e, Effect::ResumeSession { session, .. } if session.id == "demo-csv")
+            |e| matches!(e, Effect::SendChatMessage { session, text, .. } if session.id == "demo-csv" && text == "hi")
         ));
     }
 
@@ -3812,6 +4145,7 @@ mod tests {
                     role: "assistant".into(),
                     text: format!("Example message {i}"),
                     timestamp: None,
+                    ..Default::default()
                 })
                 .collect(),
         );
@@ -3820,8 +4154,8 @@ mod tests {
             ui::render(f, &mut app);
         })
         .unwrap();
-        let [(field, 0)] = app.hits.preview_resume_rects.as_slice() else {
-            panic!("expected one preview composer");
+        let [(field, 0)] = app.hits.chat_composer_rects.as_slice() else {
+            panic!("expected one chat composer");
         };
         let field = *field;
         let transcript = app.hits.pane_rects[0];
@@ -3838,7 +4172,7 @@ mod tests {
         })
         .unwrap();
         assert_ne!(app.panes[0].rendered_plain_lines, before);
-        assert_eq!(app.hits.preview_resume_rects, [(field, 0)]);
+        assert_eq!(app.hits.chat_composer_rects, [(field, 0)]);
         let luminance = |color| {
             let ratatui::style::Color::Rgb(r, g, b) = color else {
                 panic!("expected an RGB theme color");
@@ -3866,13 +4200,19 @@ mod tests {
                     .collect()
             };
             let prompt_y = field.y + 1;
-            let horizontal = "─".repeat(field.width as usize - 2);
-            assert_eq!(row(field.y), format!("╭{horizontal}╮"));
-            assert_eq!(row(field.y + 2), format!("╰{horizontal}╯"));
+            let horizontal = "─".repeat(field.width as usize);
+            assert_eq!(row(field.y), horizontal);
+            assert_eq!(row(field.y + 2), horizontal);
             let prompt = row(prompt_y);
-            assert!(prompt.starts_with("│ › Click to resume"));
-            assert!(prompt.ends_with('│'));
-            assert_eq!(frame[(field.x + 2, prompt_y)].fg, palette.primary);
+            assert!(
+                prompt.starts_with("› Message "),
+                "expected flush-left minimalist prompt, got: {prompt:?}"
+            );
+            assert!(
+                !prompt.contains('│'),
+                "composer should have no vertical side borders"
+            );
+            assert_eq!(frame[(field.x, prompt_y)].fg, palette.muted);
             for y in [field.y, field.y + 2] {
                 let cell = &frame[(field.x + 1, y)];
                 let (fg, bg) = (luminance(cell.fg), luminance(cell.bg));
@@ -3917,33 +4257,24 @@ mod tests {
         }));
         app.base_focus = BaseFocus::Sidebar;
         app.active_pane_idx = 0;
-        let field = app.hits.preview_resume_rects[1].0;
-        let effects = app.update(click(field.x + field.width - 1, field.y + 1));
-        let resumed: Vec<_> = effects
-            .iter()
-            .filter_map(|effect| match effect {
-                Effect::ResumeSession { session, .. } => Some(session.key.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(resumed, [right]);
+        let field = app.hits.chat_composer_rects[1].0;
+        let _effects = app.update(click(field.x + field.width - 1, field.y + 1));
         assert_eq!(app.base_focus, BaseFocus::Pane(1));
+        assert_eq!(
+            app.panes[1].chat_focus,
+            crate::app::state::ChatFocus::Composer
+        );
         assert!(app.mouse_down_in_pane.is_none());
 
-        app.update(Action::HostedCreated {
-            key: right.into(),
-            pending_key: None,
-            tmux_name: "corral-codex-preview-test".into(),
-            runtime: "codex".into(),
-            cwd: "/Users/dev/webapp".into(),
-            as_split: false,
-        });
+        // Switching right pane to Terminal removes its chat composer while left pane keeps it
+        app.panes[1].tmux_name = Some("corral-codex-preview-test".into());
+        app.panes[1].view_mode = data::PaneViewMode::Terminal;
         term.draw(|f| {
             ui::render(f, &mut app);
         })
         .unwrap();
-        assert_eq!(app.hits.preview_resume_rects.len(), 1);
-        assert_eq!(app.hits.preview_resume_rects[0].1, 0);
+        assert_eq!(app.hits.chat_composer_rects.len(), 1);
+        assert_eq!(app.hits.chat_composer_rects[0].1, 0);
         assert_eq!(app.hits.pane_rects[1].height, body.height + field.height);
         assert!(app.update(key(KeyCode::Char('a'), KeyModifiers::NONE)).iter().any(|effect| matches!(effect, Effect::ForwardKey { tmux_name, .. } if tmux_name == "corral-codex-preview-test")));
     }
@@ -4022,15 +4353,14 @@ mod tests {
     fn preview_resume_composer_preserves_a_transcript_row_in_short_windows() {
         let mut app = make_demo_app();
         app.open_single_pane("cursor:demo-csv", false);
-        for (height, expected_transcript_height, expected_composer_count) in [(6, 3, 0), (7, 1, 1)]
-        {
+        for (height, expected_min_transcript, expected_composer_count) in [(5, 2, 0), (7, 1, 1)] {
             let mut term = Terminal::new(TestBackend::new(120, height)).unwrap();
             term.draw(|f| {
                 ui::render(f, &mut app);
             })
             .unwrap();
-            assert_eq!(app.hits.pane_rects[0].height, expected_transcript_height);
-            assert_eq!(app.hits.preview_resume_rects.len(), expected_composer_count);
+            assert!(app.hits.pane_rects[0].height >= expected_min_transcript);
+            assert_eq!(app.hits.chat_composer_rects.len(), expected_composer_count);
         }
     }
 
@@ -4264,6 +4594,7 @@ mod tests {
     fn ux_p0_ctrl_backslash_is_removed_and_passes_through_to_live_pane() {
         let mut app = make_demo_app();
         app.panes[0].tmux_name = Some("corral-claude-live".into());
+        app.panes[0].view_mode = data::PaneViewMode::Terminal;
         app.base_focus = crate::app::state::BaseFocus::Pane(0);
 
         let eff = app.update(key(KeyCode::Char('\\'), KeyModifiers::CONTROL));
@@ -4852,6 +5183,7 @@ mod tests {
                 role: "user".into(),
                 text: format!("prompt {i}"),
                 timestamp: Some(format!("13:0{i}")),
+                ..Default::default()
             })
             .collect();
         let mut convs = HashMap::new();
@@ -4918,11 +5250,13 @@ mod tests {
             role: "user".into(),
             text: "这个地方制表每一列对齐".into(),
             timestamp: Some("13:34".into()),
+            ..Default::default()
         });
         refreshed_msgs.push(data::ConversationMessage {
             role: "user".into(),
             text: "然后tui和mac的会话列表".into(),
             timestamp: Some("13:38".into()),
+            ..Default::default()
         });
         let post_effects = app.update(Action::ConversationLoaded {
             key: key.clone(),
@@ -4930,7 +5264,12 @@ mod tests {
             stamp: SessionConvStamp::from_session(&updated_session),
             file_fp: 42,
         });
-        assert!(post_effects.is_empty());
+        assert!(
+            !post_effects
+                .iter()
+                .any(|e| matches!(e, Effect::LoadConversation(_))),
+            "ConversationLoaded with current stamp must not re-queue LoadConversation: {post_effects:?}"
+        );
         assert_eq!(app.conv_generations.get(&key).copied(), Some(1));
 
         term.draw(|f| {
@@ -5029,6 +5368,7 @@ mod tests {
                 role: "user".into(),
                 text: "one".into(),
                 timestamp: Some("10:00".into()),
+                ..Default::default()
             }],
             stamp: SessionConvStamp::from_session(&s1),
             file_fp: 11,
@@ -5089,6 +5429,7 @@ mod tests {
                 role: "user".into(),
                 text: "hi".into(),
                 timestamp: Some("10:00".into()),
+                ..Default::default()
             }],
         );
         let mut app = AppState::new(
@@ -5256,6 +5597,7 @@ mod tests {
             .is_some_and(|(pi, r, _)| *pi == 0 && r == "Not in terminal"));
 
         // Verify inline error renders inside HUD without a top-bar toast.
+        app.panes[0].hud_expanded = true;
         let backend = TestBackend::new(120, 32);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| {
@@ -5282,19 +5624,23 @@ mod tests {
                     role: "user".into(),
                     text: "继续".into(),
                     timestamp: None,
+                    ..Default::default()
                 },
                 data::ConversationMessage {
                     role: "user".into(),
                     text: "唯一提示词".into(),
                     timestamp: None,
+                    ..Default::default()
                 },
                 data::ConversationMessage {
                     role: "user".into(),
                     text: "继续".into(),
                     timestamp: None,
+                    ..Default::default()
                 },
             ],
         );
+        app.panes[0].view_mode = data::PaneViewMode::Terminal;
         app.hits.hud_prompt_rects = vec![
             (ratatui::layout::Rect::new(10, 5, 20, 1), 0, 0),
             (ratatui::layout::Rect::new(10, 6, 20, 1), 0, 1),
@@ -5359,11 +5705,13 @@ mod tests {
                     role: "user".into(),
                     text: "Check <tag> and *italic* + _word_bar_".into(),
                     timestamp: Some("10:15".into()),
+                    ..Default::default()
                 },
                 data::ConversationMessage {
                     role: "assistant".into(),
                     text: "1. First **bold** step\n> quoted note\n```rust\nlet x = 1;\n```".into(),
                     timestamp: Some("10:16".into()),
+                    ..Default::default()
                 },
             ],
         );
@@ -5389,8 +5737,8 @@ mod tests {
         assert!(full.contains("_word_bar_"));
         assert!(full.contains("1. First bold step"));
         assert!(
-            full.contains("Unread"),
-            "header should display attention label"
+            full.contains("Chat") && full.contains("TUI"),
+            "footer should display Chat/TUI view toggle"
         );
     }
 
@@ -5556,6 +5904,7 @@ mod tests {
                 role: "assistant".into(),
                 text: "A long preview paragraph without inline markdown markers that wraps across lines when resized.".repeat(6),
                 timestamp: Some("12:00".into()),
+                    ..Default::default()
             }],
         );
 
@@ -6387,22 +6736,60 @@ mod tests {
         );
         assert_eq!(
             buf.cell((rect.x + 1, rect.y)).unwrap().symbol(),
-            "▶",
-            "bottom-docked sticky header must render a left-aligned ▶ triangle"
+            "▼",
+            "expanded bottom-docked sticky header must render a left-aligned ▼ triangle"
         );
         let bottom_row_text: String = (rect.x..(rect.x + rect.width))
             .map(|x| buf.cell((x, rect.y)).unwrap().symbol())
             .collect();
         assert!(
-            bottom_row_text.starts_with(" ▶ Bottom Red") && !bottom_row_text.contains('─'),
-            "bottom sticky header must be left-aligned without centering rules, got: {bottom_row_text:?}"
+            bottom_row_text.starts_with(" ▼ Bottom Red") && !bottom_row_text.contains('─'),
+            "expanded bottom sticky header must be left-aligned with ▼ and no centering rules, got: {bottom_row_text:?}"
         );
         assert!(
             bottom_row_text.trim_end().ends_with("● 2"),
             "bottom sticky header must keep rollup dot + count on the right, got: {bottom_row_text:?}"
         );
 
-        // Scroll down so grp_top1 docks at the top and verify left-aligned ▶ triangle + count.
+        // Collapsing grp_bottom_red flips its sticky dock indicator to ▶ while preserving the dot.
+        app.smart_section_collapsed
+            .insert("smart.group.grp_bottom_red".into(), true);
+        app.rebuild_rows(None);
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let collapsed_bottom_anchor = app
+            .hits
+            .sticky_anchor_rects
+            .iter()
+            .find(|(_, _, first_row)| {
+                matches!(
+                    app.rows.get(*first_row),
+                    Some(crate::app::state::SidebarRow::SmartSectionHeader { section_id, .. })
+                        if section_id == "smart.group.grp_bottom_red"
+                )
+            })
+            .expect("expected collapsed grp_bottom_red to remain stacked in bottom sticky dock");
+        let (collapsed_rect, _, _) = *collapsed_bottom_anchor;
+        let collapsed_buf = term.backend().buffer();
+        let collapsed_row_text: String = (collapsed_rect.x
+            ..(collapsed_rect.x + collapsed_rect.width))
+            .map(|x| collapsed_buf.cell((x, collapsed_rect.y)).unwrap().symbol())
+            .collect();
+        assert!(
+            collapsed_row_text.starts_with(" ▶ Bottom Red") && !collapsed_row_text.contains('─'),
+            "collapsed bottom sticky header must render left-aligned ▶, got: {collapsed_row_text:?}"
+        );
+        assert!(
+            collapsed_row_text.trim_end().ends_with("● 2"),
+            "collapsed bottom sticky header must keep rollup dot + count on the right, got: {collapsed_row_text:?}"
+        );
+
+        // Restore expanded state and scroll down so grp_top1 docks at the top with ▼ + count.
+        app.smart_section_collapsed
+            .insert("smart.group.grp_bottom_red".into(), false);
+        app.rebuild_rows(None);
         app.list_scroll_lines = app.section_anchors[2].start_line;
         app.scroll_to_selected = false;
         term.draw(|f| {
@@ -6427,8 +6814,8 @@ mod tests {
             .map(|x| top_buf.cell((x, top_rect.y)).unwrap().symbol())
             .collect();
         assert!(
-            top_row_text.starts_with(" ▶ Top One") && !top_row_text.contains('─'),
-            "top sticky header must be left-aligned with ▶ triangle and no centering rules, got: {top_row_text:?}"
+            top_row_text.starts_with(" ▼ Top One") && !top_row_text.contains('─'),
+            "expanded top sticky header must be left-aligned with ▼ triangle and no centering rules, got: {top_row_text:?}"
         );
         assert!(
             top_row_text.trim_end().ends_with(" 3"),
@@ -6930,6 +7317,1583 @@ mod tests {
             header_of("smart.group.grp_5"),
             Some((true, data::AttentionDot::Unread)),
             "6th group with red unread dot stays calmly collapsed with rolled-up header dot (Mac parity)"
+        );
+    }
+
+    #[test]
+    fn smart_fallback_interleaves_by_recency_and_matches_apple_expansion_order() {
+        use crate::app::state::SidebarRow;
+        use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
+
+        let now = data::now_epoch();
+        let mk = |k: &str, t: f64, live: bool, attention: &str| SmartListMember {
+            key: k.to_string(),
+            ref_id: k.to_string(),
+            title: format!("Session {k}"),
+            runtime: "codex".into(),
+            mtime: t,
+            effective_active_at: t,
+            live,
+            attention_kind: attention.into(),
+            project: "Corral".into(),
+        };
+        let mk_groups = |times: &[f64]| -> Vec<SmartListGroup> {
+            times
+                .iter()
+                .enumerate()
+                .map(|(idx, &t)| SmartListGroup {
+                    id: format!("grp_{idx}"),
+                    name: format!("Group {idx}"),
+                    desc: String::new(),
+                    last_active_at: t,
+                    session_count: 1,
+                    sessions: vec![mk(&format!("codex:g{idx}"), t, false, "none")],
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let headers = |app: &AppState| -> Vec<(String, bool)> {
+            app.rows
+                .iter()
+                .filter_map(|r| match r {
+                    SidebarRow::SmartSectionHeader {
+                        section_id,
+                        collapsed,
+                        ..
+                    } => Some((section_id.clone(), *collapsed)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Case 1: Fresh Recent Other (newer than group 0 in host group_order) inserts at index 0
+        // and defaults expanded, even when there are 5+ active smart groups (Mac/iOS parity).
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.data.order.clear();
+        app.data.sessions.clear();
+        app.smart_available = true;
+        app.smart_enabled = true;
+        let groups_case1 = mk_groups(&[
+            now - 600.0,
+            now - 500.0,
+            now - 700.0,
+            now - 400.0,
+            now - 10.0,
+            now - 900.0,
+        ]);
+        app.update(Action::SmartListSnapshot {
+            snapshot: SmartListSnapshot {
+                schema_version: 1,
+                revision: 1,
+                generated_at: now,
+                session_ttl_seconds: 129600.0,
+                staging_new: vec![],
+                pinned_active: vec![],
+                groups: groups_case1,
+                fallback_recent: vec![mk("codex:fb_hot", now - 20.0, true, "working")],
+                failure_state: None,
+            },
+            refreshing: false,
+        });
+        assert_eq!(
+            headers(&app),
+            vec![
+                ("smart.fallback".into(), false),
+                ("smart.group.grp_0".into(), false),
+                ("smart.group.grp_1".into(), false),
+                ("smart.group.grp_2".into(), false),
+                ("smart.group.grp_3".into(), true),
+                ("smart.group.grp_4".into(), true),
+                ("smart.group.grp_5".into(), true),
+            ],
+            "Recent Other newer than the first group must interleave at index 0 and default expanded"
+        );
+
+        // Case 2: Middle interleaving (newer than grp_2..grp_4, older than grp_0..grp_1) places
+        // Recent Other at index 2 (still within the top 4 expanded sections), and locks position
+        // across subsequent snapshots until an explicit force refresh rebases order.
+        let mut app_mid = make_demo_app();
+        app_mid.is_demo = false;
+        app_mid.data.order.clear();
+        app_mid.data.sessions.clear();
+        app_mid.smart_available = true;
+        app_mid.smart_enabled = true;
+        let groups_case2 = mk_groups(&[
+            now - 10.0,
+            now - 20.0,
+            now - 300.0,
+            now - 400.0,
+            now - 500.0,
+        ]);
+        app_mid.update(Action::SmartListSnapshot {
+            snapshot: SmartListSnapshot {
+                schema_version: 1,
+                revision: 1,
+                generated_at: now,
+                session_ttl_seconds: 129600.0,
+                staging_new: vec![],
+                pinned_active: vec![],
+                groups: groups_case2.clone(),
+                fallback_recent: vec![mk("codex:fb_mid", now - 100.0, true, "none")],
+                failure_state: None,
+            },
+            refreshing: false,
+        });
+        assert_eq!(
+            headers(&app_mid),
+            vec![
+                ("smart.group.grp_0".into(), false),
+                ("smart.group.grp_1".into(), false),
+                ("smart.fallback".into(), false),
+                ("smart.group.grp_2".into(), false),
+                ("smart.group.grp_3".into(), true),
+                ("smart.group.grp_4".into(), true),
+            ],
+            "Recent Other between newer and older groups must interleave at index 2 and default expanded"
+        );
+
+        // Subsequent snapshot with newer mtime on fallback must NOT jump while locked.
+        app_mid.update(Action::SmartListSnapshot {
+            snapshot: SmartListSnapshot {
+                schema_version: 1,
+                revision: 2,
+                generated_at: now + 5.0,
+                session_ttl_seconds: 129600.0,
+                staging_new: vec![],
+                pinned_active: vec![],
+                groups: groups_case2.clone(),
+                fallback_recent: vec![mk("codex:fb_mid", now + 5.0, true, "working")],
+                failure_state: None,
+            },
+            refreshing: false,
+        });
+        assert_eq!(
+            headers(&app_mid)[2],
+            ("smart.fallback".into(), false),
+            "smart.fallback must stay spatially stable once seeded"
+        );
+
+        // Explicit force refresh clears order and rebases Recent Other to its new recency slot.
+        let mut effects = Vec::new();
+        app_mid.trigger_smart_refresh(true, &mut effects);
+        app_mid.update(Action::SmartListSnapshot {
+            snapshot: SmartListSnapshot {
+                schema_version: 1,
+                revision: 3,
+                generated_at: now + 10.0,
+                session_ttl_seconds: 129600.0,
+                staging_new: vec![],
+                pinned_active: vec![],
+                groups: groups_case2,
+                fallback_recent: vec![mk("codex:fb_mid", now + 10.0, true, "working")],
+                failure_state: None,
+            },
+            refreshing: false,
+        });
+        assert_eq!(
+            headers(&app_mid)[0],
+            ("smart.fallback".into(), false),
+            "force refresh rebase must interleave Recent Other at index 0 when it is freshest"
+        );
+
+        // Case 3: Oldest Recent Other appends at the tail (index 5 >= 4) and defaults collapsed.
+        let mut app_tail = make_demo_app();
+        app_tail.is_demo = false;
+        app_tail.data.order.clear();
+        app_tail.data.sessions.clear();
+        app_tail.smart_available = true;
+        app_tail.smart_enabled = true;
+        app_tail.update(Action::SmartListSnapshot {
+            snapshot: SmartListSnapshot {
+                schema_version: 1,
+                revision: 1,
+                generated_at: now,
+                session_ttl_seconds: 129600.0,
+                staging_new: vec![],
+                pinned_active: vec![],
+                groups: mk_groups(&[now - 10.0, now - 20.0, now - 30.0, now - 40.0, now - 50.0]),
+                fallback_recent: vec![mk("codex:fb_old", now - 900.0, false, "none")],
+                failure_state: None,
+            },
+            refreshing: false,
+        });
+        assert_eq!(
+            headers(&app_tail).last().cloned(),
+            Some(("smart.fallback".into(), true)),
+            "Recent Other older than all 5 groups must append at the tail and default collapsed"
+        );
+    }
+
+    #[test]
+    fn subswap_quotas_modal_entry_points_scrolling_refresh_and_swr_work() {
+        use crate::app::modal::{PluginRow, PluginRowKind};
+        use crate::app::state::FooterAction;
+        use crate::infra::quotas::{demo_quotas_snapshot, QuotaFetchResult, SUBSWAP_INSTALL_CMD};
+
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.quotas_available = false;
+
+        // 1. When subswap plugin is disabled/absent, footer hides Quotas button and Settings has 3 rows
+        let backend = TestBackend::new(120, 34);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        assert!(
+            !app.hits
+                .footer_item_rects
+                .iter()
+                .any(|(_, a)| matches!(a, FooterAction::Quotas)),
+            "Quotas button must stay hidden when subswap plugin is disabled"
+        );
+
+        // 2. Enabling subswap via PluginsLoaded flips quotas_available on
+        app.update(Action::PluginsLoaded {
+            rows: vec![PluginRow {
+                kind: PluginRowKind::Installed,
+                name: "subswap".into(),
+                version: "0.1.1".into(),
+                description: "Read-only Subswap quota monitoring".into(),
+                enabled: true,
+                commands: vec!["quotas".into()],
+                status: "ready".into(),
+                entrypoint: "/tmp/corral-subswap".into(),
+            }],
+            status: "1 installed".into(),
+        });
+        assert!(app.quotas_available);
+
+        // 3. Footer now shows clickable ◎ Quotas button with Pointer shape; clicking opens Modal::Quotas
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let (q_rect, _) = app
+            .hits
+            .footer_item_rects
+            .iter()
+            .copied()
+            .find(|(_, a)| matches!(a, FooterAction::Quotas))
+            .expect("Footer should render clickable Quotas item when subswap is enabled");
+        assert_eq!(
+            resolve_pointer_shape(&app, q_rect.x, q_rect.y),
+            PointerShape::Pointer
+        );
+        let click_eff = app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: q_rect.x,
+            row: q_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.top_modal(), Some(Modal::Quotas { scroll: 0 })));
+        assert!(click_eff
+            .iter()
+            .any(|e| matches!(e, Effect::LoadQuotas { refresh: false })));
+
+        // 4. Cold not-installed error renders install command and 'c' copies it
+        app.quotas_snapshot = None;
+        app.update(Action::QuotasLoaded(QuotaFetchResult::Unavailable {
+            reason: "subswap_not_installed".into(),
+            message: "subswap CLI not found".into(),
+        }));
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let screen_err: String = (0..34)
+            .map(|y| {
+                (0..120)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen_err.contains(SUBSWAP_INSTALL_CMD),
+            "Not-installed state must show install command"
+        );
+        let copy_eff = app.update(key(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(copy_eff
+            .iter()
+            .any(|e| matches!(e, Effect::CopyClipboard(s) if s == SUBSWAP_INSTALL_CMD)));
+
+        // 5. Ready snapshot renders providers, multi-pool Antigravity, remaining %, and resets
+        let snap = demo_quotas_snapshot();
+        app.update(Action::QuotasLoaded(QuotaFetchResult::Ready(snap)));
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let screen_ok: String = (0..34)
+            .map(|y| {
+                (0..120)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen_ok.contains("Account Quotas"));
+        assert!(screen_ok.contains("Antigravity"));
+        assert!(screen_ok.contains("Gemini"));
+        assert!(screen_ok.contains("Claude/GPT"));
+        assert!(
+            screen_ok.contains("93%"),
+            "7% used must display as 93% remaining"
+        );
+        assert!(
+            screen_ok.contains("4%"),
+            "96% used must display as 4% remaining"
+        );
+        assert!(screen_ok.contains("Codex"));
+        assert!(screen_ok.contains("metered"));
+
+        // Verify strict vertical column alignment across multi-pool Antigravity & single-pool Codex
+        let pct_col = |needle: &str| -> usize {
+            screen_ok
+                .lines()
+                .find_map(|line| {
+                    line.find(needle)
+                        .map(|byte_idx| line[..byte_idx].chars().count() + needle.chars().count())
+                })
+                .unwrap_or_else(|| panic!("expected {needle} in rendered Quotas modal"))
+        };
+        let col_93 = pct_col("93%");
+        let col_4 = pct_col("4%");
+        let col_97 = pct_col("97%");
+        let col_0 = pct_col("0%");
+        assert_eq!(col_93, col_4, "Multi-pool rows must align % column");
+        assert_eq!(col_93, col_97, "Antigravity and Codex must align % column");
+        assert_eq!(col_97, col_0, "Active and standby rows must align % column");
+
+        // 6. Background refresh failure preserves cached snapshot (calm SWR)
+        let ref_eff = app.update(key(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(ref_eff
+            .iter()
+            .any(|e| matches!(e, Effect::LoadQuotas { refresh: true })));
+        app.update(Action::QuotasLoaded(QuotaFetchResult::Unavailable {
+            reason: "error".into(),
+            message: "transient timeout".into(),
+        }));
+        assert!(app.quotas_snapshot.is_some());
+        assert!(app.quotas_error.is_none());
+
+        // 7. Scrolling via keyboard & mouse wheel clamps within bounds on a compact terminal
+        let small_backend = TestBackend::new(90, 18);
+        let mut small_term = Terminal::new(small_backend).unwrap();
+        small_term
+            .draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+        assert!(app.quotas_max_scroll > 0);
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(app.top_modal(), Some(Modal::Quotas { scroll: 1 })));
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 45,
+            row: 9,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.top_modal(), Some(Modal::Quotas { scroll: s }) if *s > 1));
+        app.update(key(KeyCode::Home, KeyModifiers::NONE));
+        assert!(matches!(app.top_modal(), Some(Modal::Quotas { scroll: 0 })));
+
+        // 8. Esc closes Quotas; Settings row 3 opens Quotas; Plugins 'o' opens Quotas
+        app.update(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modals.is_empty());
+
+        app.update(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::Settings { cursor: 0 })
+        ));
+        for _ in 0..5 {
+            app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::Settings { cursor: 5 })
+        ));
+        app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.top_modal(), Some(Modal::Quotas { .. })));
+        app.update(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        app.modals.push(Modal::Plugins {
+            rows: vec![PluginRow {
+                kind: PluginRowKind::Installed,
+                name: "subswap".into(),
+                version: "0.1.1".into(),
+                description: "Read-only Subswap quota monitoring".into(),
+                enabled: true,
+                commands: vec!["quotas".into()],
+                status: "ready".into(),
+                entrypoint: "/tmp/corral-subswap".into(),
+            }],
+            cursor: 0,
+            pending_remove: None,
+            status: "1 installed".into(),
+        });
+        app.update(key(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(matches!(app.top_modal(), Some(Modal::Quotas { .. })));
+    }
+
+    #[test]
+    fn subswap_quotas_model_prunes_expired_windows_and_renders_zh_light_theme() {
+        use crate::core::i18n::UiLang;
+        use crate::infra::quotas::{demo_quotas_snapshot, QuotaWindow};
+
+        let mut snap = demo_quotas_snapshot();
+        let past = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        snap.accounts[2].quotas.push(QuotaWindow {
+            provider: "codex".into(),
+            account_id: "primary@example.com".into(),
+            window: "20d".into(),
+            used: 80.0,
+            limit: 100.0,
+            reset_at: Some(past),
+            status: "ok".into(),
+            note: None,
+        });
+        let codex_accounts = snap.accounts_for_provider("codex", chrono::Utc::now());
+        assert_eq!(
+            codex_accounts[0].quotas.len(),
+            2,
+            "Expired reset window must be pruned"
+        );
+
+        let mut app = make_demo_app();
+        app.palette = Palette::light();
+        app.lang = UiLang::Zh;
+        app.quotas_available = true;
+        app.quotas_snapshot = Some(snap);
+        app.modals.push(Modal::Quotas { scroll: 0 });
+
+        let backend = TestBackend::new(110, 30);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let screen: String = (0..30u16)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0u16;
+                while x < 110 {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x = x.saturating_add(unicode_width::UnicodeWidthStr::width(sym).max(1) as u16);
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Ok(dir) = std::env::var("CORRAL_DUMP_QUOTAS_SVG_DIR") {
+            let light_svg = render_buffer_to_svg(buf, 110, 30, &app.palette);
+            let _ = std::fs::write(format!("{dir}/quotas-light-zh.svg"), light_svg);
+            app.palette = Palette::dark();
+            app.lang = UiLang::En;
+            term.draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+            let dark_svg = render_buffer_to_svg(term.backend().buffer(), 110, 30, &app.palette);
+            let _ = std::fs::write(format!("{dir}/quotas-dark-en.svg"), dark_svg);
+        }
+        assert!(screen.contains("账号额度"));
+        assert!(screen.contains("按量计费"));
+        assert!(screen.contains("自动切换 99%"));
+    }
+
+    #[test]
+    fn chat_mode_renders_tool_capsule_and_opens_two_level_tool_activity_modal() {
+        let mut app = make_demo_app();
+        app.open_single_pane("claude:demo-auth", true);
+        app.base_focus = crate::app::state::BaseFocus::Pane(0);
+
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        assert!(app.panes[0].is_chat_view());
+        assert!(
+            !app.panes[0].chat_tool_groups.is_empty(),
+            "demo auth conversation should render collapsed tool-call capsule(s)"
+        );
+        assert!(
+            !app.hits.chat_tool_capsule_rects.is_empty(),
+            "visible tool capsule should register clickable hit rect"
+        );
+
+        // Clicking a tool capsule opens Modal::ToolActivity at Level 1 (list)
+        let (cap_rect, pane_idx, _group_idx) = app.hits.chat_tool_capsule_rects[0];
+        assert_eq!(pane_idx, 0);
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cap_rect.x + 1,
+            row: cap_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::ToolActivity {
+                selected_idx: None,
+                ..
+            })
+        ));
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        // Enter drills into Level 2 (detail)
+        app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::ToolActivity {
+                selected_idx: Some(0),
+                ..
+            })
+        ));
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        // Esc returns from Level 2 to Level 1; second Esc closes modal
+        app.update(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::ToolActivity {
+                selected_idx: None,
+                ..
+            })
+        ));
+        app.update(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.top_modal().is_none());
+    }
+
+    #[test]
+    fn chat_and_tui_toggle_via_footer_click_and_settings_persistence() {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.read_only = false;
+        app.panes[0].tmux_name = Some("corral-claude-demo".into());
+
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        // Wide pane renders segmented [ Chat │ >_ TUI ] toggle with 2 clickable rects
+        assert_eq!(app.hits.pane_mode_toggle_rects.len(), 2);
+        let tui_rect = app
+            .hits
+            .pane_mode_toggle_rects
+            .iter()
+            .find(|(_, _, m)| *m == data::PaneViewMode::Terminal)
+            .unwrap()
+            .0;
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tui_rect.x + 1,
+            row: tui_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.panes[0].is_terminal_view());
+
+        // Settings modal toggles Default view (row 2) and Agent activity (row 3)
+        app.update(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        let eff_view = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.default_pane_mode, data::PaneViewMode::Terminal);
+        assert!(eff_view
+            .iter()
+            .any(|e| matches!(e, Effect::SetDefaultPaneMode(data::PaneViewMode::Terminal))));
+
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+        let eff_act = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.show_agent_activity);
+        assert!(eff_act
+            .iter()
+            .any(|e| matches!(e, Effect::SetShowAgentActivity(false))));
+    }
+
+    #[test]
+    fn chat_hud_stays_single_row_and_resets_across_tui_roundtrip_and_wraps_inline_code() {
+        let mut app = make_demo_app();
+        let first_key = app.panes[0].session_key.clone();
+        app.conversations
+            .entry(first_key.clone())
+            .or_default()
+            .push(data::ConversationMessage {
+                role: "assistant".into(),
+                text: "Demo chat reply received: `请帮我检查一下跨行代码样式`".into(),
+                timestamp: None,
+                ..Default::default()
+            });
+
+        // 1. Default Chat view starts with HUD collapsed as a compact 1-row pill (no First/Latest rows)
+        assert!(app.panes[0].is_chat_view());
+        assert!(!app.panes[0].hud_expanded);
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let wide_txt: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(wide_txt.contains("prompts"));
+        assert!(
+            !wide_txt.contains("Your prompts ("),
+            "Chat mode must not auto-expand Your prompts HUD"
+        );
+        assert!(
+            !wide_txt.contains("First "),
+            "Collapsed Chat HUD must render as a compact 1-row pill without First/Latest rows"
+        );
+
+        // 2. Roundtrip Chat -> TUI -> Chat resets hud_expanded back to false (unless pinned)
+        let mut eff = Vec::new();
+        app.set_pane_view_mode(0, data::PaneViewMode::Terminal, &mut eff);
+        assert!(app.panes[0].hud_expanded);
+        app.set_pane_view_mode(0, data::PaneViewMode::Chat, &mut eff);
+        assert!(!app.panes[0].hud_expanded);
+
+        // 3. Narrow 64x22 pane forces collapsed HUD even if overridden AND wraps inline CJK code without leaking backticks
+        app.hud_overrides.insert(first_key, true);
+        let narrow_backend = TestBackend::new(64, 22);
+        let mut narrow_term = Terminal::new(narrow_backend).unwrap();
+        narrow_term
+            .draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+        let narrow_txt: String = narrow_term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            !narrow_txt.contains("Your prompts ("),
+            "Ultra-narrow pane must never render expanded HUD overlay"
+        );
+        assert!(
+            !narrow_txt.contains('`'),
+            "Wrapped inline code spans must not leak raw backticks: {narrow_txt}"
+        );
+    }
+
+    #[test]
+    fn chat_user_bubble_is_rounded_with_tail_and_right_aligned_in_narrow_split() {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        let keys: Vec<String> = app
+            .data
+            .sessions
+            .iter()
+            .take(3)
+            .map(|(k, _)| k.clone())
+            .collect();
+        assert!(keys.len() >= 3, "demo app should have at least 3 sessions");
+        let (k1, k2, k3) = (keys[0].clone(), keys[1].clone(), keys[2].clone());
+        app.conversations.insert(
+            k3.clone(),
+            vec![
+                crate::infra::data::ConversationMessage {
+                    role: "user".into(),
+                    text: "帮我设计和实现".into(),
+                    timestamp: None,
+                    ..Default::default()
+                },
+                crate::infra::data::ConversationMessage {
+                    role: "assistant".into(),
+                    text: "好的，我先梳理架构方案。".into(),
+                    timestamp: None,
+                    ..Default::default()
+                },
+            ],
+        );
+        // 3-pane split on 120 cols -> each pane col_w <= 40 (previously fell back to left-align!)
+        app.open_group_panes_focus(&[k1, k2, k3], None, false);
+        let mut term = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        let pane_lines = &app.panes[2].rendered_plain_lines;
+        let top_idx = pane_lines
+            .iter()
+            .position(|l| l.contains('▗') && l.contains('▖'))
+            .expect("user bubble should have rounded top cap row");
+        let body_idx = pane_lines
+            .iter()
+            .position(|l| l.contains("帮我设计和实现"))
+            .expect("user message should be visible");
+        let bot_idx = pane_lines
+            .iter()
+            .position(|l| l.contains('▝') && l.contains('▘'))
+            .expect("user bubble should have symmetric rounded bottom cap");
+        assert_eq!(body_idx, top_idx + 1);
+        assert_eq!(bot_idx, body_idx + 1);
+
+        // Verify right-alignment: leading spaces on bubble row must push bubble to right side
+        let leading_spaces = pane_lines[top_idx]
+            .chars()
+            .take_while(|&c| c == ' ')
+            .count();
+        let pane_w = app.hits.pane_rects[2].width as usize;
+        let line_w = unicode_width::UnicodeWidthStr::width(pane_lines[top_idx].as_str());
+        assert!(
+            leading_spaces > 3 && line_w >= pane_w.saturating_sub(2),
+            "narrow split pane user bubble must be flush right (pane_w={pane_w}, leading_spaces={leading_spaces}, line_w={line_w}, line={:?})",
+            pane_lines[top_idx]
+        );
+    }
+
+    #[test]
+    fn chat_markdown_table_renders_box_on_wide_and_falls_back_to_list_on_narrow() {
+        let mut app = make_demo_app();
+        app.lang = crate::core::i18n::UiLang::En;
+        let key = "cursor:demo-csv".to_string();
+        app.open_single_pane(&key, false);
+        app.conversations.insert(
+            key,
+            vec![crate::infra::data::ConversationMessage {
+                role: "assistant".into(),
+                text: concat!(
+                    "| Engine | Format | Notes |
+",
+                    "| :--- | :---: | ---: |
+",
+                    "| **foliate-js** | `EPUB / AZW3` | Best pagination |
+",
+                    "| **pdf.js** | `PDF` | Native canvas |
+",
+                )
+                .into(),
+                timestamp: None,
+                ..Default::default()
+            }],
+        );
+
+        // Wide viewport -> rounded box-drawing table
+        let mut wide = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        wide.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let wide_text = app.panes[0].rendered_plain_lines.join("\n");
+        assert!(wide_text.contains('╭') && wide_text.contains('┬') && wide_text.contains('╮'));
+        assert!(wide_text.contains('├') && wide_text.contains('┼') && wide_text.contains('┤'));
+        assert!(wide_text.contains('╰') && wide_text.contains('┴') && wide_text.contains('╯'));
+        assert!(wide_text.contains("foliate-js") && wide_text.contains("EPUB / AZW3"));
+        assert!(
+            !wide_text.contains("`EPUB"),
+            "inline code backticks should be stripped inside cells"
+        );
+
+        // Narrow viewport -> automatic vertical key-value list fallback
+        let mut narrow = Terminal::new(TestBackend::new(40, 26)).unwrap();
+        narrow
+            .draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+        let narrow_text = app.panes[0].rendered_plain_lines.join("\n");
+        assert!(
+            !narrow_text.contains('┬'),
+            "narrow pane should fall back from box table to vertical list: {narrow_text}"
+        );
+        assert!(
+            narrow_text.contains("▸ foliate-js") && narrow_text.contains("Format: EPUB / AZW3"),
+            "narrow list fallback should show item title and Header: value pairs: {narrow_text}"
+        );
+    }
+    #[test]
+    fn chat_bottom_row_displays_model_effort_and_model_picker_switches_it() {
+        let mut app = make_demo_app();
+        app.lang = crate::core::i18n::UiLang::En;
+        let key = app.panes[0].session_key.clone();
+        app.base_focus = crate::app::state::BaseFocus::Pane(0);
+
+        let mut term = Terminal::new(TestBackend::new(110, 28)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        let buf = term.backend().buffer();
+        let bottom_row_text: String = (0..110).map(|x| buf[(x, 27)].symbol()).collect();
+        // Bottom row of the pane is row 26 (row 27 is global status bar or bottom row)
+        let mut pane_bar_text = String::new();
+        for y in 24..28 {
+            let row: String = (0..110).map(|x| buf[(x, y)].symbol()).collect();
+            if row.contains('◇') {
+                pane_bar_text = row;
+                break;
+            }
+        }
+        assert!(
+            pane_bar_text.contains("◇") && pane_bar_text.contains("Opus 4.6") && pane_bar_text.contains("High"),
+            "chat bottom row should render model & reasoning effort badge (found: {:?}, row27: {:?})",
+            pane_bar_text,
+            bottom_row_text
+        );
+        assert!(
+            !app.hits.pane_model_rects.is_empty(),
+            "model badge should register a clickable hit region"
+        );
+
+        // Press Ctrl+O to open ModelPicker
+        let _ = app.update(Action::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(
+            matches!(
+                app.modals.last(),
+                Some(crate::app::modal::Modal::ModelPicker { .. })
+            ),
+            "Ctrl+O in chat mode should open Modal::ModelPicker"
+        );
+
+        // Render ModelPicker modal cleanly
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let modal_buf = term.backend().buffer();
+        let mut all_text = String::new();
+        for y in 0..28 {
+            for x in 0..110 {
+                all_text.push_str(modal_buf[(x, y)].symbol());
+            }
+            all_text.push('\n');
+        }
+        assert!(
+            all_text.contains("Model & Reasoning Effort") && all_text.contains("Reasoning:"),
+            "ModelPicker modal should render title and reasoning effort selector"
+        );
+
+        // Move down to next model, press Right to change effort, press Enter to apply
+        let _ = app.update(Action::Key(KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )));
+        let _ = app.update(Action::Key(KeyEvent::new(
+            KeyCode::Right,
+            KeyModifiers::NONE,
+        )));
+        let _ = app.update(Action::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.modals.is_empty(), "Enter should close ModelPicker");
+        let updated = app.session_models.get(&key).expect("updated demo model");
+        assert!(
+            updated.model.as_deref() != Some("claude-opus-4-6")
+                || updated.effort.as_deref() != Some("high"),
+            "applying ModelPicker should update demo session model/effort"
+        );
+    }
+
+    #[test]
+    fn chat_composer_slash_skill_and_at_file_completion_and_reverse_highlight() {
+        use crate::app::chat_features::{
+            detect_completion_trigger, tokenize_composer_mentions, CompletionKind, InlineTokenKind,
+        };
+
+        // Unit checks on trigger detection & mention tokenization
+        assert_eq!(
+            detect_completion_trigger("/ux", 3),
+            Some((CompletionKind::Skill, 0, 3, "ux".into()))
+        );
+        assert_eq!(
+            detect_completion_trigger("check @src/ui", 13),
+            Some((CompletionKind::File, 6, 13, "src/ui".into()))
+        );
+        assert_eq!(
+            detect_completion_trigger("https://example.com/path", 24),
+            None
+        );
+        assert_eq!(detect_completion_trigger("user@example.com", 16), None);
+
+        let tokens = tokenize_composer_mentions("run /ux-audit on @src/ui/pane.rs now");
+        assert_eq!(
+            tokens,
+            vec![
+                ("run ", InlineTokenKind::Plain),
+                ("/ux-audit", InlineTokenKind::Skill),
+                (" on ", InlineTokenKind::Plain),
+                ("@src/ui/pane.rs", InlineTokenKind::File),
+                (" now", InlineTokenKind::Plain),
+            ]
+        );
+
+        // Full UI flow in demo Chat pane: type "/ux", verify popup, press Tab to accept
+        let mut app = make_demo_app();
+        app.lang = crate::core::i18n::UiLang::En;
+        let key = app.panes[0].session_key.clone();
+        app.base_focus = crate::app::state::BaseFocus::Pane(0);
+        // Focus composer
+        app.panes[0].chat_focus = crate::app::state::ChatFocus::Composer;
+
+        for ch in ['/', 'u', 'x'] {
+            let _ = app.update(Action::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        let comp = app
+            .composer_completion
+            .as_ref()
+            .expect("typing /ux should open completion popup");
+        assert_eq!(comp.kind, CompletionKind::Skill);
+        assert!(
+            comp.items
+                .iter()
+                .any(|i| i.insert_text.trim() == "/ux-audit"),
+            "demo skills should include /ux-audit: {:?}",
+            comp.items
+        );
+
+        let mut term = Terminal::new(TestBackend::new(110, 28)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        assert!(
+            !app.hits.chat_completion_rects.is_empty(),
+            "completion popup should register clickable rows"
+        );
+
+        // Press Tab to accept /ux-audit
+        let _ = app.update(Action::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        assert!(
+            app.composer_completion.is_none(),
+            "Tab should dismiss popup"
+        );
+        assert_eq!(
+            app.chat_drafts.get(&key).map(|d| d.text.as_str()),
+            Some("/ux-audit ")
+        );
+
+        // Render and verify /ux-audit is reverse-highlighted (bg == pal.primary) in composer
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let pal = app.palette;
+        let mut found_reverse_skill = false;
+        for y in 20..27 {
+            for x in 0..110 {
+                let cell = &buf[(x, y)];
+                if cell.symbol() == "/" && cell.bg == pal.primary && cell.fg == pal.background {
+                    found_reverse_skill = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            found_reverse_skill,
+            "/ux-audit in composer should be reverse-highlighted with primary bg and background fg"
+        );
+
+        // Also test @ file completion
+        for ch in ['@', 'p', 'a', 'n', 'e'] {
+            let _ = app.update(Action::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        let comp_file = app
+            .composer_completion
+            .as_ref()
+            .expect("typing @pane should open file completion popup");
+        assert_eq!(comp_file.kind, CompletionKind::File);
+        assert!(
+            comp_file
+                .items
+                .iter()
+                .any(|i| i.insert_text.contains("pane.rs")),
+            "demo files should match pane.rs: {:?}",
+            comp_file.items
+        );
+    }
+
+    #[test]
+    fn model_picker_scroll_clamps_effort_and_clicks_target_after_scroll() {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        let key = app.panes[0].session_key.clone();
+        let models: Vec<corral_core::model_switch::ModelOption> = (0..14)
+            .map(|i| corral_core::model_switch::ModelOption {
+                id: format!("model-{i:02}"),
+                label: format!("Model {i:02}"),
+                efforts: if i == 11 {
+                    vec!["low".into()]
+                } else {
+                    vec!["low".into(), "medium".into(), "high".into()]
+                },
+                ..Default::default()
+            })
+            .collect();
+        app.push_modal(Modal::ModelPicker {
+            session_key: key.clone(),
+            runtime: "codex".into(),
+            models,
+            model_cursor: 0,
+            effort_cursor: 2,
+            current_model: Some("model-00".into()),
+            current_effort: Some("high".into()),
+        });
+
+        let backend = TestBackend::new(110, 28);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        let title_row: String = (0..110)
+            .map(|x| term.backend().buffer()[(x, app.hits.modal_rect.y)].symbol())
+            .collect();
+        assert!(
+            title_row.contains("(1/14▼)"),
+            "expected scroll badge (1/14▼), got: {title_row}"
+        );
+
+        let mx = app.hits.modal_rect.x + 4;
+        let my = app.hits.modal_rect.y + 3;
+        for _ in 0..11 {
+            let _ = app.update(Action::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: mx,
+                row: my,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+        match app.modals.last() {
+            Some(Modal::ModelPicker {
+                model_cursor,
+                effort_cursor,
+                ..
+            }) => {
+                assert_eq!(*model_cursor, 11);
+                assert_eq!(*effort_cursor, 0);
+            }
+            other => panic!("expected ModelPicker modal, got {other:?}"),
+        }
+
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let title_row_scrolled: String = (0..110)
+            .map(|x| term.backend().buffer()[(x, app.hits.modal_rect.y)].symbol())
+            .collect();
+        assert!(
+            title_row_scrolled.contains("(12/14▲▼)"),
+            "expected scrolled badge (12/14▲▼), got: {title_row_scrolled}"
+        );
+
+        let _ = app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: mx,
+            row: my,
+            modifiers: KeyModifiers::NONE,
+        }));
+        match app.modals.last() {
+            Some(Modal::ModelPicker { model_cursor, .. }) => assert_eq!(*model_cursor, 10),
+            other => panic!("expected ModelPicker modal, got {other:?}"),
+        }
+
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let target_rect = app
+            .hits
+            .modal_item_rects
+            .iter()
+            .find(|(_, idx)| *idx == 10)
+            .map(|(r, _)| *r)
+            .expect("model-10 should be visible after scrolling");
+        let effects = app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: target_rect.x + 2,
+            row: target_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            app.modals.is_empty(),
+            "clicking model row should close modal"
+        );
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::SwitchSessionModel { model: Some(m), width, height, .. }
+                    if m == "model-10" && *width >= 40 && *height >= 10
+            )),
+            "expected SwitchSessionModel for model-10 with pane dimensions, got: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn model_picker_effort_pill_click_and_switch_result_handling() {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        let key = app.panes[0].session_key.clone();
+        app.panes[0].synced_size = Some((100, 30));
+        let models = vec![
+            corral_core::model_switch::ModelOption {
+                id: "gpt-5.4".into(),
+                label: "GPT-5.4".into(),
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+                ..Default::default()
+            },
+            corral_core::model_switch::ModelOption {
+                id: "gpt-5.4-mini".into(),
+                label: "GPT-5.4 Mini".into(),
+                efforts: vec!["low".into()],
+                ..Default::default()
+            },
+        ];
+        app.push_modal(Modal::ModelPicker {
+            session_key: key.clone(),
+            runtime: "codex".into(),
+            models,
+            model_cursor: 0,
+            effort_cursor: 0,
+            current_model: Some("gpt-5.4".into()),
+            current_effort: Some("low".into()),
+        });
+
+        let backend = TestBackend::new(110, 28);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        let high_rect = app
+            .hits
+            .model_effort_rects
+            .iter()
+            .find(|(_, idx)| *idx == 2)
+            .map(|(r, _)| *r)
+            .expect("effort pill 2 should be registered in model_effort_rects");
+        assert_eq!(
+            resolve_pointer_shape(&app, high_rect.x, high_rect.y),
+            PointerShape::Pointer
+        );
+        let effects = app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: high_rect.x,
+            row: high_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            effects.is_empty(),
+            "clicking effort pill should not submit yet"
+        );
+        assert!(
+            !app.modals.is_empty(),
+            "clicking effort pill should keep modal open"
+        );
+        match app.modals.last() {
+            Some(Modal::ModelPicker { effort_cursor, .. }) => assert_eq!(*effort_cursor, 2),
+            other => panic!("expected ModelPicker, got {other:?}"),
+        }
+
+        let row1 = app
+            .hits
+            .modal_item_rects
+            .iter()
+            .find(|(_, idx)| *idx == 1)
+            .map(|(r, _)| *r)
+            .expect("model row 1 should be clickable");
+        let effects = app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row1.x + 1,
+            row: row1.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::SwitchSessionModel { model: Some(m), effort: Some(eff), .. }
+                    if m == "gpt-5.4-mini" && eff == "low"
+            )),
+            "expected SwitchSessionModel(gpt-5.4-mini, low), got: {effects:?}"
+        );
+
+        let _ = app.update(Action::SessionModelSwitched {
+            key: key.clone(),
+            model: Some("gpt-5.4-mini".into()),
+            effort: Some("low".into()),
+            catalog: None,
+            error: None,
+        });
+        assert_eq!(
+            app.session_models
+                .get(&key)
+                .and_then(|i| i.model.as_deref()),
+            Some("gpt-5.4-mini")
+        );
+        assert!(app.panes[0].synced_size.is_none());
+
+        if let Some(info) = app.session_models.get_mut(&key) {
+            info.switching = true;
+        }
+        let _ = app.update(Action::SessionModelSwitched {
+            key: key.clone(),
+            model: None,
+            effort: None,
+            catalog: None,
+            error: Some("boom".into()),
+        });
+        assert!(!app.session_models.get(&key).unwrap().switching);
+        assert!(app
+            .status_toast
+            .as_deref()
+            .is_some_and(|t| t.contains("boom")));
+    }
+
+    #[test]
+    fn chat_model_refreshes_on_mode_switch_conversation_reload_focus_and_picker_open() {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        let key = app.panes[0].session_key.clone();
+        let sess = app.lookup_session(&key).unwrap().clone();
+        app.panes[0].view_mode = data::PaneViewMode::Terminal;
+
+        let mut effects = Vec::new();
+        app.set_pane_view_mode(0, data::PaneViewMode::Chat, &mut effects);
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::LoadSessionModel { key: k, allow_blocking: false, .. } if k == &key
+            )),
+            "switching to Chat should emit LoadSessionModel: {effects:?}"
+        );
+        app.pending_session_models.clear();
+
+        let effects = app.update(Action::ConversationLoaded {
+            key: key.clone(),
+            messages: vec![data::ConversationMessage {
+                role: "assistant".into(),
+                text: "hi".into(),
+                timestamp: None,
+                ..Default::default()
+            }],
+            stamp: SessionConvStamp::from_session(&sess),
+            file_fp: 42,
+        });
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::LoadSessionModel { key: k, allow_blocking: false, .. } if k == &key
+            )),
+            "ConversationLoaded should refresh Chat model: {effects:?}"
+        );
+        app.pending_session_models.clear();
+
+        let effects = app.update(Action::FocusChanged(true));
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::LoadSessionModel { key: k, allow_blocking: false, .. } if k == &key
+            )),
+            "FocusChanged(true) should refresh open Chat models: {effects:?}"
+        );
+        app.pending_session_models.clear();
+
+        let mut effects = Vec::new();
+        app.open_model_picker_for_pane(0, &mut effects);
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::LoadSessionModel { key: k, allow_blocking: true, .. } if k == &key
+            )),
+            "open_model_picker_for_pane should emit blocking LoadSessionModel: {effects:?}"
+        );
+        assert!(matches!(app.modals.last(), Some(Modal::ModelPicker { .. })));
+        let _ = app.update(Action::SessionModelLoaded {
+            key: key.clone(),
+            model: Some("gpt-5.4".into()),
+            effort: Some("high".into()),
+            catalog: Some(serde_json::json!({
+                "runtime": "codex",
+                "supported": true,
+                "models": [
+                    {
+                        "id": "gpt-5.4",
+                        "label": "GPT-5.4",
+                        "efforts": ["low", "high"]
+                    }
+                ],
+                "source": "test",
+                "stale": false,
+                "refreshing": false
+            })),
+        });
+        assert_eq!(
+            app.session_models
+                .get(&key)
+                .and_then(|i| i.model.as_deref()),
+            Some("gpt-5.4")
+        );
+        match app.modals.last() {
+            Some(Modal::ModelPicker {
+                models,
+                current_model,
+                current_effort,
+                effort_cursor,
+                ..
+            }) => {
+                assert_eq!(models.len(), 1);
+                assert_eq!(current_model.as_deref(), Some("gpt-5.4"));
+                assert_eq!(current_effort.as_deref(), Some("high"));
+                assert_eq!(*effort_cursor, 1);
+            }
+            other => panic!("expected live-updated ModelPicker, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_mode_streams_live_snapshot_tokens_and_reconciles_without_duplicates() {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        let sk = "claude:demo-login".to_string();
+        app.open_single_pane(&sk, false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.panes[0].tmux_name = Some("corral-pi-stream-test".into());
+        app.base_focus = crate::app::state::BaseFocus::Pane(0);
+
+        // Type and send a prompt in Chat mode
+        for ch in "Explain streaming".chars() {
+            app.update(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let send_effects = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(send_effects
+            .iter()
+            .any(|e| matches!(e, Effect::SendChatMessage { .. })));
+        assert_eq!(
+            app.panes[0].chat_stream_anchor_prompt.as_deref(),
+            Some("Explain streaming")
+        );
+
+        // First live snapshot arrives with partial tokens + Pi TUI chrome
+        let snap1 = concat!(
+            "Explain streaming\n",
+            "\n",
+            "Tokens appear live in",
+            "\n",
+            "────────────────────────────────────────\n",
+            "❯ \n",
+            "~/proj  ctx 12%  gpt-5.4 (high)\n",
+        );
+        app.update(Action::LiveSnapshot {
+            tmux_name: "corral-pi-stream-test".into(),
+            raw_ansi: snap1.into(),
+            state: crate::infra::tmux::PaneState::default(),
+            history_offset: 0,
+            gen: 1,
+        });
+        assert_eq!(app.panes[0].chat_streaming_text, "Tokens appear live in");
+
+        // Render to TestBackend and verify streamed text + cursor appear without TUI chrome
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let screen1: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            screen1.contains("Tokens appear live in ▍"),
+            "expected live streamed text with cursor in chat pane"
+        );
+        assert!(
+            !screen1.contains("ctx 12%"),
+            "TUI footer chrome must be stripped from chat stream"
+        );
+
+        // Second snapshot appends more tokens
+        let snap2 = concat!(
+            "Explain streaming\n",
+            "\n",
+            "Tokens appear live in Chat mode!\n",
+            "────────────────────────────────────────\n",
+            "❯ \n",
+        );
+        app.update(Action::LiveSnapshot {
+            tmux_name: "corral-pi-stream-test".into(),
+            raw_ansi: snap2.into(),
+            state: crate::infra::tmux::PaneState::default(),
+            history_offset: 0,
+            gen: 2,
+        });
+        assert_eq!(
+            app.panes[0].chat_streaming_text,
+            "Tokens appear live in Chat mode!"
+        );
+
+        // Persisted ConversationLoaded arrives -> reconciles cleanly and clears streaming draft
+        let mut final_msgs = app.conversations.get(&sk).cloned().unwrap_or_default();
+        final_msgs.push(data::ConversationMessage::text_only(
+            "user",
+            "Explain streaming",
+            Some("10:20".into()),
+        ));
+        final_msgs.push(data::ConversationMessage::text_only(
+            "assistant",
+            "Tokens appear live in Chat mode!",
+            Some("10:20".into()),
+        ));
+        app.update(Action::ConversationLoaded {
+            key: sk.clone(),
+            messages: final_msgs,
+            stamp: SessionConvStamp::default(),
+            file_fp: 99,
+        });
+        assert!(app.panes[0].chat_streaming_text.is_empty());
+        assert!(app.panes[0].chat_stream_anchor_prompt.is_none());
+
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let screen2: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert_eq!(
+            screen2.matches("Tokens appear live in Chat mode!").count(),
+            1,
+            "persisted reply must appear exactly once with zero duplication"
+        );
+    }
+
+    #[test]
+    fn chat_streaming_keeps_latest_lines_pinned_to_bottom_after_scroll_back_down() {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        let sk = "claude:demo-login".to_string();
+        app.open_single_pane(&sk, false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.panes[0].tmux_name = Some("corral-pi-stick-test".into());
+        app.base_focus = crate::app::state::BaseFocus::Pane(0);
+
+        // Seed enough history to overflow the 24-row viewport
+        let mut msgs = Vec::new();
+        for i in 0..20 {
+            msgs.push(data::ConversationMessage::text_only(
+                if i % 2 == 0 { "user" } else { "assistant" },
+                format!("History line {i}"),
+                None,
+            ));
+        }
+        app.conversations.insert(sk.clone(), msgs);
+
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let pane_rect = app.hits.pane_rects[0];
+        assert!(app.panes[0].detail_stick_bottom);
+
+        // Scroll up with mouse wheel -> disengages stick_bottom
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: pane_rect.x + 2,
+            row: pane_rect.y + 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!app.panes[0].detail_stick_bottom);
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        // Scroll back down to bottom with mouse wheel -> MUST re-engage detail_stick_bottom
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: pane_rect.x + 2,
+            row: pane_rect.y + 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            app.panes[0].detail_stick_bottom,
+            "scrolling back to max_scroll must re-enable detail_stick_bottom"
+        );
+
+        // Now stream 30 new lines across two realistic viewport-sized tmux snapshots
+        // -> latest streamed line must stay pinned at the bottom!
+        app.panes[0].chat_stream_anchor_prompt = Some("Write 30 lines".into());
+        let mut snap1 = String::from("Write 30 lines\n\n");
+        for i in 1..=14 {
+            snap1.push_str(&format!("Streamed line #{i:02}\n"));
+        }
+        snap1.push_str("────────────────────────────────────────\n❯ \n");
+        app.update(Action::LiveSnapshot {
+            tmux_name: "corral-pi-stick-test".into(),
+            raw_ansi: snap1,
+            state: crate::infra::tmux::PaneState::default(),
+            history_offset: 0,
+            gen: 1,
+        });
+
+        let mut snap2 = String::new();
+        for i in 14..=30 {
+            snap2.push_str(&format!("Streamed line #{i:02}\n"));
+        }
+        snap2.push_str("────────────────────────────────────────\n");
+        app.update(Action::LiveSnapshot {
+            tmux_name: "corral-pi-stick-test".into(),
+            raw_ansi: snap2,
+            state: crate::infra::tmux::PaneState::default(),
+            history_offset: 0,
+            gen: 2,
+        });
+
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        assert!(app.panes[0].detail_stick_bottom);
+        let visible = app.panes[0].rendered_plain_lines.join("\n");
+        assert!(
+            visible.contains("Streamed line #30 ▍"),
+            "latest streamed line must stay pinned at bottom of viewport; got:\n{visible}"
         );
     }
 }

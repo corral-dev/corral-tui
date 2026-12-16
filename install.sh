@@ -157,6 +157,7 @@ if [ -n "$PLUGINS_SRC" ] && [ -d "$PLUGINS_SRC" ]; then
   mkdir -p "$SHARE_DIR"
   rm -rf "${SHARE_DIR}/plugins"
   cp -R "$PLUGINS_SRC" "${SHARE_DIR}/plugins"
+  "${LOCAL_BIN}/corral" plugin sync --quiet >/dev/null 2>&1 || true
 fi
 
 "${LOCAL_BIN}/corral" --version

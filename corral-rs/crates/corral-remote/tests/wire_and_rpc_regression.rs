@@ -152,7 +152,6 @@ fn w5_01_rpc_contracts_cover_kimi_hiding_screen_resize_refusal_and_unknown_metho
         ("plugin.list", json!({})),
         ("plugin.doctor", json!({ "fix": false })),
         ("quotas.snapshot", json!({})),
-        ("workflow.list", json!({})),
         ("search", json!({ "q": "corral", "limit": 3 })),
         ("search.fulltext", json!({ "q": "", "top": 2 })),
         ("screen.unwatch", json!({})),

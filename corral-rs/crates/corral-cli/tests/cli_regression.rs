@@ -1508,3 +1508,92 @@ fn p1_p2_plugins_internal_sqlite_skills_and_remote_account() {
     let unknown = env.cmd(&["not-a-real-cmd"]).output().unwrap();
     assert!(!unknown.status.success());
 }
+
+#[test]
+fn run_create_dry_run_passthrough_runtime_args_and_help_surface() {
+    let env = IsolatedEnv::new("run-create-passthrough");
+
+    // 1. `corral run create --dry-run --json -- <runtime-args...>` preserves passthrough args
+    //    at the tail of `data.argv` without leaking the `--` separator.
+    let dry = env.run_json(&[
+        "run",
+        "create",
+        "--runtime",
+        "pi",
+        "--cwd",
+        env.root.to_str().unwrap(),
+        "--model",
+        "deepseek-v4.1-flash",
+        "--prompt",
+        "hello",
+        "--dry-run",
+        "--json",
+        "--",
+        "--no-skills",
+        "--skill",
+        "/tmp/s/SKILL.md",
+    ]);
+    assert_eq!(dry["ok"], true);
+    assert_eq!(dry["data"]["dry_run"], true);
+    assert_eq!(dry["data"]["runtime"], "pi");
+    assert_eq!(
+        dry["data"]["runtime_args"],
+        serde_json::json!(["--no-skills", "--skill", "/tmp/s/SKILL.md"])
+    );
+    let argv: Vec<String> = dry["data"]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !argv.contains(&"--".to_string()),
+        "must not leak `--` into argv: {argv:?}"
+    );
+    assert!(
+        argv.windows(3)
+            .any(|w| w == ["--no-skills", "--skill", "/tmp/s/SKILL.md"]),
+        "argv missing passthrough runtime_args: {argv:?}"
+    );
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--model", "deepseek-v4.1-flash"]),
+        "argv missing --model: {argv:?}"
+    );
+
+    // 2. Top-level `--help` hides internal plumbing / compat aliases while keeping them callable.
+    let help_out = env.cmd(&["--help"]).output().unwrap();
+    assert!(help_out.status.success());
+    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    for hidden in [
+        "\n  scan ",
+        "\n  flex ",
+        "\n  control ",
+        "\n  daemon ",
+        "\n  gateway ",
+        "\n  worker ",
+        "\n  reclaim ",
+        "\n  remote-status ",
+        "\n  remote-pair ",
+    ] {
+        assert!(
+            !help_text.contains(hidden),
+            "internal command {hidden:?} should be hidden from top-level --help"
+        );
+    }
+    for compat in ["scan", "control", "daemon"] {
+        let sub_help = env.cmd(&[compat, "--help"]).output().unwrap();
+        assert!(
+            sub_help.status.success(),
+            "hidden command {compat} must remain callable"
+        );
+    }
+
+    // 3. `corral describe run create --compact` documents `-- <runtime-args...>`, risk, and runtime choices.
+    let desc = env.run_json(&["describe", "run", "create", "--compact"]);
+    assert_eq!(desc["ok"], true);
+    assert_eq!(desc["data"]["risk"], "write_local");
+    let desc_str = desc.to_string();
+    assert!(desc_str.contains("runtime-args"));
+    assert!(desc_str.contains("deepseek-v4.1-flash"));
+}

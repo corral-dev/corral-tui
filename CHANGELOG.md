@@ -6,6 +6,22 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.1.0
+
+### English
+
+- Added default Chat mode in the Rust TUI with live streaming output, rounded user bubbles, tool capsules, GFM tables with narrow-width fallback, model and effort switching, `/skill` and `@file` completion, and seamless Chat/TUI toggling.
+- Added a read-only Subswap account quotas modal in the TUI with an aligned tabular ledger layout and fixed Recent Other recency interleaving with sticky header collapse indicators.
+- Improved agent-friendly CLI ergonomics: consumed the single `--` separator in direct-launch subcommands, added `-- <runtime-args...>` passthrough with complete `--help` and `describe` metadata on `corral run create`, hid internal plumbing aliases from top-level `--help` while keeping backward compatibility, and moved `corral send` in-process via embedded `seshctl-core`.
+- Fixed Pi draft send guard false positives, direct `tmux paste-buffer` input for `submit=false`, ghost External live sessions from hosted PIDs, and `corral serve` disk write amplification, while auto-syncing official plugins on upgrade and removing the retired workflow plugin.
+
+### 简体中文
+
+- Rust TUI 新增默认 Chat 模式，支持实时流式输出、圆角用户气泡、工具胶囊、GFM 表格（窄屏自动降级）、模型与推理强度切换、`/skill` 与 `@file` 补全，以及 Chat/TUI 无缝切换。
+- TUI 新增只读 Subswap 账号配额表格弹窗，并优化 Recent Other 按最近活跃度混排与吸顶折叠标题状态同步。
+- 全面优化 CLI 的 Agent 友好度：直启子命令自动消费单个 `--` 分隔符，`corral run create` 支持 `-- <runtime-args...>` 透传并补全 `--help` 与 `describe` 元数据，隐藏顶层内部管道别名并保持向后兼容，`corral send` 改为进程内直接调用内嵌 `seshctl-core`。
+- 修复 Pi 新会话草稿误拦截、`submit=false` 直接走 `tmux paste-buffer` 粘贴、托管 PID 触发幽灵 External 活跃状态以及 `corral serve` 磁盘写放大问题，同时在升级时自动同步官方插件并移除已下线的 workflow 插件。
+
 ## 1.0.34
 
 ### English

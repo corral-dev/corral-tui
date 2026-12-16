@@ -490,13 +490,55 @@ impl SearchCacheDb {
         if !search_cache_enabled() || !self.path.exists() {
             return None;
         }
-        let conn = Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
-        let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
-        Some(conn)
+        crate::attention_signals::open_sqlite_ro(&self.path, false)
+    }
+
+    fn with_rw_conn<T>(&self, f: impl FnOnce(&Connection) -> T) -> Option<T> {
+        if !search_cache_enabled() {
+            return None;
+        }
+        #[cfg(not(unix))]
+        {
+            let conn = self.open_rw()?;
+            Some(f(&conn))
+        }
+
+        #[cfg(unix)]
+        {
+            if self.path.starts_with(std::env::temp_dir()) {
+                let conn = self.open_rw()?;
+                return Some(f(&conn));
+            }
+            use std::os::unix::fs::MetadataExt;
+            type SearchConnPool = HashMap<PathBuf, ((u64, u64), Connection)>;
+            static POOL: OnceLock<Mutex<SearchConnPool>> = OnceLock::new();
+
+            let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+            let cur_id = std::fs::metadata(&self.path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()));
+            let reused = {
+                let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+                match (cur_id, guard.remove(&self.path)) {
+                    (Some(cid), Some((pid, conn))) if cid == pid => Some(conn),
+                    _ => None,
+                }
+            };
+            let conn = match reused {
+                Some(c) => c,
+                None => self.open_rw()?,
+            };
+            let out = f(&conn);
+            if let Ok(meta) = std::fs::metadata(&self.path) {
+                let id = (meta.dev(), meta.ino());
+                let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= 4 && !guard.contains_key(&self.path) {
+                    guard.clear();
+                }
+                guard.insert(self.path.clone(), (id, conn));
+            }
+            Some(out)
+        }
     }
 
     fn open_rw(&self) -> Option<Connection> {
@@ -622,74 +664,73 @@ impl SearchCacheDb {
         if rows.is_empty() {
             return;
         }
-        let Some(conn) = self.open_rw() else {
-            return;
-        };
-        let now = now_unix_f64();
-        let tx_ok = (|| -> rusqlite::Result<()> {
-            conn.execute_batch("BEGIN IMMEDIATE;")?;
-            {
-                let mut stmt = conn.prepare_cached(
-                    "INSERT OR REPLACE INTO search_entries \
-                     (session_key, signature, format_version, payload, byte_size, accessed_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )?;
-                for (key, sig, blob) in rows {
-                    stmt.execute(params![
-                        key,
-                        sig,
-                        SEARCH_ENTRY_FORMAT_VERSION,
-                        blob,
-                        blob.len() as i64,
-                        now
-                    ])?;
-                }
-            }
-            // Enforce bounded byte budget via LRU eviction if exceeded.
-            let total_bytes: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(byte_size), 0) FROM search_entries",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let max_bytes = search_cache_max_bytes() as i64;
-            if total_bytes > max_bytes {
-                let target_bytes = (max_bytes * 4) / 5;
-                let mut excess = total_bytes - target_bytes;
-                let mut to_delete: Vec<String> = Vec::new();
+        let _ = self.with_rw_conn(|conn| {
+            let now = now_unix_f64();
+            let tx_ok = (|| -> rusqlite::Result<()> {
+                conn.execute_batch("BEGIN IMMEDIATE;")?;
                 {
-                    let mut lru = conn.prepare(
-                        "SELECT session_key, byte_size FROM search_entries ORDER BY accessed_at ASC",
+                    let mut stmt = conn.prepare_cached(
+                        "INSERT OR REPLACE INTO search_entries \
+                         (session_key, signature, format_version, payload, byte_size, accessed_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     )?;
-                    let iter = lru.query_map([], |r| {
-                        let k: String = r.get(0)?;
-                        let sz: i64 = r.get(1)?;
-                        Ok((k, sz))
-                    })?;
-                    for item in iter.flatten() {
-                        if excess <= 0 {
-                            break;
+                    for (key, sig, blob) in rows {
+                        stmt.execute(params![
+                            key,
+                            sig,
+                            SEARCH_ENTRY_FORMAT_VERSION,
+                            blob,
+                            blob.len() as i64,
+                            now
+                        ])?;
+                    }
+                }
+                // Enforce bounded byte budget via LRU eviction if exceeded.
+                let total_bytes: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(SUM(byte_size), 0) FROM search_entries",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let max_bytes = search_cache_max_bytes() as i64;
+                if total_bytes > max_bytes {
+                    let target_bytes = (max_bytes * 4) / 5;
+                    let mut excess = total_bytes - target_bytes;
+                    let mut to_delete: Vec<String> = Vec::new();
+                    {
+                        let mut lru = conn.prepare(
+                            "SELECT session_key, byte_size FROM search_entries ORDER BY accessed_at ASC",
+                        )?;
+                        let iter = lru.query_map([], |r| {
+                            let k: String = r.get(0)?;
+                            let sz: i64 = r.get(1)?;
+                            Ok((k, sz))
+                        })?;
+                        for item in iter.flatten() {
+                            if excess <= 0 {
+                                break;
+                            }
+                            to_delete.push(item.0);
+                            excess -= item.1.max(1);
                         }
-                        to_delete.push(item.0);
-                        excess -= item.1.max(1);
+                    }
+                    if !to_delete.is_empty() {
+                        let mut del = conn
+                            .prepare_cached("DELETE FROM search_entries WHERE session_key = ?1")?;
+                        for k in &to_delete {
+                            let _ = del.execute(params![k]);
+                        }
                     }
                 }
-                if !to_delete.is_empty() {
-                    let mut del =
-                        conn.prepare_cached("DELETE FROM search_entries WHERE session_key = ?1")?;
-                    for k in &to_delete {
-                        let _ = del.execute(params![k]);
-                    }
-                }
-            }
-            conn.execute_batch("COMMIT;")?;
-            Ok(())
-        })();
+                conn.execute_batch("COMMIT;")?;
+                Ok(())
+            })();
 
-        if tx_ok.is_err() {
-            let _ = conn.execute_batch("ROLLBACK;");
-        }
+            if tx_ok.is_err() {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+        });
     }
 }
 

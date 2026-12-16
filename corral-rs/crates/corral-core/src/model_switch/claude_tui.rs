@@ -191,7 +191,7 @@ pub fn claude_receipt_count(
 }
 
 fn capture_pane_plain(pane: &str) -> String {
-    let socket = corral_core::paths::socket_for_session_name(pane);
+    let socket = crate::paths::socket_for_session_name(pane);
     let Ok(out) = Command::new("tmux")
         .args(["-L", &socket, "capture-pane", "-p", "-t", pane])
         .output()
@@ -300,7 +300,7 @@ pub(super) fn select_claude_session_setting_live(
     setting: &str,
     requested: &str,
 ) -> bool {
-    let backend = corral_core::control::bound_asc_backend(pane);
+    let backend = crate::control::bound_asc_backend(pane);
     select_claude_session_setting_with(
         setting,
         requested,

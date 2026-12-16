@@ -19,15 +19,7 @@ read only this page. Open another guide only when a phase failure names it.
   `--bump major`, which takes each of them to `1.0.0` in one step. A component already at 1.0 or
   above keeps its normal step and stays unpublished when only the 0.x components are being
   raised, because a version milestone changes no code of its own.
-- **Coupled CLI & Mac versions and release order (owner, 2026-11-20):** `cli` and `mac` share one
-  synchronized `X.Y.Z` version line; `ios` stays independent (`1.0.221+`). Whenever either `cli` or
-  `mac` has product changes (or their current versions differ), `plan` recommends **both** at the
-  same synchronized next version (`max(cli, mac)` plus the highest requested step). If one side has
-  zero product commits and no manual `## Unreleased` entry, `start` automatically prepends
-  bilingual version-sync notes for that partner; any block or `Release: hold` on either side holds
-  both. `start` automatically couples `cli` and `mac` whenever either is selected (`--components ios`
-  remains iPhone-only), and `mac.publish` waits for `cli.verify` to succeed before publishing Mac
-  assets and Homebrew Cask so Mac clients always find the matching CLI version already published.
+- **Coupled CLI, Mac & iPhone versions and release order (owner, 2026-11-20; expanded to iPhone 2026-12-14):** `cli`, `mac`, and `ios` share one synchronized `X.Y.Z` version line (`1.1.0+`, converging the legacy `1.0.34` CLI/Mac and `1.0.247` iPhone lines monotonically at `1.1.0`, then stepping `1.1.1`, `1.1.2`, … together; per-platform Apple `CURRENT_PROJECT_VERSION` build numbers continue incrementing monotonically). Whenever any of `cli`, `mac`, or `ios` has product changes (or their current versions differ), `plan` recommends **all three** at the same synchronized next version (`max(cli, mac, ios)` plus the highest requested step, auto-promoting the one-time `1.0.34`/`1.0.247` convergence to `1.1.0`). If one repository (`cli/` or `apple/`) has zero product commits and no manual `## Unreleased` entry, `start` automatically prepends bilingual version-sync notes (without ASCII semicolons) for that side; any block or `Release: hold` on any of the three holds all three. `start` automatically couples `cli`, `mac`, and `ios` whenever any of them is selected, and `mac.publish` waits for `cli.verify` to succeed before publishing Mac assets and Homebrew Cask so Mac clients always find the matching CLI version already published.
 - Version-only milestone release: `plan` recommends nothing by design because no product commits
   exist. Write notes that state behavior is unchanged from the current version, commit only the
   changelogs, then `start --components <list> --bump major`.

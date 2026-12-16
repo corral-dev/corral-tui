@@ -458,3 +458,68 @@ fn set_session_model_defers_while_working_and_converges_when_idle() {
         }
     }
 }
+
+#[test]
+fn newer_history_file_supersedes_stale_override_while_fresh_override_wins() {
+    let dir = std::env::temp_dir().join(format!(
+        "corral-model-override-mtime-{}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let overrides_file = dir.join("model-overrides.json");
+    let history_file = dir.join("session.jsonl");
+    let sid = "sess-tui-switch-1";
+
+    // Write a stale override timestamped 120 seconds in the past.
+    let stale_ts = now_unix_secs() - 120.0;
+    let stale_json = serde_json::json!({
+        format!("codex:{sid}"): {
+            "model": "gpt-5.1",
+            "effort": "low",
+            "updated_at": stale_ts,
+        }
+    });
+    fs::write(
+        &overrides_file,
+        serde_json::to_string_pretty(&stale_json).unwrap(),
+    )
+    .unwrap();
+
+    // Write a fresh Codex history JSONL where the user switched to gpt-5.4 / high in TUI.
+    fs::write(
+        &history_file,
+        "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.4\",\"effort\":\"high\"}}\n",
+    )
+    .unwrap();
+
+    // History mtime is newer than stale_ts -> history wins.
+    assert_eq!(
+        resolve_session_model_with_overrides_path(
+            "codex",
+            sid,
+            history_file.to_str().unwrap(),
+            &overrides_file,
+        ),
+        (Some("gpt-5.4".into()), Some("high".into()))
+    );
+
+    // Now record a fresh Corral override after the history write -> fresh override wins.
+    record_switch_override_to(
+        &overrides_file,
+        "codex",
+        sid,
+        Some("gpt-5.4-mini"),
+        Some("medium"),
+    );
+    assert_eq!(
+        resolve_session_model_with_overrides_path(
+            "codex",
+            sid,
+            history_file.to_str().unwrap(),
+            &overrides_file,
+        ),
+        (Some("gpt-5.4-mini".into()), Some("medium".into()))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

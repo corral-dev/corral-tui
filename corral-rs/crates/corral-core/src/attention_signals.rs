@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::DateTime;
@@ -120,7 +120,7 @@ pub fn make_token(runtime: &str, kind: &str, native: &str) -> Option<String> {
     Some(out)
 }
 
-/// Computes a cache signature for a non-live session's backing file (including SQLite `-wal`).
+/// Computes a cache signature for a non-live session's backing file (including per-session SQLite `-wal`).
 /// Returns `None` if the session has no inspectable file path.
 pub fn evidence_cache_sig(session: &SnapshotSession) -> Option<String> {
     let raw_path = session.path.trim();
@@ -140,40 +140,81 @@ pub fn evidence_cache_sig(session: &SnapshotSession) -> Option<String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let size = meta.len();
+
+    // OpenCode shares one global `opencode.db` across all sessions; keying cold sessions
+    // on global `opencode.db-wal` would broadcast-invalidate all 200 cold sessions on every
+    // single write. Key on this session's own SeshKit-projected identity/freshness fields instead.
+    if session.source == "opencode" {
+        return Some(format!(
+            "opencode:{}:{}:{}:{}:{}:{}",
+            path.display(),
+            session.mtime.to_bits(),
+            session.size_bytes,
+            session.status_tag,
+            session.completion_id,
+            session.last_msg_role.as_deref().unwrap_or(""),
+        ));
+    }
+
     let mut sig = format!("{}:{}:{mtime_ns}:{size}", session.source, path.display());
-    if matches!(session.source.as_str(), "opencode" | "cursor") {
+    if session.source == "cursor" {
         let wal = PathBuf::from(format!("{}-wal", path.display()));
         if let Ok(wm) = std::fs::metadata(&wal) {
-            let wm_ns = wm
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            sig.push_str(&format!(":wal:{wm_ns}:{}", wm.len()));
+            if wm.len() > 0 {
+                let wm_ns = wm
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                sig.push_str(&format!(":wal:{wm_ns}:{}", wm.len()));
+            }
         }
     }
     if session.source == "antigravity" {
         if let Some(root) = antigravity_root_from_path(&path) {
             let cid = session.id.trim();
-            let extra_paths = [
-                ("db", root.join("conversation_summaries.db")),
-                ("dbwal", root.join("conversation_summaries.db-wal")),
-                ("cdb", root.join("conversations").join(format!("{cid}.db"))),
-                (
-                    "cdbwal",
-                    root.join("conversations").join(format!("{cid}.db-wal")),
-                ),
-            ];
-            for (tag, p) in extra_paths {
-                if let Ok(dm) = std::fs::metadata(&p) {
-                    let dm_ns = dm
+            // Include ONLY this session's own companion DB and non-empty WAL, plus this
+            // session's own row from `conversation_summaries.db` (never the global DB/WAL
+            // mtime, which would otherwise invalidate all ~200 cold sessions on every write).
+            let cdb = root.join("conversations").join(format!("{cid}.db"));
+            if let Ok(dm) = std::fs::metadata(&cdb) {
+                let dm_ns = dm
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                sig.push_str(&format!(":cdb:{dm_ns}:{}", dm.len()));
+            }
+            let cdbwal = root.join("conversations").join(format!("{cid}.db-wal"));
+            if let Ok(wm) = std::fs::metadata(&cdbwal) {
+                if wm.len() > 0 {
+                    let wm_ns = wm
                         .modified()
                         .ok()
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map(|d| d.as_nanos())
                         .unwrap_or(0);
-                    sig.push_str(&format!(":{tag}:{dm_ns}:{}", dm.len()));
+                    sig.push_str(&format!(":cdbwal:{wm_ns}:{}", wm.len()));
+                }
+            }
+            if !cid.is_empty() {
+                if let Some(row) = read_antigravity_summary(cid, &path) {
+                    let lmt = row
+                        .last_modified_time
+                        .as_ref()
+                        .map(Value::to_string)
+                        .unwrap_or_default();
+                    let sc = row.step_count.unwrap_or(-1);
+                    sig.push_str(&format!(
+                        ":sum:{}:{}:{}:{}:{}",
+                        row.status,
+                        u8::from(row.not_fully_idle),
+                        u8::from(row.killed),
+                        lmt,
+                        sc
+                    ));
                 }
             }
         }
@@ -361,21 +402,97 @@ fn read_jsonl_tail(path: &Path) -> Vec<Value> {
     out
 }
 
-fn open_sqlite_ro(path: &Path, immutable: bool) -> Option<Connection> {
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn has_nonempty_sidecar(path: &Path, suffix: &str) -> bool {
+    std::fs::metadata(sqlite_sidecar_path(path, suffix))
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn sqlite_immutable_uri(path: &Path) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let raw = path.to_str()?;
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    #[cfg(windows)]
+    {
+        encoded.push_str("///");
+    }
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            #[cfg(windows)]
+            '\\' => encoded.push('/'),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    Some(encoded)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SqliteFileSig {
+    pub db_mtime_ns: u128,
+    pub db_len: u64,
+    pub wal_mtime_ns: u128,
+    pub wal_len: u64,
+}
+
+fn mtime_ns_and_len(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
+
+pub(crate) fn sqlite_file_sig(path: &Path) -> Option<SqliteFileSig> {
+    let (db_mtime_ns, db_len) = mtime_ns_and_len(path)?;
+    let wal = sqlite_sidecar_path(path, "-wal");
+    let (wal_mtime_ns, wal_len) = match mtime_ns_and_len(&wal) {
+        Some((m, l)) if l > 0 => (m, l),
+        _ => (0, 0),
+    };
+    Some(SqliteFileSig {
+        db_mtime_ns,
+        db_len,
+        wal_mtime_ns,
+        wal_len,
+    })
+}
+
+/// Opens a SQLite database read-only while avoiding `-shm` WAL-index write amplification
+/// whenever neither `-wal` nor `-journal` holds uncheckpointed frames (`len == 0` or absent).
+pub(crate) fn open_sqlite_ro(path: &Path, immutable: bool) -> Option<Connection> {
     if !path.is_file() {
         return None;
     }
-    if immutable {
-        let uri = format!("file:{}?mode=ro&immutable=1", path.display());
-        let conn = Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
-        let _ = conn.busy_timeout(Duration::from_millis(150));
-        return Some(conn);
+    let use_immutable = immutable
+        || (!has_nonempty_sidecar(path, "-wal") && !has_nonempty_sidecar(path, "-journal"));
+    if use_immutable {
+        if let Some(uri) = sqlite_immutable_uri(path) {
+            if let Ok(conn) = Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = conn.busy_timeout(Duration::from_millis(150));
+                return Some(conn);
+            }
+        }
     }
     let conn = Connection::open_with_flags(
         path,
@@ -2124,7 +2241,9 @@ pub fn inspect_cursor(session: &SnapshotSession) -> AttentionEvidence {
     if !store_path.is_file() {
         return AttentionEvidence::unknown(observed_at);
     }
-    let has_wal = wal_path.is_file();
+    let has_wal = std::fs::metadata(&wal_path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
     let Some(conn) = open_sqlite_ro(&store_path, !session.live && !has_wal) else {
         return AttentionEvidence::unknown(observed_at);
     };
@@ -2331,6 +2450,7 @@ fn antigravity_root_from_path(path: &Path) -> Option<PathBuf> {
     brain.parent().map(Path::to_path_buf)
 }
 
+#[derive(Clone, Debug)]
 struct AntigravitySummaryRow {
     status: String,
     not_fully_idle: bool,
@@ -2339,58 +2459,124 @@ struct AntigravitySummaryRow {
     step_count: Option<i64>,
 }
 
-fn read_antigravity_summary_row(
-    r: &rusqlite::Row<'_>,
-    has_step_count: bool,
-) -> rusqlite::Result<AntigravitySummaryRow> {
-    let lmt = r
-        .get::<_, Option<String>>(3)
-        .ok()
-        .flatten()
-        .map(Value::String)
-        .or_else(|| {
-            r.get::<_, Option<f64>>(3)
-                .ok()
-                .flatten()
-                .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
-        });
-    let step_count = if has_step_count {
-        r.get::<_, Option<i64>>(4).ok().flatten()
-    } else {
-        None
+type AntigravitySummaryCacheMap =
+    HashMap<PathBuf, (SqliteFileSig, Arc<HashMap<String, AntigravitySummaryRow>>)>;
+
+fn antigravity_summary_cache() -> &'static Mutex<AntigravitySummaryCacheMap> {
+    static CACHE: OnceLock<Mutex<AntigravitySummaryCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_antigravity_summary_map(root: &Path) -> Arc<HashMap<String, AntigravitySummaryRow>> {
+    let db = root.join("conversation_summaries.db");
+    let Some(sig) = sqlite_file_sig(&db) else {
+        return Arc::new(HashMap::new());
     };
-    Ok(AntigravitySummaryRow {
-        status: r
-            .get::<_, Option<String>>(0)
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
-        not_fully_idle: r.get::<_, i64>(1).unwrap_or(0) != 0,
-        killed: r.get::<_, i64>(2).unwrap_or(0) != 0,
-        last_modified_time: lmt,
-        step_count,
-    })
+    {
+        let guard = antigravity_summary_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_sig, cached_map)) = guard.get(&db) {
+            if *cached_sig == sig {
+                return Arc::clone(cached_map);
+            }
+        }
+    }
+
+    let mut map = HashMap::new();
+    if let Some(conn) = open_sqlite_ro(&db, false) {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT conversation_id, status, not_fully_idle, killed, last_modified_time, step_count \
+             FROM conversation_summaries",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                let cid: String = r.get(0)?;
+                let lmt = r
+                    .get::<_, Option<String>>(4)
+                    .ok()
+                    .flatten()
+                    .map(Value::String)
+                    .or_else(|| {
+                        r.get::<_, Option<f64>>(4)
+                            .ok()
+                            .flatten()
+                            .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
+                    });
+                let step_count = r.get::<_, Option<i64>>(5).ok().flatten();
+                Ok((
+                    cid,
+                    AntigravitySummaryRow {
+                        status: r
+                            .get::<_, Option<String>>(1)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                        not_fully_idle: r.get::<_, i64>(2).unwrap_or(0) != 0,
+                        killed: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                        last_modified_time: lmt,
+                        step_count,
+                    },
+                ))
+            }) {
+                for (cid, row) in rows.flatten() {
+                    map.insert(cid, row);
+                }
+            }
+        } else if let Ok(mut stmt) = conn.prepare(
+            "SELECT conversation_id, status, not_fully_idle, killed, last_modified_time \
+             FROM conversation_summaries",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                let cid: String = r.get(0)?;
+                let lmt = r
+                    .get::<_, Option<String>>(4)
+                    .ok()
+                    .flatten()
+                    .map(Value::String)
+                    .or_else(|| {
+                        r.get::<_, Option<f64>>(4)
+                            .ok()
+                            .flatten()
+                            .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
+                    });
+                Ok((
+                    cid,
+                    AntigravitySummaryRow {
+                        status: r
+                            .get::<_, Option<String>>(1)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                        not_fully_idle: r.get::<_, i64>(2).unwrap_or(0) != 0,
+                        killed: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                        last_modified_time: lmt,
+                        step_count: None,
+                    },
+                ))
+            }) {
+                for (cid, row) in rows.flatten() {
+                    map.insert(cid, row);
+                }
+            }
+        }
+    }
+
+    let arc = Arc::new(map);
+    {
+        let mut guard = antigravity_summary_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 8 && !guard.contains_key(&db) {
+            guard.clear();
+        }
+        guard.insert(db, (sig, Arc::clone(&arc)));
+    }
+    arc
 }
 
 fn read_antigravity_summary(cid: &str, path: &Path) -> Option<AntigravitySummaryRow> {
     let root = antigravity_root_from_path(path)?;
-    let db = root.join("conversation_summaries.db");
-    let conn = open_sqlite_ro(&db, false)?;
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT status, not_fully_idle, killed, last_modified_time, step_count \
-         FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
-    ) {
-        return stmt
-            .query_row([cid], |r| read_antigravity_summary_row(r, true))
-            .ok();
-    }
-    conn.query_row(
-        "SELECT status, not_fully_idle, killed, last_modified_time \
-         FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
-        [cid],
-        |r| read_antigravity_summary_row(r, false),
-    )
-    .ok()
+    load_antigravity_summary_map(&root).get(cid).cloned()
 }
 
 fn is_antigravity_compact_user_input(entry: &Value) -> bool {

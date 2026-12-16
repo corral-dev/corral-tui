@@ -1,23 +1,25 @@
 //! Pure-Rust `corral internal a2a-dispatch` compatibility dispatcher.
 //!
 //! Serves `~/.config/corral/plugins/a2a/bin/corral-a2a` (`status`, `ledger`,
-//! `pause`, `resume`, `send`) directly over Corral's `runs.sqlite3` control store
-//! and the Rust `seshctl` CLI.
+//! `pause`, `resume`, `send`) directly in-process over Corral's `runs.sqlite3`
+//! control store and embedded `seshctl-core` (no external `seshctl` binary fork).
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use seshctl_core::controller::{LocalController, SessionController};
+use seshctl_core::store::digest;
+use seshctl_core::terminal::ServerBinding;
 
 use crate::control::load_active_runs_from;
-use crate::paths::control_root;
+use crate::paths::{control_root, pane_lock_path, socket_for_session_name};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct A2aPauseState {
@@ -212,23 +214,6 @@ pub fn build_a2a_ledger(root: &Path, hours: u64) -> Value {
     })
 }
 
-fn find_asc_bin() -> Option<String> {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join("seshctl");
-            if cand.is_file() {
-                return Some(cand.to_string_lossy().to_string());
-            }
-        }
-    }
-    let home = crate::paths::home_dir();
-    let local = home.join(".local/bin/seshctl");
-    if local.is_file() {
-        return Some(local.to_string_lossy().to_string());
-    }
-    None
-}
-
 fn handle_send(root: &Path, args: &[String]) -> Result<i32> {
     let pause = read_a2a_pause_state(root);
     let compact = args.iter().any(|a| a == "--compact");
@@ -309,32 +294,60 @@ fn handle_send(root: &Path, args: &[String]) -> Result<i32> {
         bail!("corral send requires a message or --prompt-file");
     };
 
-    let Some(asc_bin) = find_asc_bin() else {
-        bail!("seshctl binary not found on PATH");
-    };
-    let out = Command::new(asc_bin)
-        .args([
-            "run",
-            "submit",
-            "--root",
-            &root.to_string_lossy(),
-            "--session",
-            &target,
-            "--prompt",
-            &body,
-            "--on-busy",
-            &on_busy,
-            "--json",
-        ])
-        .output()
-        .context("failed invoking seshctl run submit")?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if !stdout.trim().is_empty() {
-        print!("{stdout}");
-    } else if !out.stderr.is_empty() {
-        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+    let mut ctrl = LocalController::new(Some(root.to_path_buf()), Some("default"));
+    ctrl.auto_approve = true;
+    ctrl.marker_namespace = "Corral".to_string();
+    let socket = socket_for_session_name("corral-keepalive");
+    let mut binding = ServerBinding::new(socket);
+    binding.call_timeout_secs = 1.5;
+    binding.lock_path = Some(std::sync::Arc::new(pane_lock_path));
+    ctrl.binding = Some(binding);
+
+    let req_key = format!(
+        "a2a-{}",
+        &digest(&json!([&target, &body, now_unix_f64()]))[..16]
+    );
+    match ctrl.start_turn(
+        &target,
+        &[json!({"type": "text", "text": body})],
+        &req_key,
+        &on_busy,
+        "corral-a2a",
+    ) {
+        Ok(run_id) => {
+            emit_json(
+                &json!({
+                    "ok": true,
+                    "data": {
+                        "run_id": run_id,
+                        "session": target,
+                        "on_busy": on_busy,
+                    },
+                    "error": Value::Null,
+                    "meta": { "version": 1 }
+                }),
+                compact,
+            )?;
+            Ok(0)
+        }
+        Err(err) => {
+            emit_json(
+                &json!({
+                    "ok": false,
+                    "data": Value::Null,
+                    "error": {
+                        "code": err.code,
+                        "message": err.message,
+                        "hint": err.hint,
+                        "next_commands": err.next_commands,
+                    },
+                    "meta": { "version": 1 }
+                }),
+                compact,
+            )?;
+            Ok(err.exit_code)
+        }
     }
-    Ok(out.status.code().unwrap_or(1))
 }
 
 /// Dispatches `corral internal a2a-dispatch <args...>` using `control_root()`.

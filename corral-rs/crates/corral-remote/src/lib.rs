@@ -9,7 +9,7 @@
 
 pub mod acp_chat;
 pub mod command_receipts;
-pub mod composer_completions;
+pub use corral_core::composer_completions;
 pub mod config;
 pub mod crypto;
 pub mod gateway;
@@ -17,7 +17,7 @@ pub mod http_push;
 pub mod live_stream;
 pub mod media;
 pub mod message_cache;
-pub mod model_switch;
+pub use corral_core::model_switch;
 pub mod p2p;
 pub mod plugin_rpc;
 pub mod pq_crypto;

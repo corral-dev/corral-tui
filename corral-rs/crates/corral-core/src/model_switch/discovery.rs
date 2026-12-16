@@ -230,7 +230,7 @@ pub fn parse_codex_models_cache(raw: &str) -> Vec<ModelOption> {
 }
 
 fn discover_codex_models() -> Vec<ModelOption> {
-    let cache_path = corral_core::paths::home_dir()
+    let cache_path = crate::paths::home_dir()
         .join(".codex")
         .join("models_cache.json");
     if let Ok(raw) = fs::read_to_string(&cache_path) {
@@ -484,7 +484,7 @@ fn discover_claude_models() -> Vec<ModelOption> {
         },
     ];
     let seen: HashSet<String> = models.iter().map(|m| m.id.to_ascii_lowercase()).collect();
-    let settings_path = corral_core::paths::home_dir()
+    let settings_path = crate::paths::home_dir()
         .join(".claude")
         .join("settings.json");
     if let Ok(raw) = fs::read_to_string(&settings_path) {

@@ -1,5 +1,19 @@
 use super::*;
 
+impl OpenPane {
+    pub fn is_terminal_view(&self) -> bool {
+        self.tmux_name.is_some()
+            && (self.session_key.starts_with("shell:") || self.view_mode == PaneViewMode::Terminal)
+    }
+
+    pub fn is_chat_view(&self) -> bool {
+        !self.session_key.starts_with("shell:")
+            && self.view_mode == PaneViewMode::Chat
+            && !self.pending_launch
+            && self.startup_failure.is_none()
+    }
+}
+
 impl AppState {
     pub(super) fn collect_missing_pane_effects(&mut self, effects: &mut Vec<Effect>) {
         if self.is_demo {
@@ -134,7 +148,7 @@ impl AppState {
             if sk.starts_with("shell:") || pane.pending_launch {
                 continue;
             }
-            let ready = if pane.tmux_name.is_some() {
+            let ready = if pane.is_terminal_view() {
                 pane.live_content_ready
             } else {
                 self.conversations.contains_key(sk)
@@ -233,9 +247,38 @@ impl AppState {
             }
             synced_size = Some((90, 28));
         }
+        let is_shell = key.starts_with("shell:");
+        let is_external_live = tmux_name.is_none()
+            && self
+                .lookup_session(key)
+                .is_some_and(|s| s.live && s.hosted_tmux_name.is_none());
+        let view_mode = if is_shell {
+            PaneViewMode::Terminal
+        } else if is_external_live {
+            PaneViewMode::Chat
+        } else if let Some(&saved) = self.session_view_modes.get(key) {
+            if saved == PaneViewMode::Terminal && tmux_name.is_none() {
+                PaneViewMode::Chat
+            } else {
+                saved
+            }
+        } else if self.default_pane_mode == PaneViewMode::Terminal && tmux_name.is_some() {
+            PaneViewMode::Terminal
+        } else {
+            PaneViewMode::Chat
+        };
         OpenPane {
             session_key: key.to_string(),
             tmux_name,
+            view_mode,
+            chat_focus: ChatFocus::Composer,
+            chat_selected_tool_group: None,
+            chat_tool_groups: Vec::new(),
+            chat_sending: false,
+            chat_optimistic_msgs: Vec::new(),
+            chat_streaming_text: String::new(),
+            chat_stream_anchor_prompt: None,
+            chat_stream_base_assistant_count: 0,
             vt,
             synced_size,
             rendered_plain_lines: Vec::new(),
@@ -250,8 +293,12 @@ impl AppState {
             preview_cache_msg_count: 0,
             preview_cache_gen: 0,
             preview_cache_dark: self.palette.is_dark,
+            chat_cache_show_activity: self.show_agent_activity,
+            chat_cache_selected_tool: None,
+            chat_cache_optimistic_count: 0,
+            chat_cache_streaming_hash: 0,
             preview_cached_lines: Vec::new(),
-            hud_expanded: true,
+            hud_expanded: view_mode != PaneViewMode::Chat,
             hud_scroll: 0,
             hud_locating: None,
             hud_locate_error: None,
@@ -458,7 +505,7 @@ impl AppState {
     pub fn extract_selected_text(&self) -> Option<String> {
         let sel = self.selection?;
         let pane = self.panes.get(sel.pane_idx)?;
-        let live_plain = pane.tmux_name.is_some().then(|| pane.vt.plain_lines());
+        let live_plain = pane.is_terminal_view().then(|| pane.vt.plain_lines());
         let source_lines: &[String] = match live_plain.as_deref() {
             Some(v) => v,
             None => &pane.rendered_plain_lines,
@@ -489,17 +536,215 @@ impl AppState {
         }
     }
 
-    pub(crate) fn resumable_preview(&self, idx: usize) -> Option<&SessionItem> {
-        let pane = self.panes.get(idx)?;
-        if pane.tmux_name.is_some()
-            || pane.pending_launch
-            || pane.startup_failure.is_some()
-            || pane.restarting
-        {
-            return None;
+    pub fn is_pane_external_readonly(&self, idx: usize) -> bool {
+        let Some(pane) = self.panes.get(idx) else {
+            return false;
+        };
+        pane.tmux_name.is_none()
+            && self
+                .lookup_session(&pane.session_key)
+                .is_some_and(|s| s.live && s.hosted_tmux_name.is_none())
+    }
+
+    pub fn set_pane_view_mode(
+        &mut self,
+        idx: usize,
+        mode: PaneViewMode,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(pane) = self.panes.get(idx) else {
+            return;
+        };
+        let sk = pane.session_key.clone();
+        if sk.starts_with("shell:") {
+            return;
         }
-        self.lookup_session(&pane.session_key)
-            .filter(|session| !session.live || session.hosted_tmux_name.is_some())
+        if mode == PaneViewMode::Terminal && self.is_pane_external_readonly(idx) {
+            self.status_toast = Some(self.lang.chat_external_readonly_hint().to_string());
+            return;
+        }
+        self.session_view_modes.insert(sk.clone(), mode);
+        match mode {
+            PaneViewMode::Chat => {
+                let has_override = self.hud_overrides.contains_key(&sk);
+                if let Some(p) = self.panes.get_mut(idx) {
+                    p.view_mode = PaneViewMode::Chat;
+                    p.chat_focus = ChatFocus::Composer;
+                    p.detail_stick_bottom = true;
+                    if !has_override {
+                        p.hud_expanded = false;
+                    }
+                }
+                self.active_pane_idx = idx;
+                self.base_focus = BaseFocus::Pane(idx);
+                self.selection = None;
+                if !self.is_demo {
+                    effects.push(Effect::CheckConversationFreshness);
+                    self.queue_session_model_refresh(&sk, false, effects);
+                }
+            }
+            PaneViewMode::Terminal => {
+                let has_tmux = self.panes.get(idx).is_some_and(|p| p.tmux_name.is_some());
+                let has_override = self.hud_overrides.contains_key(&sk);
+                if let Some(p) = self.panes.get_mut(idx) {
+                    p.view_mode = PaneViewMode::Terminal;
+                    p.synced_size = None;
+                    if !has_override {
+                        p.hud_expanded = true;
+                    }
+                }
+                self.active_pane_idx = idx;
+                self.base_focus = BaseFocus::Pane(idx);
+                self.selection = None;
+                if !has_tmux {
+                    if let Some(session) = self.lookup_session(&sk).cloned() {
+                        self.resume_session_effect(session, effects);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn send_chat_message(&mut self, idx: usize, effects: &mut Vec<Effect>) {
+        if self.is_pane_external_readonly(idx) {
+            self.status_toast = Some(self.lang.chat_external_readonly_hint().to_string());
+            return;
+        }
+        let Some(pane) = self.panes.get(idx) else {
+            return;
+        };
+        if !pane.is_chat_view() || pane.chat_sending {
+            return;
+        }
+        let sk = pane.session_key.clone();
+        let tmux_name = pane.tmux_name.clone();
+        let text = self
+            .chat_drafts
+            .get(&sk)
+            .map(|d| d.text.trim().to_string())
+            .unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        let Some(session) = self.lookup_session(&sk).cloned() else {
+            return;
+        };
+        if let Some(draft) = self.chat_drafts.get_mut(&sk) {
+            draft.clear();
+        }
+        let now_ts = now_epoch();
+        let hhmm = chrono::Local::now().format("%H:%M").to_string();
+        let optimistic = ConversationMessage {
+            role: "user".to_string(),
+            text: text.clone(),
+            timestamp: Some(hhmm.clone()),
+            ts_epoch: Some(now_ts),
+            tools: Vec::new(),
+        };
+        if self.is_demo {
+            let entry = self.conversations.entry(sk.clone()).or_default();
+            entry.push(optimistic);
+            entry.push(ConversationMessage {
+                role: "assistant".to_string(),
+                text: format!(
+                    "Demo chat reply received: `{}`
+
+Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
+                    text.lines().next().unwrap_or("")
+                ),
+                timestamp: Some(hhmm),
+                ts_epoch: Some(now_ts + 1.0),
+                tools: Vec::new(),
+            });
+            *self.conv_generations.entry(sk.clone()).or_insert(0) += 1;
+            self.hud_prompt_cache.remove(&sk);
+            if let Some(p) = self.panes.get_mut(idx) {
+                p.detail_stick_bottom = true;
+            }
+            return;
+        }
+        let base_asst = self.conversations.get(&sk).map_or(0, |ms| {
+            ms.iter()
+                .filter(|m| m.role != "user" && !m.text.trim().is_empty())
+                .count()
+        });
+        if let Some(p) = self.panes.get_mut(idx) {
+            p.chat_optimistic_msgs.push(optimistic);
+            p.chat_streaming_text.clear();
+            p.chat_stream_anchor_prompt = Some(text.clone());
+            p.chat_stream_base_assistant_count = base_asst;
+            p.chat_sending = true;
+            p.detail_stick_bottom = true;
+        }
+        self.chat_fast_poll_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+        let (width, height) = self.default_pane_size();
+        effects.push(Effect::SendChatMessage {
+            session,
+            tmux_name,
+            text,
+            width,
+            height,
+        });
+    }
+
+    pub fn interrupt_chat_session(&mut self, idx: usize, effects: &mut Vec<Effect>) {
+        let Some(pane) = self.panes.get(idx) else {
+            return;
+        };
+        let Some(tmux_name) = pane.tmux_name.clone() else {
+            return;
+        };
+        if tmux_name == "__demo_live__" || self.is_demo {
+            self.status_toast = Some("Stopped (demo)".into());
+            return;
+        }
+        let runtime = self
+            .lookup_session(&pane.session_key)
+            .map(|s| s.runtime.clone())
+            .unwrap_or_default();
+        effects.push(Effect::InterruptSession {
+            key: pane.session_key.clone(),
+            runtime,
+            tmux_name,
+        });
+        self.status_toast = Some("Sent interrupt signal".into());
+    }
+
+    pub fn toggle_default_pane_mode(&mut self, effects: &mut Vec<Effect>) {
+        self.default_pane_mode = match self.default_pane_mode {
+            PaneViewMode::Chat => PaneViewMode::Terminal,
+            PaneViewMode::Terminal => PaneViewMode::Chat,
+        };
+        self.data.default_pane_mode = self.default_pane_mode;
+        if !self.read_only && !self.is_demo {
+            effects.push(Effect::SetDefaultPaneMode(self.default_pane_mode));
+        }
+        let lbl = match self.default_pane_mode {
+            PaneViewMode::Chat => self.lang.chat_mode_label(),
+            PaneViewMode::Terminal => self.lang.tui_mode_label(),
+        };
+        self.status_toast = Some(format!(
+            "{}: {lbl}",
+            self.lang.settings_default_view_label()
+        ));
+    }
+
+    pub fn toggle_show_agent_activity(&mut self, effects: &mut Vec<Effect>) {
+        self.show_agent_activity = !self.show_agent_activity;
+        self.data.show_agent_activity = self.show_agent_activity;
+        if !self.read_only && !self.is_demo {
+            effects.push(Effect::SetShowAgentActivity(self.show_agent_activity));
+        }
+        let lbl = if self.show_agent_activity {
+            self.lang.toggle_on_label()
+        } else {
+            self.lang.toggle_off_label()
+        };
+        self.status_toast = Some(format!(
+            "{}: {lbl}",
+            self.lang.settings_show_activity_label()
+        ));
     }
 
     pub fn default_pane_size(&self) -> (u16, u16) {
@@ -535,6 +780,231 @@ fn slice_by_display_cols(line: &str, start_col: usize, end_col: usize) -> String
         col += cw;
     }
     out
+}
+
+impl AppState {
+    pub fn queue_session_model_refresh(
+        &mut self,
+        key: &str,
+        allow_blocking: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.is_demo || key.starts_with("shell:") {
+            return;
+        }
+        if !allow_blocking && self.pending_session_models.contains(key) {
+            return;
+        }
+        if let Some(session) = self.lookup_session(key).cloned() {
+            self.pending_session_models.insert(key.to_string());
+            effects.push(Effect::LoadSessionModel {
+                key: key.to_string(),
+                runtime: session.runtime,
+                id: session.id,
+                path: session.path,
+                allow_blocking,
+            });
+        }
+    }
+
+    pub fn refresh_open_chat_models(&mut self, effects: &mut Vec<Effect>) {
+        if self.is_demo {
+            return;
+        }
+        let keys: Vec<String> = self
+            .panes
+            .iter()
+            .filter(|p| p.is_chat_view() && !p.session_key.starts_with("shell:"))
+            .map(|p| p.session_key.clone())
+            .collect();
+        for key in keys {
+            self.queue_session_model_refresh(&key, false, effects);
+        }
+    }
+
+    pub fn collect_missing_model_effects(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if self.is_demo {
+            return effects;
+        }
+        let keys: Vec<String> = self
+            .panes
+            .iter()
+            .filter(|p| p.is_chat_view() && !p.session_key.starts_with("shell:"))
+            .map(|p| p.session_key.clone())
+            .collect();
+        for key in keys {
+            if self.session_models.contains_key(&key) || self.pending_session_models.contains(&key)
+            {
+                continue;
+            }
+            if let Some(session) = self.lookup_session(&key).cloned() {
+                self.pending_session_models.insert(key.clone());
+                effects.push(Effect::LoadSessionModel {
+                    key,
+                    runtime: session.runtime,
+                    id: session.id,
+                    path: session.path,
+                    allow_blocking: false,
+                });
+            }
+        }
+        effects
+    }
+
+    pub fn open_model_picker_for_pane(&mut self, idx: usize, effects: &mut Vec<Effect>) {
+        let Some(pane) = self.panes.get(idx) else {
+            return;
+        };
+        let sk = pane.session_key.clone();
+        if sk.starts_with("shell:") {
+            return;
+        }
+        let Some(session) = self.lookup_session(&sk).cloned() else {
+            return;
+        };
+        if !self.is_demo {
+            self.queue_session_model_refresh(&sk, true, effects);
+        }
+        let info = self.session_models.get(&sk).cloned().unwrap_or_default();
+        let mut models = info.model_options();
+        if models.is_empty() {
+            if let Some(m) = info.model.clone() {
+                models.push(corral_core::model_switch::ModelOption {
+                    id: m.clone(),
+                    label: crate::app::chat_features::shorten_model_label(&m),
+                    efforts: info.effort.clone().into_iter().collect(),
+                    ..Default::default()
+                });
+            }
+        }
+        let supports_catalog = matches!(
+            session.runtime.as_str(),
+            "antigravity" | "codex" | "pi" | "claude" | "cursor"
+        );
+        if models.is_empty() && (self.is_demo || !supports_catalog) {
+            self.status_toast = Some("No switchable models available for this session".into());
+            return;
+        }
+        let cur_model = info.model.clone();
+        let cur_effort = info.effort.clone();
+        let model_cursor = cur_model
+            .as_deref()
+            .and_then(|cm| models.iter().position(|m| m.id.eq_ignore_ascii_case(cm)))
+            .unwrap_or(0);
+        let effort_cursor = cur_effort
+            .as_deref()
+            .and_then(|ce| {
+                models
+                    .get(model_cursor)
+                    .and_then(|m| m.efforts.iter().position(|e| e.eq_ignore_ascii_case(ce)))
+            })
+            .unwrap_or(0);
+        self.push_modal(Modal::ModelPicker {
+            session_key: sk,
+            runtime: session.runtime,
+            models,
+            model_cursor,
+            effort_cursor,
+            current_model: cur_model,
+            current_effort: cur_effort,
+        });
+    }
+
+    pub fn refresh_composer_completion(&mut self, idx: usize, effects: &mut Vec<Effect>) {
+        let Some(pane) = self.panes.get(idx) else {
+            self.composer_completion = None;
+            return;
+        };
+        if !pane.is_chat_view() || self.is_pane_external_readonly(idx) {
+            self.composer_completion = None;
+            return;
+        }
+        let sk = pane.session_key.clone();
+        let (text, cursor_byte) = self
+            .chat_drafts
+            .get(&sk)
+            .map(|d| (d.text.clone(), d.cursor_byte))
+            .unwrap_or_default();
+        let Some((kind, token_start, token_end, query)) =
+            crate::app::chat_features::detect_completion_trigger(&text, cursor_byte)
+        else {
+            self.composer_completion = None;
+            self.composer_completion_dismissed = None;
+            return;
+        };
+        let raw_tok = text[token_start..token_end].to_string();
+        if self.composer_completion_dismissed.as_deref() == Some(raw_tok.as_str()) {
+            return;
+        }
+        self.composer_completion_dismissed = None;
+
+        if self.is_demo {
+            let items = crate::app::chat_features::demo_completions(kind, &query);
+            self.composer_completion = Some(crate::app::chat_features::ComposerCompletionState {
+                pane_idx: idx,
+                session_key: sk,
+                kind,
+                token_start,
+                token_end,
+                query,
+                items,
+                cursor: 0,
+            });
+            return;
+        }
+
+        let Some(session) = self.lookup_session(&sk).cloned() else {
+            self.composer_completion = None;
+            return;
+        };
+        // Keep existing items while loading to prevent flicker on rapid typing
+        let prev_items = self
+            .composer_completion
+            .as_ref()
+            .filter(|c| c.session_key == sk && c.kind == kind)
+            .map(|c| c.items.clone())
+            .unwrap_or_default();
+        self.composer_completion = Some(crate::app::chat_features::ComposerCompletionState {
+            pane_idx: idx,
+            session_key: sk.clone(),
+            kind,
+            token_start,
+            token_end,
+            query: query.clone(),
+            items: prev_items,
+            cursor: 0,
+        });
+        effects.push(Effect::LoadComposerCompletions {
+            key: sk,
+            kind,
+            runtime: session.runtime,
+            cwd: session.cwd,
+            query,
+        });
+    }
+
+    pub fn accept_composer_completion(&mut self, idx: usize, item_idx: Option<usize>) -> bool {
+        let Some(comp) = self.composer_completion.clone() else {
+            return false;
+        };
+        if comp.pane_idx != idx || comp.items.is_empty() {
+            return false;
+        }
+        let chosen_idx = item_idx.unwrap_or(comp.cursor).min(comp.items.len() - 1);
+        let item = &comp.items[chosen_idx];
+        let draft = self.chat_drafts.entry(comp.session_key).or_default();
+        let start = comp.token_start.min(draft.text.len());
+        let end = comp.token_end.min(draft.text.len());
+        if start <= end && draft.text.is_char_boundary(start) && draft.text.is_char_boundary(end) {
+            draft.text.replace_range(start..end, &item.insert_text);
+            draft.cursor_byte = start + item.insert_text.len();
+            draft.history_idx = None;
+        }
+        self.composer_completion = None;
+        self.composer_completion_dismissed = None;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -590,11 +1060,7 @@ mod tests {
         );
         app.update(Action::ConversationLoaded {
             key: key.clone(),
-            messages: vec![ConversationMessage {
-                role: "user".into(),
-                text: "hi".into(),
-                timestamp: None,
-            }],
+            messages: vec![ConversationMessage::text_only("user", "hi", None)],
             stamp: SessionConvStamp::default(),
             file_fp: 1,
         });
@@ -667,6 +1133,9 @@ mod tests {
         assert_eq!(app.data.sessions["claude:s1"].dot, AttentionDot::Unread);
         assert_eq!(app.data.sessions["claude:s2"].dot, AttentionDot::Unread);
         let mut app = app;
+        for p in &mut app.panes {
+            p.view_mode = PaneViewMode::Terminal;
+        }
         app.update(Action::LiveSnapshot {
             tmux_name: "corral-claude-s1".into(),
             raw_ansi: "ready1".into(),

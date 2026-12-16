@@ -402,8 +402,25 @@ impl AppState {
         let corral_id = derive_corral_id(&s.runtime, &s.id);
         let corral_id_avail = !corral_id.is_empty();
 
-        let mut choices = vec![
-            ActionChoice::Header("This session".to_string()),
+        let open_pane = self.panes.iter().find(|p| p.session_key == key);
+        let cur_mode = open_pane
+            .map(|p| p.view_mode)
+            .or_else(|| self.session_view_modes.get(&key).copied())
+            .unwrap_or(self.default_pane_mode);
+        let to_terminal = cur_mode == PaneViewMode::Chat;
+        let is_external_live = s.live && s.hosted_tmux_name.is_none();
+
+        let mut choices = vec![ActionChoice::Header("This session".to_string())];
+        if !is_shell {
+            let switch_avail = !to_terminal || !is_external_live;
+            choices.push(ActionChoice::SwitchPaneMode {
+                to_terminal,
+                available: switch_avail,
+                unavailable_text: (!switch_avail)
+                    .then(|| self.lang.chat_external_readonly_hint().to_string()),
+            });
+        }
+        choices.extend([
             ActionChoice::ExportJsonl,
             ActionChoice::CopySession {
                 available: copy_avail,
@@ -429,7 +446,7 @@ impl AppState {
                 },
             },
             ActionChoice::DeleteSession,
-        ];
+        ]);
         let runtimes: Vec<_> = self.installed_runtime_ids().collect();
         if !runtimes.is_empty() {
             choices.push(ActionChoice::Header(
@@ -445,11 +462,22 @@ impl AppState {
             .position(|c| {
                 matches!(
                     c,
-                    ActionChoice::NewFromHistory {
-                        same_assistant: false,
+                    ActionChoice::SwitchPaneMode {
+                        available: true,
                         ..
                     }
                 )
+            })
+            .or_else(|| {
+                choices.iter().position(|c| {
+                    matches!(
+                        c,
+                        ActionChoice::NewFromHistory {
+                            same_assistant: false,
+                            ..
+                        }
+                    )
+                })
             })
             .or_else(|| {
                 choices.iter().position(|c| {
@@ -512,6 +540,28 @@ impl AppState {
             status: "Loading plugins…".to_string(),
         });
         effects.push(Effect::LoadPlugins);
+    }
+
+    pub fn open_quotas_modal(&mut self, effects: &mut Vec<Effect>) {
+        if self.is_demo {
+            if self.quotas_snapshot.is_none() {
+                self.quotas_snapshot = Some(demo_quotas_snapshot());
+            }
+            self.quotas_loading = false;
+            self.quotas_refreshing = false;
+            self.quotas_error = None;
+        } else {
+            if self.quotas_snapshot.is_none() {
+                if let Some(cached) = load_cached_quotas() {
+                    self.quotas_snapshot = Some(cached);
+                }
+            }
+            self.quotas_loading = self.quotas_snapshot.is_none();
+            self.quotas_refreshing = self.quotas_snapshot.is_some();
+            self.quotas_error = None;
+            effects.push(Effect::LoadQuotas { refresh: false });
+        }
+        self.push_modal(Modal::Quotas { scroll: 0 });
     }
 
     pub(super) fn trigger_toggle_pin(&mut self, effects: &mut Vec<Effect>) {
