@@ -323,6 +323,80 @@ fn expected_tui_binary_name(target: &str) -> &'static str {
     }
 }
 
+fn find_dir_in_dir(root: &Path, dirname: &str) -> Option<PathBuf> {
+    let direct = root.join(dirname);
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let nested = p.join(dirname);
+            if nested.is_dir() {
+                return Some(nested);
+            }
+        }
+    }
+    None
+}
+
+fn copy_dir_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("failed to create directory {}: {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("failed to read directory {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let ty = entry.file_type().map_err(|e| {
+            format!(
+                "failed reading file type for {}: {e}",
+                entry.path().display()
+            )
+        })?;
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_tree(&entry.path(), &target)?;
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), &target).map_err(|e| {
+                format!(
+                    "failed to copy {} -> {}: {e}",
+                    entry.path().display(),
+                    target.display()
+                )
+            })?;
+            #[cfg(unix)]
+            if let Ok(meta) = entry.metadata() {
+                let _ = std::fs::set_permissions(&target, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_bundled_plugins_share_dir(install_dir: &Path) -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("CORRAL_SHARE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("plugins"));
+        }
+    }
+    // Mirror install.sh / find_official_plugin_source: for `<prefix>/bin`, place bundled
+    // plugins at `<prefix>/share/corral/plugins` so `current_exe().ancestors()` finds them first.
+    if install_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "bin")
+    {
+        if let Some(prefix) = install_dir.parent() {
+            return Some(prefix.join("share/corral/plugins"));
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("corral/plugins"));
+    }
+    Some(corral_core::paths::home_dir().join(".local/share/corral/plugins"))
+}
+
 fn find_file_in_dir(root: &Path, filename: &str) -> Option<PathBuf> {
     let direct = root.join(filename);
     if direct.is_file() {
@@ -909,6 +983,37 @@ pub fn apply_staged_dir(staged_dir: &Path, target_exe: &Path) -> Result<Vec<Path
         if let Some(bak) = tui_backup {
             let _ = std::fs::remove_file(&bak);
         }
+
+        // Sync bundled official plugins (e.g. `smartlist`) into `<prefix>/share/corral/plugins`
+        // so the restarted TUI/CLI automatically upgrades `~/.config/corral/plugins/`.
+        if let Some(plugins_src) = find_dir_in_dir(staged_dir, "plugins") {
+            if let Some(plugins_dst) = resolve_bundled_plugins_share_dir(install_dir) {
+                if let Some(parent) = plugins_dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                    let staging_plugins = parent.join(format!("plugins.new.{pid}.{nanos}"));
+                    if copy_dir_tree(&plugins_src, &staging_plugins).is_ok() {
+                        let backup_plugins = parent.join(format!("plugins.old.{pid}.{nanos}"));
+                        let had_old = plugins_dst.exists();
+                        if had_old {
+                            let _ = std::fs::rename(&plugins_dst, &backup_plugins);
+                        }
+                        if std::fs::rename(&staging_plugins, &plugins_dst).is_ok() {
+                            if had_old {
+                                let _ = std::fs::remove_dir_all(&backup_plugins);
+                            }
+                            installed.push(plugins_dst);
+                        } else {
+                            let _ = std::fs::remove_dir_all(&staging_plugins);
+                            if had_old {
+                                let _ = std::fs::rename(&backup_plugins, &plugins_dst);
+                            }
+                        }
+                    } else {
+                        let _ = std::fs::remove_dir_all(&staging_plugins);
+                    }
+                }
+            }
+        }
     }
 
     cleanup_stale_old_binaries_in(install_dir);
@@ -1289,6 +1394,41 @@ mod tests {
             std::fs::read(install_dir.join("psmux.exe")).unwrap(),
             b"keep-psmux"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn applies_unix_bundle_syncs_bundled_plugins_to_share_dir() {
+        let root = unique_temp_dir("unix-plugins-apply");
+        let staged_dir = root.join("staged");
+        let install_dir = root.join("prefix/bin");
+        std::fs::create_dir_all(staged_dir.join("plugins/smartlist")).unwrap();
+        std::fs::create_dir_all(&install_dir).unwrap();
+
+        std::fs::write(staged_dir.join("corral-tui-rs"), b"new-tui").unwrap();
+        std::fs::write(staged_dir.join("corral-rs"), b"new-cli").unwrap();
+        std::fs::write(
+            staged_dir.join("plugins/smartlist/plugin.json"),
+            br#"{"name":"smartlist","version":"0.2.0"}"#,
+        )
+        .unwrap();
+
+        let target_exe = install_dir.join("corral-tui-rs");
+        std::fs::write(&target_exe, b"old-tui").unwrap();
+
+        apply_staged_dir(&staged_dir, &target_exe).unwrap();
+
+        let synced_manifest = root.join("prefix/share/corral/plugins/smartlist/plugin.json");
+        assert!(
+            synced_manifest.is_file(),
+            "expected bundled plugins to be copied to {}",
+            synced_manifest.display()
+        );
+        assert!(std::fs::read_to_string(&synced_manifest)
+            .unwrap()
+            .contains("0.2.0"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

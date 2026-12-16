@@ -1136,6 +1136,7 @@ pub fn cmd_run_create(
     format: Option<String>,
     as_json: bool,
     compact: bool,
+    runtime_args: Vec<String>,
 ) -> Result<(), CliError> {
     let fmt = resolve_format(format.as_deref(), as_json, compact, &["text"])?;
     if !Path::new(&cwd).is_absolute() {
@@ -1151,6 +1152,7 @@ pub fn cmd_run_create(
         &CreatePlanOptions {
             model: model.as_deref(),
             auto_approve: true,
+            extra_args: &runtime_args,
             ..Default::default()
         },
     )?;
@@ -1164,6 +1166,7 @@ pub fn cmd_run_create(
             "runtime": runtime,
             "cwd": cwd,
             "model": model,
+            "runtime_args": runtime_args,
             "argv": plan.argv,
             "idempotency_key": key,
             "task_ref": task_ref,
@@ -1182,7 +1185,42 @@ pub fn cmd_run_create(
     let actor = effective_from
         .clone()
         .unwrap_or_else(|| caller.actor.clone());
-    let handle = ctrl.create(&runtime, &cwd, model.as_deref(), &[], &actor)?;
+    let handle = if runtime_args.is_empty() {
+        ctrl.create(&runtime, &cwd, model.as_deref(), &[], &actor)?
+    } else {
+        let backend = ctrl.backend();
+        let ident = backend.new_ident();
+        let (pane, instance_id) = backend.host(
+            &runtime,
+            &plan.argv,
+            plan.cwd.as_deref(),
+            &plan.env,
+            Some(&ident),
+        )?;
+        let now = now_unix();
+        let session_id = format!(
+            "ses_{}",
+            &digest(&json!([&runtime, &cwd, &ident, now]))[..12]
+        );
+        let row = seshctl_core::controller::SessionRow {
+            id: session_id,
+            runtime: runtime.clone(),
+            cwd: cwd.clone(),
+            native_id: None,
+            instance_id,
+            pane: Some(pane),
+            title: None,
+            history_path: None,
+            identity_evidence: None,
+            status: "hosted".into(),
+            actor: actor.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        ctrl.sessions()
+            .put(row, &actor, "session.create")?
+            .to_handle()
+    };
     let run_id = ctrl.start_turn(
         &handle.id,
         &[json!({"type": "text", "text": prompt_text})],

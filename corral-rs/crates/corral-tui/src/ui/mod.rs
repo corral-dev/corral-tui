@@ -8,6 +8,7 @@
 pub mod chrome;
 pub mod modals;
 pub mod pane;
+pub mod quotas_modal;
 pub mod sidebar;
 
 use crate::app::state::{AppState, BaseFocus, HitRegions};
@@ -162,7 +163,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState) -> Option<(u16, u16)> {
             }
             BaseFocus::Pane(idx) => {
                 if let (Some(p), Some(rect)) = (app.panes.get(idx), app.hits.pane_rects.get(idx)) {
-                    if p.tmux_name.is_some() && p.history_offset == 0 {
+                    if p.is_terminal_view() && p.history_offset == 0 {
                         let (vx, vy) = resolve_pane_cursor(&p.vt, cfg!(windows));
                         let cx = (rect.x + vx).min(rect.x + rect.width.saturating_sub(1));
                         let cy = (rect.y + vy).min(rect.y + rect.height.saturating_sub(1));
@@ -171,6 +172,10 @@ pub fn render(frame: &mut Frame, app: &mut AppState) -> Option<(u16, u16)> {
                         } else {
                             // Anchor hidden hardware cursor for macOS CJK IME candidate window
                             hidden_ime_cursor = Some((cx, cy));
+                        }
+                    } else if p.is_chat_view() {
+                        if let Some((cx, cy)) = app.hits.chat_composer_cursor {
+                            frame.set_cursor_position((cx, cy));
                         }
                     }
                 }

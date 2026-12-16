@@ -171,10 +171,9 @@ corral
 **更多内建能力：**
 
 - **零配置跨网 P2P 直连（`corral remote pair`）：** 用 iPhone 或 Mac 扫一次码即可连通——同局域网毫秒直连，外出切蜂窝网络自动经内置 QUIC（`iroh`）NAT 打洞端到端直连并在复杂防火墙下自动走无状态中继兜底，无需公网 IP、VPN 或自建服务器；也支持 `--p2p-relay-url` 接入自建 `iroh-relay` 或 `--no-p2p` 关闭。
-- **后台工作流编排（`corral workflow`）：** 多阶段 Python DAG 编排，支持能力路由、触发限流自动跨助手降级切换（如 `claude` → `codex`）及检查点续跑，与主会话列表干净隔离。
 - **每周工作战报（`corral flex`）：** 本地汇总六大助手近 7 天 Token 与活跃热力图（按 `s` 存 1200×630 PNG），由 [agentflex](https://github.com/corral-dev/agentflex) 驱动。
 - **面向脚本与智能体的只读/执行契约：** `corral list --compact`、`corral search "…" --deep` 与 `corral show <id>` 提供稳定 JSON/TSV/JSONL 输出。
-- **官方插件生态（`corral plugin`）：** 内置 `workflow`、`a2a`、`subswap` 三大官方插件并自动校验依赖。
+- **官方插件生态（`corral plugin`）：** 内置 `smartlist`、`a2a`、`subswap` 官方插件并自动校验依赖。
 
 ---
 

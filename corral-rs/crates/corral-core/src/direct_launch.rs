@@ -45,13 +45,14 @@ pub fn direct_launch_help_text(alias: &str) -> Option<String> {
     };
     Some(format!(
         "Launch a {display} session directly via Corral.\n\n\
-Usage: corral {alias} [OPTIONS] [ARGS...]\n\n\
+Usage: corral {alias} [OPTIONS] [--] [ARGS...]\n\n\
 Options:\n\
   --no-keepalive    Run directly in the current terminal without a tmux keepalive session\n\
   --cwd <DIR>       Working directory for the session (defaults to current directory)\n\
   --project <NAME>  Fuzzy-match a project directory from recent starts or ~/Codes\n\
   --dry-run         Print the resolved launch command and identity bindings without executing\n\
-  -h, --help        Print this help message\n\n\\
+  -h, --help        Print this help message\n\n\
+An optional `--` separates Corral options from `{canonical}` arguments (consumed by Corral).\n\
 Any remaining arguments are forwarded verbatim to the `{canonical}` runtime."
     ))
 }
@@ -226,10 +227,15 @@ pub fn plan_direct_launch(
     let mut cwd = default_cwd.to_path_buf();
     let mut project_query: Option<String> = None;
     let mut passthrough = Vec::new();
+    let mut saw_separator = false;
     let mut i = 0usize;
     while i < raw_args.len() {
         let arg = &raw_args[i];
-        if arg == "--no-keepalive" {
+        if arg == "--" {
+            saw_separator = true;
+            passthrough.extend(raw_args[i + 1..].iter().cloned());
+            break;
+        } else if arg == "--no-keepalive" {
             use_keepalive = false;
             i += 1;
         } else if arg == "--dry-run" {
@@ -260,6 +266,7 @@ pub fn plan_direct_launch(
         cwd = resolve_project_query_in(q, &candidates)
             .with_context(|| format!("no matching project found for '{q}'"))?;
     } else if !cwd_explicit
+        && !saw_separator
         && passthrough.len() == 1
         && !passthrough[0].starts_with('-')
         && !passthrough[0].contains(' ')
@@ -511,5 +518,66 @@ mod tests {
 
         let (agy_plan, _) = plan_direct_launch("agy", &["models".to_string()], &cwd).unwrap();
         assert_eq!(agy_plan.argv, vec!["agy", "models"]);
+    }
+
+    #[test]
+    fn direct_launch_help_documents_separator_without_stray_backslash() {
+        for alias in DIRECT_LAUNCH_SUBCOMMANDS {
+            let text = direct_launch_help_text(alias).unwrap();
+            assert!(
+                text.contains(&format!("Usage: corral {alias} [OPTIONS] [--] [ARGS...]")),
+                "missing [--] in usage for {alias}: {text}"
+            );
+            assert!(
+                !text.contains("\\"),
+                "stray backslash in help text for {alias}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_launch_consumes_single_double_dash_separator() {
+        let cwd = std::env::temp_dir();
+        let args: Vec<String> = [
+            "--no-keepalive",
+            "--cwd",
+            "/tmp/blind-mc-cli",
+            "--dry-run",
+            "--",
+            "--model",
+            "deepseek-v4.1-flash",
+            "--no-skills",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (plan, dry_run) = plan_direct_launch("pi", &args, &cwd).unwrap();
+        assert!(dry_run);
+        assert!(!plan.use_keepalive);
+        assert_eq!(plan.cwd, PathBuf::from("/tmp/blind-mc-cli"));
+        assert!(
+            !plan.argv.iter().any(|a| a == "--"),
+            "Corral separator `--` must not leak into runtime argv: {:?}",
+            plan.argv
+        );
+        let tail = &plan.argv[plan.argv.len() - 3..];
+        assert_eq!(tail, &["--model", "deepseek-v4.1-flash", "--no-skills"]);
+    }
+
+    #[test]
+    fn direct_launch_separator_protects_runtime_flags_and_second_double_dash() {
+        let cwd = std::env::temp_dir();
+        let args: Vec<String> = ["--", "--dry-run", "--cwd", "/runtime-cwd", "--", "-prompt"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (plan, dry_run) = plan_direct_launch("pi", &args, &cwd).unwrap();
+        assert!(!dry_run, "--dry-run after `--` belongs to runtime");
+        assert_eq!(plan.cwd, cwd, "--cwd after `--` belongs to runtime");
+        let tail = &plan.argv[plan.argv.len() - 5..];
+        assert_eq!(
+            tail,
+            &["--dry-run", "--cwd", "/runtime-cwd", "--", "-prompt"]
+        );
     }
 }

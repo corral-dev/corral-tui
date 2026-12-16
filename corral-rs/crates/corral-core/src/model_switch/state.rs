@@ -8,15 +8,15 @@ use std::sync::{Mutex, OnceLock};
 use super::OverrideEntry;
 
 pub(super) fn overrides_path() -> PathBuf {
-    corral_core::paths::config_state_dir().join("model-overrides.json")
+    crate::paths::config_state_dir().join("model-overrides.json")
 }
 
 pub(super) fn runtime_defaults_path() -> PathBuf {
-    corral_core::paths::config_state_dir().join("model-runtime-defaults.json")
+    crate::paths::config_state_dir().join("model-runtime-defaults.json")
 }
 
 pub(super) fn pending_switches_path() -> PathBuf {
-    corral_core::paths::config_state_dir().join("model-pending-switches.json")
+    crate::paths::config_state_dir().join("model-pending-switches.json")
 }
 
 pub(super) fn state_file_lock() -> &'static Mutex<()> {
@@ -242,20 +242,32 @@ pub fn record_switch_override(
     model: Option<&str>,
     effort: Option<&str>,
 ) {
+    let _io_guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = overrides_path();
+    record_switch_override_to(&path, runtime, session_id, model, effort);
+}
+
+pub fn record_switch_override_to(
+    path: &Path,
+    runtime: &str,
+    session_id: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) {
     let key = format!(
         "{}:{}",
         runtime.trim().to_ascii_lowercase(),
         session_id.trim()
     );
-    let _io_guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = overrides_path();
-    let mut map = load_overrides_from(&path);
+    let mut map = load_overrides_from(path);
     let entry = map.entry(key).or_default();
     if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
         entry.model = Some(m.trim().to_string());
     }
-    if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
-        entry.effort = Some(e.trim().to_string());
-    }
-    save_overrides_to(&path, &map);
+    entry.effort = effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    entry.updated_at = Some(super::now_unix_secs());
+    save_overrides_to(path, &map);
 }

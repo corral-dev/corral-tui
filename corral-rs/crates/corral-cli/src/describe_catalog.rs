@@ -21,7 +21,7 @@ pub fn builtin_command_specs() -> Vec<Value> {
                 {"name": "--limit", "type": "integer", "default": 50, "help": "Per-runtime scan depth"},
                 {"name": "--live", "type": "bool", "help": "Only live sessions"},
                 {"name": "--keepalive", "type": "bool", "help": "Only hosted keepalive sessions"},
-                {"name": "--include-hidden", "type": "bool", "help": "Include workflow/plugin-hidden sessions"},
+                {"name": "--include-hidden", "type": "bool", "help": "Include plugin-hidden sessions"},
                 {"name": "--fresh", "type": "bool", "help": "Bypass snapshot cache"},
                 {"name": "--out", "type": "path", "help": "Write full envelope to path and return summary"},
                 {"name": "--fields", "type": "string", "help": "Comma-separated session field projection"},
@@ -239,19 +239,24 @@ pub fn builtin_command_specs() -> Vec<Value> {
             "name": "run create",
             "source": "core",
             "side_effect": "write",
+            "risk": "write_local",
             "help": "Create a fresh hosted session on corral-keepalive and submit an initial run",
             "args": [
-                {"name": "--runtime", "type": "string", "required": true},
-                {"name": "--cwd", "type": "path", "required": true},
-                {"name": "--model", "type": "string"},
-                {"name": "--prompt", "type": "string"},
-                {"name": "--prompt-file", "type": "path"},
-                {"name": "--idempotency-key", "type": "string"},
-                {"name": "--task-ref", "type": "string"},
-                {"name": "--from-agent", "type": "string"},
-                {"name": "--no-reply-footer", "type": "bool"},
-                {"name": "--dry-run", "type": "bool"},
-                {"name": "--compact", "type": "bool"}
+                {"name": "--runtime", "type": "string", "required": true, "choices": ["claude", "codex", "opencode", "cursor", "pi", "antigravity"], "help": "Target runtime"},
+                {"name": "--cwd", "type": "path", "required": true, "help": "Absolute working directory for the new session"},
+                {"name": "--model", "type": "string", "help": "Optional model identifier (not supported on opencode)"},
+                {"name": "--prompt", "type": "string", "help": "Inline initial prompt (mutually exclusive with --prompt-file)"},
+                {"name": "--prompt-file", "type": "path", "help": "Read UTF-8 initial prompt from file path or `-` for stdin"},
+                {"name": "--idempotency-key", "type": "string", "help": "Stable key; identical retry returns the existing run"},
+                {"name": "--task-ref", "type": "string", "help": "Optional external task/issue reference"},
+                {"name": "--from-agent", "type": "string", "help": "Sender ref (<runtime>:<id>) or `none`"},
+                {"name": "--no-reply-footer", "type": "bool", "help": "Omit default reply-instruction footer"},
+                {"name": "--dry-run", "type": "bool", "help": "Resolve launch argv without creating a session"},
+                {"name": "--compact", "type": "bool", "help": "Compact single-line JSON output"},
+                {"name": "-- <runtime-args...>", "type": "string[]", "help": "Extra arguments forwarded verbatim to the runtime CLI after `--`"}
+            ],
+            "examples": [
+                "corral run create --runtime pi --cwd /tmp/demo --model deepseek-v4.1-flash --prompt-file task.md --json -- --no-skills --skill /tmp/s/SKILL.md"
             ]
         }),
         json!({

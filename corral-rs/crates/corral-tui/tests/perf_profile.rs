@@ -61,6 +61,7 @@ fn make_large_conversation(msg_count: usize) -> Vec<ConversationMessage> {
                     "Prompt #{i}: investigate latency regression in sidebar rendering & tmux control channel under 4-pane split view with CJK 中文标题和长路径 /Users/dev/project/src/ui/sidebar.rs"
                 ),
                 timestamp: Some(format!("{:02}:{:02}", (9 + i / 60) % 24, i % 60)),
+                    ..Default::default()
             });
         } else {
             let mut body = String::with_capacity(900);
@@ -73,6 +74,7 @@ fn make_large_conversation(msg_count: usize) -> Vec<ConversationMessage> {
                 role: "assistant".to_string(),
                 text: body,
                 timestamp: Some(format!("{:02}:{:02}", (9 + i / 60) % 24, i % 60)),
+                ..Default::default()
             });
         }
     }

@@ -64,6 +64,8 @@ pub struct ModelOption {
 pub(crate) struct OverrideEntry {
     model: Option<String>,
     effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    updated_at: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,7 +125,7 @@ fn disk_cache_path() -> PathBuf {
                 .join("model_catalog.json");
         }
     }
-    corral_core::paths::home_dir()
+    crate::paths::home_dir()
         .join(".cache")
         .join("corral")
         .join("model_catalog.json")
@@ -191,7 +193,7 @@ fn find_executable(name: &str) -> Option<PathBuf> {
     for fallback in [
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
-        corral_core::paths::home_dir().join(".local/bin"),
+        crate::paths::home_dir().join(".local/bin"),
     ] {
         let candidate = fallback.join(name);
         if candidate.is_file() {
@@ -463,7 +465,7 @@ pub fn resolve_runtime_default_model(runtime: &str) -> (Option<String>, Option<S
     if saved_m.is_some() {
         return (saved_m, saved_e);
     }
-    resolve_runtime_default_model_from(runtime, &corral_core::paths::home_dir())
+    resolve_runtime_default_model_from(runtime, &crate::paths::home_dir())
 }
 
 pub fn resolve_session_model(
@@ -471,15 +473,51 @@ pub fn resolve_session_model(
     session_id: &str,
     history_path: &str,
 ) -> (Option<String>, Option<String>) {
+    resolve_session_model_with_overrides_path(runtime, session_id, history_path, &overrides_path())
+}
+
+pub fn resolve_session_model_with_overrides_path(
+    runtime: &str,
+    session_id: &str,
+    history_path: &str,
+    overrides_file: &Path,
+) -> (Option<String>, Option<String>) {
     let rt = runtime.trim().to_ascii_lowercase();
     let key = format!("{rt}:{}", session_id.trim());
-    let map = load_overrides_from(&overrides_path());
-    let (override_model, override_effort) = map
+    let map = load_overrides_from(overrides_file);
+    let (override_model, override_effort, override_updated_at) = map
         .get(&key)
-        .map(|entry| (entry.model.clone(), entry.effort.clone()))
-        .unwrap_or((None, None));
-    let (model, effort) =
-        resolve_session_model_from_history(&rt, history_path, override_model, override_effort);
+        .map(|entry| (entry.model.clone(), entry.effort.clone(), entry.updated_at))
+        .unwrap_or((None, None, None));
+    let history_mtime = if history_path.trim().is_empty() {
+        None
+    } else {
+        fs::metadata(history_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+    };
+    // If the session history file was updated after the recorded Corral override
+    // (for example, the user switched models directly inside the agent's TUI),
+    // prefer the live model recorded in history over the stale override.
+    let history_is_newer = (override_model.is_some() || override_effort.is_some())
+        && (matches!((override_updated_at, history_mtime), (Some(ts), Some(mt)) if mt > ts + 0.5)
+            || matches!((override_updated_at, history_mtime), (None, Some(_))));
+    let (model, effort) = if history_is_newer {
+        let (hist_model, hist_effort) =
+            resolve_session_model_from_history(&rt, history_path, None, None);
+        let same_model = hist_model.is_none()
+            || override_model
+                .as_deref()
+                .zip(hist_model.as_deref())
+                .is_some_and(|(o, h)| o.eq_ignore_ascii_case(h));
+        let m = hist_model.or(override_model);
+        let e = hist_effort.or(if same_model { override_effort } else { None });
+        (m, e)
+    } else {
+        resolve_session_model_from_history(&rt, history_path, override_model, override_effort)
+    };
     if model.is_some() {
         return (model, effort);
     }

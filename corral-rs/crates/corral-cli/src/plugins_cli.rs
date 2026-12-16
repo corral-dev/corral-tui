@@ -10,9 +10,9 @@ use corral_core::paths::{
     config_state_dir, hidden_sessions_db_path, home_dir, host_leases_db_path, plugins_dir,
 };
 use corral_core::plugins::{
-    bootstrap_plugins_in, doctor_plugins_in, init_plugin_in, install_plugin_spec,
-    load_plugin_index_from, remove_plugin_in, repair_plugins_in, toggle_plugin_enabled_in,
-    upgrade_plugin_in, PluginIndexEntry,
+    bootstrap_plugins_in, doctor_plugins_in, ensure_default_plugins_installed_in, init_plugin_in,
+    install_plugin_spec, load_plugin_index_from, remove_plugin_in, repair_plugins_in,
+    toggle_plugin_enabled_in, upgrade_plugin_in, PluginIndexEntry,
 };
 use corral_core::skill_sync::{sync_plugin_skills, unsync_plugin_skills};
 use rusqlite::{params, Connection, OpenFlags};
@@ -23,7 +23,6 @@ use crate::envelope::{
 };
 
 const OFFICIAL_PLUGINS: &[(&str, &[&str])] = &[
-    ("workflow", &["workflow", "wf"]),
     ("smartlist", &["smartlist", "sl", "quotas"]),
     ("subswap", &["subswap"]),
     ("a2a", &["a2a", "send"]),
@@ -87,7 +86,18 @@ pub enum PluginCommands {
         #[arg(long)]
         compact: bool,
     },
-    /// Install missing default official plugins (workflow, smartlist, a2a)
+    /// Sync installed official plugins with the currently bundled Corral release
+    Sync {
+        #[arg(long)]
+        quiet: bool,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Install missing default official plugins (smartlist, a2a)
     Bootstrap {
         #[arg(long)]
         no_skill_sync: bool,
@@ -240,6 +250,12 @@ pub fn dispatch_plugin(sub: PluginCommands) -> (Result<(), CliError>, bool, bool
             json,
             compact,
         ),
+        PluginCommands::Sync {
+            quiet,
+            format,
+            json,
+            compact,
+        } => (cmd_plugin_sync(quiet, format, json, compact), json, compact),
         PluginCommands::Bootstrap {
             no_skill_sync,
             format,
@@ -677,6 +693,31 @@ pub fn cmd_plugin_upgrade(
     Ok(())
 }
 
+pub fn cmd_plugin_sync(
+    quiet: bool,
+    format: Option<String>,
+    as_json: bool,
+    compact: bool,
+) -> Result<(), CliError> {
+    let fmt = resolve_format(format.as_deref(), as_json, compact, &["text"])?;
+    let pdir = plugins_dir();
+    let synced = ensure_default_plugins_installed_in(&pdir);
+    let data = json!({
+        "synced": synced,
+        "count": synced.len(),
+    });
+    if fmt.is_json() {
+        print_json(&ok_envelope(data, None), compact);
+    } else if !quiet {
+        if synced.is_empty() {
+            println!("Official plugins are up to date.");
+        } else {
+            println!("Synced official plugin(s): {}", synced.join(", "));
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_plugin_bootstrap(
     no_skill_sync: bool,
     format: Option<String>,
@@ -686,7 +727,7 @@ pub fn cmd_plugin_bootstrap(
     let fmt = resolve_format(format.as_deref(), as_json, compact, &["text"])?;
     let pdir = plugins_dir();
     let idx = load_plugin_index_from(&pdir);
-    let already: Vec<String> = ["workflow", "smartlist", "subswap", "a2a"]
+    let already: Vec<String> = ["smartlist", "subswap", "a2a"]
         .into_iter()
         .filter(|n| idx.plugins.contains_key(*n))
         .map(str::to_string)

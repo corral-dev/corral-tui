@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 # Ensure plugin src is importable without importing corral Core.
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -1828,6 +1829,43 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
         self.assertEqual(len(snap["fallback_recent"]), 1)
         saved = self.store.load()
         self.assertTrue(all(g["name"] != "OneOffSingleton" for g in saved["groups"].values()))
+
+    def test_local_cli_transport_falls_through_failed_runtime_and_remembers_working_one(self) -> None:
+        transport = llm.LocalCliLlmTransport()
+        attempts: list[str] = []
+
+        def fake_which(exe: str) -> str | None:
+            return f"/fake/bin/{exe}" if exe in {"claude", "pi"} else None
+
+        def fake_run_ephemeral(
+            argv: list[str],
+            prompt: str,
+            timeout: int,
+            cwd: Path,
+            env: dict[str, str],
+        ) -> str | None:
+            exe = Path(argv[0]).name
+            attempts.append(exe)
+            if exe == "claude":
+                return None  # e.g. claude installed but not logged in
+            return '{"groups": [], "unassigned": []}'
+
+        with (
+            mock.patch.object(llm.shutil, "which", side_effect=fake_which),
+            mock.patch.object(llm, "_run_ephemeral_cli", side_effect=fake_run_ephemeral),
+            mock.patch.object(llm, "config_dir", return_value=Path(self.tmp.name)),
+        ):
+            r1 = transport.complete("test prompt", track="fast")
+            self.assertTrue(r1.ok)
+            self.assertEqual(r1.model, "pi")
+            self.assertEqual(attempts, ["claude", "pi"])
+
+            # Second call starts directly with remembered working runtime (`pi`).
+            attempts.clear()
+            r2 = transport.complete("test prompt 2", track="fast")
+            self.assertTrue(r2.ok)
+            self.assertEqual(r2.model, "pi")
+            self.assertEqual(attempts, ["pi"])
 
 
 if __name__ == "__main__":

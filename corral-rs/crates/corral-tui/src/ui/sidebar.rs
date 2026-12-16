@@ -1153,12 +1153,13 @@ fn draw_sticky_anchor_row(
         " ",
         CellStyle::plain(pal.muted, pal.surface),
     );
+    let arrow = if anchor.collapsed { "▶ " } else { "▼ " };
     hx = draw_str(
         buf,
         hx,
         y,
         right_cluster_x,
-        "▶ ",
+        arrow,
         CellStyle::plain(pal.primary, pal.surface),
     );
     let title_max = right_cluster_x.saturating_sub(hx) as usize;

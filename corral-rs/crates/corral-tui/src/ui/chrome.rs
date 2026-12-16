@@ -172,6 +172,11 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
         ("r", "Refresh", modal_key(KeyCode::Char('r'))),
         ("Esc", "Close", modal_key(KeyCode::Esc)),
     ];
+    let quotas_items = [
+        ("↑/↓", "Scroll", modal_key(KeyCode::Down)),
+        ("r", "Refresh", modal_key(KeyCode::Char('r'))),
+        ("Esc", "Close", modal_key(KeyCode::Esc)),
+    ];
     let default_modal_items = [
         ("↑/↓", "Select", modal_key(KeyCode::Down)),
         ("Enter", "Open", modal_key(KeyCode::Enter)),
@@ -181,6 +186,7 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
         match modal.name() {
             "Delete" => &delete_items,
             "Plugins" => &plugins_items,
+            "Quotas" => &quotas_items,
             _ => &default_modal_items,
         }
     } else if app.is_smart_mode_active() {
@@ -191,6 +197,13 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
     const RIGHT_TXT: &str = concat!("x0c/corral v", env!("CARGO_PKG_VERSION"), " ");
     let right_w = RIGHT_TXT.len();
+    let show_quotas_btn = app.top_modal().is_none() && app.quotas_available;
+    let quotas_lbl = lang.footer_quotas();
+    let quotas_btn_w = if show_quotas_btn {
+        2 + quotas_lbl.width() // "◎ " + label
+    } else {
+        0
+    };
     let right_reserve = right_w + 2;
 
     let mut cx = area.x.saturating_add(1);
@@ -218,6 +231,30 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
     let brand_w = right_w as u16;
     let brand_x = area.x.saturating_add(area.width.saturating_sub(brand_w));
+    if show_quotas_btn && left_w + quotas_btn_w + 2 + right_w <= area.width as usize {
+        let qx = brand_x.saturating_sub(quotas_btn_w as u16 + 2);
+        let q_end = draw_str(
+            buf,
+            qx,
+            y,
+            brand_x,
+            "◎ ",
+            CellStyle::bold(pal.primary, pal.footer_bg),
+        );
+        let q_end = draw_str(
+            buf,
+            q_end,
+            y,
+            brand_x,
+            quotas_lbl,
+            CellStyle::plain(pal.foreground, pal.footer_bg),
+        );
+        if q_end > qx {
+            app.hits
+                .footer_item_rects
+                .push((Rect::new(qx, y, q_end - qx, 1), FooterAction::Quotas));
+        }
+    }
     app.hits.footer_brand_rect = Rect::new(brand_x, y, brand_w, 1);
     draw_str(
         buf,

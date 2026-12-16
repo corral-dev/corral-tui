@@ -121,9 +121,15 @@ impl DaemonLockGuard {
     }
 }
 
-/// Computes a fast structural fingerprint of a `SidebarSnapshot` so repeated ticks
-/// skip redundant atomic rewrites (and avoid spurious `kqueue` wakeups) when nothing changed.
-fn snapshot_content_hash(snap: &corral_core::snapshot::SidebarSnapshot) -> u64 {
+/// Minimum interval between disk flushes of `sidebar-snapshot.json` when ONLY non-UI
+/// metadata (`size_bytes`, sub-minute `file_mtime`/`effective_mtime`) changed while order,
+/// status tags, titles, messages, `display_time`, live state, and read watermarks stayed
+/// identical. Any user-visible change still flushes immediately with zero delay.
+const METADATA_ONLY_SNAPSHOT_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Computes a structural fingerprint of all user-visible fields in `SidebarSnapshot`.
+/// Changes to this hash always flush `sidebar-snapshot.json` immediately.
+fn snapshot_ui_hash(snap: &corral_core::snapshot::SidebarSnapshot) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |acc: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -139,9 +145,7 @@ fn snapshot_content_hash(snap: &corral_core::snapshot::SidebarSnapshot) -> u64 {
         mix(&mut h, rt.as_bytes());
         for s in rows {
             mix(&mut h, s.id.as_bytes());
-            mix(&mut h, &s.effective_mtime().to_bits().to_le_bytes());
-            mix(&mut h, &s.file_mtime.to_bits().to_le_bytes());
-            mix(&mut h, &s.size_bytes.to_le_bytes());
+            mix(&mut h, s.display_time.as_bytes());
             mix(&mut h, &[u8::from(s.live)]);
             mix(&mut h, s.status_tag.as_bytes());
             mix(&mut h, s.completion_id.as_bytes());
@@ -177,11 +181,52 @@ fn snapshot_content_hash(snap: &corral_core::snapshot::SidebarSnapshot) -> u64 {
     h
 }
 
+/// Computes a full structural fingerprint including `size_bytes` and exact `mtime`s.
+fn snapshot_content_hash(snap: &corral_core::snapshot::SidebarSnapshot) -> u64 {
+    let mut h = snapshot_ui_hash(snap);
+    let mix = |acc: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *acc ^= u64::from(b);
+            *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for rows in snap.sessions.values() {
+        for s in rows {
+            mix(&mut h, &s.effective_mtime().to_bits().to_le_bytes());
+            mix(&mut h, &s.file_mtime.to_bits().to_le_bytes());
+            mix(&mut h, &s.size_bytes.to_le_bytes());
+        }
+    }
+    h
+}
+
+#[derive(Default)]
+struct SnapshotWriteState {
+    last_full_hash: Option<u64>,
+    last_ui_hash: Option<u64>,
+    last_disk_write: Option<Instant>,
+}
+
 /// Executes a single scan -> attention sync -> atomic snapshot tick and returns all
 /// tick artifacts, skipping alias migrations already applied during this daemon run.
 pub fn run_once_with_artifacts(
     cfg: &DaemonConfig,
     last_hash: &mut Option<u64>,
+    migrated_aliases: &mut HashSet<(String, String)>,
+) -> Result<DaemonTickArtifacts> {
+    let mut write_state = SnapshotWriteState {
+        last_full_hash: *last_hash,
+        last_ui_hash: None,
+        last_disk_write: None,
+    };
+    let artifacts = run_once_with_artifacts_state(cfg, &mut write_state, migrated_aliases)?;
+    *last_hash = write_state.last_full_hash;
+    Ok(artifacts)
+}
+
+fn run_once_with_artifacts_state(
+    cfg: &DaemonConfig,
+    write_state: &mut SnapshotWriteState,
     migrated_aliases: &mut HashSet<(String, String)>,
 ) -> Result<DaemonTickArtifacts> {
     let t0 = Instant::now();
@@ -238,12 +283,28 @@ pub fn run_once_with_artifacts(
         HashMap::new()
     };
 
-    let hash = snapshot_content_hash(&snap);
-    let snapshot_written = if *last_hash != Some(hash) || !cfg.snapshot_path.is_file() {
+    let ui_hash = snapshot_ui_hash(&snap);
+    let full_hash = snapshot_content_hash(&snap);
+    let file_missing = !cfg.snapshot_path.is_file();
+    let unchanged_full = write_state.last_full_hash == Some(full_hash);
+    let ui_changed = !unchanged_full && write_state.last_ui_hash != Some(ui_hash);
+    let meta_only_changed = !unchanged_full && !ui_changed;
+    let meta_flush_due = meta_only_changed
+        && write_state
+            .last_disk_write
+            .is_none_or(|t| t.elapsed() >= METADATA_ONLY_SNAPSHOT_FLUSH_INTERVAL);
+    let snapshot_written = if file_missing || ui_changed || meta_flush_due {
         snap.write_atomic(&cfg.snapshot_path)?;
-        *last_hash = Some(hash);
+        write_state.last_ui_hash = Some(ui_hash);
+        write_state.last_full_hash = Some(full_hash);
+        write_state.last_disk_write = Some(Instant::now());
         true
     } else {
+        if meta_only_changed {
+            // Keep co-located `corral-remote` readers fresh in RAM without rewriting 1.4MB JSON
+            // on disk for mid-turn `size_bytes`/`file_mtime` drift.
+            snap.update_in_process_cache(&cfg.snapshot_path);
+        }
         false
     };
 
@@ -327,7 +388,7 @@ where
         &cfg.control_root,
     ));
 
-    let mut last_hash = None;
+    let mut write_state = SnapshotWriteState::default();
     let mut migrated_aliases: HashSet<(String, String)> = HashSet::new();
     let mut last_reclaim: Option<Instant> = None;
     let mut last_titlegen: Option<Instant> = None;
@@ -347,7 +408,7 @@ where
         let wake_gen = corral_core::attention::daemon_wake_generation();
         let mut had_activity = false;
         let tick_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_once_with_artifacts(cfg, &mut last_hash, &mut migrated_aliases)
+            run_once_with_artifacts_state(cfg, &mut write_state, &mut migrated_aliases)
         }));
         match tick_res {
             Ok(Ok(artifacts)) => {
@@ -497,7 +558,7 @@ where
             }
             Err(err) => {
                 eprintln!("[corral-daemon] tick panicked: {}", panic_message(err));
-                last_hash = None;
+                write_state = SnapshotWriteState::default();
             }
         }
         if had_activity {

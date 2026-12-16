@@ -1437,3 +1437,132 @@ fn opencode_v1_orphaned_running_tool_in_older_message_never_marks_newer_user_tur
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn antigravity_evidence_cache_sig_scopes_summary_invalidation_per_session() {
+    let dir = temp_dir("ag-sig-scoped");
+    let cid_a = "aaaa1111-1111-4111-8111-111111111111";
+    let cid_b = "bbbb2222-2222-4222-8222-222222222222";
+    let logs_a = dir.join("brain").join(cid_a).join(".system_generated/logs");
+    let logs_b = dir.join("brain").join(cid_b).join(".system_generated/logs");
+    fs::create_dir_all(&logs_a).unwrap();
+    fs::create_dir_all(&logs_b).unwrap();
+    let tf_a = logs_a.join("transcript_full.jsonl");
+    let tf_b = logs_b.join("transcript_full.jsonl");
+    fs::write(&tf_a, "{}\n").unwrap();
+    fs::write(&tf_b, "{}\n").unwrap();
+
+    let sum_db = dir.join("conversation_summaries.db");
+    let conn = Connection::open(&sum_db).unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            status TEXT,
+            not_fully_idle INTEGER,
+            killed INTEGER,
+            last_modified_time TEXT,
+            step_count INTEGER
+         );
+         INSERT INTO conversation_summaries VALUES
+            ('{cid_a}', 'CASCADE_RUN_STATUS_IDLE', 0, 0, '2026-12-15 10:00:00+00:00', 4),
+            ('{cid_b}', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, '2026-12-15 10:00:05+00:00', 2);"
+    ))
+    .unwrap();
+
+    let s_a = make_session(
+        "antigravity",
+        cid_a,
+        &tf_a,
+        false,
+        "✅已完成",
+        1_797_300_000.0,
+    );
+    let s_b = make_session(
+        "antigravity",
+        cid_b,
+        &tf_b,
+        false,
+        "⏳待回复",
+        1_797_300_005.0,
+    );
+
+    let sig_a_1 = evidence_cache_sig(&s_a);
+    let sig_b_1 = evidence_cache_sig(&s_b);
+
+    // Mutate ONLY session B in the shared conversation_summaries.db.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    conn.execute(
+        "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0, step_count=5 WHERE conversation_id=?1",
+        [cid_b],
+    )
+    .unwrap();
+
+    let sig_a_2 = evidence_cache_sig(&s_a);
+    let sig_b_2 = evidence_cache_sig(&s_b);
+
+    assert_eq!(
+        sig_a_1, sig_a_2,
+        "updating unrelated session B in conversation_summaries.db must not invalidate cold session A"
+    );
+    assert_ne!(
+        sig_b_1, sig_b_2,
+        "updating session B in conversation_summaries.db must invalidate session B immediately"
+    );
+
+    drop(conn);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cold_cursor_unknown_evidence_is_cached_without_rewriting_idle_shm() {
+    let dir = temp_dir("cursor-neg-cache");
+    let store_dir = dir.join("chat1");
+    fs::create_dir_all(&store_dir).unwrap();
+    let store_db = store_dir.join("store.db");
+    let conn = Connection::open(&store_db).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    drop(conn);
+    // Simulate leftover 0-byte -wal and 32K -shm from an old Cursor session.
+    fs::write(store_dir.join("store.db-wal"), b"").unwrap();
+    let shm_path = store_dir.join("store.db-shm");
+    fs::write(&shm_path, vec![0u8; 32768]).unwrap();
+
+    let att_db = dir.join("session-attention.sqlite3");
+    let s = make_session("cursor", "chat1", &store_db, false, "", 1_796_000_000.0);
+    let snap = make_snapshot(vec![s]);
+    let now = 1_797_300_000.0;
+
+    // First sync inspects the empty store.db (via immutable=1 since -wal is 0 bytes) and caches `unknown`.
+    let _ = sync_from_snapshot(&att_db, &snap, &HashMap::new(), now).unwrap();
+    let shm_mtime_1 = fs::metadata(&shm_path).unwrap().modified().unwrap();
+
+    // Verify negative result was persisted in attention_evidence_cache.
+    let check_conn = Connection::open(&att_db).unwrap();
+    let cached_cnt: i64 = check_conn
+        .query_row(
+            "SELECT COUNT(*) FROM attention_evidence_cache WHERE runtime_id='cursor' AND session_id='chat1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cached_cnt, 1, "cold unknown Cursor evidence must be cached");
+    drop(check_conn);
+
+    // Second sync must hit cache and never touch store.db-shm or perform any write.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let updated2 = sync_from_snapshot(&att_db, &snap, &HashMap::new(), now + 5.0).unwrap();
+    assert_eq!(updated2, 0);
+    let shm_mtime_2 = fs::metadata(&shm_path).unwrap().modified().unwrap();
+    assert_eq!(
+        shm_mtime_1, shm_mtime_2,
+        "idle Cursor store.db-shm must never be rewritten"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

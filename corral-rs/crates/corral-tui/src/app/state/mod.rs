@@ -16,7 +16,11 @@ use crate::core::theme::{Palette, ThemeMode};
 use crate::core::vt::VtScreen;
 use crate::infra::data::{
     load_recent_combos, now_epoch, recent_day_bounds, AttentionDot, ConversationMessage,
-    QuickFilterMode, SessionItem, SplitGroup, WorkspaceData,
+    PaneViewMode, QuickFilterMode, SessionItem, SplitGroup, ToolCallItem, WorkspaceData,
+};
+use crate::infra::quotas::{
+    demo_quotas_snapshot, is_quotas_available, load_cached_quotas, QuotaFetchResult,
+    SubswapSnapshot, SUBSWAP_INSTALL_CMD,
 };
 use crate::infra::smartlist::{
     is_smartlist_available, load_cached_snapshot, save_cached_snapshot, SmartListSnapshot,
@@ -117,10 +121,198 @@ pub fn normalize_selection(a: (u16, u16), b: (u16, u16)) -> (u16, u16, u16, u16)
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChatFocus {
+    #[default]
+    Composer,
+    Transcript,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ChatDraft {
+    pub text: String,
+    pub cursor_byte: usize,
+    pub history_idx: Option<usize>,
+    pub saved_draft: String,
+}
+
+impl ChatDraft {
+    fn clamp_cursor(&mut self) {
+        self.cursor_byte = self.cursor_byte.min(self.text.len());
+        while self.cursor_byte > 0 && !self.text.is_char_boundary(self.cursor_byte) {
+            self.cursor_byte -= 1;
+        }
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        self.clamp_cursor();
+        self.text.insert(self.cursor_byte, ch);
+        self.cursor_byte += ch.len_utf8();
+        self.history_idx = None;
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.clamp_cursor();
+        self.text.insert_str(self.cursor_byte, s);
+        self.cursor_byte += s.len();
+        self.history_idx = None;
+    }
+
+    pub fn backspace(&mut self) {
+        self.clamp_cursor();
+        if self.cursor_byte == 0 {
+            return;
+        }
+        let prev = self.text[..self.cursor_byte]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.text.drain(prev..self.cursor_byte);
+        self.cursor_byte = prev;
+        self.history_idx = None;
+    }
+
+    pub fn delete(&mut self) {
+        self.clamp_cursor();
+        if self.cursor_byte >= self.text.len() {
+            return;
+        }
+        let next = self.text[self.cursor_byte..]
+            .chars()
+            .next()
+            .map(|c| self.cursor_byte + c.len_utf8())
+            .unwrap_or(self.text.len());
+        self.text.drain(self.cursor_byte..next);
+        self.history_idx = None;
+    }
+
+    pub fn move_left(&mut self) {
+        self.clamp_cursor();
+        if self.cursor_byte == 0 {
+            return;
+        }
+        self.cursor_byte = self.text[..self.cursor_byte]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+    }
+
+    pub fn move_right(&mut self) {
+        self.clamp_cursor();
+        if self.cursor_byte >= self.text.len() {
+            return;
+        }
+        if let Some(ch) = self.text[self.cursor_byte..].chars().next() {
+            self.cursor_byte += ch.len_utf8();
+        }
+    }
+
+    pub fn move_line_start(&mut self) {
+        self.clamp_cursor();
+        self.cursor_byte = self.text[..self.cursor_byte]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+    }
+
+    pub fn move_line_end(&mut self) {
+        self.clamp_cursor();
+        self.cursor_byte = self.text[self.cursor_byte..]
+            .find('\n')
+            .map(|rel| self.cursor_byte + rel)
+            .unwrap_or(self.text.len());
+    }
+
+    pub fn kill_to_line_start(&mut self) {
+        self.clamp_cursor();
+        let start = self.text[..self.cursor_byte]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if start < self.cursor_byte {
+            self.text.drain(start..self.cursor_byte);
+            self.cursor_byte = start;
+            self.history_idx = None;
+        } else if self.cursor_byte > 0 {
+            self.text.clear();
+            self.cursor_byte = 0;
+            self.history_idx = None;
+        }
+    }
+
+    pub fn kill_to_line_end(&mut self) {
+        self.clamp_cursor();
+        let end = self.text[self.cursor_byte..]
+            .find('\n')
+            .map(|rel| self.cursor_byte + rel)
+            .unwrap_or(self.text.len());
+        if end > self.cursor_byte {
+            self.text.drain(self.cursor_byte..end);
+            self.history_idx = None;
+        }
+    }
+
+    pub fn delete_word_back(&mut self) {
+        self.clamp_cursor();
+        if self.cursor_byte == 0 {
+            return;
+        }
+        let prefix = &self.text[..self.cursor_byte];
+        let mut cut = 0usize;
+        let mut seen_non_ws = false;
+        for (i, ch) in prefix.char_indices().rev() {
+            if ch.is_whitespace() {
+                if seen_non_ws {
+                    cut = i + ch.len_utf8();
+                    break;
+                }
+            } else {
+                seen_non_ws = true;
+            }
+        }
+        self.text.drain(cut..self.cursor_byte);
+        self.cursor_byte = cut;
+        self.history_idx = None;
+    }
+
+    pub fn set_text_end(&mut self, text: String) {
+        self.cursor_byte = text.len();
+        self.text = text;
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor_byte = 0;
+        self.history_idx = None;
+        self.saved_draft.clear();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatToolGroup {
+    pub tools: Vec<ToolCallItem>,
+    pub line_start: usize,
+    pub line_end: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct OpenPane {
     pub session_key: String,
     pub tmux_name: Option<String>,
+    pub view_mode: PaneViewMode,
+    pub chat_focus: ChatFocus,
+    pub chat_selected_tool_group: Option<usize>,
+    pub chat_tool_groups: Vec<ChatToolGroup>,
+    pub chat_sending: bool,
+    pub chat_optimistic_msgs: Vec<ConversationMessage>,
+    pub chat_streaming_text: String,
+    pub chat_stream_anchor_prompt: Option<String>,
+    pub chat_stream_base_assistant_count: usize,
     pub vt: VtScreen,
     pub synced_size: Option<(u16, u16)>,
     pub rendered_plain_lines: Vec<String>,
@@ -135,6 +327,10 @@ pub struct OpenPane {
     pub preview_cache_msg_count: usize,
     pub preview_cache_gen: u64,
     pub preview_cache_dark: bool,
+    pub chat_cache_show_activity: bool,
+    pub chat_cache_selected_tool: Option<usize>,
+    pub chat_cache_optimistic_count: usize,
+    pub chat_cache_streaming_hash: u64,
     pub preview_cached_lines: Vec<ratatui::text::Line<'static>>,
     pub hud_expanded: bool,
     pub hud_scroll: usize,
@@ -156,6 +352,7 @@ pub struct SidebarSectionAnchor {
     pub end_line: usize,
     pub first_row_idx: usize,
     pub status_dot: AttentionDot,
+    pub collapsed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +362,7 @@ pub enum FooterAction {
     Pin,
     Actions,
     Settings,
+    Quotas,
     Quit,
     ModalKey(KeyEvent),
 }
@@ -188,13 +386,23 @@ pub struct HitRegions {
     pub sticky_anchor_rects: Vec<(Rect, usize, usize)>,
     pub pane_rects: Vec<Rect>,
     pub pane_close_rects: Vec<(Rect, usize)>,
+    pub pane_mode_toggle_rects: Vec<(Rect, usize, PaneViewMode)>,
     pub preview_resume_rects: Vec<(Rect, usize)>,
+    pub chat_composer_rects: Vec<(Rect, usize)>,
+    pub chat_stop_rects: Vec<(Rect, usize)>,
+    pub chat_latest_rects: Vec<(Rect, usize)>,
+    pub chat_tool_capsule_rects: Vec<(Rect, usize, usize)>,
+    pub chat_completion_rects: Vec<(Rect, usize, usize)>,
+    pub pane_model_rects: Vec<(Rect, usize)>,
+    pub chat_composer_cursor: Option<(u16, u16)>,
+    pub tool_modal_back_rect: Rect,
     pub hud_rects: Vec<(Rect, usize)>,
     pub hud_prompt_rects: Vec<(Rect, usize, usize)>,
     pub hud_latest_rects: Vec<(Rect, usize)>,
     pub modal_rect: Rect,
     pub modal_cursor: Option<(u16, u16)>,
     pub modal_item_rects: Vec<(Rect, usize)>,
+    pub model_effort_rects: Vec<(Rect, usize)>,
     pub ns_qs_rects: Vec<(Rect, usize)>,
     pub ns_proj_rects: Vec<(Rect, usize)>,
     pub ns_rt_rects: Vec<(Rect, usize)>,
@@ -253,6 +461,14 @@ pub struct AppState {
     /// First-seen `(session_key, initial_mtime)` order for normal chronological mode (restores legacy Python stability).
     pub stable_session_order: Vec<(String, f64)>,
 
+    // Subswap Account Quotas (`subswap` official plugin)
+    pub quotas_available: bool,
+    pub quotas_snapshot: Option<SubswapSnapshot>,
+    pub quotas_loading: bool,
+    pub quotas_refreshing: bool,
+    pub quotas_error: Option<(String, String)>,
+    pub quotas_max_scroll: usize,
+
     // Sidebar
     pub rows: Vec<SidebarRow>,
     /// Prefix sum of row heights (length `rows.len() + 1`) for O(log N) scroll & selection lookup.
@@ -273,6 +489,15 @@ pub struct AppState {
     pub mouse_down_in_pane: Option<(usize, u16, u16)>,
     #[allow(dead_code)]
     pub last_pane_activate: Option<std::time::Instant>,
+    pub default_pane_mode: PaneViewMode,
+    pub show_agent_activity: bool,
+    pub session_view_modes: HashMap<String, PaneViewMode>,
+    pub chat_drafts: HashMap<String, ChatDraft>,
+    pub chat_fast_poll_until: Option<std::time::Instant>,
+    pub session_models: HashMap<String, crate::app::chat_features::SessionModelInfo>,
+    pub pending_session_models: HashSet<String>,
+    pub composer_completion: Option<crate::app::chat_features::ComposerCompletionState>,
+    pub composer_completion_dismissed: Option<String>,
     pub hud_overrides: HashMap<String, bool>,
     pub pending_release_views: Vec<String>,
     pub pending_kill_shells: Vec<String>,
@@ -326,8 +551,11 @@ impl AppState {
         let sidebar_visible = data.sidebar_visible;
         let lang_pref = data.ui_lang_pref;
         let lang = UiLang::resolve_startup(lang_pref);
+        let default_pane_mode = data.default_pane_mode;
+        let show_agent_activity = data.show_agent_activity;
         let smart_available = !is_demo && is_smartlist_available();
         let smart_enabled = smart_available && data.smart_list_enabled;
+        let quotas_available = !is_demo && is_quotas_available();
         let mut conv_stamps = HashMap::with_capacity(conversations.len());
         for k in conversations.keys() {
             if let Some(s) = data.sessions.get(k) {
@@ -373,6 +601,12 @@ impl AppState {
             smart_group_order: Vec::new(),
             smart_member_order: Vec::new(),
             stable_session_order: Vec::new(),
+            quotas_available,
+            quotas_snapshot: None,
+            quotas_loading: false,
+            quotas_refreshing: false,
+            quotas_error: None,
+            quotas_max_scroll: 0,
             rows: Vec::new(),
             row_line_offsets: vec![0],
             section_anchors: Vec::new(),
@@ -386,6 +620,15 @@ impl AppState {
             selection: None,
             mouse_down_in_pane: None,
             last_pane_activate: None,
+            default_pane_mode,
+            show_agent_activity,
+            session_view_modes: HashMap::new(),
+            chat_drafts: HashMap::new(),
+            chat_fast_poll_until: None,
+            session_models: HashMap::new(),
+            pending_session_models: HashSet::new(),
+            composer_completion: None,
+            composer_completion_dismissed: None,
             hud_overrides: HashMap::new(),
             pending_release_views: Vec::new(),
             pending_kill_shells: Vec::new(),
@@ -413,6 +656,18 @@ impl AppState {
             hits: HitRegions::default(),
             demo_ansi,
         };
+        if app.is_demo {
+            let keys_rts: Vec<(String, String)> = app
+                .data
+                .sessions
+                .iter()
+                .map(|(k, s)| (k.clone(), s.runtime.clone()))
+                .collect();
+            for (k, rt) in keys_rts {
+                app.session_models
+                    .insert(k, crate::app::chat_features::demo_model_for_runtime(&rt));
+            }
+        }
         app.sync_stable_session_order();
         app.refresh_cached_projects();
         app.rebuild_rows(None);
@@ -634,8 +889,18 @@ impl AppState {
                                 ns.project_cursor = 0;
                             }
                         } else if let BaseFocus::Pane(idx) = self.base_focus {
-                            if let Some(name) =
-                                self.panes.get(idx).and_then(|p| p.tmux_name.clone())
+                            let is_chat = self.panes.get(idx).is_some_and(OpenPane::is_chat_view);
+                            if is_chat && !self.is_pane_external_readonly(idx) {
+                                if let Some(p) = self.panes.get_mut(idx) {
+                                    let sk = p.session_key.clone();
+                                    p.chat_focus = ChatFocus::Composer;
+                                    self.chat_drafts.entry(sk).or_default().insert_str(&text);
+                                }
+                            } else if let Some(name) = self
+                                .panes
+                                .get(idx)
+                                .filter(|p| p.is_terminal_view())
+                                .and_then(|p| p.tmux_name.clone())
                             {
                                 if name != "__demo_live__" {
                                     effects.push(Effect::ForwardPaste {
@@ -665,6 +930,7 @@ impl AppState {
                     effects.push(Effect::CheckWorkspaceChanged);
                     self.flush_visible_read_acks();
                     self.collect_missing_pane_effects(&mut effects);
+                    self.refresh_open_chat_models(&mut effects);
                 }
             }
             Action::ConversationLoaded {
@@ -680,10 +946,67 @@ impl AppState {
                 }
                 let should_replace = !messages.is_empty() || !self.conversations.contains_key(&key);
                 if should_replace {
+                    let asst_count = messages
+                        .iter()
+                        .filter(|m| m.role != "user" && !m.text.trim().is_empty())
+                        .count();
+                    let last_asst = messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role != "user" && !m.text.trim().is_empty())
+                        .map(|m| m.text.as_str());
+                    let last_is_asst = messages
+                        .last()
+                        .is_some_and(|m| m.role != "user" && !m.text.trim().is_empty());
+                    for p in &mut self.panes {
+                        if p.session_key == key {
+                            if !p.chat_optimistic_msgs.is_empty() {
+                                p.chat_optimistic_msgs.retain(|opt| {
+                                    let needle = opt.text.trim();
+                                    !messages
+                                        .iter()
+                                        .rev()
+                                        .take(8)
+                                        .any(|m| m.role == "user" && m.text.trim() == needle)
+                                });
+                            }
+                            if !p.chat_streaming_text.is_empty()
+                                || p.chat_stream_anchor_prompt.is_some()
+                            {
+                                let text_matched = !p.chat_streaming_text.is_empty()
+                                    && last_asst.is_some_and(|la| {
+                                        let a: String =
+                                            la.split_whitespace().collect::<Vec<_>>().join(" ");
+                                        let b: String = p
+                                            .chat_streaming_text
+                                            .split_whitespace()
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        !b.is_empty() && (a == b || a.contains(&b))
+                                    });
+                                let count_advanced =
+                                    asst_count > p.chat_stream_base_assistant_count && last_is_asst;
+                                if count_advanced || text_matched {
+                                    p.chat_streaming_text.clear();
+                                    p.chat_stream_anchor_prompt = None;
+                                    p.chat_sending = false;
+                                    p.chat_stream_base_assistant_count = asst_count;
+                                }
+                            }
+                        }
+                    }
                     self.hud_prompt_cache.remove(&key);
                     self.conversations.insert(key.clone(), messages);
                     *self.conv_generations.entry(key.clone()).or_insert(0) += 1;
                     self.preview_plain_stamp.retain(|_, st| st.0 != key);
+                    if !self.is_demo
+                        && self
+                            .panes
+                            .iter()
+                            .any(|p| p.session_key == key && p.is_chat_view())
+                    {
+                        self.queue_session_model_refresh(&key, false, &mut effects);
+                    }
                 }
                 // Bound cached preview conversations (<= 32 entries and <= 8 MiB) while
                 // protecting currently open panes and the freshly loaded session.
@@ -737,7 +1060,7 @@ impl AppState {
                 history_offset,
                 gen,
             } => {
-                let mut matched = false;
+                let mut matched_panes: Vec<usize> = Vec::new();
                 for (i, p) in self.panes.iter_mut().enumerate() {
                     if p.tmux_name.as_deref() == Some(tmux_name.as_str()) {
                         if p.history_offset != history_offset {
@@ -760,10 +1083,62 @@ impl AppState {
                         p.live_content_ready = true;
                         p.pending_launch = false;
                         self.dirty = true;
-                        matched = true;
+                        matched_panes.push(i);
                     }
                 }
-                if matched {
+                if !matched_panes.is_empty() {
+                    for pi in matched_panes {
+                        if self.panes[pi].is_chat_view() {
+                            let sk = self.panes[pi].session_key.clone();
+                            let is_working = self
+                                .data
+                                .sessions
+                                .get(&sk)
+                                .is_some_and(|s| s.live && s.dot == AttentionDot::Working);
+                            let active_stream = self.panes[pi].chat_sending
+                                || self.panes[pi].chat_stream_anchor_prompt.is_some()
+                                || is_working
+                                || !self.panes[pi].chat_streaming_text.is_empty();
+                            if active_stream {
+                                let screen_lines = self.panes[pi].vt.plain_lines();
+                                let last_persisted_asst =
+                                    self.conversations.get(&sk).and_then(|ms| {
+                                        ms.iter()
+                                            .rev()
+                                            .find(|m| m.role != "user" && !m.text.trim().is_empty())
+                                            .map(|m| m.text.as_str())
+                                    });
+                                let fallback_user = self.conversations.get(&sk).and_then(|ms| {
+                                    ms.iter()
+                                        .rev()
+                                        .find(|m| m.role == "user" && !m.text.trim().is_empty())
+                                        .map(|m| m.text.as_str())
+                                });
+                                let anchor = self.panes[pi]
+                                    .chat_stream_anchor_prompt
+                                    .as_deref()
+                                    .or(fallback_user);
+                                let allow_unanchored = is_working
+                                    && self.panes[pi].chat_stream_anchor_prompt.is_none();
+                                let res = crate::app::chat_stream::extract_live_chat_stream(
+                                    &screen_lines,
+                                    anchor,
+                                    &self.panes[pi].chat_streaming_text,
+                                    last_persisted_asst,
+                                    allow_unanchored,
+                                );
+                                if !res.text.is_empty()
+                                    && res.text != self.panes[pi].chat_streaming_text
+                                {
+                                    self.panes[pi].chat_streaming_text = res.text;
+                                    self.dirty = true;
+                                }
+                                if res.turn_completed && !self.is_demo {
+                                    effects.push(Effect::CheckConversationFreshness);
+                                }
+                            }
+                        }
+                    }
                     self.flush_visible_read_acks();
                     self.collect_missing_pane_effects(&mut effects);
                 }
@@ -854,6 +1229,8 @@ impl AppState {
                                 pane.synced_size = None;
                                 pane.live_content_ready = false;
                                 pane.history_offset = 0;
+                                pane.chat_streaming_text.clear();
+                                pane.chat_stream_anchor_prompt = None;
                             }
                         }
                     }
@@ -1210,6 +1587,18 @@ impl AppState {
                             self.rebuild_rows(None);
                         }
                     }
+                    let next_quotas = rows.iter().any(|r| {
+                        r.kind == crate::app::modal::PluginRowKind::Installed
+                            && r.enabled
+                            && (r.name == "subswap" || r.commands.iter().any(|c| c == "quotas"))
+                    });
+                    if next_quotas != self.quotas_available {
+                        self.quotas_available = next_quotas;
+                        if !next_quotas {
+                            self.quotas_loading = false;
+                            self.quotas_refreshing = false;
+                        }
+                    }
                 }
                 if let Some(Modal::Plugins {
                     rows: slot,
@@ -1224,6 +1613,22 @@ impl AppState {
                     }
                     *pending_remove = None;
                     *st = status;
+                }
+                self.dirty = true;
+            }
+            Action::QuotasLoaded(res) => {
+                self.quotas_loading = false;
+                self.quotas_refreshing = false;
+                match res {
+                    QuotaFetchResult::Ready(snapshot) => {
+                        self.quotas_snapshot = Some(snapshot);
+                        self.quotas_error = None;
+                    }
+                    QuotaFetchResult::Unavailable { reason, message } => {
+                        if self.quotas_snapshot.is_none() {
+                            self.quotas_error = Some((reason, message));
+                        }
+                    }
                 }
                 self.dirty = true;
             }
@@ -1325,6 +1730,174 @@ impl AppState {
                 }
                 if changed {
                     self.dirty = true;
+                }
+            }
+            Action::ChatMessageSent {
+                key,
+                tmux_name,
+                text: _,
+            } => {
+                let mut newly_hosted = false;
+                if let Some(s) = self.data.sessions.get_mut(&key) {
+                    if s.hosted_tmux_name.as_deref() != Some(tmux_name.as_str()) {
+                        newly_hosted = true;
+                    }
+                    s.hosted_tmux_name = Some(tmux_name.clone());
+                    s.live = true;
+                    s.mtime = now_epoch();
+                }
+                for p in &mut self.panes {
+                    if p.session_key == key {
+                        if newly_hosted || p.tmux_name.as_deref() != Some(tmux_name.as_str()) {
+                            p.synced_size = None;
+                        }
+                        p.tmux_name = Some(tmux_name.clone());
+                        p.chat_sending = false;
+                        p.detail_stick_bottom = true;
+                    }
+                }
+                if newly_hosted {
+                    effects.push(Effect::InjectAllPaneThemes {
+                        is_dark: self.palette.is_dark,
+                        tmux_names: vec![tmux_name],
+                    });
+                }
+                self.chat_fast_poll_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+                effects.push(Effect::CheckConversationFreshness);
+                self.dirty = true;
+            }
+            Action::ChatSendFailed { key, text, error } => {
+                for p in &mut self.panes {
+                    if p.session_key == key {
+                        p.chat_sending = false;
+                        p.chat_streaming_text.clear();
+                        p.chat_stream_anchor_prompt = None;
+                        if let Some(pos) = p
+                            .chat_optimistic_msgs
+                            .iter()
+                            .rposition(|m| m.text.trim() == text.trim())
+                        {
+                            p.chat_optimistic_msgs.remove(pos);
+                        }
+                    }
+                }
+                let draft = self.chat_drafts.entry(key).or_default();
+                if draft.text.trim().is_empty() {
+                    draft.set_text_end(text);
+                }
+                self.status_toast = Some(format!("Send failed: {error}"));
+                self.dirty = true;
+            }
+            Action::SessionModelLoaded {
+                key,
+                model,
+                effort,
+                catalog,
+            } => {
+                self.pending_session_models.remove(&key);
+                let info = crate::app::chat_features::SessionModelInfo {
+                    model,
+                    effort,
+                    catalog,
+                    switching: false,
+                };
+                let fresh_models = info.model_options();
+                let fresh_model = info.model.clone();
+                let fresh_effort = info.effort.clone();
+                self.session_models.insert(key.clone(), info);
+                if let Some(Modal::ModelPicker {
+                    session_key,
+                    models,
+                    model_cursor,
+                    effort_cursor,
+                    current_model,
+                    current_effort,
+                    ..
+                }) = self.modals.last_mut()
+                {
+                    if session_key == &key {
+                        let prev_selected_id = models.get(*model_cursor).map(|m| m.id.clone());
+                        let prev_selected_eff = models
+                            .get(*model_cursor)
+                            .and_then(|m| m.efforts.get(*effort_cursor).cloned());
+                        if !fresh_models.is_empty() {
+                            *models = fresh_models;
+                        }
+                        *current_model = fresh_model.clone();
+                        *current_effort = fresh_effort.clone();
+                        let anchor_model = prev_selected_id.or(fresh_model);
+                        *model_cursor = anchor_model
+                            .as_deref()
+                            .and_then(|am| {
+                                models.iter().position(|m| m.id.eq_ignore_ascii_case(am))
+                            })
+                            .unwrap_or_else(|| (*model_cursor).min(models.len().saturating_sub(1)));
+                        let anchor_eff = prev_selected_eff.or(fresh_effort);
+                        let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
+                        *effort_cursor = anchor_eff
+                            .as_deref()
+                            .and_then(|ae| {
+                                models.get(*model_cursor).and_then(|m| {
+                                    m.efforts.iter().position(|e| e.eq_ignore_ascii_case(ae))
+                                })
+                            })
+                            .unwrap_or_else(|| {
+                                if eff_len > 0 {
+                                    (*effort_cursor).min(eff_len - 1)
+                                } else {
+                                    0
+                                }
+                            });
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::SessionModelSwitched {
+                key,
+                model,
+                effort,
+                catalog,
+                error,
+            } => {
+                if let Some(err) = error {
+                    if let Some(info) = self.session_models.get_mut(&key) {
+                        info.switching = false;
+                    }
+                    self.status_toast = Some(format!("Model switch failed: {err}"));
+                } else {
+                    let info = crate::app::chat_features::SessionModelInfo {
+                        model,
+                        effort,
+                        catalog,
+                        switching: false,
+                    };
+                    if let Some(lbl) = info.format_badge(false) {
+                        self.status_toast = Some(format!("Model: {lbl}"));
+                    }
+                    self.session_models.insert(key.clone(), info);
+                    for p in &mut self.panes {
+                        if p.session_key == key {
+                            p.synced_size = None;
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::ComposerCompletionsLoaded {
+                key,
+                kind,
+                query,
+                items,
+            } => {
+                if let Some(comp) = self.composer_completion.as_mut() {
+                    if comp.session_key == key && comp.kind == kind && comp.query == query {
+                        comp.items = items;
+                        if comp.cursor >= comp.items.len() {
+                            comp.cursor = 0;
+                        }
+                        self.dirty = true;
+                    }
                 }
             }
             Action::Toast(msg) => {

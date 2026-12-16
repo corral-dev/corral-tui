@@ -164,7 +164,7 @@ pub fn list_session_skills_in(
 }
 
 pub fn list_session_skills(runtime: &str, cwd: &str, query: &str, limit: usize) -> Vec<Value> {
-    let home = corral_core::paths::home_dir();
+    let home = crate::paths::home_dir();
     let mut roots: Vec<(PathBuf, &'static str)> = Vec::new();
 
     if !cwd.trim().is_empty() {

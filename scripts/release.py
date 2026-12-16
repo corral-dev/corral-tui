@@ -33,6 +33,22 @@ PRIVATE = CONFIG_HOME / "corral/release"
 RELEASE_CACHE = Path(os.environ.get("CORRAL_RELEASE_CACHE") or (Path.home() / ".cache/corral-release"))
 CARGO_TARGET_CACHE = RELEASE_CACHE / "cargo-target"
 DERIVED_DATA_CACHE = RELEASE_CACHE / "derived-data"
+CACHEDIR_TAG_CONTENT = (
+    "Signature: 8a477f597d28d172789f06886806bc55\n"
+    "# This file is a cache directory tag created by corral release.py.\n"
+    "# For information about cache directory tags, see https://bford.info/cachedir/\n"
+)
+
+
+def _ensure_cache_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    tag = path / "CACHEDIR.TAG"
+    if not tag.exists():
+        try:
+            tag.write_text(CACHEDIR_TAG_CONTENT, encoding="utf-8")
+        except OSError:
+            pass
+    return path
 HEAVY_BUILD_RESOURCE = "corral-heavy-build"
 UPSTREAM_REPOS = {
     "seshkit-core": ("x0c/seshkit", WORKSPACE.parent / "SeshKit"),
@@ -48,7 +64,7 @@ RESOURCE_WAIT_SECONDS = 3600
 EXCERPT_LINES = 20
 
 COMPONENTS = ("cli", "mac", "ios")
-COUPLED_COMPONENTS = ("cli", "mac")
+COUPLED_COMPONENTS = ("cli", "mac", "ios")
 STEP_RANK = {"patch": 0, "minor": 1, "major": 2}
 PRODUCT_PATHS = {
     "cli": ("corral-rs/", "install.sh"),
@@ -114,17 +130,27 @@ def next_version(version: str, step: str) -> str:
 
 
 def sync_next_version(cli_current: str, mac_current: str, cli_step: str, mac_step: str,
-                      explicit_step: str | None = None) -> str:
-    base = max((cli_current, mac_current), key=version_tuple)
-    step = explicit_step if explicit_step else max((cli_step, mac_step), key=lambda s: STEP_RANK.get(s, 0))
+                      explicit_step: str | None = None,
+                      ios_current: str | None = None, ios_step: str | None = None) -> str:
+    currents = [cli_current, mac_current] + ([ios_current] if ios_current else [])
+    steps = [cli_step, mac_step] + ([ios_step] if ios_step else [])
+    base = max(currents, key=version_tuple)
+    step = explicit_step if explicit_step else max(steps, key=lambda s: STEP_RANK.get(s, 0))
+    # Converge historically diverged 1.0.x lines (CLI/Mac 1.0.34 vs iPhone 1.0.247)
+    # monotonically at 1.1.0 instead of stepping to 1.0.248.
+    if explicit_step is None and step == "patch" and len(set(currents)) > 1:
+        tuples = [version_tuple(v) for v in currents]
+        if {(t[0], t[1]) for t in tuples} == {(1, 0)} and max(t[2] for t in tuples) - min(t[2] for t in tuples) > 10:
+            step = "minor"
     return next_version(base, step)
 
 
 def sync_release_notes(version: str, previous: str, partner_label: str) -> str:
+    # Keep ASCII semicolons out of the body so iOS AppShelf multipart uploads stay clean.
     return (
         f"## Unreleased\n\n### English\n\n"
         f"- Synchronized version {version} with {partner_label} "
-        f"(previously {previous}); no standalone code changes.\n\n"
+        f"(previously {previous}), with no standalone code changes.\n\n"
         f"### 简体中文\n\n"
         f"- 与 {partner_label} 同步发布 {version} 版本（上一版本为 {previous}），本端无独立代码改动。\n\n"
     )
@@ -381,15 +407,18 @@ def plan() -> dict:
         "ios": component_plan("ios", APPLE, apple["ios"][0], f'MARKETING_VERSION: "{apple["ios"][0]}"',
                               "project.yml", apple_notes, None),
     }
-    synced_next = sync_next_version(current, apple["mac"][0], cli_notes["step"], apple_notes["step"])
-    components["cli"]["next"] = synced_next
-    components["mac"]["next"] = synced_next
+    synced_next = sync_next_version(
+        current, apple["mac"][0], cli_notes["step"], apple_notes["step"],
+        ios_current=apple["ios"][0], ios_step=apple_notes["step"],
+    )
+    for comp in COUPLED_COMPONENTS:
+        components[comp]["next"] = synced_next
     if current_tui != current:
         components["cli"]["tui_version"] = current_tui
-    version_mismatch = version_tuple(current) != version_tuple(apple["mac"][0])
+    version_mismatch = len({version_tuple(components[c]["current"]) for c in COUPLED_COMPONENTS}) > 1
     if version_mismatch:
-        components["cli"]["version_mismatch"] = True
-        components["mac"]["version_mismatch"] = True
+        for comp in COUPLED_COMPONENTS:
+            components[comp]["version_mismatch"] = True
     blockers = []
     # Uncommitted release files would be overwritten by the bump; block only the affected components.
     for repo, names, owners in ((CLI, [*CLI_VERSION_FILES, "CHANGELOG.md"], ("cli",)),
@@ -398,35 +427,44 @@ def plan() -> dict:
         for component in owners if dirty else ():
             components[component]["blocked"] = f"uncommitted {' '.join(dirty)} in {repo.name}"
             components[component]["recommended"] = False
-    # CLI and Mac share one synchronized version line; either side blocks or triggers both.
-    cli_info, mac_info = components["cli"], components["mac"]
-    if cli_info.get("blocked") or cli_info.get("hold") or mac_info.get("blocked") or mac_info.get("hold"):
-        if cli_info.get("blocked") or cli_info.get("hold"):
-            reason = cli_info.get("blocked") or f"hold: {cli_info['hold']}"
-            mac_info["coupled_blocked"] = f"coupled with cli ({reason})"
-        if mac_info.get("blocked") or mac_info.get("hold"):
-            reason = mac_info.get("blocked") or f"hold: {mac_info['hold']}"
-            cli_info["coupled_blocked"] = f"coupled with mac ({reason})"
-        cli_info["recommended"] = False
-        mac_info["recommended"] = False
-    elif cli_info["product_files"] > 0 or mac_info["product_files"] > 0 or version_mismatch:
-        for info, partner in ((cli_info, "mac"), (mac_info, "cli")):
-            if info["product_files"] == 0 and info["notes"] == "missing":
-                info["notes"] = "auto_sync"
-                info["sync_only"] = True
-                info["sync_with"] = partner
+    # CLI, Mac, and iPhone share one synchronized version line; any side blocks or triggers all three.
+    cli_info, mac_info, ios_info = components["cli"], components["mac"], components["ios"]
+    any_blocked_or_held = any(components[c].get("blocked") or components[c].get("hold") for c in COUPLED_COMPONENTS)
+    if any_blocked_or_held:
+        for comp in COUPLED_COMPONENTS:
+            if not (components[comp].get("blocked") or components[comp].get("hold")):
+                culprits = [
+                    f"{other} ({components[other].get('blocked') or 'hold: ' + str(components[other]['hold'])})"
+                    for other in COUPLED_COMPONENTS
+                    if other != comp and (components[other].get("blocked") or components[other].get("hold"))
+                ]
+                if culprits:
+                    components[comp]["coupled_blocked"] = "coupled with " + ", ".join(culprits)
+            components[comp]["recommended"] = False
+    elif any(components[c]["product_files"] > 0 for c in COUPLED_COMPONENTS) or version_mismatch:
+        apple_product_files = mac_info["product_files"] + ios_info["product_files"]
+        if cli_info["product_files"] == 0 and cli_info["notes"] == "missing" and apple_product_files > 0:
+            cli_info["notes"] = "auto_sync"
+            cli_info["sync_only"] = True
+            cli_info["sync_with"] = "mac,ios"
+        if apple_product_files == 0 and mac_info["notes"] == "missing" and cli_info["product_files"] > 0:
+            for apple_comp in (mac_info, ios_info):
+                apple_comp["notes"] = "auto_sync"
+                apple_comp["sync_only"] = True
+                apple_comp["sync_with"] = "cli"
         cli_ready = cli_info["notes"] in ("ready", "auto_sync")
-        mac_ready = mac_info["notes"] in ("ready", "auto_sync")
-        if cli_ready and mac_ready:
-            cli_info["recommended"] = True
-            mac_info["recommended"] = True
+        apple_ready = mac_info["notes"] in ("ready", "auto_sync") and ios_info["notes"] in ("ready", "auto_sync")
+        if cli_ready and apple_ready:
+            for comp in COUPLED_COMPONENTS:
+                components[comp]["recommended"] = True
         else:
             if not cli_ready:
-                mac_info["coupled_blocked"] = "coupled with cli (notes missing)"
-            if not mac_ready:
-                cli_info["coupled_blocked"] = "coupled with mac (notes missing)"
-            cli_info["recommended"] = False
-            mac_info["recommended"] = False
+                for apple_comp in (mac_info, ios_info):
+                    apple_comp["coupled_blocked"] = "coupled with cli (notes missing)"
+            if not apple_ready:
+                cli_info["coupled_blocked"] = "coupled with mac/ios (notes missing)"
+            for comp in COUPLED_COMPONENTS:
+                components[comp]["recommended"] = False
     active = latest_state()
     if active and active["status"] == "running" and driver_alive(active):
         blockers.append(f"release {active['id']} is still running")
@@ -674,16 +712,22 @@ def start(args, rehearse: bool) -> dict:
     selected = args.components.split(",") if args.components else report["recommended"]
     if not selected or any(c not in COMPONENTS for c in selected):
         raise Failure("choose components from cli, mac, ios; plan recommends none", hint="run plan")
-    if ("cli" in selected) ^ ("mac" in selected):
+    if set(selected) & set(COUPLED_COMPONENTS):
         selected = [c for c in COMPONENTS if c in set(selected) | set(COUPLED_COMPONENTS)]
-    if "cli" in selected:
-        for comp, partner in (("cli", "mac"), ("mac", "cli")):
-            info = report["components"][comp]
-            partner_info = report["components"][partner]
-            if info["notes"] == "missing" and info["product_files"] == 0 and partner_info["notes"] == "ready":
-                info["notes"] = "auto_sync"
-                info["sync_only"] = True
-                info["sync_with"] = partner
+    if set(COUPLED_COMPONENTS).issubset(selected):
+        cli_info = report["components"]["cli"]
+        mac_info = report["components"]["mac"]
+        ios_info = report["components"]["ios"]
+        apple_product_files = mac_info["product_files"] + ios_info["product_files"]
+        if cli_info["notes"] == "missing" and cli_info["product_files"] == 0 and mac_info["notes"] == "ready":
+            cli_info["notes"] = "auto_sync"
+            cli_info["sync_only"] = True
+            cli_info["sync_with"] = "mac,ios"
+        if mac_info["notes"] == "missing" and apple_product_files == 0 and cli_info["notes"] == "ready":
+            for apple_comp in (mac_info, ios_info):
+                apple_comp["notes"] = "auto_sync"
+                apple_comp["sync_only"] = True
+                apple_comp["sync_with"] = "cli"
     for component in selected:
         info = report["components"][component]
         if not rehearse and info["notes"] not in ("ready", "auto_sync"):
@@ -701,13 +745,15 @@ def start(args, rehearse: bool) -> dict:
     cli_notes = unreleased((CLI / "CHANGELOG.md").read_text())
     apple_notes = unreleased((APPLE / "CHANGELOG.md").read_text())
     synced_to = None
-    if "cli" in selected:
+    if set(selected) & set(COUPLED_COMPONENTS):
         synced_to = sync_next_version(
             report["components"]["cli"]["current"],
             report["components"]["mac"]["current"],
             cli_notes["step"],
             apple_notes["step"],
             explicit_step=step,
+            ios_current=report["components"]["ios"]["current"],
+            ios_step=apple_notes["step"],
         )
     versions = {}
     for component in selected:
@@ -779,7 +825,7 @@ def bump(repo: Path, versions: dict, workspace: Path, *, rehearse: bool) -> None
         if not rehearse and unreleased(changelog.read_text())["notes"] != "ready" and versions["cli"].get("sync_only"):
             _prepend_unreleased_notes(
                 changelog,
-                sync_release_notes(versions["cli"]["to"], versions["cli"]["from"], "Corral Mac"),
+                sync_release_notes(versions["cli"]["to"], versions["cli"]["from"], "Corral Mac & iPhone"),
             )
         old, new = versions["cli"]["from"], versions["cli"]["to"]
         files = bump_cli_files(repo, old, new)
@@ -788,11 +834,14 @@ def bump(repo: Path, versions: dict, workspace: Path, *, rehearse: bool) -> None
         (workspace / "cli-notes.md").write_text(notes)
         message = f"release: v{new}"
     else:
+        apple_comps = [c for c in ("mac", "ios") if c in versions]
         if (not rehearse and unreleased(changelog.read_text())["notes"] != "ready"
-                and "mac" in versions and versions["mac"].get("sync_only") and "ios" not in versions):
+                and apple_comps and all(versions[c].get("sync_only") for c in apple_comps)):
+            prev_vals = list(dict.fromkeys(versions[c]["from"] for c in apple_comps))
+            prev_label = prev_vals[0] if len(prev_vals) == 1 else " / ".join(prev_vals)
             _prepend_unreleased_notes(
                 changelog,
-                sync_release_notes(versions["mac"]["to"], versions["mac"]["from"], "Corral CLI"),
+                sync_release_notes(versions[apple_comps[0]]["to"], prev_label, "Corral CLI"),
             )
         targets = {c: (v["to"], v["build"]) for c, v in versions.items() if c in ("mac", "ios")}
         project = repo / "project.yml"
@@ -896,7 +945,7 @@ def phase_cli_env(ctx: Context) -> str:
 
 
 def phase_cli_gate(ctx: Context) -> str:
-    CARGO_TARGET_CACHE.mkdir(parents=True, exist_ok=True)
+    _ensure_cache_dir(CARGO_TARGET_CACHE)
     cargo_bin = Path.home() / ".cargo/bin"
     log = ctx.workflow("cli.gate", ctx.cli, [
         "env", f"PATH={cargo_bin}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -910,7 +959,7 @@ def phase_cli_gate(ctx: Context) -> str:
 def phase_cli_build(ctx: Context) -> str:
     dist = ctx.workspace / "dist"
     shutil.rmtree(dist, ignore_errors=True)
-    CARGO_TARGET_CACHE.mkdir(parents=True, exist_ok=True)
+    _ensure_cache_dir(CARGO_TARGET_CACHE)
     cargo_bin = Path.home() / ".cargo/bin"
     log = ctx.workflow("cli.build", ctx.cli, [
         "env", f"PATH={cargo_bin}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -1156,9 +1205,8 @@ def phase_cli_install(ctx: Context) -> str:
 
 
 def ios_derived_data() -> Path:
-    path = DERIVED_DATA_CACHE / "ios-release"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    _ensure_cache_dir(DERIVED_DATA_CACHE)
+    return _ensure_cache_dir(DERIVED_DATA_CACHE / "ios-release")
 
 
 def phase_ios_build(ctx: Context) -> str:
@@ -1276,8 +1324,8 @@ def phase_mac_analyze(ctx: Context) -> str:
         raise Skip("version-sync release with no Mac code changes")
     if os.environ.get("CORRAL_RELEASE_MAC_ANALYZE") != "1":
         raise Skip("covered by mac.prepare Release warnings gate (set CORRAL_RELEASE_MAC_ANALYZE=1 to run Debug analyze)")
-    dd = DERIVED_DATA_CACHE / "mac-debug"
-    dd.mkdir(parents=True, exist_ok=True)
+    _ensure_cache_dir(DERIVED_DATA_CACHE)
+    dd = _ensure_cache_dir(DERIVED_DATA_CACHE / "mac-debug")
     log = ctx.workflow("mac.analyze", ctx.apple, ["bash", "-c", (
         f"xcodegen generate -q && xcodebuild -project Corral.xcodeproj -scheme CorralMac -configuration Debug "
         f"-destination platform=macOS -derivedDataPath '{dd}' -skipPackagePluginValidation build analyze")],
@@ -1290,8 +1338,8 @@ def phase_mac_prepare(ctx: Context) -> str:
     receipt = receipt_dir / "receipt.json"
     if receipt_dir.exists() and (not receipt.exists() or json.loads(receipt.read_text()).get("phase") not in {"prepared", "notarizing", "notarized", "publishing", "complete"}):
         shutil.rmtree(receipt_dir)  # An interrupted preparation restarts from a clean receipt directory.
-    dd = DERIVED_DATA_CACHE / "mac-release"
-    dd.mkdir(parents=True, exist_ok=True)
+    _ensure_cache_dir(DERIVED_DATA_CACHE)
+    dd = _ensure_cache_dir(DERIVED_DATA_CACHE / "mac-release")
     ctx.workflow("mac.prepare", ctx.apple, [
         "python3", "scripts/publish-mac-release.py", "--prepare-only", "--public-source", str(ctx.workspace / "public"),
         "--notes-file", str(ctx.workspace / "apple-notes.md"), "--receipt-dir", str(receipt_dir),

@@ -198,6 +198,15 @@ impl SidebarSnapshot {
         })?;
         // Pre-populate the in-process snapshot cache so co-located readers (`corral-remote`)
         // consume the freshly written snapshot without re-reading and re-parsing 1.4MB JSON.
+        self.update_in_process_cache(path);
+        Ok(())
+    }
+
+    /// Updates the in-process snapshot cache keyed by the current on-disk `file_sig(path)` so
+    /// co-located readers (`corral-remote`) observe metadata-only updates without rewriting the
+    /// 1.4MB JSON file on disk. Any subsequent external disk rewrite changes `file_sig(path)`
+    /// and invalidates this entry automatically.
+    pub fn update_in_process_cache(&self, path: &Path) {
         if let Some(s) = file_sig(path) {
             let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -206,7 +215,6 @@ impl SidebarSnapshot {
             }
             guard.insert(path.to_path_buf(), (s, Arc::new(self.clone())));
         }
-        Ok(())
     }
 }
 

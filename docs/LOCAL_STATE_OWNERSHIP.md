@@ -20,9 +20,9 @@
 
 ## 2. SQLite 统一约定
 
-1. **读写分离**：所有只读查询（尤其是 TUI 渲染/刷新路径）必须使用 `OpenFlags::SQLITE_OPEN_READ_ONLY`，不触发文件创建或 schema 写锁。
-2. **WAL、事务化冷初始化与超时**：所有写入连接必须先设 `busy_timeout >= 500ms`（布局/关注库 `>= 1500ms`），写事务使用 `BEGIN IMMEDIATE` 避免读写升级死锁；冷库建表遵循共享 [Concurrent SQLite cold-start initialization](~/.config/agentsync/docs/BACKEND_DATA_INTEGRITY_GUIDE.md#concurrent-sqlite-cold-start-initialization)（先查 `journal_mode` 再切 WAL、检查最后一张表 `pinned_session`、DDL 包裹在 `BEGIN IMMEDIATE ... COMMIT` 并对 `SQLITE_BUSY`/`SQLITE_LOCKED` 有限退避重试，`LayoutStore::open_rw` 已通过 6 线程 × 8 写并发回归验证）。
-3. **单一逻辑入口**：`corral-tui` 与 `corral-remote` 不再各自手写 `sidebar-layout.sqlite3`、`session-attention.sqlite3` 或 `host-viewers.sqlite3` 的 SQL；统一复用 `corral-core::layout::LayoutStore`、`corral-core::attention`、`corral-core::host_viewers` 和 `corral-core::paths`。
+1. **读写分离与零写放大只读打开**：所有只读查询（尤其是 TUI 渲染/刷新、扫描与注意力信号检测路径）必须使用 `OpenFlags::SQLITE_OPEN_READ_ONLY`，不触发文件创建或 schema 写锁；当目标库不存在非空 `-wal`/`-journal` 侧车文件（包含 0 字节残余 `-wal`）时，统一以 `mode=ro&immutable=1` 打开（`seshkit-core::parsers::open_sqlite_ro_low_io`、`corral-core::attention_signals::open_sqlite_ro`），避免 macOS APFS 上每次冷开重写 32 KB `-shm` 导致 ~36 KB/次写放大。
+2. **WAL、连接复用、事务化冷初始化与超时**：所有写入连接必须先设 `busy_timeout >= 500ms`（布局/关注/元数据缓存库 `>= 1500ms`），写事务使用 `BEGIN IMMEDIATE` 避免读写升级死锁，空 diff 轮询跳过空写事务；常驻后台路径（`SessionMetaCache`、`SearchCacheDb`）按 `(dev, ino)` 校验复用连接，避免每次轮询关闭最后连接触发 WAL close-checkpoint 删除重建 `-wal`/`-shm`；冷库建表遵循共享 [Concurrent SQLite cold-start initialization](~/.config/agentsync/docs/BACKEND_DATA_INTEGRITY_GUIDE.md#concurrent-sqlite-cold-start-initialization)。
+3. **单一逻辑入口与快照落盘节流**：`corral-tui` 与 `corral-remote` 统一复用 `corral-core::layout::LayoutStore`、`corral-core::attention`、`corral-core::host_viewers` 和 `corral-core::paths`；`corral-daemon` 将 `sidebar-snapshot.json` 拆分为 UI 可见字段哈希（立即原子写）与纯字节数/亚分钟 mtime 漂移（立即更新进程内缓存，磁盘落盘按 30s 节流），外部共享库缓存键（`antigravity_cache_stamp`、`evidence_cache_sig`）严格按单会话行状态计算，禁止混入全局 `-wal` mtime 触发全量级联失效。
 
 ## 3. 托管回收保护与 Socket 隔离
 

@@ -366,17 +366,31 @@ class LocalCliLlmTransport:
         ("opencode", "opencode"),
     )
 
-    def _pick_runtime(self) -> tuple[str, str] | None:
+    def __init__(self) -> None:
+        self._preferred_runtime: str | None = None
+
+    def _available_runtimes(self) -> list[tuple[str, str]]:
         if os.environ.get("CORRAL_SMARTLIST_DISABLE_LOCAL_CLI") == "1":
-            return None
+            return []
+        override = os.environ.get("CORRAL_SMARTLIST_LOCAL_CLI", "").strip().lower()
+        found_list: list[tuple[str, str]] = []
         for runtime_id, exe in self._CANDIDATES:
             found = shutil.which(exe)
             if found:
-                return runtime_id, found
-        return None
+                found_list.append((runtime_id, found))
+        if override:
+            found_list.sort(key=lambda item: 0 if item[0] == override else 1)
+        elif self._preferred_runtime:
+            pref = self._preferred_runtime
+            found_list.sort(key=lambda item: 0 if item[0] == pref else 1)
+        return found_list
+
+    def _pick_runtime(self) -> tuple[str, str] | None:
+        runtimes = self._available_runtimes()
+        return runtimes[0] if runtimes else None
 
     def is_available(self) -> bool:
-        return self._pick_runtime() is not None
+        return bool(self._available_runtimes())
 
     def _command(self, runtime_id: str, executable: str, cwd: Path, env: dict[str, str]) -> list[str]:
         if runtime_id == "claude":
@@ -437,17 +451,17 @@ class LocalCliLlmTransport:
         )
         return [executable, "run", "--standalone", "--auto", "--format", "json"]
 
-    def complete(self, prompt: str, *, track: str, timeout: int = 75) -> LlmCallResult:
+    def _run_one(
+        self,
+        runtime_id: str,
+        executable: str,
+        marked_prompt: str,
+        *,
+        worker_root: Path,
+        timeout: int,
+    ) -> LlmCallResult:
         t0 = time.monotonic()
-        picked = self._pick_runtime()
-        if picked is None:
-            return LlmCallResult(ok=False, error_reason="missing_config", channel=self.channel)
-        runtime_id, executable = picked
-        worker_root = config_dir() / "smartlist-worker"
-        marked_prompt = f"{PROMPT_MARKER}{track}]\n{prompt}"
         try:
-            worker_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            (worker_root / ".seshkit-ignore").touch(mode=0o600, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=f"{runtime_id}-", dir=worker_root) as tmp:
                 cwd = Path(tmp)
                 env = _isolated_job_env(cwd)
@@ -504,6 +518,38 @@ class LocalCliLlmTransport:
             channel=self.channel,
             latency_ms=latency_ms,
         )
+
+    def complete(self, prompt: str, *, track: str, timeout: int = 75) -> LlmCallResult:
+        candidates = self._available_runtimes()
+        if not candidates:
+            return LlmCallResult(ok=False, error_reason="missing_config", channel=self.channel)
+        worker_root = config_dir() / "smartlist-worker"
+        marked_prompt = f"{PROMPT_MARKER}{track}]\n{prompt}"
+        try:
+            worker_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            (worker_root / ".seshkit-ignore").touch(mode=0o600, exist_ok=True)
+        except OSError:
+            return LlmCallResult(
+                ok=False,
+                error_reason="unreachable",
+                model=candidates[0][0],
+                channel=self.channel,
+            )
+
+        last_err: LlmCallResult | None = None
+        for runtime_id, executable in candidates:
+            res = self._run_one(
+                runtime_id,
+                executable,
+                marked_prompt,
+                worker_root=worker_root,
+                timeout=timeout,
+            )
+            if res.ok:
+                self._preferred_runtime = runtime_id
+                return res
+            last_err = res
+        return last_err or LlmCallResult(ok=False, error_reason="unreachable", channel=self.channel)
 
 
 def resolve_default_transport() -> LlmTransport:

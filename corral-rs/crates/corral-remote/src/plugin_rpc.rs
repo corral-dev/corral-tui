@@ -1,4 +1,4 @@
-//! On-demand Rust stdio JSONL RPC bridge for Corral plugins (`workflow.*`, `smartlist.*`,
+//! On-demand Rust stdio JSONL RPC bridge for Corral plugins (`smartlist.*`,
 //! `quotas.*`, and any future `remote_namespaces` declared in `plugins/index.json`).
 //!
 //! Spawns plugin child processes lazily on first matching RPC, multiplexes request/response
@@ -15,7 +15,8 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use corral_core::plugins::{
-    load_plugin_index_from, resolve_remote_namespace_plugin_in, PluginIndex, PluginIndexEntry,
+    bundle_fingerprint_of, load_plugin_index_from, resolve_remote_namespace_plugin_in, PluginIndex,
+    PluginIndexEntry,
 };
 use serde_json::{json, Value};
 
@@ -86,6 +87,8 @@ type PendingMap = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, PluginRpcErr
 struct PluginProcess {
     entrypoint: String,
     rpc_args: Vec<String>,
+    version: String,
+    bundle_fingerprint: Option<String>,
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
     pending: PendingMap,
@@ -369,9 +372,12 @@ impl PluginRpcManager {
                 .lock()
                 .map_err(|_| PluginRpcError::new("internal_error", "plugin lock poisoned"))?;
             if let Some(existing) = guard.get(plugin_name) {
+                let current_fp = bundle_fingerprint_of(entry);
                 if existing.is_alive()
                     && existing.entrypoint == entry.entrypoint
                     && existing.rpc_args == entry.rpc_args
+                    && existing.version == entry.version
+                    && existing.bundle_fingerprint.as_deref() == current_fp
                 {
                     existing.touch();
                     return Ok(Arc::clone(existing));
@@ -497,6 +503,8 @@ impl PluginRpcManager {
         let proc = Arc::new(PluginProcess {
             entrypoint: entry.entrypoint.clone(),
             rpc_args: entry.rpc_args.clone(),
+            version: entry.version.clone(),
+            bundle_fingerprint: bundle_fingerprint_of(entry).map(str::to_string),
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             pending,
@@ -645,15 +653,9 @@ fn parse_rpc_response(frame: &Value) -> Result<Value, PluginRpcError> {
 }
 
 /// Maps a plugin watch/subscribe/unwatch/unsubscribe RPC to its push channel name.
-pub fn plugin_watch_channel_for_method(method: &str, params: &Value) -> Option<String> {
+pub fn plugin_watch_channel_for_method(method: &str, _params: &Value) -> Option<String> {
     match method {
         "smartlist.watch" | "smartlist.unwatch" => Some("smartlist".to_string()),
-        "workflow.watch" | "workflow.unwatch" => Some("workflows".to_string()),
-        "workflow.subscribe" | "workflow.unsubscribe" => params
-            .get("wf_id")
-            .or_else(|| params.get("id"))
-            .and_then(Value::as_str)
-            .map(|id| format!("workflow:{id}")),
         "quotas.watch" | "quotas.unwatch" => Some("quotas".to_string()),
         _ => None,
     }
@@ -793,6 +795,43 @@ for raw in sys.stdin:
             "expected idle plugin process to be reaped"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recycles_live_plugin_process_when_bundle_fingerprint_changes() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("corral-plugin-rpc-recycle-{nanos}"));
+        create_mock_plugin(&root, "smartlist", "smartlist.");
+
+        let mgr = PluginRpcManager::new(root.clone(), Duration::from_secs(30));
+        let r1 = mgr
+            .call("smartlist.status", json!({}), true, Duration::from_secs(5))
+            .unwrap();
+        let pid1 = r1["pid"].as_u64().unwrap();
+
+        // Update plugin manifest bundle_fingerprint in place (simulating auto-sync upgrade)
+        let manifest_path = root.join("smartlist/plugin.json");
+        let mut val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        val["version"] = json!("0.2.0");
+        val["source"] = json!({"type": "official", "bundle_fingerprint": "sha256:newversion"});
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+        corral_core::plugins::rebuild_plugin_index_in(&root).unwrap();
+
+        let r2 = mgr
+            .call("smartlist.status", json!({}), true, Duration::from_secs(5))
+            .unwrap();
+        let pid2 = r2["pid"].as_u64().unwrap();
+        assert_ne!(
+            pid1, pid2,
+            "upgraded plugin bundle_fingerprint must recycle the live RPC child process"
+        );
+
+        mgr.stop_all();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

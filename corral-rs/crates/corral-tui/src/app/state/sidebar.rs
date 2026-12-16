@@ -754,6 +754,13 @@ impl AppState {
                         _ => {}
                     }
                 }
+                let collapsed = matches!(
+                    rows.get(first_row_idx),
+                    Some(SidebarRow::OlderStack {
+                        expanded: false,
+                        ..
+                    })
+                );
                 SidebarSectionAnchor {
                     label,
                     count,
@@ -761,6 +768,7 @@ impl AppState {
                     end_line: offsets.get(end_row_idx).copied().unwrap_or(acc),
                     first_row_idx,
                     status_dot,
+                    collapsed,
                 }
             })
             .collect();
@@ -911,7 +919,7 @@ impl AppState {
                             .map(|s| s.mtime)
                     })
                     .fold(0.0_f64, f64::max);
-                ordered_groups.push((
+                let fallback_entry = (
                     last_active,
                     snapshot.groups.len(),
                     SmartSection {
@@ -922,7 +930,18 @@ impl AppState {
                         is_smart_group: false,
                         keys: fallback_keys,
                     },
-                ));
+                );
+                // Interleave Recent Other by its latest member activity ahead of older groups
+                // (matching Mac DesktopSidebarProjection and iOS SessionListStore) so fresh
+                // uncategorized sessions stay near the top instead of getting pinned to the bottom.
+                if let Some(insert_idx) = ordered_groups
+                    .iter()
+                    .position(|(group_last_active, _, _)| *group_last_active < last_active)
+                {
+                    ordered_groups.insert(insert_idx, fallback_entry);
+                } else {
+                    ordered_groups.push(fallback_entry);
+                }
             }
 
             // Register unseen groups & members respecting the host-persisted snapshot order on
@@ -1042,7 +1061,7 @@ impl AppState {
             .count();
 
         let mut rows: Vec<SidebarRow> = Vec::with_capacity(64);
-        let mut raw_sections: Vec<(String, usize, usize, usize, AttentionDot)> =
+        let mut raw_sections: Vec<(String, usize, usize, usize, AttentionDot, bool)> =
             Vec::with_capacity(sections.len());
         let mut group_ord = 0usize;
 
@@ -1137,7 +1156,14 @@ impl AppState {
                 }
             }
 
-            raw_sections.push((sec.title, count, first_row, rows.len(), rollup_dot));
+            raw_sections.push((
+                sec.title,
+                count,
+                first_row,
+                rows.len(),
+                rollup_dot,
+                collapsed,
+            ));
         }
 
         self.visible_session_count = total_visible;
@@ -1152,13 +1178,16 @@ impl AppState {
         self.section_anchors = raw_sections
             .into_iter()
             .map(
-                |(label, count, first_row_idx, end_row_idx, status_dot)| SidebarSectionAnchor {
-                    label,
-                    count,
-                    start_line: offsets.get(first_row_idx).copied().unwrap_or(0),
-                    end_line: offsets.get(end_row_idx).copied().unwrap_or(acc),
-                    first_row_idx,
-                    status_dot,
+                |(label, count, first_row_idx, end_row_idx, status_dot, collapsed)| {
+                    SidebarSectionAnchor {
+                        label,
+                        count,
+                        start_line: offsets.get(first_row_idx).copied().unwrap_or(0),
+                        end_line: offsets.get(end_row_idx).copied().unwrap_or(acc),
+                        first_row_idx,
+                        status_dot,
+                        collapsed,
+                    }
                 },
             )
             .collect();

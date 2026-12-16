@@ -566,26 +566,17 @@ pub fn sync_from_snapshot_with_pi_claims(
                             cached_ev.clone()
                         } else {
                             let fresh = inspect_session_safe(s, pi_claims);
-                            if fresh.is_meaningful() {
-                                cache_updates.push((
-                                    s.source.clone(),
-                                    s.id.clone(),
-                                    sig,
-                                    fresh.clone(),
-                                ));
-                            }
-                            fresh
-                        }
-                    } else {
-                        let fresh = inspect_session_safe(s, pi_claims);
-                        if fresh.is_meaningful() {
                             cache_updates.push((
                                 s.source.clone(),
                                 s.id.clone(),
                                 sig,
                                 fresh.clone(),
                             ));
+                            fresh
                         }
+                    } else {
+                        let fresh = inspect_session_safe(s, pi_claims);
+                        cache_updates.push((s.source.clone(), s.id.clone(), sig, fresh.clone()));
                         fresh
                     }
                 } else {
@@ -617,176 +608,219 @@ pub fn sync_from_snapshot_with_pi_claims(
         }
     }
 
-    // 2. Reconcile into SQLite in a single transaction.
+    // 2. Compute reconciliation diff first and only open a write transaction when at least
+    //    one row/cache/baseline mutation is actually required (0 writes on idle ticks).
     with_attention_conn(db_path, |conn| {
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let mut updated = 0usize;
-        let run_res: Result<()> = (|| {
-            let first_baseline = conn
-                .query_row(
-                    "SELECT value FROM attention_meta WHERE key='baseline_complete'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .map(|v| v != "1")
-                .unwrap_or(true);
-            let store_created_at: f64 = conn
-                .query_row(
-                    "SELECT value FROM attention_meta WHERE key='created_at'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.0);
+        let first_baseline = conn
+            .query_row(
+                "SELECT value FROM attention_meta WHERE key='baseline_complete'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|v| v != "1")
+            .unwrap_or(true);
+        let store_created_at: f64 = conn
+            .query_row(
+                "SELECT value FROM attention_meta WHERE key='created_at'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
 
-            let existing = load_all_stored_states(conn);
-            let mut save_stmt = conn.prepare_cached(
-                "INSERT INTO session_attention(
-                     runtime_id, session_id, phase, activity_token, question_token,
-                     seen_token, observed_at, source, updated_at
-                 )
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(runtime_id, session_id) DO UPDATE SET
-                     phase = excluded.phase,
-                     activity_token = excluded.activity_token,
-                     question_token = excluded.question_token,
-                     seen_token = excluded.seen_token,
-                     observed_at = excluded.observed_at,
-                     source = excluded.source,
-                     updated_at = excluded.updated_at",
-            )?;
+        let existing = load_all_stored_states(conn);
+        let mut live_keys_in_snapshot: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut rows_to_save: Vec<(String, String, StoredState)> = Vec::new();
 
-            let mut live_keys_in_snapshot: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            for (s, mut ev) in evidences {
-                let key = s.key();
-                if s.live {
-                    live_keys_in_snapshot.insert(key.clone());
-                }
-                let current = existing.get(&key);
+        for (s, mut ev) in evidences {
+            let key = s.key();
+            if s.live {
+                live_keys_in_snapshot.insert(key.clone());
+            }
+            let current = existing.get(&key);
 
-                // Match Python `reconcile` liveness & waiting-recovery rules.
-                let mut suppress_synthetic_terminal = ev.stale_pre_birth;
-                if !s.live
-                    && (matches!(ev.phase.as_str(), "working" | "waiting")
-                        || current
-                            .is_some_and(|c| matches!(c.phase.as_str(), "working" | "waiting")))
-                {
-                    ev.phase = "idle".to_string();
-                    ev.question_token = None;
-                    ev.source = "history".to_string();
-                    ev.observed_at = current_fact_time(ev.observed_at, current, now);
-                } else if s.live
-                    && ev.phase == "waiting"
-                    && clean_token(ev.question_token.as_deref()).is_some()
-                {
-                    ev.observed_at = current_fact_time(ev.observed_at, current, now);
-                } else if s.live
-                    && current.is_some_and(|c| {
-                        c.question_token
-                            .as_deref()
-                            .is_some_and(|t| t.starts_with("a2a:"))
-                    })
-                    && ev.question_token.is_none()
-                {
-                    // A2A delegated run has settled; allow fresh history phase to supersede
-                    // the previous A2A observer timestamp.
-                    ev.observed_at = current_fact_time(ev.observed_at, current, now);
-                } else if s.live
-                    && current
-                        .is_some_and(|c| c.phase == "working" && c.source == "observer:submit")
-                    && ev.source == "history"
-                {
-                    let cur_ts = current.map(|c| c.observed_at).unwrap_or(0.0);
-                    let raw_ev_ts = ev.observed_at;
-                    let history_predates_submit = raw_ev_ts < cur_ts - 1.0;
-                    let within_grace = (now - cur_ts) < SUBMIT_OBSERVER_GRACE_SECONDS;
-                    if history_predates_submit && within_grace {
-                        // Keep `working` during the post-`input.text` grace window while
-                        // waiting for the runtime to flush its new turn onto disk.
-                    } else if ev.phase == "idle" || (ev.phase == "unknown" && !within_grace) {
-                        ev.phase = "idle".to_string();
-                        ev.observed_at = current_fact_time(ev.observed_at, current, now);
-                        if history_predates_submit {
-                            suppress_synthetic_terminal = true;
-                        }
-                    } else if ev.phase == "working" {
-                        // History confirms an active working turn (e.g. tool loop):
-                        // let history/working supersede `observer:submit` cleanly.
-                        ev.observed_at = current_fact_time(ev.observed_at, current, now);
-                    }
-                } else if s.live
-                    && current.is_some_and(|c| {
-                        c.phase == "working"
-                            && is_observer_source(&c.source)
-                            && observer_event_name(&c.source, c.activity_token.as_deref())
-                                != "beforeSubmitPrompt"
-                    })
-                    && ev.source == "history"
-                    && (ev.phase == "idle"
-                        || (ev.phase == "unknown"
-                            && matches!(s.status_tag.as_str(), "✅已完成" | "⚠️已中断")))
-                {
-                    // Prior A2A `working` / Pi claim observer state has no active run or claim
-                    // backing it anymore; let fresh history `idle` (or terminal `status_tag`
-                    // when history is unavailable) supersede its wall-clock timestamp so the
-                    // green dot never stays permanently stuck.
+            // Match Python `reconcile` liveness & waiting-recovery rules.
+            let mut suppress_synthetic_terminal = ev.stale_pre_birth;
+            if !s.live
+                && (matches!(ev.phase.as_str(), "working" | "waiting")
+                    || current.is_some_and(|c| matches!(c.phase.as_str(), "working" | "waiting")))
+            {
+                ev.phase = "idle".to_string();
+                ev.question_token = None;
+                ev.source = "history".to_string();
+                ev.observed_at = current_fact_time(ev.observed_at, current, now);
+            } else if s.live
+                && ev.phase == "waiting"
+                && clean_token(ev.question_token.as_deref()).is_some()
+            {
+                ev.observed_at = current_fact_time(ev.observed_at, current, now);
+            } else if s.live
+                && current.is_some_and(|c| {
+                    c.question_token
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("a2a:"))
+                })
+                && ev.question_token.is_none()
+            {
+                // A2A delegated run has settled; allow fresh history phase to supersede
+                // the previous A2A observer timestamp.
+                ev.observed_at = current_fact_time(ev.observed_at, current, now);
+            } else if s.live
+                && current.is_some_and(|c| c.phase == "working" && c.source == "observer:submit")
+                && ev.source == "history"
+            {
+                let cur_ts = current.map(|c| c.observed_at).unwrap_or(0.0);
+                let raw_ev_ts = ev.observed_at;
+                let history_predates_submit = raw_ev_ts < cur_ts - 1.0;
+                let within_grace = (now - cur_ts) < SUBMIT_OBSERVER_GRACE_SECONDS;
+                if history_predates_submit && within_grace {
+                    // Keep `working` during the post-`input.text` grace window while
+                    // waiting for the runtime to flush its new turn onto disk.
+                } else if ev.phase == "idle" || (ev.phase == "unknown" && !within_grace) {
                     ev.phase = "idle".to_string();
                     ev.observed_at = current_fact_time(ev.observed_at, current, now);
-                } else if s.live
-                    && current.is_some_and(|c| {
-                        matches!(c.phase.as_str(), "working" | "waiting") && c.source == "history"
-                    })
-                    && ev.source == "history"
-                    && ev.phase == "idle"
-                {
-                    // Fresh live history inspection proved the session is idle (e.g. step
-                    // `created_at` slightly precedes `file_mtime` stored in `current.observed_at`,
-                    // or a pre-birth orphaned turn was pruned). Never let an older `history`
-                    // `working`/`waiting` row block a fresh `history` `idle` verdict.
-                    let cur_ts = current.map(|c| c.observed_at).unwrap_or(0.0);
-                    if ev.observed_at < cur_ts {
-                        ev.observed_at = cur_ts;
+                    if history_predates_submit {
                         suppress_synthetic_terminal = true;
                     }
-                } else if s.live
-                    && current.is_some_and(|c| c.phase == "waiting" && c.question_token.is_some())
-                    && clean_token(ev.question_token.as_deref()).is_none()
-                    && ev.phase != "idle"
-                {
-                    ev.phase = "working".to_string();
-                    ev.question_token = None;
+                } else if ev.phase == "working" {
+                    // History confirms an active working turn (e.g. tool loop):
+                    // let history/working supersede `observer:submit` cleanly.
                     ev.observed_at = current_fact_time(ev.observed_at, current, now);
                 }
-
-                if current.is_none() && !ev.is_meaningful() {
-                    continue;
+            } else if s.live
+                && current.is_some_and(|c| {
+                    c.phase == "working"
+                        && is_observer_source(&c.source)
+                        && observer_event_name(&c.source, c.activity_token.as_deref())
+                            != "beforeSubmitPrompt"
+                })
+                && ev.source == "history"
+                && (ev.phase == "idle"
+                    || (ev.phase == "unknown"
+                        && matches!(s.status_tag.as_str(), "✅已完成" | "⚠️已中断")))
+            {
+                // Prior A2A `working` / Pi claim observer state has no active run or claim
+                // backing it anymore; let fresh history `idle` (or terminal `status_tag`
+                // when history is unavailable) supersede its wall-clock timestamp so the
+                // green dot never stays permanently stuck.
+                ev.phase = "idle".to_string();
+                ev.observed_at = current_fact_time(ev.observed_at, current, now);
+            } else if s.live
+                && current.is_some_and(|c| {
+                    matches!(c.phase.as_str(), "working" | "waiting") && c.source == "history"
+                })
+                && ev.source == "history"
+                && ev.phase == "idle"
+            {
+                // Fresh live history inspection proved the session is idle (e.g. step
+                // `created_at` slightly precedes `file_mtime` stored in `current.observed_at`,
+                // or a pre-birth orphaned turn was pruned). Never let an older `history`
+                // `working`/`waiting` row block a fresh `history` `idle` verdict.
+                let cur_ts = current.map(|c| c.observed_at).unwrap_or(0.0);
+                if ev.observed_at < cur_ts {
+                    ev.observed_at = cur_ts;
+                    suppress_synthetic_terminal = true;
                 }
+            } else if s.live
+                && current.is_some_and(|c| c.phase == "waiting" && c.question_token.is_some())
+                && clean_token(ev.question_token.as_deref()).is_none()
+                && ev.phase != "idle"
+            {
+                ev.phase = "working".to_string();
+                ev.question_token = None;
+                ev.observed_at = current_fact_time(ev.observed_at, current, now);
+            }
 
-                let baseline_new = current.is_none()
-                    && ev.source == "history"
-                    && (first_baseline
-                        || (ev.observed_at >= 1_000_000_000.0
-                            && ev.observed_at <= store_created_at));
+            if current.is_none() && !ev.is_meaningful() {
+                continue;
+            }
 
-                let next =
-                    apply_evidence(current, &ev, baseline_new, now, suppress_synthetic_terminal);
-                let changed = match current {
-                    None => true,
-                    Some(cur) => {
-                        cur.phase != next.phase
-                            || cur.activity_token != next.activity_token
-                            || cur.question_token != next.question_token
-                            || cur.seen_token != next.seen_token
-                            || (cur.observed_at - next.observed_at).abs() > 1e-6
-                            || cur.source != next.source
-                    }
-                };
-                if changed {
+            let baseline_new = current.is_none()
+                && ev.source == "history"
+                && (first_baseline
+                    || (ev.observed_at >= 1_000_000_000.0 && ev.observed_at <= store_created_at));
+
+            let next = apply_evidence(current, &ev, baseline_new, now, suppress_synthetic_terminal);
+            let changed = match current {
+                None => true,
+                Some(cur) => {
+                    cur.phase != next.phase
+                        || cur.activity_token != next.activity_token
+                        || cur.question_token != next.question_token
+                        || cur.seen_token != next.seen_token
+                        || (cur.observed_at - next.observed_at).abs() > 1e-6
+                        || cur.source != next.source
+                }
+            };
+            if changed {
+                rows_to_save.push((s.source.clone(), s.id.clone(), next));
+            }
+        }
+
+        // Clear stale `working`/`waiting` rows for sessions belonging to scanned runtimes
+        // that are no longer live in the current snapshot (e.g. aged out / deleted sessions),
+        // preserving existing `activity_token`/`seen_token` so dead history never flashes red.
+        let scanned_runtimes: std::collections::HashSet<&str> =
+            snapshot.sessions.keys().map(String::as_str).collect();
+        let mut stale_to_clear: Vec<(String, String, StoredState)> = Vec::new();
+        for (key, cur) in &existing {
+            if !matches!(cur.phase.as_str(), "working" | "waiting") {
+                continue;
+            }
+            if live_keys_in_snapshot.contains(key) {
+                continue;
+            }
+            let Some((rt, sid)) = key.split_once(':') else {
+                continue;
+            };
+            if !scanned_runtimes.contains(rt) {
+                continue;
+            }
+            stale_to_clear.push((
+                rt.to_string(),
+                sid.to_string(),
+                StoredState {
+                    phase: "idle".to_string(),
+                    activity_token: cur.activity_token.clone(),
+                    question_token: None,
+                    seen_token: cur.seen_token.clone(),
+                    observed_at: cur.observed_at,
+                    source: "history".to_string(),
+                    updated_at: now,
+                },
+            ));
+        }
+
+        let need_baseline = first_baseline && snapshot.sessions.values().any(|v| !v.is_empty());
+        let updated = rows_to_save.len() + stale_to_clear.len();
+        if updated == 0 && cache_updates.is_empty() && !need_baseline {
+            return Ok(0);
+        }
+
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let run_res: Result<()> = (|| {
+            if !rows_to_save.is_empty() || !stale_to_clear.is_empty() {
+                let mut save_stmt = conn.prepare_cached(
+                    "INSERT INTO session_attention(
+                         runtime_id, session_id, phase, activity_token, question_token,
+                         seen_token, observed_at, source, updated_at
+                     )
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(runtime_id, session_id) DO UPDATE SET
+                         phase = excluded.phase,
+                         activity_token = excluded.activity_token,
+                         question_token = excluded.question_token,
+                         seen_token = excluded.seen_token,
+                         observed_at = excluded.observed_at,
+                         source = excluded.source,
+                         updated_at = excluded.updated_at",
+                )?;
+                for (rt, sid, next) in rows_to_save.into_iter().chain(stale_to_clear) {
                     save_stmt.execute(params![
-                        s.source,
-                        s.id,
+                        rt,
+                        sid,
                         next.phase,
                         next.activity_token,
                         next.question_token,
@@ -795,40 +829,7 @@ pub fn sync_from_snapshot_with_pi_claims(
                         next.source,
                         next.updated_at,
                     ])?;
-                    updated += 1;
                 }
-            }
-
-            // Clear stale `working`/`waiting` rows for sessions belonging to scanned runtimes
-            // that are no longer live in the current snapshot (e.g. aged out / deleted sessions),
-            // preserving existing `activity_token`/`seen_token` so dead history never flashes red.
-            let scanned_runtimes: std::collections::HashSet<&str> =
-                snapshot.sessions.keys().map(String::as_str).collect();
-            for (key, cur) in &existing {
-                if !matches!(cur.phase.as_str(), "working" | "waiting") {
-                    continue;
-                }
-                if live_keys_in_snapshot.contains(key) {
-                    continue;
-                }
-                let Some((rt, sid)) = key.split_once(':') else {
-                    continue;
-                };
-                if !scanned_runtimes.contains(rt) {
-                    continue;
-                }
-                save_stmt.execute(params![
-                    rt,
-                    sid,
-                    "idle",
-                    cur.activity_token,
-                    Option::<String>::None,
-                    cur.seen_token,
-                    cur.observed_at,
-                    "history",
-                    now,
-                ])?;
-                updated += 1;
             }
 
             if !cache_updates.is_empty() {
@@ -862,7 +863,7 @@ pub fn sync_from_snapshot_with_pi_claims(
                 }
             }
 
-            if first_baseline && snapshot.sessions.values().any(|v| !v.is_empty()) {
+            if need_baseline {
                 conn.execute(
                     "INSERT INTO attention_meta(key, value) VALUES('baseline_complete', '1')
                      ON CONFLICT(key) DO UPDATE SET value=excluded.value",

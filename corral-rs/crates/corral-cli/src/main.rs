@@ -117,70 +117,109 @@ enum ControlCommands {
 }
 
 #[derive(Args)]
+#[command(after_help = r#"Examples:
+  corral run submit pi:4r7w9k2m --prompt "Run unit tests" --json
+  corral run submit codex:9a1b2c3d --prompt-file task.md --on-busy queue --dry-run --json"#)]
 struct RunSubmitArgs {
+    /// Target session reference (<runtime>:<id>, e.g. pi:4r7w9k2m)
     target: String,
+    /// Inline prompt text (mutually exclusive with --prompt-file)
     #[arg(long)]
     prompt: Option<String>,
+    /// Read UTF-8 prompt from file path, or `-` for stdin
     #[arg(long)]
     prompt_file: Option<PathBuf>,
+    /// Stable idempotency key; identical retry returns the existing run
     #[arg(long)]
     idempotency_key: Option<String>,
+    /// Optimistic-lock version token from `corral run status`
     #[arg(long)]
     if_version: Option<String>,
+    /// Policy when target is busy: reject, queue (default), or steer
     #[arg(long, default_value = "queue")]
     on_busy: String,
+    /// Max seconds a queued run may wait (1..=10800)
     #[arg(long)]
     queue_timeout: Option<u64>,
+    /// Allow submitting even when another active run exists on the target
     #[arg(long)]
     allow_concurrent: bool,
+    /// Link this run as a reply to an existing parent run ID
     #[arg(long)]
     reply_to: Option<String>,
+    /// Start a fresh delegation chain instead of inheriting parent context
     #[arg(long)]
     new_chain: bool,
+    /// Optional external task or issue reference stored on the run record
     #[arg(long)]
     task_ref: Option<String>,
+    /// Validate inputs and print planned delivery without executing
     #[arg(long)]
     dry_run: bool,
+    /// Sender session ref (<runtime>:<id>) or `none` (auto-detected by default)
     #[arg(long)]
     from_agent: Option<String>,
+    /// Omit the default Corral reply-instruction footer
     #[arg(long)]
     no_reply_footer: bool,
+    /// Output format: json or text (non-TTY defaults to json)
     #[arg(long)]
     format: Option<String>,
+    /// Emit structured JSON envelope ({ok, data, error, meta})
     #[arg(long)]
     json: bool,
+    /// Emit compact single-line JSON envelope
     #[arg(long)]
     compact: bool,
 }
 
 #[derive(Args)]
+#[command(after_help = r#"Examples:
+  corral run create --runtime pi --cwd /tmp/demo --model deepseek-v4.1-flash --prompt "Summarize README" --json
+  corral run create --runtime pi --cwd /tmp/demo --prompt-file task.md --dry-run --json -- --no-skills --skill /tmp/s/SKILL.md"#)]
 struct RunCreateArgs {
+    /// Target runtime: claude, codex, opencode, cursor, pi, or antigravity
     #[arg(long)]
     runtime: String,
+    /// Absolute working directory for the new hosted session
     #[arg(long)]
     cwd: String,
+    /// Optional model identifier for the runtime (not supported on opencode)
     #[arg(long)]
     model: Option<String>,
+    /// Inline initial prompt (mutually exclusive with --prompt-file)
     #[arg(long)]
     prompt: Option<String>,
+    /// Read UTF-8 initial prompt from file path, or `-` for stdin
     #[arg(long)]
     prompt_file: Option<PathBuf>,
+    /// Stable idempotency key; identical retry returns the existing run
     #[arg(long)]
     idempotency_key: Option<String>,
+    /// Optional external task or issue reference stored on the run record
     #[arg(long)]
     task_ref: Option<String>,
+    /// Sender session ref (<runtime>:<id>) or `none` (auto-detected by default)
     #[arg(long)]
     from_agent: Option<String>,
+    /// Omit the default Corral reply-instruction footer
     #[arg(long)]
     no_reply_footer: bool,
+    /// Resolve launch argv and validate inputs without starting a session
     #[arg(long)]
     dry_run: bool,
+    /// Output format: json or text (non-TTY defaults to json)
     #[arg(long)]
     format: Option<String>,
+    /// Emit structured JSON envelope ({ok, data, error, meta})
     #[arg(long)]
     json: bool,
+    /// Emit compact single-line JSON envelope
     #[arg(long)]
     compact: bool,
+    /// Extra arguments forwarded verbatim to the runtime CLI after `--`
+    #[arg(last = true, allow_hyphen_values = true, value_name = "RUNTIME_ARGS")]
+    runtime_args: Vec<String>,
 }
 
 #[derive(Args)]
@@ -205,7 +244,7 @@ struct ListArgs {
     live: bool,
     #[arg(long)]
     keepalive: bool,
-    #[arg(long = "include-hidden", alias = "include-workflow")]
+    #[arg(long = "include-hidden")]
     include_hidden: bool,
     #[arg(long)]
     fresh: bool,
@@ -248,7 +287,7 @@ struct SearchArgs {
     live: bool,
     #[arg(long)]
     keepalive: bool,
-    #[arg(long = "include-hidden", alias = "include-workflow")]
+    #[arg(long = "include-hidden")]
     include_hidden: bool,
     #[arg(long)]
     fresh: bool,
@@ -342,38 +381,57 @@ struct ExportArgs {
 }
 
 #[derive(Args)]
+#[command(after_help = r#"Examples:
+  corral send pi:4r7w9k2m "Please review the latest diff" --json
+  corral send codex:9a1b2c3d --prompt-file msg.md --on-busy queue --ask --json"#)]
 struct SendArgs {
+    /// Target peer session reference (<runtime>:<id> from `corral peers`)
     target: String,
     /// Optional positional message (alternative to --prompt)
     message: Option<String>,
+    /// Explicit message text flag (mutually exclusive with --prompt-file)
     #[arg(long)]
     prompt: Option<String>,
+    /// Read UTF-8 message from file path, or `-` for stdin
     #[arg(long)]
     prompt_file: Option<PathBuf>,
+    /// Request the receiver to report its final answer back when the turn ends
     #[arg(long, alias = "report-back")]
     ask: bool,
+    /// Keep report-back disabled (default)
     #[arg(long)]
     no_report_back: bool,
+    /// Omit the default reply instruction footer
     #[arg(long)]
     no_reply_footer: bool,
+    /// Policy when receiver is busy: reject (default), queue, or steer
     #[arg(long, default_value = "reject")]
     on_busy: String,
+    /// Max seconds a queued message may wait (1..=10800)
     #[arg(long)]
     queue_timeout: Option<u64>,
+    /// Consume a parent run's reply grant and link into its chain
     #[arg(long)]
     reply_to: Option<String>,
+    /// Start a new A2A message chain
     #[arg(long)]
     new_chain: bool,
+    /// Sender session ref (<runtime>:<id>) or `none`
     #[arg(long)]
     from_agent: Option<String>,
+    /// Stable idempotency key; identical retry returns the original run
     #[arg(long)]
     idempotency_key: Option<String>,
+    /// Validate target and quotas without sending
     #[arg(long)]
     dry_run: bool,
+    /// Output format: json or text (non-TTY defaults to json)
     #[arg(long)]
     format: Option<String>,
+    /// Emit structured JSON envelope ({ok, data, error, meta})
     #[arg(long)]
     json: bool,
+    /// Emit compact single-line JSON envelope
     #[arg(long)]
     compact: bool,
 }
@@ -618,6 +676,7 @@ enum Commands {
         compact: bool,
     },
     /// Scan all runtimes in-process via seshkit-core and emit sidebar-snapshot.json
+    #[command(hide = true)]
     Scan {
         #[arg(long, default_value_t = 200)]
         limit: usize,
@@ -761,6 +820,7 @@ enum Commands {
         sub: PluginCommands,
     },
     /// Passthrough to local agentflex binary
+    #[command(hide = true)]
     Flex {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -772,11 +832,13 @@ enum Commands {
         sub: InternalCommands,
     },
     /// Pure seshctl-core launch/resume planning commands
+    #[command(hide = true)]
     Control {
         #[command(subcommand)]
         sub: ControlCommands,
     },
     /// Run the pure-Rust background scanner and attention daemon
+    #[command(hide = true)]
     Daemon {
         #[arg(long)]
         once: bool,
@@ -794,6 +856,7 @@ enum Commands {
         json: bool,
     },
     /// Run the pure-Rust high-availability WebSocket/UDS remote gateway (zero PyO3)
+    #[command(hide = true)]
     Gateway {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -807,6 +870,7 @@ enum Commands {
         worker_argv: Vec<String>,
     },
     /// Run the pure-Rust UDS bridge worker paired with `corral-rs gateway`
+    #[command(hide = true)]
     Worker {
         #[arg(long)]
         bridge_socket: Option<PathBuf>,
@@ -814,6 +878,7 @@ enum Commands {
         heartbeat_secs: u64,
     },
     /// Reclaim dead or expired idle hosted tmux sessions while protecting active viewers & A2A runs
+    #[command(hide = true)]
     Reclaim {
         #[arg(long)]
         dry_run: bool,
@@ -848,6 +913,7 @@ enum Commands {
         sub: SkillsCommands,
     },
     /// Inspect pure-Rust remote identity & paired devices (compatibility alias)
+    #[command(hide = true)]
     RemoteStatus {
         #[arg(long)]
         json: bool,
@@ -855,6 +921,7 @@ enum Commands {
         compact: bool,
     },
     /// Generate a one-time pairing code (compatibility alias)
+    #[command(hide = true)]
     RemotePair {
         #[arg(long, default_value = "full")]
         mode: String,
@@ -973,7 +1040,7 @@ enum Commands {
         #[arg(long)]
         compact: bool,
     },
-    /// Dynamic routing for installed external plugins (e.g. smartlist, sl, quotas, workflow, wf)
+    /// Dynamic routing for installed external plugins (e.g. smartlist, sl, quotas)
     #[command(external_subcommand)]
     External(Vec<String>),
 }
@@ -1230,6 +1297,14 @@ fn run_update_command(
         bail!("{msg}");
     }
 
+    if let Some(new_corral) = corral_core::shell_env::which("corral") {
+        let _ = Command::new(new_corral)
+            .args(["plugin", "sync", "--quiet"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
     remote_cli::restart_if_running_via_installed_exe();
 
     if as_json || compact {
@@ -1393,6 +1468,52 @@ fn main() -> Result<()> {
         return launch_tui(&[]);
     };
     dispatch_command(command)
+}
+
+/// Recovers raw arguments after a direct-launch subcommand token so a leading
+/// `--` (e.g. `corral pi -- --dry-run` or `corral pi -- -- -prompt`) is not
+/// silently consumed by clap before `plan_direct_launch` parses Corral flags.
+fn raw_direct_launch_args_from_env(
+    subcommand_tokens: &[&str],
+    parsed_fallback: Vec<String>,
+) -> Vec<String> {
+    let env_args: Vec<String> = std::env::args().collect();
+    extract_raw_direct_launch_args(&env_args, subcommand_tokens).unwrap_or(parsed_fallback)
+}
+
+fn extract_raw_direct_launch_args(
+    env_args: &[String],
+    subcommand_tokens: &[&str],
+) -> Option<Vec<String>> {
+    let mut i = 1usize;
+    while i < env_args.len() {
+        let tok = env_args[i].as_str();
+        if matches!(
+            tok,
+            "--json"
+                | "--no-input"
+                | "--no-keepalive"
+                | "--no-color"
+                | "-d"
+                | "--debug"
+                | "-q"
+                | "--quiet"
+                | "-v"
+        ) || tok.starts_with("--limit=")
+        {
+            i += 1;
+        } else if tok == "--limit" {
+            i += 2;
+        } else if subcommand_tokens
+            .iter()
+            .any(|candidate| tok.eq_ignore_ascii_case(candidate))
+        {
+            return Some(env_args[i + 1..].to_vec());
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
 fn dispatch_command(command: Commands) -> Result<()> {
@@ -1849,6 +1970,7 @@ fn dispatch_command(command: Commands) -> Result<()> {
                 format,
                 json: as_json,
                 compact,
+                runtime_args,
             }) => {
                 let err_json = json_errors(format.as_deref(), as_json, compact);
                 let res = runs::cmd_run_create(
@@ -1865,6 +1987,7 @@ fn dispatch_command(command: Commands) -> Result<()> {
                     format,
                     as_json,
                     compact,
+                    runtime_args,
                 );
                 handle_cli_result(res, err_json, compact);
             }
@@ -2939,9 +3062,10 @@ fn dispatch_command(command: Commands) -> Result<()> {
             launch_tui(&args)?;
         }
         Commands::Claude { args } => {
+            let raw = raw_direct_launch_args_from_env(&["claude"], args);
             let code = dispatch_direct_launch_with_prepare(
                 "claude",
-                &args,
+                &raw,
                 Some(corral_tmux::prepare_keepalive_server),
             )?;
             if code != 0 {
@@ -2949,9 +3073,10 @@ fn dispatch_command(command: Commands) -> Result<()> {
             }
         }
         Commands::Codex { args } => {
+            let raw = raw_direct_launch_args_from_env(&["codex"], args);
             let code = dispatch_direct_launch_with_prepare(
                 "codex",
-                &args,
+                &raw,
                 Some(corral_tmux::prepare_keepalive_server),
             )?;
             if code != 0 {
@@ -2959,9 +3084,10 @@ fn dispatch_command(command: Commands) -> Result<()> {
             }
         }
         Commands::Opencode { args } => {
+            let raw = raw_direct_launch_args_from_env(&["opencode"], args);
             let code = dispatch_direct_launch_with_prepare(
                 "opencode",
-                &args,
+                &raw,
                 Some(corral_tmux::prepare_keepalive_server),
             )?;
             if code != 0 {
@@ -2969,9 +3095,10 @@ fn dispatch_command(command: Commands) -> Result<()> {
             }
         }
         Commands::Cursor { args } => {
+            let raw = raw_direct_launch_args_from_env(&["cursor", "cursor-agent", "agent"], args);
             let code = dispatch_direct_launch_with_prepare(
                 "cursor",
-                &args,
+                &raw,
                 Some(corral_tmux::prepare_keepalive_server),
             )?;
             if code != 0 {
@@ -2979,9 +3106,10 @@ fn dispatch_command(command: Commands) -> Result<()> {
             }
         }
         Commands::Pi { args } => {
+            let raw = raw_direct_launch_args_from_env(&["pi"], args);
             let code = dispatch_direct_launch_with_prepare(
                 "pi",
-                &args,
+                &raw,
                 Some(corral_tmux::prepare_keepalive_server),
             )?;
             if code != 0 {
@@ -2989,9 +3117,10 @@ fn dispatch_command(command: Commands) -> Result<()> {
             }
         }
         Commands::Agy { args } => {
+            let raw = raw_direct_launch_args_from_env(&["agy", "antigravity"], args);
             let code = dispatch_direct_launch_with_prepare(
                 "agy",
-                &args,
+                &raw,
                 Some(corral_tmux::prepare_keepalive_server),
             )?;
             if code != 0 {
@@ -3118,6 +3247,34 @@ fn dispatch_command(command: Commands) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extract_raw_direct_launch_args_preserves_leading_double_dash() {
+        let argv = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::extract_raw_direct_launch_args(
+                &argv(&["corral", "pi", "--", "--dry-run"]),
+                &["pi"],
+            ),
+            Some(argv(&["--", "--dry-run"]))
+        );
+        assert_eq!(
+            super::extract_raw_direct_launch_args(
+                &argv(&[
+                    "corral",
+                    "--no-keepalive",
+                    "--limit",
+                    "50",
+                    "agy",
+                    "--",
+                    "--",
+                    "-p"
+                ]),
+                &["agy", "antigravity"],
+            ),
+            Some(argv(&["--", "--", "-p"]))
+        );
+    }
+
     use super::*;
 
     #[test]

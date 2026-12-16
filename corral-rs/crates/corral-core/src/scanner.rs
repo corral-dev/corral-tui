@@ -626,6 +626,9 @@ fn annotate_keepalive_names(
                 s.keepalive_name = Some(name.clone());
                 s.live = true;
                 if let Some(h) = hosted_by_name.get(name.as_str()) {
+                    if s.pid.is_none() {
+                        s.pid = h.pane_pid;
+                    }
                     stamp_hosted_birth(s, h);
                 }
                 if let Some(pid) = s.pid {
@@ -716,8 +719,40 @@ fn annotate_keepalive_names(
             let s = &mut sessions[matching_indices[0]];
             s.keepalive_name = Some(h.tmux_name.clone());
             s.live = true;
+            if s.pid.is_none() {
+                s.pid = h.pane_pid;
+            }
             stamp_hosted_birth(s, h);
             assigned_panes.insert(h.tmux_name.clone());
+        }
+    }
+
+    // Reconcile PID exclusivity: once a hosted tmux pane is assigned to its owning session,
+    // no other unhosted session may retain that pane's PID (or a descendant PID) as a ghost
+    // `External live` row (e.g. if a heuristic CWD matcher previously bound the pane PID to
+    // a newer exited session in the same workspace).
+    let owned_pane_pids: Vec<u32> = sessions
+        .iter()
+        .filter_map(|s| {
+            let name = s.keepalive_name.as_deref()?;
+            hosted_by_name.get(name)?.pane_pid
+        })
+        .collect();
+    if !owned_pane_pids.is_empty() {
+        for s in sessions.iter_mut() {
+            if s.keepalive_name.is_some() {
+                continue;
+            }
+            if let Some(pid) = s.pid {
+                if owned_pane_pids
+                    .iter()
+                    .any(|&pane_pid| pid == pane_pid || is_descendant_pid(pid, pane_pid, ppid_map))
+                {
+                    s.live = false;
+                    s.pid = None;
+                    s.pid_started_at = None;
+                }
+            }
         }
     }
 }
@@ -1221,32 +1256,56 @@ pub fn merge_superseded_sessions(sessions: &mut Vec<SnapshotSession>) {
 /// and constructs a schema-compatible `SidebarSnapshot`.
 /// (Helper `load_hidden_session_keys` reads workflow-hidden session keys.)
 fn load_hidden_session_keys() -> std::collections::HashSet<String> {
-    let mut keys = std::collections::HashSet::new();
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use crate::attention_signals::{open_sqlite_ro, sqlite_file_sig, SqliteFileSig};
+
+    type HiddenCacheEntry = (
+        PathBuf,
+        SqliteFileSig,
+        Arc<std::collections::HashSet<String>>,
+    );
+    static HIDDEN_CACHE: OnceLock<Mutex<Option<HiddenCacheEntry>>> = OnceLock::new();
+
     let db = crate::paths::hidden_sessions_db_path();
-    if !db.is_file() {
-        return keys;
-    }
-    let Ok(conn) =
-        rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-    else {
-        return keys;
+    let Some(sig) = sqlite_file_sig(&db) else {
+        return std::collections::HashSet::new();
     };
-    if let Ok(mut stmt) = conn.prepare("SELECT session_key, keepalive_name FROM hidden_sessions") {
-        if let Ok(rows) = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1).unwrap_or(None),
-            ))
-        }) {
-            for (sk, kn) in rows.flatten() {
-                if !sk.trim().is_empty() {
-                    keys.insert(sk);
-                }
-                if let Some(k) = kn.filter(|s| !s.trim().is_empty()) {
-                    keys.insert(k);
+    let cache = HIDDEN_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_path, cached_sig, cached_keys)) = guard.as_ref() {
+            if *cached_path == db && *cached_sig == sig {
+                return (**cached_keys).clone();
+            }
+        }
+    }
+
+    let mut keys = std::collections::HashSet::new();
+    if let Some(conn) = open_sqlite_ro(&db, false) {
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT session_key, keepalive_name FROM hidden_sessions")
+        {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1).unwrap_or(None),
+                ))
+            }) {
+                for (sk, kn) in rows.flatten() {
+                    if !sk.trim().is_empty() {
+                        keys.insert(sk);
+                    }
+                    if let Some(k) = kn.filter(|s| !s.trim().is_empty()) {
+                        keys.insert(k);
+                    }
                 }
             }
         }
+    }
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((db, sig, Arc::new(keys.clone())));
     }
     keys
 }
@@ -1588,6 +1647,48 @@ mod tests {
         assert!(sessions[1].live);
         // OpenCode short random ident must NOT accidentally bind without a claim.
         assert_eq!(sessions[2].keepalive_name, None);
+    }
+
+    #[test]
+    fn annotate_clears_ghost_external_live_when_pid_belongs_to_claimed_hosted_pane() {
+        let mut owned = stub_snap_session("pi", "22b73d3b", None);
+        owned.live = false;
+        let mut ghost = stub_snap_session("pi", "4ccbf2fe", Some(67695));
+        ghost.live = true;
+        ghost.pid_started_at = Some(1797153235);
+        let mut sessions = vec![owned, ghost];
+        let hosted = vec![HostedTmuxSession {
+            tmux_name: "corral-pi-22b73d3b".into(),
+            runtime: "pi".into(),
+            ident: "22b73d3b".into(),
+            cwd: "/Users/me/Codes".into(),
+            created_ts: 1797153235.0,
+            activity_ts: 1797160783.0,
+            pane_pid: Some(67695),
+        }];
+        let mut claims = HostedIdentityIndex::default();
+        claims.by_session_id.insert(
+            ("pi".into(), "22b73d3b".into()),
+            "corral-pi-22b73d3b".into(),
+        );
+
+        annotate_keepalive_names(
+            &mut sessions,
+            &hosted,
+            &claims,
+            &std::collections::HashMap::new(),
+        );
+
+        assert_eq!(
+            sessions[0].keepalive_name.as_deref(),
+            Some("corral-pi-22b73d3b")
+        );
+        assert!(sessions[0].live);
+        assert_eq!(sessions[0].pid, Some(67695));
+        assert!(
+            !sessions[1].live && sessions[1].pid.is_none() && sessions[1].pid_started_at.is_none(),
+            "unhosted session must not keep ghost External live state when its PID belongs to a claimed hosted pane"
+        );
     }
 
     #[test]

@@ -663,9 +663,17 @@ def run_local_suite(tui_bin_arg: str | None, *, with_real_pi: bool = False) -> d
         outer.attach_control(outer_mock)
         outer.attach_control(outer_shell)
 
+        # Agent panes default to Chat mode; verify Chat renders then toggle to Agent TUI via ^t -> Enter
+        ready_chat = wait_until(lambda: "[ Chat │ TUI ]" in outer.capture(outer_mock) or "MOCK_AGENT" in outer.capture(outer_mock), timeout=8.0)
+        if not ready_chat:
+            raise RuntimeError(f"corral-tui-rs did not render Chat pane: {outer.capture(outer_mock)[-400:]!r}")
+        if "MOCK_AGENT" not in outer.capture(outer_mock):
+            outer.send_key(outer_mock, "C-t")
+            time.sleep(0.15)
+            outer.send_key(outer_mock, "Enter")
         ready_outer = wait_until(lambda: "MOCK_AGENT" in outer.capture(outer_mock), timeout=8.0)
         if not ready_outer:
-            raise RuntimeError(f"corral-tui-rs did not render MOCK_AGENT: {outer.capture(outer_mock)[-400:]!r}")
+            raise RuntimeError(f"corral-tui-rs did not render MOCK_AGENT after switching to TUI: {outer.capture(outer_mock)[-400:]!r}")
         time.sleep(0.15)
 
         # Case 1: alt_screen_ime_cursor_anchor

@@ -10,14 +10,14 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.34"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0"
-seshctl-core = { git = "https://github.com/x0c/seshctl", rev = "09bab302daa55abb36cb79c577e80dadb659c057" }
+seshctl-core = { git = "https://github.com/x0c/seshctl", rev = "ef96def68e8728d2e61ea59fffdeb27bc8b16cd8" }
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
@@ -27,7 +27,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-seshkit-core = { git = "https://github.com/x0c/seshkit", rev = "a7f8c077093c4ccb51082aefb7b6f85976fce11d" }
+seshkit-core = { git = "https://github.com/x0c/seshkit", rev = "2ad38af973f0982cfd907cabb343aff18f4b68f5" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 unicode-width = "0.2"
 

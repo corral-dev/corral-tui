@@ -6,12 +6,12 @@ use crate::app::modal::{
 use crate::app::state::sidebar::head_truncate_path;
 use crate::app::state::{filtered_projects, AppState};
 use crate::core::theme::{runtime_color, runtime_display_name, runtime_label_style};
-use crate::infra::data::{format_relative_time_lang, now_epoch};
+use crate::infra::data::{format_relative_time_lang, now_epoch, PaneViewMode, ToolCallItem};
 use crate::ui::{fill_rect, fit_cell, highlighted_spans, truncate_ellipsis};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
@@ -77,6 +77,43 @@ pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState, modal: &M
         Modal::NewPaneMenu { cursor } => render_new_pane_menu(frame, area, app, *cursor),
         Modal::Settings { cursor } => render_settings_modal(frame, area, app, *cursor),
         Modal::LanguagePicker { cursor } => render_language_picker_modal(frame, area, app, *cursor),
+        Modal::Quotas { scroll } => {
+            crate::ui::quotas_modal::render_quotas_modal(frame, area, app, *scroll);
+        }
+        Modal::ToolActivity {
+            tools,
+            cursor,
+            selected_idx,
+            detail_scroll,
+            ..
+        } => render_tool_activity_modal(
+            frame,
+            area,
+            app,
+            tools,
+            *cursor,
+            *selected_idx,
+            *detail_scroll,
+        ),
+        Modal::ModelPicker {
+            runtime,
+            models,
+            model_cursor,
+            effort_cursor,
+            current_model,
+            current_effort,
+            ..
+        } => render_model_picker_modal(
+            frame,
+            area,
+            app,
+            runtime,
+            models,
+            *model_cursor,
+            *effort_cursor,
+            current_model.as_deref(),
+            current_effort.as_deref(),
+        ),
     }
 }
 
@@ -931,6 +968,41 @@ fn render_actions_modal(
                         .add_modifier(Modifier::BOLD),
                 )));
             }
+            ActionChoice::SwitchPaneMode {
+                to_terminal,
+                available,
+                unavailable_text,
+            } => {
+                let raw_lbl = if *to_terminal {
+                    app.lang.switch_to_terminal_action()
+                } else {
+                    app.lang.switch_to_chat_action()
+                };
+                let lbl = format!("  {raw_lbl}");
+                let desc = if !*available {
+                    unavailable_text.as_deref().unwrap_or("")
+                } else if *to_terminal {
+                    app.lang.tui_mode_label()
+                } else {
+                    app.lang.chat_mode_label()
+                };
+                let fg = if *available {
+                    pal.foreground
+                } else {
+                    pal.muted
+                };
+                let desc_fg = if *available { pal.primary } else { pal.muted };
+                let pad = inner_w.saturating_sub(lbl.width() + desc.width() + 1);
+                lines.push(Line::from(vec![
+                    Span::styled(rail, Style::default().fg(pal.primary).bg(bg)),
+                    Span::styled(
+                        lbl,
+                        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+                    Span::styled(format!("{desc} "), Style::default().fg(desc_fg).bg(bg)),
+                ]));
+            }
             ActionChoice::ExportJsonl => {
                 let lbl = "  Export session";
                 let desc = "copy JSONL path";
@@ -1248,8 +1320,18 @@ fn render_plugins_modal(
         fit_cell(&format!(" {status}"), iw),
         Style::default().fg(status_fg).bg(pal.surface),
     )));
+    let can_open_quotas = rows.get(cursor).is_some_and(|row| {
+        row.kind == PluginRowKind::Installed
+            && row.enabled
+            && (row.name == "subswap" || row.commands.iter().any(|c| c == "quotas"))
+    });
+    let hints_str = if can_open_quotas {
+        app.lang.plugins_hints_with_open()
+    } else {
+        app.lang.plugins_hints()
+    };
     lines.push(Line::from(Span::styled(
-        fit_cell(&truncate_ellipsis(app.lang.plugins_hints(), iw), iw),
+        fit_cell(&truncate_ellipsis(hints_str, iw), iw),
         Style::default().fg(pal.muted).bg(pal.surface),
     )));
 
@@ -1491,8 +1573,30 @@ fn render_new_pane_menu(frame: &mut Frame, area: Rect, app: &mut AppState, curso
 fn render_settings_modal(frame: &mut Frame, area: Rect, app: &mut AppState, cursor: usize) {
     let pal = app.palette;
     let lang = app.lang;
+    let theme_val = lang.settings_theme_value(pal.is_dark);
+    let lang_val = lang.settings_language_row_value(app.lang_pref);
+    let view_val = match app.default_pane_mode {
+        PaneViewMode::Chat => lang.chat_mode_label(),
+        PaneViewMode::Terminal => lang.tui_mode_label(),
+    };
+    let act_val = if app.show_agent_activity {
+        lang.toggle_on_label()
+    } else {
+        lang.toggle_off_label()
+    };
+    let plugins_val = lang.settings_plugins_value();
+    let mut rows: Vec<(&str, &str)> = vec![
+        (lang.settings_theme_label(), theme_val),
+        (lang.settings_language_label(), lang_val.as_str()),
+        (lang.settings_default_view_label(), view_val),
+        (lang.settings_show_activity_label(), act_val),
+        (lang.settings_plugins_label(), plugins_val),
+    ];
+    if app.quotas_available {
+        rows.push((lang.settings_quotas_label(), lang.settings_quotas_value()));
+    }
     let w = 56u16.min(area.width.saturating_sub(4));
-    let h = 8u16.min(area.height.saturating_sub(2));
+    let h = ((rows.len() as u16) + 5).min(area.height.saturating_sub(2));
     let rect = Rect::new(
         area.x + area.width.saturating_sub(w) / 2,
         area.y + area.height.saturating_sub(h) / 2,
@@ -1504,15 +1608,6 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &mut AppState, curs
     let block = modal_block(pal.muted, pal.panel);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
-
-    let theme_val = lang.settings_theme_value(pal.is_dark);
-    let lang_val = lang.settings_language_row_value(app.lang_pref);
-    let plugins_val = lang.settings_plugins_value();
-    let rows = [
-        (lang.settings_theme_label(), theme_val),
-        (lang.settings_language_label(), lang_val.as_str()),
-        (lang.settings_plugins_label(), plugins_val),
-    ];
 
     let mut lines = Vec::with_capacity(rows.len() + 3);
     lines.push(Line::from(Span::styled(
@@ -1649,5 +1744,439 @@ fn render_language_picker_modal(frame: &mut Frame, area: Rect, app: &mut AppStat
             .block(block)
             .style(Style::default().bg(pal.panel)),
         rect,
+    );
+}
+
+fn render_tool_activity_modal(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut AppState,
+    tools: &[ToolCallItem],
+    cursor: usize,
+    selected_idx: Option<usize>,
+    detail_scroll: usize,
+) {
+    let pal = app.palette;
+    let lang = app.lang;
+
+    let max_w = area.width.saturating_sub(4).max(20);
+    let w = ((area.width as usize * 72 / 100) as u16).clamp(40.min(max_w), 104.min(max_w));
+    let max_h = area.height.saturating_sub(2).max(8);
+    let h = if selected_idx.is_some() {
+        ((area.height as usize * 76 / 100) as u16).clamp(12.min(max_h), 34.min(max_h))
+    } else {
+        ((tools.len() as u16) + 5).clamp(8.min(max_h), 26.min(max_h))
+    };
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
+    app.hits.modal_rect = rect;
+
+    let block = modal_block(pal.primary, pal.panel);
+    let inner = block.inner(rect);
+    let iw = inner.width as usize;
+    let ih = inner.height as usize;
+    if iw < 8 || ih < 4 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let title_str = format!(" {} ", lang.chat_tool_modal_title(tools.len()));
+    lines.push(Line::from(Span::styled(
+        fit_cell(&title_str, iw),
+        Style::default()
+            .fg(pal.foreground)
+            .bg(pal.surface)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(iw),
+        Style::default().fg(pal.muted).bg(pal.panel),
+    )));
+
+    let body_h = ih.saturating_sub(3);
+
+    if let Some(si) = selected_idx {
+        let back_lbl = format!(" {} ", lang.chat_tool_back_label());
+        let back_w = back_lbl.width() as u16;
+        let back_y = inner.y + 2;
+        app.hits.tool_modal_back_rect = Rect::new(inner.x, back_y, back_w.min(inner.width), 1);
+
+        if let Some(tool) = tools.get(si) {
+            let hdr_rest = format!(" {} · {}", tool.name, tool.summary);
+            let rest_w = iw.saturating_sub(back_lbl.width());
+            lines.push(Line::from(vec![
+                Span::styled(
+                    back_lbl,
+                    Style::default()
+                        .fg(pal.primary)
+                        .bg(pal.chat_capsule_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate_ellipsis(&hdr_rest, rest_w),
+                    Style::default()
+                        .fg(pal.foreground)
+                        .bg(pal.panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+
+            let mut detail_lines: Vec<Line<'static>> = Vec::new();
+            let content_w = iw.saturating_sub(2).max(10);
+            if !tool.detail.is_empty() {
+                detail_lines.push(Line::from(Span::styled(
+                    " Input",
+                    Style::default()
+                        .fg(pal.primary)
+                        .bg(pal.panel)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                for raw in tool.detail.lines() {
+                    let st = diff_line_style(raw, &pal);
+                    for wl in crate::ui::wrap_text(raw, content_w) {
+                        detail_lines.push(Line::from(Span::styled(format!("  {wl}"), st)));
+                    }
+                }
+                detail_lines.push(Line::raw(""));
+            }
+            if !tool.output.is_empty() {
+                detail_lines.push(Line::from(Span::styled(
+                    " Output",
+                    Style::default()
+                        .fg(if tool.status == "error" || tool.status == "failed" {
+                            pal.error
+                        } else {
+                            pal.primary
+                        })
+                        .bg(pal.panel)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                for raw in tool.output.lines() {
+                    let st = if tool.status == "error" || tool.status == "failed" {
+                        Style::default().fg(pal.error).bg(pal.panel)
+                    } else {
+                        diff_line_style(raw, &pal)
+                    };
+                    for wl in crate::ui::wrap_text(raw, content_w) {
+                        detail_lines.push(Line::from(Span::styled(format!("  {wl}"), st)));
+                    }
+                }
+            }
+            if detail_lines.is_empty() {
+                detail_lines.push(Line::from(Span::styled(
+                    " (no captured input/output)",
+                    Style::default().fg(pal.muted).bg(pal.panel),
+                )));
+            }
+
+            let detail_vis = body_h.saturating_sub(1);
+            let max_scroll = detail_lines.len().saturating_sub(detail_vis);
+            if let Some(Modal::ToolActivity {
+                max_detail_scroll, ..
+            }) = app.modals.last_mut()
+            {
+                *max_detail_scroll = max_scroll;
+            }
+            let scroll = detail_scroll.min(max_scroll);
+            for dl in detail_lines.into_iter().skip(scroll).take(detail_vis) {
+                lines.push(dl);
+            }
+            while lines.len() < 2 + body_h {
+                lines.push(Line::raw(""));
+            }
+        }
+        lines.push(Line::from(Span::styled(
+            fit_cell(lang.chat_tool_detail_hint(), iw),
+            Style::default().fg(pal.muted).bg(pal.surface),
+        )));
+    } else {
+        let scroll_top = if cursor >= body_h && body_h > 0 {
+            cursor + 1 - body_h
+        } else {
+            0
+        };
+        for (vi, (i, tool)) in tools
+            .iter()
+            .enumerate()
+            .skip(scroll_top)
+            .take(body_h)
+            .enumerate()
+        {
+            let focused = i == cursor;
+            let bg = if focused { pal.selection_bg } else { pal.panel };
+            let rail = if focused { "▎" } else { " " };
+            let row_y = inner.y + 2 + vi as u16;
+            app.hits
+                .modal_item_rects
+                .push((Rect::new(inner.x, row_y, inner.width, 1), i));
+
+            let (icon, icon_fg) = if tool.status == "error" || tool.status == "failed" {
+                ("⚠ ", pal.error)
+            } else if tool.status == "running" {
+                ("⠋ ", pal.primary)
+            } else {
+                ("✓ ", pal.success)
+            };
+            let name_part = format!(" {icon}{}", tool.name);
+            let arrow = " ▸ ";
+            let sum_budget = iw.saturating_sub(1 + name_part.width() + arrow.width() + 2);
+            let sum_txt = if tool.summary.is_empty() || sum_budget < 4 {
+                String::new()
+            } else {
+                format!("  {}", truncate_ellipsis(&tool.summary, sum_budget))
+            };
+            let used = 1 + name_part.width() + sum_txt.width() + arrow.width();
+            let gap = iw.saturating_sub(used);
+
+            lines.push(Line::from(vec![
+                Span::styled(rail, Style::default().fg(pal.primary).bg(bg)),
+                Span::styled(format!(" {icon}"), Style::default().fg(icon_fg).bg(bg)),
+                Span::styled(
+                    tool.name.clone(),
+                    Style::default()
+                        .fg(pal.foreground)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(sum_txt, Style::default().fg(pal.muted).bg(bg)),
+                Span::styled(" ".repeat(gap), Style::default().bg(bg)),
+                Span::styled(arrow, Style::default().fg(pal.muted).bg(bg)),
+            ]));
+        }
+        while lines.len() < 2 + body_h {
+            lines.push(Line::raw(""));
+        }
+        lines.push(Line::from(Span::styled(
+            fit_cell(lang.chat_tool_list_hint(), iw),
+            Style::default().fg(pal.muted).bg(pal.surface),
+        )));
+    }
+
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::default().bg(pal.panel)),
+        rect,
+    );
+}
+
+fn diff_line_style(line: &str, pal: &crate::core::theme::Palette) -> Style {
+    if line.starts_with('+') && !line.starts_with("+++") {
+        Style::default().fg(pal.success).bg(pal.panel)
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        Style::default().fg(pal.error).bg(pal.panel)
+    } else if line.starts_with("@@") {
+        Style::default().fg(pal.primary).bg(pal.panel)
+    } else {
+        Style::default().fg(pal.foreground).bg(pal.panel)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_model_picker_modal(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut AppState,
+    runtime: &str,
+    models: &[corral_core::model_switch::ModelOption],
+    model_cursor: usize,
+    effort_cursor: usize,
+    current_model: Option<&str>,
+    current_effort: Option<&str>,
+) {
+    let pal = app.palette;
+    let w = area.width.saturating_sub(8).clamp(44, 68);
+    let list_rows = models.len().clamp(1, 10) as u16;
+    let h = (list_rows + 6).min(area.height.saturating_sub(4)).max(8);
+    let modal = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w.min(area.width),
+        h.min(area.height),
+    );
+    app.hits.modal_rect = modal;
+
+    let inner_h_est = h.min(area.height).saturating_sub(2);
+    let list_h_est = inner_h_est.saturating_sub(3) as usize;
+    let scroll_badge = if models.len() > list_h_est && list_h_est > 0 {
+        let up_arrow = if model_cursor >= list_h_est {
+            "▲"
+        } else {
+            ""
+        };
+        let scroll_top_est = if model_cursor >= list_h_est {
+            model_cursor + 1 - list_h_est
+        } else {
+            0
+        };
+        let dn_arrow = if scroll_top_est + list_h_est < models.len() {
+            "▼"
+        } else {
+            ""
+        };
+        format!(
+            " ({}/{}{}{})",
+            model_cursor + 1,
+            models.len(),
+            up_arrow,
+            dn_arrow
+        )
+    } else {
+        String::new()
+    };
+
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(pal.primary).bg(pal.panel))
+        .style(Style::default().bg(pal.panel))
+        .title(Span::styled(
+            format!(" ◇ Model & Reasoning Effort · {runtime}{scroll_badge} "),
+            Style::default()
+                .fg(pal.foreground)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.height < 4 || inner.width < 20 {
+        return;
+    }
+
+    let list_h = inner.height.saturating_sub(3) as usize;
+    let scroll_top = if list_h > 0 && model_cursor >= list_h {
+        model_cursor + 1 - list_h
+    } else {
+        0
+    };
+
+    if models.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  Loading models…",
+                Style::default().fg(pal.muted).bg(pal.panel),
+            )))
+            .style(Style::default().bg(pal.panel)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+    }
+
+    for (vi, (mi, opt)) in models
+        .iter()
+        .enumerate()
+        .skip(scroll_top)
+        .take(list_h)
+        .enumerate()
+    {
+        let y = inner.y + vi as u16;
+        let is_sel = mi == model_cursor;
+        let is_cur = current_model.is_some_and(|cm| cm.eq_ignore_ascii_case(&opt.id));
+        let row_bg = if is_sel { pal.pane_active } else { pal.panel };
+        let prefix = if is_sel { " ▸ " } else { "   " };
+        let dot = if is_cur { "● " } else { "  " };
+        let label = if opt.label.trim().is_empty() {
+            crate::app::chat_features::shorten_model_label(&opt.id)
+        } else {
+            opt.label.clone()
+        };
+        let line = Line::from(vec![
+            Span::styled(prefix, Style::default().fg(pal.primary).bg(row_bg)),
+            Span::styled(
+                dot,
+                Style::default()
+                    .fg(if is_cur { pal.primary } else { pal.muted })
+                    .bg(row_bg),
+            ),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(pal.foreground)
+                    .bg(row_bg)
+                    .add_modifier(if is_sel || is_cur {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(
+                format!("  {}", opt.id),
+                Style::default().fg(pal.muted).bg(row_bg),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(row_bg)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        app.hits
+            .modal_item_rects
+            .push((Rect::new(inner.x, y, inner.width, 1), mi));
+    }
+
+    // Reasoning effort selector bar for the currently highlighted model
+    let eff_y = inner.y + inner.height.saturating_sub(2);
+    let prefix_str = " Reasoning: ";
+    let mut eff_spans: Vec<Span<'static>> = vec![Span::styled(
+        prefix_str,
+        Style::default().fg(pal.muted).bg(pal.panel),
+    )];
+    let mut ex = inner
+        .x
+        .saturating_add(unicode_width::UnicodeWidthStr::width(prefix_str) as u16);
+    let max_x = inner.x.saturating_add(inner.width);
+    if let Some(opt) = models.get(model_cursor) {
+        if opt.efforts.is_empty() {
+            let cur_lbl = current_effort
+                .map(crate::app::chat_features::format_effort_label)
+                .unwrap_or_else(|| "Default".into());
+            eff_spans.push(Span::styled(
+                cur_lbl,
+                Style::default().fg(pal.foreground).bg(pal.panel),
+            ));
+        } else {
+            for (ei, eff) in opt.efforts.iter().enumerate() {
+                let lbl = crate::app::chat_features::format_effort_label(eff);
+                let pill_text = format!(" {lbl} ");
+                let pill_w = unicode_width::UnicodeWidthStr::width(pill_text.as_str()) as u16;
+                if ex < max_x {
+                    let clipped_w = pill_w.min(max_x.saturating_sub(ex));
+                    if clipped_w > 0 {
+                        app.hits
+                            .model_effort_rects
+                            .push((Rect::new(ex, eff_y, clipped_w, 1), ei));
+                    }
+                }
+                ex = ex.saturating_add(pill_w).saturating_add(1);
+                let active = ei == effort_cursor;
+                let st = if active {
+                    Style::default()
+                        .fg(pal.background)
+                        .bg(pal.primary)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(pal.muted).bg(pal.panel)
+                };
+                eff_spans.push(Span::styled(pill_text, st));
+                eff_spans.push(Span::styled(" ", Style::default().bg(pal.panel)));
+            }
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(eff_spans)),
+        Rect::new(inner.x, eff_y, inner.width, 1),
+    );
+
+    let hint_y = inner.y + inner.height - 1;
+    let hint = Line::from(Span::styled(
+        " ↑↓/Wheel Model · ←→/Click Reasoning · Enter Apply · Esc Cancel",
+        Style::default().fg(pal.muted).bg(pal.panel),
+    ));
+    frame.render_widget(
+        Paragraph::new(hint),
+        Rect::new(inner.x, hint_y, inner.width, 1),
     );
 }

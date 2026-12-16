@@ -46,3 +46,6 @@ pub mod shell_env;
 pub mod skill_bundle;
 pub mod skill_sync;
 pub mod snapshot;
+
+pub mod composer_completions;
+pub mod model_switch;

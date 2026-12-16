@@ -98,7 +98,7 @@ def main() -> int:
     parser.add_argument(
         "--shots",
         default="",
-        help="comma-separated Apple shot names (e.g. split,terminal,workflows,quotas,sessions,chat)",
+        help="comma-separated Apple shot names (e.g. split,terminal,quotas,sessions,chat)",
     )
     parser.add_argument(
         "--settle",

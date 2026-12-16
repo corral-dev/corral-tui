@@ -1,5 +1,5 @@
 //! Plugin lifecycle RPCs (`plugin.*`) and dynamic stdio RPC forwarding for enabled
-//! plugin namespaces (`workflow.*`, `smartlist.*`, `quotas.*`, etc.).
+//! plugin namespaces (`smartlist.*`, `quotas.*`, etc.).
 
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -28,9 +28,9 @@ use std::path::Path;
 
 use corral_core::paths::plugins_dir;
 use corral_core::plugins::{
-    doctor_plugins_in, format_doctor_issue, install_plugin_spec, load_plugin_index_from,
-    rebuild_plugin_index_in, remove_plugin_in, repair_plugins_in, set_plugin_enabled_in,
-    upgrade_plugin_in, PluginDoctorEntry,
+    bundle_fingerprint_of, bundled_official_plugin_info, doctor_plugins_in, format_doctor_issue,
+    install_plugin_spec, load_plugin_index_from, rebuild_plugin_index_in, remove_plugin_in,
+    repair_plugins_in, set_plugin_enabled_in, upgrade_plugin_in, PluginDoctorEntry,
 };
 use serde_json::{json, Value};
 
@@ -50,15 +50,8 @@ struct OfficialCatalogSpec {
 
 const OFFICIAL_CATALOG: &[OfficialCatalogSpec] = &[
     OfficialCatalogSpec {
-        name: "workflow",
-        latest_version: "0.1.0",
-        description:
-            "Multi-stage Python workflow orchestration, capability routing, and playbooks.",
-        commands: &["workflow", "wf"],
-    },
-    OfficialCatalogSpec {
         name: "smartlist",
-        latest_version: "0.1.0",
+        latest_version: "0.2.0",
         description: "LLM-powered active work-domain grouping and recent smart session list.",
         commands: &["smartlist", "sl"],
     },
@@ -156,6 +149,20 @@ pub fn build_plugins_snapshot() -> Value {
         }
         let issue = doc.and_then(doctor_issue_summary);
         let status = if is_ok { "ready" } else { "unhealthy" };
+        let update_available =
+            bundled_official_plugin_info(name).and_then(|(_src, manifest, fp)| {
+                let fp_differs = bundle_fingerprint_of(entry) != Some(fp.as_str());
+                let ver_differs = !manifest.version.is_empty() && manifest.version != entry.version;
+                if fp_differs || ver_differs {
+                    Some(Value::String(if manifest.version.is_empty() {
+                        entry.version.clone()
+                    } else {
+                        manifest.version
+                    }))
+                } else {
+                    None
+                }
+            });
         plugins.push(json!({
             "name": name,
             "version": entry.version,
@@ -165,7 +172,7 @@ pub fn build_plugins_snapshot() -> Value {
             "runtime": if entry.runtime.is_empty() { "executable" } else { &entry.runtime },
             "status": status,
             "issue": issue,
-            "update_available": Value::Null,
+            "update_available": update_available,
             "remote_namespaces": entry.remote_namespaces,
             "skills": [],
             "operation": Value::Null,
@@ -175,9 +182,13 @@ pub fn build_plugins_snapshot() -> Value {
     let catalog: Vec<Value> = OFFICIAL_CATALOG
         .iter()
         .map(|spec| {
+            let latest_version = bundled_official_plugin_info(spec.name)
+                .map(|(_src, manifest, _fp)| manifest.version)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| spec.latest_version.to_string());
             json!({
                 "name": spec.name,
-                "latest_version": spec.latest_version,
+                "latest_version": latest_version,
                 "description": spec.description,
                 "installed": idx.plugins.contains_key(spec.name),
                 "commands": spec.commands,
@@ -467,7 +478,7 @@ pub fn handle_plugin_management_rpc(
     }
 }
 
-/// Forwards dynamic plugin namespace RPCs (`workflow.*`, `smartlist.*`, `quotas.*`, etc.)
+/// Forwards dynamic plugin namespace RPCs (`smartlist.*`, `quotas.*`, etc.)
 /// through `PluginRpcManager`, falling back gracefully when a known plugin is not enabled.
 pub fn handle_plugin_namespace_rpc(
     req_id: Value,
@@ -525,18 +536,12 @@ pub fn handle_plugin_namespace_rpc(
 
     // Graceful degradation when optional plugins are not installed/enabled on this host
     match method {
-        "quotas.unwatch" | "workflow.unwatch" | "workflow.unsubscribe" | "smartlist.unwatch" => {
+        "quotas.unwatch" | "smartlist.unwatch" => {
             if let (Some(c), Some(ch)) = (ctx, plugin_watch_channel_for_method(method, params)) {
                 c.hub.unwatch_plugin_channel(&c.channel_id, &ch);
             }
             Some(ok_response(req_id, json!({ "ok": true })))
         }
-        "workflow.list" | "workflow.watch" => Some(ok_response(req_id, json!({ "workflows": [] }))),
-        m if m.starts_with("workflow.") => Some(err_response(
-            req_id,
-            "unavailable",
-            "workflow plugin is not installed or enabled on this host",
-        )),
         m if m.starts_with("smartlist.") => Some(err_response(
             req_id,
             "unavailable",

@@ -5,7 +5,8 @@
 
 use crate::app::modal::{PluginRow, SearchHit};
 use crate::core::theme::ThemeMode;
-use crate::infra::data::{ConversationMessage, SessionItem, WorkspaceData};
+use crate::infra::data::{ConversationMessage, PaneViewMode, SessionItem, WorkspaceData};
+use crate::infra::quotas::QuotaFetchResult;
 use crate::infra::smartlist::SmartListSnapshot;
 use crate::infra::tmux::PaneState;
 use crate::infra::updater::UpdateOffer;
@@ -86,6 +87,16 @@ pub enum Action {
         runtime: String,
         error: String,
     },
+    ChatMessageSent {
+        key: String,
+        tmux_name: String,
+        text: String,
+    },
+    ChatSendFailed {
+        key: String,
+        text: String,
+        error: String,
+    },
     StartupProcessExited {
         key: String,
         runtime: String,
@@ -116,6 +127,7 @@ pub enum Action {
         rows: Vec<PluginRow>,
         status: String,
     },
+    QuotasLoaded(QuotaFetchResult),
     SmartListSnapshot {
         snapshot: SmartListSnapshot,
         refreshing: bool,
@@ -123,6 +135,25 @@ pub enum Action {
     SmartListError(String),
     SmartListAvailability(bool),
     UpdateChecked(Option<UpdateOffer>),
+    SessionModelLoaded {
+        key: String,
+        model: Option<String>,
+        effort: Option<String>,
+        catalog: Option<serde_json::Value>,
+    },
+    SessionModelSwitched {
+        key: String,
+        model: Option<String>,
+        effort: Option<String>,
+        catalog: Option<serde_json::Value>,
+        error: Option<String>,
+    },
+    ComposerCompletionsLoaded {
+        key: String,
+        kind: crate::app::chat_features::CompletionKind,
+        query: String,
+        items: Vec<crate::app::chat_features::CompletionItem>,
+    },
     ThemeChanged(ThemeMode),
     Tick,
     Toast(String),
@@ -219,6 +250,40 @@ pub enum Effect {
         width: u16,
         height: u16,
     },
+    SendChatMessage {
+        session: SessionItem,
+        tmux_name: Option<String>,
+        text: String,
+        width: u16,
+        height: u16,
+    },
+    InterruptSession {
+        key: String,
+        runtime: String,
+        tmux_name: String,
+    },
+    LoadSessionModel {
+        key: String,
+        runtime: String,
+        id: String,
+        path: String,
+        allow_blocking: bool,
+    },
+    SwitchSessionModel {
+        session: SessionItem,
+        tmux_name: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        width: u16,
+        height: u16,
+    },
+    LoadComposerCompletions {
+        key: String,
+        kind: crate::app::chat_features::CompletionKind,
+        runtime: String,
+        cwd: String,
+        query: String,
+    },
     RestartSession {
         session: SessionItem,
         width: u16,
@@ -264,6 +329,8 @@ pub enum Effect {
     SetSidebarWidth(u16),
     SetSidebarVisible(bool),
     SetSmartListEnabled(bool),
+    SetDefaultPaneMode(PaneViewMode),
+    SetShowAgentActivity(bool),
     SetUiLang(crate::core::i18n::UiLangPref),
     ActivateSmartList,
     DeactivateSmartList,
@@ -298,6 +365,9 @@ pub enum Effect {
     RemovePlugin(String),
     DoctorPlugins,
     RefreshPlugins,
+    LoadQuotas {
+        refresh: bool,
+    },
     InjectAllPaneThemes {
         is_dark: bool,
         tmux_names: Vec<String>,

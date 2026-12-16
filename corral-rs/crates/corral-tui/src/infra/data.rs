@@ -129,11 +129,64 @@ pub struct SplitGroup {
     pub members: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneViewMode {
+    #[default]
+    Chat,
+    Terminal,
+}
+
+impl PaneViewMode {
+    pub fn as_storage_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    pub fn from_storage_str(val: &str) -> Self {
+        if val.trim().eq_ignore_ascii_case("terminal") {
+            Self::Terminal
+        } else {
+            Self::Chat
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCallItem {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub summary: String,
+    pub detail: String,
+    pub status: String,
+    pub output: String,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ConversationMessage {
     pub role: String,
     pub text: String,
     pub timestamp: Option<String>,
+    pub ts_epoch: Option<f64>,
+    pub tools: Vec<ToolCallItem>,
+}
+
+impl ConversationMessage {
+    pub fn text_only(
+        role: impl Into<String>,
+        text: impl Into<String>,
+        timestamp: Option<String>,
+    ) -> Self {
+        Self {
+            role: role.into(),
+            text: text.into(),
+            timestamp,
+            ts_epoch: None,
+            tools: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,7 +196,7 @@ pub struct RecentCombo {
     pub project_label: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct WorkspaceData {
     pub sessions: HashMap<String, SessionItem>,
     pub order: Vec<String>,
@@ -152,11 +205,34 @@ pub struct WorkspaceData {
     pub sidebar_width: u16,
     pub sidebar_visible: bool,
     pub smart_list_enabled: bool,
+    pub default_pane_mode: PaneViewMode,
+    pub show_agent_activity: bool,
     pub ui_lang_pref: crate::core::i18n::UiLangPref,
     pub layout_revision: i64,
     pub last_focus_key: String,
     pub last_project: String,
     pub loaded_from: String,
+}
+
+impl Default for WorkspaceData {
+    fn default() -> Self {
+        Self {
+            sessions: HashMap::new(),
+            order: Vec::new(),
+            groups: Vec::new(),
+            pinned_sessions: HashMap::new(),
+            sidebar_width: 0,
+            sidebar_visible: false,
+            smart_list_enabled: false,
+            default_pane_mode: PaneViewMode::Chat,
+            show_agent_activity: true,
+            ui_lang_pref: crate::core::i18n::UiLangPref::Auto,
+            layout_revision: 0,
+            last_focus_key: String::new(),
+            last_project: String::new(),
+            loaded_from: String::new(),
+        }
+    }
 }
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -717,6 +793,9 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
     data.sidebar_width = layout_loaded.sidebar_width;
     data.sidebar_visible = layout_loaded.sidebar_visible;
     data.smart_list_enabled = layout_loaded.smart_list_enabled;
+    data.default_pane_mode = layout_loaded.default_pane_mode;
+    data.show_agent_activity = layout_loaded.show_agent_activity;
+    data.ui_lang_pref = layout_loaded.ui_lang_pref;
     data.last_focus_key = layout_loaded.last_focus_key;
     data.last_project = layout_loaded.last_project;
     data
@@ -855,6 +934,8 @@ impl SidebarLayoutDb {
     /// read-only SQLite connection.
     pub fn load_into(&self, data: &mut WorkspaceData) {
         data.smart_list_enabled = true;
+        data.default_pane_mode = PaneViewMode::Chat;
+        data.show_agent_activity = true;
         let Ok(conn) =
             Connection::open_with_flags(self.store.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
         else {
@@ -866,7 +947,7 @@ impl SidebarLayoutDb {
 
         data.layout_revision = 0;
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT key, value FROM layout_meta WHERE key IN ('revision', 'sidebar_width', 'sidebar_visible', 'smart_list_enabled', 'ui_lang', 'last_focus_key', 'last_project')",
+            "SELECT key, value FROM layout_meta WHERE key IN ('revision', 'sidebar_width', 'sidebar_visible', 'smart_list_enabled', 'default_pane_mode', 'show_agent_activity', 'ui_lang', 'last_focus_key', 'last_project')",
         ) {
             if let Ok(rows) =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -888,6 +969,12 @@ impl SidebarLayoutDb {
                         }
                         "smart_list_enabled" => {
                             data.smart_list_enabled = val == "1";
+                        }
+                        "default_pane_mode" => {
+                            data.default_pane_mode = PaneViewMode::from_storage_str(&val);
+                        }
+                        "show_agent_activity" => {
+                            data.show_agent_activity = val != "0";
                         }
                         "ui_lang" => {
                             data.ui_lang_pref = crate::core::i18n::UiLangPref::from_storage_str(&val);
@@ -1024,6 +1111,14 @@ impl SidebarLayoutDb {
 
     pub fn set_smart_list_enabled(&self, enabled: bool) {
         self.set_meta_key("smart_list_enabled", if enabled { "1" } else { "0" });
+    }
+
+    pub fn set_default_pane_mode(&self, mode: PaneViewMode) {
+        self.set_meta_key("default_pane_mode", mode.as_storage_str());
+    }
+
+    pub fn set_show_agent_activity(&self, show: bool) {
+        self.set_meta_key("show_agent_activity", if show { "1" } else { "0" });
     }
 
     pub fn set_ui_lang(&self, pref: crate::core::i18n::UiLangPref) {
@@ -1271,34 +1366,434 @@ pub fn load_conversation(session: &SessionItem) -> Vec<ConversationMessage> {
 
     let mut fallback = Vec::new();
     if !session.first_user_msg.trim().is_empty() {
-        fallback.push(ConversationMessage {
-            role: "user".to_string(),
-            text: session.first_user_msg.clone(),
-            timestamp: None,
-        });
+        fallback.push(ConversationMessage::text_only(
+            "user",
+            session.first_user_msg.clone(),
+            None,
+        ));
     }
     if !session.last_user_msg.trim().is_empty() && session.last_user_msg != session.first_user_msg {
-        fallback.push(ConversationMessage {
-            role: "user".to_string(),
-            text: session.last_user_msg.clone(),
-            timestamp: None,
-        });
+        fallback.push(ConversationMessage::text_only(
+            "user",
+            session.last_user_msg.clone(),
+            None,
+        ));
     }
     if !session.last_agent_msg.trim().is_empty() {
-        fallback.push(ConversationMessage {
-            role: "assistant".to_string(),
-            text: session.last_agent_msg.clone(),
-            timestamp: None,
-        });
+        fallback.push(ConversationMessage::text_only(
+            "assistant",
+            session.last_agent_msg.clone(),
+            None,
+        ));
     }
     fallback
 }
 
 #[cfg(feature = "embedded-seshkit")]
+fn clip_chat_chars(s: &str, limit: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= limit {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(limit).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(feature = "embedded-seshkit")]
+fn compact_json_value(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+#[cfg(feature = "embedded-seshkit")]
+fn summarize_activity_tool_input(
+    name: &str,
+    input: Option<&serde_json::Value>,
+) -> (String, String) {
+    const NOISE_PREFIXES: &[&str] = &["export ", "set -", "cd ", "#", "source ", "unset ", "PATH="];
+    let Some(val) = input else {
+        return (name.to_string(), String::new());
+    };
+    let detail = clip_chat_chars(&compact_json_value(val), 4_000);
+    if let Some(s) = val.as_str() {
+        let first = s
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let preview = clip_chat_chars(first, 120);
+        let summary = if preview.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}: {preview}")
+        };
+        return (summary, detail);
+    }
+    if let Some(obj) = val.as_object() {
+        for key in [
+            "file_path",
+            "path",
+            "Path",
+            "target_file",
+            "TargetFile",
+            "filename",
+            "file",
+            "AbsolutePath",
+            "SearchPath",
+        ] {
+            if let Some(p) = obj.get(key).and_then(serde_json::Value::as_str) {
+                let p = p.trim();
+                if !p.is_empty() {
+                    let short = Path::new(p.trim_end_matches('/'))
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(p);
+                    return (format!("{name}: {short}"), detail);
+                }
+            }
+        }
+        for key in ["command", "CommandLine", "cmd", "script"] {
+            if let Some(cmd) = obj.get(key).and_then(serde_json::Value::as_str) {
+                let line = cmd
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| {
+                        !l.is_empty()
+                            && !NOISE_PREFIXES.iter().any(|p| l.starts_with(p))
+                            && *l != "&&"
+                            && *l != "||"
+                    })
+                    .or_else(|| cmd.lines().map(str::trim).find(|l| !l.is_empty()))
+                    .unwrap_or("");
+                let preview = clip_chat_chars(line, 120);
+                if !preview.is_empty() {
+                    return (format!("{name}: {preview}"), detail);
+                }
+            }
+        }
+        for key in [
+            "pattern",
+            "query",
+            "Query",
+            "url",
+            "Url",
+            "description",
+            "prompt",
+        ] {
+            if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
+                let first = s
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                let preview = clip_chat_chars(first, 120);
+                if !preview.is_empty() {
+                    return (format!("{name}: {preview}"), detail);
+                }
+            }
+        }
+    }
+    (name.to_string(), detail)
+}
+
+#[cfg(feature = "embedded-seshkit")]
+fn format_epoch_hhmm(ts: Option<f64>) -> Option<String> {
+    ts.and_then(|t| {
+        Local
+            .timestamp_opt(t as i64, 0)
+            .single()
+            .map(|dt| dt.format("%H:%M").to_string())
+    })
+}
+
+#[cfg(feature = "embedded-seshkit")]
+fn is_chat_injected_user(text: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "# AGENTS.md instructions",
+        "<environment_context>",
+        "<user_info>",
+        "<turn_aborted>",
+        "<subagent_notification>",
+        "<user_action>",
+        "<task-notification>",
+        "<local-command",
+        "<command-name>",
+        "<command-message>",
+        "<system-reminder>",
+    ];
+    let stripped = text.trim_start();
+    PREFIXES.iter().any(|p| stripped.starts_with(p))
+}
+
+#[cfg(feature = "embedded-seshkit")]
+fn project_activity_to_chat_messages(
+    runtime: &str,
+    events: &[serde_json::Value],
+) -> Vec<ConversationMessage> {
+    use serde_json::Value;
+    let mut messages: Vec<ConversationMessage> = Vec::new();
+    let mut groups: HashMap<String, usize> = HashMap::new();
+    let mut call_index: HashMap<String, (usize, usize)> = HashMap::new();
+
+    let group_key_for = |ev: &Value| -> String {
+        if matches!(runtime, "pi" | "antigravity") {
+            if let Some(mid) = ev
+                .get("message_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return mid.to_string();
+            }
+        }
+        if let Some(rec) = ev
+            .get("evidence")
+            .and_then(|e| e.get("record"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return rec.to_string();
+        }
+        ev.get("message_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let get_or_create_host = |messages: &mut Vec<ConversationMessage>,
+                              groups: &mut HashMap<String, usize>,
+                              key: &str,
+                              role: &str,
+                              ts: Option<f64>|
+     -> usize {
+        if !key.is_empty() {
+            if let Some(&idx) = groups.get(key) {
+                if messages[idx].role == role {
+                    return idx;
+                }
+            }
+        }
+        let idx = messages.len();
+        messages.push(ConversationMessage {
+            role: role.to_string(),
+            text: String::new(),
+            timestamp: format_epoch_hhmm(ts),
+            ts_epoch: ts,
+            tools: Vec::new(),
+        });
+        if !key.is_empty() {
+            groups.insert(key.to_string(), idx);
+        }
+        idx
+    };
+
+    for (idx, ev) in events.iter().enumerate() {
+        let etype = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        if etype == "thinking" {
+            continue;
+        }
+        if runtime == "opencode" && etype == "assistant_message" {
+            if let Some(err_msg) = ev
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+            {
+                let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                if text == err_msg {
+                    continue;
+                }
+            }
+        }
+        let ts = ev.get("ts").and_then(Value::as_f64);
+        let gkey = group_key_for(ev);
+
+        match etype {
+            "user_message" => {
+                if ev.get("origin").and_then(Value::as_str) == Some("injected") {
+                    continue;
+                }
+                let raw = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                let clipped = clip_chat_chars(raw, 40_000);
+                if clipped.is_empty() || is_chat_injected_user(&clipped) {
+                    continue;
+                }
+                let msg_idx = messages.len();
+                messages.push(ConversationMessage {
+                    role: "user".to_string(),
+                    text: clipped,
+                    timestamp: format_epoch_hhmm(ts),
+                    ts_epoch: ts,
+                    tools: Vec::new(),
+                });
+                if !gkey.is_empty() {
+                    groups.insert(gkey, msg_idx);
+                }
+            }
+            "assistant_message" => {
+                let raw = ev.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let clipped = clip_chat_chars(raw, 40_000);
+                if let Some(last) = messages.last() {
+                    if last.role == "assistant"
+                        && last.text == clipped
+                        && (runtime == "codex" || ev.get("error").is_some_and(|e| !e.is_null()))
+                    {
+                        continue;
+                    }
+                }
+                let host_idx =
+                    get_or_create_host(&mut messages, &mut groups, &gkey, "assistant", ts);
+                let host = &mut messages[host_idx];
+                if host.text.is_empty() {
+                    host.text = clipped;
+                } else {
+                    host.text = clip_chat_chars(&format!("{}\n\n{raw}", host.text), 40_000);
+                }
+                if host.ts_epoch.is_none() {
+                    host.ts_epoch = ts;
+                    host.timestamp = format_epoch_hhmm(ts);
+                }
+            }
+            "tool_call" => {
+                let name = ev
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("tool")
+                    .to_string();
+                let call_id = ev
+                    .get("call_id")
+                    .or_else(|| ev.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call-{idx}"));
+                let mut kind = seshkit_core::transcript::classify_tool(&name).to_string();
+                if kind != "question"
+                    && ev
+                        .get("interaction")
+                        .and_then(|i| i.get("purpose"))
+                        .and_then(Value::as_str)
+                        == Some("question")
+                {
+                    kind = "question".to_string();
+                }
+                let raw_input = ev.get("raw_input").or_else(|| ev.get("input"));
+                let (summary, detail) = summarize_activity_tool_input(&name, raw_input);
+                let tool = ToolCallItem {
+                    id: call_id.clone(),
+                    name,
+                    kind,
+                    summary,
+                    detail,
+                    status: "running".to_string(),
+                    output: String::new(),
+                };
+                let host_idx = if runtime == "codex"
+                    && messages.last().is_some_and(|m| m.role == "assistant")
+                {
+                    messages.len() - 1
+                } else {
+                    get_or_create_host(&mut messages, &mut groups, &gkey, "assistant", ts)
+                };
+                let tool_idx = messages[host_idx].tools.len();
+                messages[host_idx].tools.push(tool);
+                call_index.insert(call_id, (host_idx, tool_idx));
+            }
+            "tool_result" => {
+                let cid = ev
+                    .get("call_id")
+                    .or_else(|| ev.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Some(&(host_idx, tool_idx)) = call_index.get(cid) else {
+                    continue;
+                };
+                let raw_out = ev
+                    .get("raw_output")
+                    .or_else(|| ev.get("output"))
+                    .map(compact_json_value)
+                    .or_else(|| ev.get("text").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_default();
+                let clipped_out = clip_chat_chars(&raw_out, 3_000);
+                let native_err = ev
+                    .get("result")
+                    .and_then(|r| r.get("status"))
+                    .and_then(Value::as_str)
+                    == Some("error");
+                let lower = clipped_out.trim_start().to_lowercase();
+                let looks_err = lower.starts_with("error:")
+                    || lower.starts_with("traceback ")
+                    || lower.starts_with("fatal:")
+                    || lower.contains("exit code: 1");
+                if let Some(tool) = messages
+                    .get_mut(host_idx)
+                    .and_then(|m| m.tools.get_mut(tool_idx))
+                {
+                    tool.output = clipped_out;
+                    tool.status = if native_err || looks_err {
+                        "error".to_string()
+                    } else {
+                        "ok".to_string()
+                    };
+                }
+            }
+            "lifecycle" if matches!(runtime, "pi" | "antigravity") => {
+                let err_msg = ev
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if err_msg.is_empty() {
+                    continue;
+                }
+                let has_existing = !gkey.is_empty()
+                    && groups.get(&gkey).is_some_and(|&i| {
+                        !messages[i].text.is_empty() || !messages[i].tools.is_empty()
+                    });
+                if has_existing {
+                    continue;
+                }
+                let host_idx =
+                    get_or_create_host(&mut messages, &mut groups, &gkey, "assistant", ts);
+                messages[host_idx].text = clip_chat_chars(err_msg, 40_000);
+            }
+            _ => {}
+        }
+    }
+
+    messages
+        .into_iter()
+        .filter(|m| !m.text.trim().is_empty() || !m.tools.is_empty())
+        .collect()
+}
+
+#[cfg(feature = "embedded-seshkit")]
 fn load_conversation_in_process(session: &SessionItem) -> Option<Vec<ConversationMessage>> {
-    // Direct history read skips expensive 500-session discovery scans and full
-    // tool/thinking transcript deserialization when the exact native path is known.
+    // Primary path: full `seshkit.activity/v1` projection so Chat mode renders
+    // collapsed tool-call capsules with full Input/Output detail matching Mac/iPhone.
     if !session.path.is_empty() {
+        if let Ok(snap) = seshkit_core::activity::read_activity(
+            &session.runtime,
+            &session.id,
+            Path::new(&session.path),
+        ) {
+            if let Ok(val) = serde_json::to_value(&snap) {
+                if let Some(events) = val.get("events").and_then(serde_json::Value::as_array) {
+                    let projected = project_activity_to_chat_messages(&session.runtime, events);
+                    if !projected.is_empty() {
+                        return Some(projected);
+                    }
+                }
+            }
+        }
         if let Ok(msgs) = seshkit_core::commands::read_history(
             &session.runtime,
             &session.id,
@@ -1308,18 +1803,12 @@ fn load_conversation_in_process(session: &SessionItem) -> Option<Vec<Conversatio
             let out: Vec<ConversationMessage> = msgs
                 .into_iter()
                 .filter(|m| !m.text.trim().is_empty())
-                .map(|m| {
-                    let timestamp = m.timestamp.and_then(|t| {
-                        Local
-                            .timestamp_opt(t as i64, 0)
-                            .single()
-                            .map(|dt| dt.format("%H:%M").to_string())
-                    });
-                    ConversationMessage {
-                        role: m.role.to_string(),
-                        text: m.text,
-                        timestamp,
-                    }
+                .map(|m| ConversationMessage {
+                    role: m.role.to_string(),
+                    text: m.text,
+                    timestamp: format_epoch_hhmm(m.timestamp),
+                    ts_epoch: m.timestamp,
+                    tools: Vec::new(),
                 })
                 .collect();
             if !out.is_empty() {
@@ -1336,6 +1825,18 @@ fn load_conversation_in_process(session: &SessionItem) -> Option<Vec<Conversatio
     };
     let sref = format!("{}:{}", session.runtime, session.id);
     let info = seshkit_core::commands::resolve_ref(&sref, &opts).ok()?;
+    if let Ok(snap) =
+        seshkit_core::activity::read_activity(&info.source, &info.id, Path::new(&info.path))
+    {
+        if let Ok(val) = serde_json::to_value(&snap) {
+            if let Some(events) = val.get("events").and_then(serde_json::Value::as_array) {
+                let projected = project_activity_to_chat_messages(&info.source, events);
+                if !projected.is_empty() {
+                    return Some(projected);
+                }
+            }
+        }
+    }
     let events = seshkit_core::transcript::load_events(&info).ok()?;
     let mut out = Vec::new();
     for ev in events {
@@ -1350,16 +1851,12 @@ fn load_conversation_in_process(session: &SessionItem) -> Option<Vec<Conversatio
         if text.trim().is_empty() {
             continue;
         }
-        let timestamp = ev.ts.and_then(|t| {
-            Local
-                .timestamp_opt(t as i64, 0)
-                .single()
-                .map(|dt| dt.format("%H:%M").to_string())
-        });
         out.push(ConversationMessage {
             role: role.to_string(),
             text,
-            timestamp,
+            timestamp: format_epoch_hhmm(ev.ts),
+            ts_epoch: ev.ts,
+            tools: Vec::new(),
         });
     }
     Some(out)
@@ -1406,11 +1903,7 @@ fn extract_messages_from_json(val: &serde_json::Value) -> Option<Vec<Conversatio
             .or_else(|| m.get("time"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        out.push(ConversationMessage {
-            role,
-            text,
-            timestamp,
-        });
+        out.push(ConversationMessage::text_only(role, text, timestamp));
     }
     Some(out)
 }
@@ -2039,31 +2532,95 @@ pub fn build_demo_workspace() -> (
                 role: "user".into(),
                 text: "Investigate concurrent cookie logouts when refresh fires twice".into(),
                 timestamp: Some("09:42".into()),
+                ts_epoch: Some(now - 1200.0),
+                tools: Vec::new(),
             },
             ConversationMessage {
                 role: "assistant".into(),
-                text: "Found a race in `src/auth/refresh-lock.ts`: two tabs call `rotate(session)` simultaneously.".into(),
+                text: String::new(),
+                timestamp: Some("09:42".into()),
+                ts_epoch: Some(now - 1185.0),
+                tools: vec![
+                    ToolCallItem {
+                        id: "demo-call-1".into(),
+                        name: "Read".into(),
+                        kind: "read".into(),
+                        summary: "Read: src/auth/refresh-lock.ts".into(),
+                        detail: "{\"file_path\": \"src/auth/refresh-lock.ts\", \"offset\": 1, \"limit\": 80}".into(),
+                        status: "ok".into(),
+                        output: "export async function rotate(session: Session) {\n  const next = await issueToken(session.id);\n  return persistCookie(next);\n}".into(),
+                    },
+                    ToolCallItem {
+                        id: "demo-call-2".into(),
+                        name: "Grep".into(),
+                        kind: "search".into(),
+                        summary: "Grep: rotate(session)".into(),
+                        detail: "{\"pattern\": \"rotate\\\\(session\\\\)\", \"path\": \"src/auth\"}".into(),
+                        status: "ok".into(),
+                        output: "src/auth/refresh-lock.ts:14: return rotate(session)\nsrc/auth/middleware.ts:42: await rotate(req.session)".into(),
+                    },
+                ],
+            },
+            ConversationMessage {
+                role: "assistant".into(),
+                text: "Found a race in `src/auth/refresh-lock.ts`: two tabs call `rotate(session)` simultaneously and invalidate each other's refresh token.\n\n```ts\nexport async function rotateWithLock(id: string) {\n  return refreshLock.run(id, () => rotateWithRetry(id));\n}\n```".into(),
                 timestamp: Some("09:43".into()),
+                ts_epoch: Some(now - 1140.0),
+                tools: Vec::new(),
             },
             ConversationMessage {
                 role: "user".into(),
                 text: "Add per-session lock with retry backoff".into(),
                 timestamp: Some("09:50".into()),
+                ts_epoch: Some(now - 720.0),
+                tools: Vec::new(),
             },
             ConversationMessage {
                 role: "user".into(),
                 text: "Check edge case when cookie expires mid-flight".into(),
                 timestamp: Some("09:56".into()),
+                ts_epoch: Some(now - 360.0),
+                tools: Vec::new(),
             },
             ConversationMessage {
                 role: "user".into(),
                 text: "Run the full auth suite".into(),
                 timestamp: Some("10:01".into()),
+                ts_epoch: Some(now - 120.0),
+                tools: Vec::new(),
             },
             ConversationMessage {
                 role: "assistant".into(),
-                text: "PASS tests/auth/refresh.test.ts — 24 passed, 24 total (38 ms).".into(),
+                text: String::new(),
+                timestamp: Some("10:01".into()),
+                ts_epoch: Some(now - 95.0),
+                tools: vec![
+                    ToolCallItem {
+                        id: "demo-call-3".into(),
+                        name: "Edit".into(),
+                        kind: "edit".into(),
+                        summary: "Edit: src/auth/refresh-lock.ts".into(),
+                        detail: "-  return rotate(session)\n+  return refreshLock.run(session.id, () =>\n+    rotateWithRetry(session))".into(),
+                        status: "ok".into(),
+                        output: "Updated src/auth/refresh-lock.ts (+14 / -3 lines)".into(),
+                    },
+                    ToolCallItem {
+                        id: "demo-call-4".into(),
+                        name: "Bash".into(),
+                        kind: "command".into(),
+                        summary: "Bash: npm test -- auth".into(),
+                        detail: "npm test -- auth".into(),
+                        status: "ok".into(),
+                        output: "PASS tests/auth/refresh.test.ts\n  ✓ concurrent refreshes keep session (12 ms)\n  ✓ mid-flight expiry retries cleanly (9 ms)\nTests: 24 passed, 24 total".into(),
+                    },
+                ],
+            },
+            ConversationMessage {
+                role: "assistant".into(),
+                text: "PASS `tests/auth/refresh.test.ts` — 24 passed, 24 total (38 ms).".into(),
                 timestamp: Some("10:02".into()),
+                ts_epoch: Some(now - 60.0),
+                tools: Vec::new(),
             },
         ],
     );
@@ -2082,6 +2639,8 @@ pub fn build_demo_workspace() -> (
                         role: "user".into(),
                         text: s.first_user_msg.clone(),
                         timestamp: Some("09:15".into()),
+                        ts_epoch: Some(now - 1800.0),
+                        tools: Vec::new(),
                     },
                     ConversationMessage {
                         role: "assistant".into(),
@@ -2090,16 +2649,30 @@ pub fn build_demo_workspace() -> (
                             s.project_label
                         ),
                         timestamp: Some("09:18".into()),
+                        ts_epoch: Some(now - 1620.0),
+                        tools: vec![ToolCallItem {
+                            id: format!("{key}-read-1"),
+                            name: "Read".into(),
+                            kind: "read".into(),
+                            summary: format!("Read: {}/README.md", s.project_label),
+                            detail: format!("{{\"file_path\": \"{}/README.md\"}}", s.project_label),
+                            status: "ok".into(),
+                            output: "Loaded project overview (48 lines)".into(),
+                        }],
                     },
                     ConversationMessage {
                         role: "user".into(),
                         text: s.last_user_msg.clone(),
                         timestamp: Some("09:30".into()),
+                        ts_epoch: Some(now - 900.0),
+                        tools: Vec::new(),
                     },
                     ConversationMessage {
                         role: "assistant".into(),
                         text: s.last_agent_msg.clone(),
                         timestamp: Some("09:34".into()),
+                        ts_epoch: Some(now - 660.0),
+                        tools: Vec::new(),
                     },
                 ],
             );
