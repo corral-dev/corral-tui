@@ -1,5 +1,5 @@
 //! Chat mode parity helpers: model & reasoning effort display/switching,
-//! `/` skill & `@` file composer completions, and inline `/skill` reverse-highlight tokenization.
+//! and `/` skill & `@` file composer completions.
 
 use corral_core::model_switch::ModelOption;
 use serde_json::Value;
@@ -12,47 +12,209 @@ pub struct SessionModelInfo {
     pub switching: bool,
 }
 
+fn normalize_effort_key(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some("off"),
+        "minimal" | "min" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "x-high" | "extra high" | "extra-high" | "extra_high" => Some("xhigh"),
+        "max" => Some("max"),
+        "ultra" => Some("ultra"),
+        _ => None,
+    }
+}
+
+fn is_unambiguous_effort_key(key: &str) -> bool {
+    matches!(key, "minimal" | "low" | "medium" | "high" | "xhigh")
+}
+
+/// Splits an embedded reasoning effort suffix out of a raw model string,
+/// matching Corral Mac's `ComposerModelFormatter.splitEmbeddedEffort`.
+///
+/// Examples:
+/// - `"Gemini 4 Neon High"` -> `("Gemini 4 Neon", Some("high"))`
+/// - `"Gemini 4 Neon (High)"` -> `("Gemini 4 Neon", Some("high"))`
+/// - `"gemini-4-neon-xhigh"` -> `("gemini-4-neon", Some("xhigh"))`
+/// - `"provider/deepseek-v4.1-flash:max"` -> `("provider/deepseek-v4.1-flash", Some("max"))`
+/// - `"gpt-5.1-codex-max"` -> `("gpt-5.1-codex-max", None)` (ambiguous `-max` preserved)
+pub fn split_embedded_effort(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+
+    // 1. Explicit `:effort` suffix (e.g. Pi / OpenCode `model:max`, `model:high`)
+    if let Some((base, suffix)) = trimmed.rsplit_once(':') {
+        if let Some(eff) = normalize_effort_key(suffix) {
+            let base = base.trim();
+            if !base.is_empty() {
+                return (base.to_string(), Some(eff.to_string()));
+            }
+        }
+    }
+
+    // 2. Trailing parenthesized effort: `Gemini 4 Neon (High)`
+    if let Some(open) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') && open > 0 {
+            let inner = &trimmed[open + 1..trimmed.len() - 1];
+            if let Some(eff) = normalize_effort_key(inner) {
+                let base = trimmed[..open].trim();
+                if !base.is_empty() {
+                    return (base.to_string(), Some(eff.to_string()));
+                }
+            }
+        }
+    }
+
+    // 3. Compound trailing `extra high` / `extra-high` / `extra_high`
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [
+        " extra high",
+        "-extra-high",
+        "_extra_high",
+        " extra-high",
+        " extra_high",
+    ] {
+        if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
+            let base = trimmed[..trimmed.len() - suffix.len()].trim();
+            if !base.is_empty() {
+                return (base.to_string(), Some("xhigh".to_string()));
+            }
+        }
+    }
+
+    // 4. Unambiguous single trailing token separated by space, `-`, `_`, or `.`
+    if let Some(sep_idx) = trimmed.rfind([' ', '-', '_', '.']) {
+        let suffix = &trimmed[sep_idx + 1..];
+        if let Some(eff) = normalize_effort_key(suffix) {
+            if is_unambiguous_effort_key(eff) {
+                let base = trimmed[..sep_idx].trim();
+                if !base.is_empty() {
+                    return (base.to_string(), Some(eff.to_string()));
+                }
+            }
+        }
+    }
+
+    (trimmed.to_string(), None)
+}
+
+fn contains_standalone_word_ci(haystack: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok.eq_ignore_ascii_case(needle))
+}
+
 impl SessionModelInfo {
+    /// Checks whether a candidate model string (canonical ID, display label,
+    /// variant slug, or string with embedded effort) refers to `opt`.
+    pub fn matches_option(opt: &ModelOption, candidate: &str) -> bool {
+        let cand = candidate.trim();
+        if cand.is_empty() {
+            return false;
+        }
+        if opt.id.eq_ignore_ascii_case(cand)
+            || (!opt.label.trim().is_empty() && opt.label.trim().eq_ignore_ascii_case(cand))
+            || opt
+                .variant_ids
+                .values()
+                .any(|v| v.eq_ignore_ascii_case(cand))
+        {
+            return true;
+        }
+        let (base, _) = split_embedded_effort(cand);
+        if !base.is_empty() && !base.eq_ignore_ascii_case(cand) {
+            return opt.id.eq_ignore_ascii_case(&base)
+                || (!opt.label.trim().is_empty() && opt.label.trim().eq_ignore_ascii_case(&base))
+                || opt
+                    .variant_ids
+                    .values()
+                    .any(|v| v.eq_ignore_ascii_case(&base));
+        }
+        false
+    }
+
     /// Returns a compact human-readable `(model_label, effort_label)` pair
     /// matching Corral Mac's `ComposerModelParts` formatting (e.g. `("Opus 4.6", Some("High"))`).
     pub fn display_parts(&self) -> (Option<String>, Option<String>) {
+        let cat_model = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.get("current_model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cat_effort = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.get("current_effort"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let raw_model = self
             .model
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                self.catalog
-                    .as_ref()
-                    .and_then(|c| c.get("current_model"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-            });
-        let raw_effort = self
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(cat_model);
+        let explicit_effort = self
             .effort
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                self.catalog
-                    .as_ref()
-                    .and_then(|c| c.get("current_effort"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-            });
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(cat_effort);
+
+        let options = self.model_options();
+        let (stripped_model, embedded_effort) = match raw_model {
+            Some(m) => split_embedded_effort(m),
+            None => (String::new(), None),
+        };
 
         let model_label = raw_model.map(|m| {
-            // Prefer catalog's human label if it matches this model ID
-            if let Some(lbl) = self
-                .model_options()
-                .into_iter()
-                .find(|opt| opt.id.eq_ignore_ascii_case(m))
-                .map(|opt| opt.label)
-                .filter(|l| !l.trim().is_empty())
-            {
-                return shorten_model_label(&lbl);
+            // Prefer catalog's human label if it matches this model (ID, label, variant, or stripped base)
+            if let Some(opt) = options.iter().find(|opt| Self::matches_option(opt, m)) {
+                let lbl = if opt.label.trim().is_empty() {
+                    opt.id.as_str()
+                } else {
+                    opt.label.as_str()
+                };
+                let (clean_lbl, _) = split_embedded_effort(lbl);
+                return shorten_model_label(&clean_lbl);
             }
-            shorten_model_label(m)
+            // Fallback to catalog's normalized current_model if present and matches an option
+            if let Some(cm) = cat_model {
+                if let Some(opt) = options.iter().find(|opt| Self::matches_option(opt, cm)) {
+                    let (clean_m, _) = split_embedded_effort(m);
+                    if Self::matches_option(opt, &clean_m) {
+                        let lbl = if opt.label.trim().is_empty() {
+                            opt.id.as_str()
+                        } else {
+                            opt.label.as_str()
+                        };
+                        let (clean_lbl, _) = split_embedded_effort(lbl);
+                        return shorten_model_label(&clean_lbl);
+                    }
+                }
+            }
+            shorten_model_label(&stripped_model)
         });
-        let effort_label = raw_effort.map(format_effort_label);
+
+        let raw_effort = explicit_effort.or(embedded_effort.as_deref());
+        let mut effort_label = raw_effort
+            .map(format_effort_label)
+            .filter(|e| !e.is_empty());
+        if let (Some(ref m), Some(ref e)) = (&model_label, &effort_label) {
+            if contains_standalone_word_ci(m, e) {
+                effort_label = None;
+            }
+        }
         (model_label, effort_label)
     }
 
@@ -87,8 +249,14 @@ pub fn shorten_model_label(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    let (without_effort, _) = split_embedded_effort(trimmed);
+    let clean_raw = if without_effort.is_empty() {
+        trimmed
+    } else {
+        without_effort.as_str()
+    };
     // Strip provider prefix like "anthropic/" or "openai/"
-    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let base = clean_raw.rsplit('/').next().unwrap_or(clean_raw);
     let lower = base.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("claude-") {
         // e.g. claude-opus-4-6 -> Opus 4.6, claude-sonnet-4-5-20250929 -> Sonnet 4.5
@@ -143,7 +311,7 @@ pub fn format_effort_label(raw: &str) -> String {
         "low" => "Low".to_string(),
         "medium" | "med" | "default" => "Medium".to_string(),
         "high" => "High".to_string(),
-        "xhigh" | "x-high" | "extra_high" => "XHigh".to_string(),
+        "xhigh" | "x-high" | "extra_high" | "extra-high" | "extra high" => "XHigh".to_string(),
         "max" => "Max".to_string(),
         "ultra" => "Ultra".to_string(),
         other => {
@@ -246,6 +414,18 @@ pub struct ComposerCompletionState {
     pub query: String,
     pub items: Vec<CompletionItem>,
     pub cursor: usize,
+}
+
+impl ComposerCompletionState {
+    pub fn move_selection(&mut self, up: bool) {
+        self.cursor = if up {
+            self.cursor.saturating_sub(1)
+        } else {
+            self.cursor
+                .saturating_add(1)
+                .min(self.items.len().saturating_sub(1))
+        };
+    }
 }
 
 /// Inspect the token immediately preceding `cursor_byte` in `text`.
@@ -409,69 +589,143 @@ pub fn demo_completions(kind: CompletionKind, query: &str) -> Vec<CompletionItem
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InlineTokenKind {
-    Plain,
-    Skill,
-    File,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-/// Splits a line into plain text, `/skill-name` tokens, and `@file-path` tokens
-/// for reverse-highlighting ("反显") inside the composer and user message bubbles.
-pub fn tokenize_composer_mentions(line: &str) -> Vec<(&str, InlineTokenKind)> {
-    let mut out = Vec::new();
-    let bytes = line.as_bytes();
-    let len = line.len();
-    let mut plain_start = 0usize;
-    let mut i = 0usize;
+    #[test]
+    fn split_embedded_effort_handles_all_runtime_formats() {
+        assert_eq!(
+            split_embedded_effort("Gemini 4 Neon High"),
+            ("Gemini 4 Neon".into(), Some("high".into()))
+        );
+        assert_eq!(
+            split_embedded_effort("Gemini 4 Neon (Medium)"),
+            ("Gemini 4 Neon".into(), Some("medium".into()))
+        );
+        assert_eq!(
+            split_embedded_effort("gemini-4-neon-xhigh"),
+            ("gemini-4-neon".into(), Some("xhigh".into()))
+        );
+        assert_eq!(
+            split_embedded_effort("gemini-4-neon-extra-high"),
+            ("gemini-4-neon".into(), Some("xhigh".into()))
+        );
+        assert_eq!(
+            split_embedded_effort("subswap-opencode-go/deepseek-v4.1-flash:max"),
+            (
+                "subswap-opencode-go/deepseek-v4.1-flash".into(),
+                Some("max".into())
+            )
+        );
+        // Ambiguous `-max` on model names like gpt-5.1-codex-max must be preserved.
+        assert_eq!(
+            split_embedded_effort("gpt-5.1-codex-max"),
+            ("gpt-5.1-codex-max".into(), None)
+        );
+    }
 
-    while i < len {
-        let ch = line[i..].chars().next().unwrap();
-        let prev_is_boundary = i == 0
-            || line[..i]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_whitespace);
-        if prev_is_boundary && (ch == '/' || ch == '@') {
-            let mut j = i + ch.len_utf8();
-            while j < len {
-                let nc = line[j..].chars().next().unwrap();
-                if nc.is_whitespace() {
-                    break;
-                }
-                j += nc.len_utf8();
-            }
-            let tok = &line[i..j];
-            let body = &tok[1..];
-            let valid_skill = ch == '/'
-                && !body.is_empty()
-                && body
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'));
-            let valid_file =
-                ch == '@' && !body.is_empty() && body.chars().any(|c| c.is_ascii_alphanumeric());
-            if valid_skill || valid_file {
-                if plain_start < i {
-                    out.push((&line[plain_start..i], InlineTokenKind::Plain));
-                }
-                out.push((
-                    tok,
-                    if valid_skill {
-                        InlineTokenKind::Skill
-                    } else {
-                        InlineTokenKind::File
-                    },
-                ));
-                i = j;
-                plain_start = j;
-                continue;
-            }
-        }
-        i += ch.len_utf8();
-        let _ = bytes;
+    #[test]
+    fn format_badge_never_duplicates_reasoning_effort() {
+        // Exact regression for screenshot: "Gemini 4 Neon High" + "high" -> "Gemini 4 Neon · High"
+        let agy_raw = SessionModelInfo {
+            model: Some("Gemini 4 Neon High".into()),
+            effort: Some("high".into()),
+            catalog: Some(json!({
+                "current_model": "gemini-4-neon",
+                "current_effort": "high",
+                "models": [
+                    {
+                        "id": "gemini-4-neon",
+                        "label": "Gemini 4 Neon",
+                        "efforts": ["low", "medium", "high", "xhigh"]
+                    }
+                ]
+            })),
+            switching: false,
+        };
+        assert_eq!(
+            agy_raw.format_badge(false).as_deref(),
+            Some("Gemini 4 Neon · High")
+        );
+        assert_eq!(agy_raw.format_badge(true).as_deref(), Some("Gemini 4 Neon"));
+
+        // Even without a catalog, embedded effort is stripped and never duplicated.
+        let agy_nocat = SessionModelInfo {
+            model: Some("Gemini 4 Neon High".into()),
+            effort: Some("high".into()),
+            catalog: None,
+            switching: false,
+        };
+        assert_eq!(
+            agy_nocat.format_badge(false).as_deref(),
+            Some("Gemini 4 Neon · High")
+        );
+
+        // Pi model with `:max` suffix + explicit `max` effort
+        let pi_info = SessionModelInfo {
+            model: Some("subswap-opencode-go/deepseek-v4.1-flash:max".into()),
+            effort: Some("max".into()),
+            catalog: None,
+            switching: false,
+        };
+        assert_eq!(
+            pi_info.format_badge(false).as_deref(),
+            Some("deepseek-v4.1-flash · Max")
+        );
+
+        // Codex `-max` model name + `max` effort must not emit `...max · Max`
+        let codex_max = SessionModelInfo {
+            model: Some("gpt-5.1-codex-max".into()),
+            effort: Some("max".into()),
+            catalog: None,
+            switching: false,
+        };
+        assert_eq!(
+            codex_max.format_badge(false).as_deref(),
+            Some("GPT-5.1-codex-max")
+        );
+        let codex_high = SessionModelInfo {
+            model: Some("gpt-5.1-codex-max".into()),
+            effort: Some("high".into()),
+            catalog: None,
+            switching: false,
+        };
+        assert_eq!(
+            codex_high.format_badge(false).as_deref(),
+            Some("GPT-5.1-codex-max · High")
+        );
+
+        // Claude standard model + effort
+        let claude_info = SessionModelInfo {
+            model: Some("claude-opus-4-6".into()),
+            effort: Some("high".into()),
+            catalog: None,
+            switching: false,
+        };
+        assert_eq!(
+            claude_info.format_badge(false).as_deref(),
+            Some("Opus 4.6 · High")
+        );
     }
-    if plain_start < len {
-        out.push((&line[plain_start..len], InlineTokenKind::Plain));
+
+    #[test]
+    fn matches_option_handles_id_label_and_embedded_effort() {
+        let opt = ModelOption {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            ..Default::default()
+        };
+        assert!(SessionModelInfo::matches_option(&opt, "gemini-4-neon"));
+        assert!(SessionModelInfo::matches_option(&opt, "Gemini 4 Neon"));
+        assert!(SessionModelInfo::matches_option(&opt, "Gemini 4 Neon High"));
+        assert!(SessionModelInfo::matches_option(
+            &opt,
+            "Gemini 4 Neon (High)"
+        ));
+        assert!(SessionModelInfo::matches_option(&opt, "gemini-4-neon-high"));
+        assert!(!SessionModelInfo::matches_option(&opt, "gemini-4-carbon"));
     }
-    out
 }

@@ -279,6 +279,7 @@ impl AppState {
             chat_streaming_text: String::new(),
             chat_stream_anchor_prompt: None,
             chat_stream_base_assistant_count: 0,
+            chat_working_status: None,
             vt,
             synced_size,
             rendered_plain_lines: Vec::new(),
@@ -621,7 +622,7 @@ impl AppState {
         let text = self
             .chat_drafts
             .get(&sk)
-            .map(|d| d.text.trim().to_string())
+            .map(|d| d.message())
             .unwrap_or_default();
         if text.is_empty() {
             return;
@@ -650,7 +651,11 @@ impl AppState {
                     "Demo chat reply received: `{}`
 
 Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
-                    text.lines().next().unwrap_or("")
+                    super::split_pasted_images(&text)
+                        .1
+                        .lines()
+                        .next()
+                        .unwrap_or("")
                 ),
                 timestamp: Some(hhmm),
                 ts_epoch: Some(now_ts + 1.0),
@@ -673,6 +678,7 @@ Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
             p.chat_streaming_text.clear();
             p.chat_stream_anchor_prompt = Some(text.clone());
             p.chat_stream_base_assistant_count = base_asst;
+            p.chat_working_status = None;
             p.chat_sending = true;
             p.detail_stick_bottom = true;
         }
@@ -703,8 +709,13 @@ Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
             .lookup_session(&pane.session_key)
             .map(|s| s.runtime.clone())
             .unwrap_or_default();
+        let key = pane.session_key.clone();
+        if let Some(p) = self.panes.get_mut(idx) {
+            p.chat_sending = false;
+            p.chat_working_status = None;
+        }
         effects.push(Effect::InterruptSession {
-            key: pane.session_key.clone(),
+            key,
             runtime,
             tmux_name,
         });
@@ -890,7 +901,11 @@ impl AppState {
         let cur_effort = info.effort.clone();
         let model_cursor = cur_model
             .as_deref()
-            .and_then(|cm| models.iter().position(|m| m.id.eq_ignore_ascii_case(cm)))
+            .and_then(|cm| {
+                models.iter().position(|m| {
+                    crate::app::chat_features::SessionModelInfo::matches_option(m, cm)
+                })
+            })
             .unwrap_or(0);
         let effort_cursor = cur_effort
             .as_deref()

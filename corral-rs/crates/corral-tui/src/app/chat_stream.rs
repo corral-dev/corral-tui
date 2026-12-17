@@ -17,6 +17,100 @@ pub struct StreamExtractResult {
     pub text: String,
     /// True when the live screen displays a turn-completion footer (e.g. `✻ Worked for 15s`).
     pub turn_completed: bool,
+    /// True when extracted text matched `last_persisted_assistant` and was suppressed as a duplicate.
+    pub already_persisted: bool,
+    /// Transient runtime working/thinking status stripped from the live screen
+    /// (e.g. `Working... (8s · thinking with max effort)`), displayed pinned above the composer.
+    pub working_status: Option<String>,
+}
+
+// Local Pi draws assistant text after a marker plus two spaces and indents
+// its continuation rows by three cells. Tool headers have only one space.
+// Do not treat arbitrary terminal lines after a user prompt as assistant text.
+pub fn extract_pi_live_reply(
+    lines: &[String],
+    anchor: Option<&str>,
+    previous: &str,
+    persisted: Option<&str>,
+) -> StreamExtractResult {
+    let (body, completed, status) = split_screen(lines);
+    let after_prompt = anchor.and_then(|prompt| find_after_anchor_prompt(body, prompt));
+    let active = &body[after_prompt.unwrap_or(0)..];
+    let marker = active.iter().rposition(|s| s.starts_with("⏺  "));
+    let mut rows = Vec::new();
+    let text = if let Some(start) = marker {
+        let first = active[start]
+            .trim_end()
+            .trim_start_matches('⏺')
+            .trim_start();
+        rows.push(first.to_owned());
+        append_pi_rows(&active[start + 1..], &mut rows);
+        let candidate = rows.join("\n");
+        // When the prompt scrolls away, don't pick up a previous turn above
+        // a newly submitted prompt or resurrect a finished reply.
+        if after_prompt.is_some() || !previous.is_empty() || (anchor.is_none() && status.is_some())
+        {
+            candidate
+        } else {
+            String::new()
+        }
+    } else if after_prompt.is_none() && !previous.is_empty() {
+        append_pi_rows(active, &mut rows);
+        stitch_scrolled_stream(previous, &rows)
+    } else {
+        String::new()
+    };
+    finalize_result(text, persisted, completed, status)
+}
+
+fn append_pi_rows(lines: &[String], rows: &mut Vec<String>) {
+    for line in lines {
+        if line.trim().is_empty() {
+            rows.push(String::new());
+        } else if let Some(rest) = line.strip_prefix("   ") {
+            rows.push(rest.trim_end().to_owned());
+        } else {
+            break;
+        }
+    }
+    while rows.last().is_some_and(String::is_empty) {
+        rows.pop();
+    }
+}
+
+fn split_screen(screen_lines: &[String]) -> (&[String], bool, Option<String>) {
+    // 1. Strip bottom input box + status bar chrome.
+    let mut end = strip_bottom_chrome(screen_lines);
+
+    // 2. Strip trailing transient footers, spinners, and keyboard hints above the divider.
+    let mut turn_completed = false;
+    let mut working_status: Option<String> = None;
+    while end > 0 {
+        let trimmed = screen_lines[end - 1].trim();
+        if trimmed.is_empty() {
+            end -= 1;
+            continue;
+        }
+        if is_turn_completed_footer(trimmed) {
+            turn_completed = true;
+            end -= 1;
+            continue;
+        }
+        if let Some(ws) = extract_working_status_line(trimmed) {
+            if working_status.is_none() {
+                working_status = Some(ws);
+            }
+            end -= 1;
+            continue;
+        }
+        if is_transient_footer_line(trimmed) {
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+
+    (&screen_lines[..end], turn_completed, working_status)
 }
 
 /// Extract the live streaming assistant reply from `screen_lines`.
@@ -40,34 +134,13 @@ pub fn extract_live_chat_stream(
         return StreamExtractResult::default();
     }
 
-    // 1. Strip bottom input box + status bar chrome.
-    let mut end = strip_bottom_chrome(screen_lines);
-
-    // 2. Strip trailing transient footers, spinners, and keyboard hints above the divider.
-    let mut turn_completed = false;
-    while end > 0 {
-        let trimmed = screen_lines[end - 1].trim();
-        if trimmed.is_empty() {
-            end -= 1;
-            continue;
-        }
-        if is_turn_completed_footer(trimmed) {
-            turn_completed = true;
-            end -= 1;
-            continue;
-        }
-        if is_transient_footer_line(trimmed) {
-            end -= 1;
-            continue;
-        }
-        break;
-    }
-
-    let body = &screen_lines[..end];
+    let (body, turn_completed, working_status) = split_screen(screen_lines);
     if body.is_empty() {
         return StreamExtractResult {
             text: String::new(),
             turn_completed,
+            already_persisted: false,
+            working_status,
         };
     }
 
@@ -79,14 +152,24 @@ pub fn extract_live_chat_stream(
             // Prompt scrolled off the top of the viewport; stitch onto prev_streaming.
             let cleaned_body = clean_extracted_lines(body);
             let stitched = stitch_scrolled_stream(prev_streaming, &cleaned_body);
-            return finalize_result(stitched, last_persisted_assistant, turn_completed);
+            return finalize_result(
+                stitched,
+                last_persisted_assistant,
+                turn_completed,
+                working_status,
+            );
         } else {
             None
         }
     } else if !prev_streaming.is_empty() {
         let cleaned_body = clean_extracted_lines(body);
         let stitched = stitch_scrolled_stream(prev_streaming, &cleaned_body);
-        return finalize_result(stitched, last_persisted_assistant, turn_completed);
+        return finalize_result(
+            stitched,
+            last_persisted_assistant,
+            turn_completed,
+            working_status,
+        );
     } else if allow_unanchored {
         find_after_last_persisted(body, last_persisted_assistant).map(|idx| body[idx..].to_vec())
     } else {
@@ -97,24 +180,34 @@ pub fn extract_live_chat_stream(
         return StreamExtractResult {
             text: String::new(),
             turn_completed,
+            already_persisted: false,
+            working_status,
         };
     };
 
     let cleaned = clean_extracted_lines(&raw_lines);
     let text = cleaned.join("\n");
-    finalize_result(text, last_persisted_assistant, turn_completed)
+    finalize_result(
+        text,
+        last_persisted_assistant,
+        turn_completed,
+        working_status,
+    )
 }
 
 fn finalize_result(
     text: String,
     last_persisted_assistant: Option<&str>,
     turn_completed: bool,
+    working_status: Option<String>,
 ) -> StreamExtractResult {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return StreamExtractResult {
             text: String::new(),
             turn_completed,
+            already_persisted: false,
+            working_status,
         };
     }
     if let Some(persisted) = last_persisted_assistant {
@@ -122,12 +215,16 @@ fn finalize_result(
             return StreamExtractResult {
                 text: String::new(),
                 turn_completed,
+                already_persisted: true,
+                working_status,
             };
         }
     }
     StreamExtractResult {
         text: trimmed.to_string(),
         turn_completed,
+        already_persisted: false,
+        working_status,
     }
 }
 
@@ -224,6 +321,64 @@ fn is_horizontal_rule(line: &str) -> bool {
     rule_chars >= 12
 }
 
+/// A new Pi process renders the selected model before it writes history.
+pub fn pi_footer_model(lines: &[String]) -> Option<(&str, Option<&str>)> {
+    let mut tail = lines.iter().rev().filter(|line| !line.trim().is_empty());
+    let footer = tail.next()?.trim();
+    if !tail.take(3).any(|line| is_horizontal_rule(line)) {
+        return None;
+    }
+    let (stats, label) = footer.rsplit_once("  ")?;
+    let stats = stats
+        .trim_end()
+        .strip_suffix(" (auto)")
+        .unwrap_or(stats.trim_end());
+    let token = stats.split_whitespace().next_back()?;
+    let (ratio, capacity) = token.split_once("%/")?;
+    if !ratio.parse::<f32>().is_ok_and(f32::is_finite)
+        || !matches!(capacity.as_bytes().first(), Some(b'0'..=b'9'))
+        || !capacity
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+    {
+        return None;
+    }
+    let (model, effort) = match label.split_once(" • ") {
+        Some((model, effort))
+            if matches!(
+                effort,
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+            ) =>
+        {
+            (model, Some(effort))
+        }
+        Some(_) => return None,
+        None => (label, None),
+    };
+    if model.is_empty()
+        || model.len() > 160
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
+        || !model.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    Some((model, effort))
+}
+
+#[test]
+fn pi_model_requires_the_exact_footer_not_an_assistant_reply() {
+    let footer = "0.0%/272k (auto)                  gpt-5.4 • low".to_owned();
+    let rule = "─".repeat(30);
+    assert_eq!(
+        pi_footer_model(&[rule.clone(), footer.clone()]),
+        Some(("gpt-5.4", Some("low")))
+    );
+    assert_eq!(pi_footer_model(std::slice::from_ref(&footer)), None);
+    assert_eq!(pi_footer_model(&[footer, rule]), None);
+}
+
 fn is_status_bar_line(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return false;
@@ -253,7 +408,101 @@ fn is_turn_completed_footer(trimmed: &str) -> bool {
     false
 }
 
+/// Keep complete metrics through a terminal repaint, but never across turns.
+pub fn reconcile_working_status(
+    previous: &mut Option<String>,
+    incoming: Option<String>,
+    working: bool,
+    completed: bool,
+) {
+    if completed {
+        *previous = None;
+        return;
+    }
+    let Some(next) = incoming else {
+        if !working {
+            *previous = None;
+        }
+        return;
+    };
+    if next.contains('(') && !next.ends_with(')') {
+        return;
+    }
+    if working
+        && !next.contains('(')
+        && previous.as_deref().is_some_and(|old| {
+            old.split_once('(').is_some_and(|(label, _)| {
+                label
+                    .trim_end_matches([' ', '.', '…'])
+                    .eq_ignore_ascii_case(next.trim_end_matches([' ', '.', '…']))
+            })
+        })
+    {
+        return;
+    }
+    *previous = Some(next);
+}
+
+/// Recognizes runtime working/thinking status lines such as
+/// `• Working... (8s · thinking with max effort)`, `⠋ Streaming…`, or `Working (5s)`.
+/// Returns the cleaned status text without the leading spinner/bullet glyph.
+fn extract_working_status_line(trimmed: &str) -> Option<String> {
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Spinner alphabets change between frames. Recognize the status text
+    // after a symbol, rather than maintaining a partial list of animation frames.
+    let first = trimmed.chars().next()?;
+    let has_leading_glyph = !first.is_ascii() && !first.is_alphanumeric();
+    let rest = if has_leading_glyph {
+        trimmed[first.len_utf8()..]
+            .trim_start_matches(['\u{fe0e}', '\u{fe0f}'])
+            .trim_start()
+    } else {
+        trimmed
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    let is_status_prefix = [
+        "working...",
+        "working…",
+        "working (",
+        "thinking...",
+        "thinking…",
+        "thinking (",
+        "streaming...",
+        "streaming…",
+        "streaming (",
+        "reasoning...",
+        "reasoning…",
+        "reasoning (",
+        "pondering...",
+        "pondering…",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p));
+    let is_bare_with_glyph = has_leading_glyph
+        && matches!(
+            lower.as_str(),
+            "working" | "thinking" | "streaming" | "reasoning" | "pondering"
+        );
+    if is_status_prefix || is_bare_with_glyph {
+        Some(
+            rest.trim_end_matches(['▍', '▎', '│', '|'])
+                .trim_end()
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
 fn is_transient_footer_line(trimmed: &str) -> bool {
+    if extract_working_status_line(trimmed).is_some() {
+        return true;
+    }
     if let Some(first) = trimmed.chars().next() {
         if matches!(
             first,
@@ -333,7 +582,7 @@ fn find_after_anchor_prompt(body: &[String], anchor_prompt: &str) -> Option<usiz
     // Advance past wrapped continuation lines of the prompt if any.
     let mut next_idx = matched_idx + 1;
     let first_matched = collapse_ws(strip_prompt_sigils(&body[matched_idx]));
-    if full_norm.len() > first_matched.len() {
+    if full_norm.starts_with(&first_matched) && full_norm.len() > first_matched.len() {
         let mut consumed = first_matched.len();
         while next_idx < body.len() && consumed < full_norm.len() {
             let cont = collapse_ws(strip_prompt_sigils(&body[next_idx]));
@@ -371,14 +620,94 @@ fn find_after_last_persisted(
     Some(idx + 1)
 }
 
+// A terminal tool card has no reliable closing delimiter. Stop at its header;
+// let the structured transcript supply subsequent steps and replies.
+fn before_tool_card(lines: &[String]) -> &[String] {
+    let mut fence = None;
+    for (i, line) in lines.iter().enumerate() {
+        let s = line.trim();
+        if let Some(marker) = ["```", "~~~"].into_iter().find(|m| s.starts_with(m)) {
+            if fence == Some(marker) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        let next = lines.get(i + 1).map_or("", |l| l.trim_start());
+        let tree = next.starts_with("└") || next.starts_with("├");
+        let summary = tree
+            && [
+                "Reading ",
+                "Running ",
+                "Searching ",
+                "Editing ",
+                "Writing ",
+                "Calling ",
+            ]
+            .iter()
+            .any(|prefix| s.starts_with(prefix));
+        let header = s
+            .strip_prefix(['●', '⏺', '•', '◉', '○'])
+            .map(str::trim_start);
+        let tool_card = header.is_some_and(|h| {
+            let tool = h.split([' ', '(', ':']).next().unwrap_or_default();
+            let known = matches!(
+                tool.to_ascii_lowercase().as_str(),
+                "codemode"
+                    | "bash"
+                    | "read"
+                    | "edit"
+                    | "write"
+                    | "grep"
+                    | "find"
+                    | "ls"
+                    | "agent"
+                    | "process"
+                    | "multiedit"
+                    | "glob"
+                    | "webfetch"
+                    | "websearch"
+                    | "multi_tool_use.parallel"
+                    | "get_subagent_result"
+                    | "steer_subagent"
+            );
+            (known && (h == tool || h[tool.len()..].starts_with('(') || s.starts_with('●')))
+                || (tree && (known || h.starts_with("Ran ") || h.starts_with("Explored")))
+                || (s.starts_with('●') && tool.contains('_'))
+        });
+        if summary || tool_card || s.starts_with("└ $ ") || s.starts_with("└ ✓ ") {
+            return &lines[..i];
+        }
+    }
+    lines
+}
+
+/// Never use an answer from a previous user turn to suppress new tokens.
+pub fn current_reply(messages: &[crate::infra::data::ConversationMessage]) -> Option<&str> {
+    messages
+        .iter()
+        .rev()
+        .take_while(|m| m.role != "user")
+        .find(|m| !m.text.trim().is_empty())
+        .map(|m| m.text.as_str())
+}
+
 fn clean_extracted_lines(raw_lines: &[String]) -> Vec<String> {
+    let raw_lines = before_tool_card(raw_lines);
     let mut lines: Vec<String> = raw_lines.iter().map(|l| l.trim_end().to_string()).collect();
 
-    // Trim leading blank lines and leading thinking headers (`∴ Thought for ...` / `∴ Thinking…`).
+    // Trim leading blank lines, thinking headers (`∴ Thought for ...`), and working status lines.
     let mut start = 0usize;
     while start < lines.len() {
         let trimmed = lines[start].trim();
-        if trimmed.is_empty() || is_thinking_header(trimmed) {
+        if trimmed.is_empty()
+            || is_thinking_header(trimmed)
+            || extract_working_status_line(trimmed).is_some()
+        {
             start += 1;
         } else {
             break;
@@ -386,8 +715,11 @@ fn clean_extracted_lines(raw_lines: &[String]) -> Vec<String> {
     }
     lines.drain(..start);
 
-    // Trim trailing blank lines.
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+    // Trim trailing blank lines and transient working status lines.
+    while lines
+        .last()
+        .is_some_and(|l| l.trim().is_empty() || extract_working_status_line(l.trim()).is_some())
+    {
         lines.pop();
     }
     if lines.is_empty() {
@@ -496,7 +828,7 @@ fn stitch_scrolled_stream(prev_streaming: &str, visible_lines: &[String]) -> Str
                 let p = prev_slice[k].trim();
                 let v = visible_lines[vis_start + k].trim();
                 if k + 1 == overlap {
-                    if p != v && !(p.chars().count() >= 4 && v.starts_with(p)) {
+                    if p != v && !((overlap > 1 || p.chars().count() >= 4) && v.starts_with(p)) {
                         matched = false;
                         break;
                     }
@@ -517,13 +849,38 @@ fn stitch_scrolled_stream(prev_streaming: &str, visible_lines: &[String]) -> Str
     prev_streaming.to_string()
 }
 
-fn is_already_persisted(extracted: &str, persisted: &str) -> bool {
+/// Returns true when `extracted` (from a live VT screen) is already represented in
+/// `persisted` (from the on-disk transcript), accounting for terminal soft-wrapping
+/// (especially CJK wraps where newlines split words without spaces), stale truncated
+/// streaming snapshots, and rendered vs raw Markdown syntax differences.
+pub fn is_already_persisted(extracted: &str, persisted: &str) -> bool {
     let ext_norm = collapse_ws(extracted);
     let per_norm = collapse_ws(persisted);
     if ext_norm.is_empty() || per_norm.is_empty() {
         return false;
     }
-    ext_norm == per_norm || per_norm.contains(&ext_norm)
+    if ext_norm == per_norm || per_norm.contains(&ext_norm) {
+        return true;
+    }
+    // Whitespace-free comparison handles CJK line wraps (`写文档\n都可以。` vs `写文档都可以。`)
+    // and partial/truncated streaming snapshots (`写文档` vs `写文档都可以。`).
+    let ext_compact: String = ext_norm.chars().filter(|c| !c.is_whitespace()).collect();
+    let per_compact: String = per_norm.chars().filter(|c| !c.is_whitespace()).collect();
+    if !ext_compact.is_empty()
+        && (per_compact == ext_compact
+            || (ext_compact.chars().count() >= 4 && per_compact.contains(&ext_compact)))
+    {
+        return true;
+    }
+    // Markdown-stripped comparison handles terminals that strip `**`, `` ` ``, `#`, etc.
+    let strip_md = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '`' | '*' | '_' | '#' | '>'))
+            .collect()
+    };
+    let ext_md = strip_md(&ext_norm);
+    let per_md = strip_md(&per_norm);
+    ext_md.chars().count() >= 8 && (per_md == ext_md || per_md.contains(&ext_md))
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -552,6 +909,66 @@ mod tests {
 
     fn lines(raw: &[&str]) -> Vec<String> {
         raw.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn pi_tool_frame_never_repeats_markdown_or_exposes_tool_payload() {
+        let screen = lines(&[
+            "❯ 不要特殊样式",
+            " 抱歉，我误解了范围。@文件 和 /skill 都按普通正文显示。",
+            " 补全照常用。",
+            "",
+            " ● codemode",
+            "   let b=load('b');",
+            "   └ ✓ edit { args }",
+            "   ==> text 1/5 <==",
+            "   Successfully replaced 1 block",
+        ]);
+        let persisted = "抱歉，我误解了范围。`@文件` 和 `/skill` 都按普通正文显示。补全照常用。";
+        let res =
+            extract_live_chat_stream(&screen, Some("不要特殊样式"), "", Some(persisted), false);
+        assert!(res.already_persisted && res.text.is_empty(), "{res:?}");
+        let live = extract_live_chat_stream(&screen, Some("不要特殊样式"), "", None, false);
+        assert!(live.text.ends_with("补全照常用。"), "{live:?}");
+        let scrolled =
+            extract_live_chat_stream(&screen[2..], Some("不要特殊样式"), &live.text, None, false);
+        assert_eq!(scrolled.text, live.text);
+    }
+
+    #[test]
+    fn tool_boundaries_preserve_markdown_and_ordinary_bullets() {
+        let body = lines(&[
+            "• Read the instructions",
+            "• Write a test",
+            "```text",
+            "● codemode",
+            "```",
+        ]);
+        assert_eq!(before_tool_card(&body), body);
+        for header in ["● codemode", "⏺ Bash(ls)", "● read src/lib.rs"] {
+            let frame = lines(&["Answer", header, "private tool output"]);
+            assert_eq!(before_tool_card(&frame), &frame[..1]);
+        }
+    }
+
+    #[test]
+    fn pi_working_and_tool_summary_are_not_reply_text() {
+        for glyph in ["◊", "◇", "⋄", "⠋", "•"] {
+            let screen = lines(&[
+                "❯ question",
+                "Reading 1 file, running 1 shell command…",
+                "  └ $ rg -n secret",
+                "      more arguments",
+                "",
+                &format!("{glyph} Working… (7m 49s · ↓ 10k tokens)"),
+            ]);
+            let result = extract_live_chat_stream(&screen, Some("question"), "", None, false);
+            assert_eq!(result.text, "");
+            assert_eq!(
+                result.working_status.as_deref(),
+                Some("Working… (7m 49s · ↓ 10k tokens)")
+            );
+        }
     }
 
     #[test]
@@ -688,6 +1105,58 @@ mod tests {
         assert!(matches!(
             stabilize_streaming_markdown(closed),
             Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn strips_pi_working_indicator_and_captures_working_status() {
+        let screen = lines(&[
+            " 你好",
+            "• Working... (8s · thinking with max effort)",
+            "────────────────────────────────────────",
+            "",
+            "────────────────────────────────────────",
+            "Codes │ glm-5 · max │ 12%",
+        ]);
+        let res = extract_live_chat_stream(&screen, Some("你好"), "", None, false);
+        assert!(
+            res.text.is_empty(),
+            "working status line must never leak into chat_streaming_text: {:?}",
+            res.text
+        );
+        assert_eq!(
+            res.working_status.as_deref(),
+            Some("Working... (8s · thinking with max effort)")
+        );
+        assert!(!res.turn_completed);
+    }
+
+    #[test]
+    fn deduplicates_cjk_wrapped_and_truncated_snapshots_against_persisted() {
+        let persisted =
+            "在的，有什么需要帮忙的？直接说需求就行——排查问题、改代码、查数据、写文档都可以。";
+        // Case 1: soft-wrapped across two terminal lines (no spaces in CJK)
+        let wrapped_screen = lines(&[
+            " 在吗",
+            "⏺  在的，有什么需要帮忙的？直接说需求就行——排查问题、改代码、查数据、写文档",
+            "   都可以。",
+            "────────────────────────────────────────",
+            "",
+            "────────────────────────────────────────",
+        ]);
+        let res1 =
+            extract_live_chat_stream(&wrapped_screen, Some("在吗"), "", Some(persisted), false);
+        assert!(res1.text.is_empty());
+        assert!(res1.already_persisted);
+
+        // Case 2: truncated stale streaming snapshot
+        let truncated = "在的，有什么需要帮忙的？直接说需求就行——排查问题、改代码、查数据、写文档";
+        assert!(is_already_persisted(truncated, persisted));
+
+        // Case 3: markdown markers stripped on terminal screen
+        assert!(is_already_persisted(
+            "Use cargo test to verify changes.",
+            "Use `cargo test` to **verify** changes."
         ));
     }
 }

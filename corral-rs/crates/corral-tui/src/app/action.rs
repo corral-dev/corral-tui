@@ -41,6 +41,11 @@ pub enum Action {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
+    ChatImageSaved {
+        key: String,
+        id: u64,
+        result: Result<String, String>,
+    },
     Resize,
     FocusChanged(bool),
     // Background completion events
@@ -218,6 +223,12 @@ pub enum Effect {
     ForwardPaste {
         tmux_name: String,
         text: String,
+    },
+    SaveChatImage {
+        key: String,
+        id: u64,
+        cwd: String,
+        image_bytes: Vec<u8>,
     },
     ForwardPastedImage {
         tmux_name: String,

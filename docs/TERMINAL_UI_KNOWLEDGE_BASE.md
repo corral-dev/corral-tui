@@ -20,9 +20,18 @@ Rust 迁移版（`corral-tui-rs`）不得擅自替换或删减原 Python 版的�
 - **默认聊天模式与 Chat ↔ Agent TUI 切换（`corral-tui`，2026-12-16 机主拍板，取代旧静态会话预览）**：
   - **视图收口**：移除旧的只读「静态会话预览」模式，所有非 Shell Agent 会话统一拥有 **Chat（聊天模式，默认）** 与 **Agent TUI（实时内嵌终端）** 两种视图并可随时互切（Project Shell `shell:*` 保持纯终端）。按会话记忆视图选择，外部终端运行中（`live && hosted_tmux_name.is_none()`）保持只读 Chat 模式不另起进程；`^s Settings` 提供全局默认视图（`Chat` / `Agent TUI`，持久化至 `layout_meta.default_pane_mode`）与 `Show Agent Activity` 开关（持久化至 `layout_meta.show_agent_activity`，默认开启）。
   - **切换入口（遵守 2026-12-08 主屏 6 键契约，零隐藏全局键）**：每个非 Shell 格底条右侧提供可点击模式切换按钮（宽格显示分段 `[ Chat │ >_ TUI ]`，窄格收缩为单目标按钮 `[ >_ TUI ]` / `[ Chat ]`）；`^t Actions` 弹窗置顶首项为 `Switch to Agent Terminal` / `Switch to Chat View`。切到 Agent TUI 时若会话未托管则自动 `resume`；切回 Chat 时保留底层 tmux 托管不中止。
+  - **图片粘贴**：Chat 将已保存的图片附到当前会话草稿，输入框和用户气泡按顺序显示 `[image #1]`、`[image #2]`。光标在正文开头时退格移除最后一张。发送时才把图片路径和正文一起交给助手；只读会话不接收粘贴，Agent TUI 保留直接转发。
+  - **弹窗滚轮统一规则**：支持 ↑/↓ 的弹窗和浮层必须同时支持鼠标滚轮，复用相同的选中、边界、跳过不可选行和翻页逻辑。最上层弹窗独占滚轮；新建会话按指针所在列导航；`/` 和 `@` 补全在整个可见框内接收滚轮，到顶或到底也不穿透聊天。短窗口中选中项保持可见，点击按滚动后的实际行命中。滚动不插入、不确认、不启动会话。
+  - **正文样式**：输入框和已发送的用户气泡中，`/skill`、`@文件` 和图片占位符均沿用普通正文的前景色、底色和字重。保留 `/` 和 `@` 补全。
   - **字符 UI 聊天排版（对齐 Mac 客户端）**：宽格（≥100 列）正文与输入框收敛于居中可读列（上限 92 列），窄分屏自适应满宽留 1 列左右边距。用户消息采用无框柔和松绿底色块（Dark `#1C382E` / Light `#D7EADE`，宽格右对齐、≤56 列窄格左缩进），助手回复为纯画布无框 Markdown 正文，代码块采用浅抬升底色 + 左侧 `▎` 竖条（无右框线，保证拖选复制零边框字符污染），按时间间隔插入居中淡色时间戳分割线。
+  - **消息视觉间距**：用户气泡从正文首、末行分别向外保留上下各 **半个字符格**的气泡底色（`▄` / `▀`），保留原圆角。两条相邻用户气泡之间由两条封边露出的半格底色组成一整格，不再添加空行；相邻助手正文仍间隔一整格。用户与助手相邻时保留一整行空白，不挤压助手正文，连同气泡边缘露出的半格，视觉间距为一格半。间距以终端实际绘制的主体边缘为准；不可见的空 Markdown 不另占分隔行，正文内部段落间距保持不变。
+  - **消息选择**：拖选高光仅覆盖正文，不应用于左右留白或用户气泡装饰。
+  - **Working 状态**：包括 `◊ Working…` 在内的工作状态紧贴输入框上沿，状态上方固定空一行，不随正文滚动，不遮挡末行；只显示前置转圈和状态文字，末尾不绘制竖线。同一工作回合内，转圈换帧、空帧、只有标题或括号未闭合的帧不清空已有耗时和 token 数；新完整值立即更新，回合结束或切换会话后不沿用。输入框软换行处的光标跟随下一行首字符。
+  - **当前模型**：与 Apple 端共用模型解析。Pi 新会话在无历史时可使用本会话实时终端的模型状态行；没有证据时显示中性的 Model/模型入口，仍可打开选择器。全局默认值不作为活跃模型证据，历史加载后由共享解析器接管。
+  - **增量刷新**：无可靠文件指纹时比较近期消息正文和工具状态、输出，等长替换也需刷新。重发相同提问时，旧记录不能消除本轮待确认的气泡。
+  - **实时正文边界**：TUI 和 Apple 宿主通过 `corral-core/src/chat_projection.rs` 共用 SeshKit 活动到有序消息与工具的投影，展示和传输在各自端适配。本地 Chat 在历史写入前必须逐步展示正在生成的回复。Pi 只预览当前回合明确标记的助手正文及其缩进续行；首行滚出后按重叠正文衔接，工具、思考和状态行不进入正文。历史到达后由共享投影接管，迟到的快照不得再追加。每次改动须在同一个 Pi 长文回归中验证首段可见、后续增长、跨屏续写、工具隔离、落盘去重，并保留 Working 连续帧检查。去重不跨用户回合；保留正文里的代码块和普通列表。连续粘贴按操作顺序编号，保存未完成时不发送残缺消息。
   - **默认收起工具调用与居中两级浮层**：连续工具调用归并为单行中性活动胶囊（`▸ ⚙ N steps · …` / 运行中 `⠋ ⚙ Running …` / 失败 `▸ ⚠ …`），避免行内展开引发对话跳动或撑爆窄分屏。点击胶囊或在浏览态 `Tab` 选中后按 `Enter`/`Space` 打开居中两级 `Modal::ToolActivity` 浮层（一级紧凑步骤列表 → 二级完整 Input/Output 详情，支持 diff `+`/`-` 着色、`y` 复制、`Esc` 逐级返回/关闭、点击外部直接关闭）。
-  - **聊天输入框与焦点路由**：替代旧只读 3 行 Resume 框，位于 Chat 格底条正上方（自动 1–5 行增高，小高度保护至少 1 行正文，硬件光标精确锚定插入点以对齐 CJK IME 候选框）。`Enter` 发送（已结束会话自动后台 `resume` 并投递，保持在 Chat 视图；运行中通过 `corral_core::control::bound_asc_backend` 投递），`Shift+Enter`/`Alt+Enter`/`Ctrl+J` 换行，空草稿 `↑`/`↓` 翻阅本会话历史提示词；运行中右下角提供 `[■ Stop]` 中断按钮。进入 Chat 格默认聚焦输入框（`PgUp`/`PgDn` 与鼠标滚轮直接滚对话流，离底浮出 `[↓ Latest]` 按钮），按 `Esc` 切到对话浏览态（`↑`/`↓` 滚动、`Tab` 跳工具胶囊、`i` 回输入框、再按 `Esc` 回侧栏）。
+  - **聊天输入框与焦点路由**：替代旧只读 3 行 Resume 框，位于 Chat 格底条正上方（自动 1–5 行增高，小高度保护至少 1 行正文，硬件光标精确锚定插入点以对齐 CJK IME 候选框）。`Enter` 发送（已结束会话自动后台 `resume` 并投递，保持在 Chat 视图；运行中通过 `corral_core::control::bound_asc_backend` 投递），`Shift+Enter`/`Alt+Enter`/`Ctrl+J` 换行，空草稿 `↑`/`↓` 翻阅本会话历史提示词；运行中 `[■ Stop]` 固定在可见输入末行右侧，只有末行给按钮让位。输入框高度、绘制和光标使用同一份布局；文字超出首行含按钮容量时立即增加一行。进入 Chat 格默认聚焦输入框（`PgUp`/`PgDn` 与鼠标滚轮直接滚对话流，离底浮出 `[↓ Latest]` 按钮），按 `Esc` 切到对话浏览态（`↑`/`↓` 滚动、`Tab` 跳工具胶囊、`i` 回输入框、再按 `Esc` 回侧栏）。
 
 ## §0 目录索引
 
@@ -976,6 +985,8 @@ assert that the reporting user's other computer has already upgraded.
 - **AI 易错点**【侧边栏逻辑碰右栏必须容忍右栏不存在】内嵌不可用（`embed_ok=False`，如管道运行）时 `SplitPaneArea` 根本不在 DOM 里，`_split_area()` 会抛 `NoMatches`。任何在侧边栏事件里回头查右栏状态的新逻辑都要先看 `embed_ok` 并兜异常，否则纯列表模式下点一下卡片就整个崩掉（本域单测里有 `embed_ok=False` 的用例会抓到，但只跑 embed 相关用例时看不出来）。
 - 【输入蒙版】焦点在侧边栏且右栏是活着的实时会话时，该格压暗并在底条写明输入未接管；焦点在任一格内时都不压暗。回车或单击已托管会话后，自动聚焦时立刻声明右栏已接管输入，并一直保留到真实焦点事件抵达；中途任一延迟刷新都不得重新压暗。压暗只是提示，不阻断滚轮和鼠标选词。
 - 【边界】本域仅将进行中会话交给 `EmbedPane`。tmux 抓帧、控制通道、鼠标协议、主题注入和输入转发的协议细节转至“内嵌实时终端”领域，不要为改主屏而跨层复制实现。
+- **AI 易错点**【Chat 模式流式去重、Working 贴底与 Stop 按钮生命周期】`chat_stream.rs` 的 `is_already_persisted()` 必须在空白折叠之外同时做去空白（覆盖中文软换行与截断快照）和去 Markdown 标记对比，并在命中时立刻清空 `chat_streaming_text`、`chat_stream_anchor_prompt`、`chat_working_status` 与 `chat_sending`（辅以 `build_chat_lines()` 渲染期去重）；运行时 `• Working...` 状态行必须经 `extract_working_status_line()` 剥离并固定绘制在输入框正上方底部行，不得混入正文；回合落盘（`Action::ConversationLoaded`）与托管结束（`Action::WorkspaceReloaded`）必须同步清空 `chat_sending`、`chat_working_status` 与 `AttentionDot::Working`，`render_chat_composer()` 需校验 `pane.tmux_name.is_some()` 且 `s.live` 才显示 `[■ Stop]`。
+- **AI 易错点**【模型角标推理强度去重与 ModelPicker 匹配】`corral-core` 的 `resolve_session_model_state()` 必须返回归一化后的 `(current_model, current_effort)` 而非原始未拆分字符串，`extract_history_model()` 必须跳过 Claude JSONL 末尾的 `<synthetic>` 占位模型，`normalize_selection()` 需对 Pi 拆分 `:effort` 后缀；TUI 侧 `split_embedded_effort()` 在拆去内嵌强度时必须保留 `gpt-5.1-codex-max` 等模型名本身的 `-max` 并在 `display_parts()` 做词级去重；`SessionModelInfo::matches_option()` 需同时匹配 `id`/`label`/`variant_ids`/剥离强度基名以防 `●` 光标错位回第 0 项，ModelPicker 宽度上限保持 `76` 列以防 Codex 7 档强度被截断。
 
 ## §7 常见易忽略条件与验证路径
 
@@ -992,6 +1003,8 @@ python3 -m unittest discover -s tests -p 'test_ui.py' -v
 改动 `run_app()` / `restore_terminal()` 时额外跑 `python3 -m unittest tests.test_ui.InterruptTerminalRestoreTests -v`，确认强停吞掉 KeyboardInterrupt 且关闭序列含 SGR 鼠标与备用屏。
 
 2. 截图验收（界面变更必做）：
+
+Rust Chat 间距验收：用实际安装入口 `corral tui` 在隔离 PTY 中打开合成对话，截取真实终端画面（不使用 ANSI 转图），沿气泡的实色部分与消息之间的面板底色采样。覆盖用户→用户、用户→助手、助手→助手、助手→用户，含换行气泡和不应撑开间距的空 Markdown；区分半格内边距、独立空行和从实际可见边缘计算的视觉间距，不能只数逻辑行。
 
 ```bash
 python3 docs/screenshots/capture.py

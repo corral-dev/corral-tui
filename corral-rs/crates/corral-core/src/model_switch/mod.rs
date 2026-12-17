@@ -211,7 +211,11 @@ fn extract_history_model(v: &Value, rt: &str) -> Option<String> {
         .or_else(|| v.pointer("/payload/model"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("<synthetic>")
+                && !s.eq_ignore_ascii_case("synthetic")
+        })?;
     if rt != "pi" || raw_model.contains('/') {
         return Some(raw_model.to_string());
     }
@@ -518,7 +522,10 @@ pub fn resolve_session_model_with_overrides_path(
     } else {
         resolve_session_model_from_history(&rt, history_path, override_model, override_effort)
     };
-    if model.is_some() {
+    // Pi may choose a provider-specific fallback, a project override, or a
+    // launch-time model even when its global default names a different model.
+    // Until Pi records the actual selection, a default is not session evidence.
+    if model.is_some() || rt == "pi" {
         return (model, effort);
     }
     let (default_model, default_effort) = resolve_runtime_default_model(&rt);
@@ -751,13 +758,35 @@ pub fn normalize_selection(
             (clean_m, clean_e)
         }
         "pi" => {
-            let low = m_val.to_ascii_lowercase();
+            let stripped_pi = m_val.rsplit_once(':').and_then(|(base, suffix)| {
+                let eff = match suffix.trim().to_ascii_lowercase().as_str() {
+                    "off" | "none" => Some("off"),
+                    "minimal" | "min" => Some("minimal"),
+                    "low" => Some("low"),
+                    "medium" | "med" => Some("medium"),
+                    "high" => Some("high"),
+                    "xhigh" | "x-high" | "extra_high" | "extra-high" => Some("xhigh"),
+                    "max" => Some("max"),
+                    "ultra" => Some("ultra"),
+                    _ => None,
+                }?;
+                let base = base.trim();
+                (!base.is_empty()).then(|| (base.to_string(), eff.to_string()))
+            });
+            if let Some((base, eff)) = stripped_pi {
+                clean_m = Some(base);
+                if clean_e.is_none() {
+                    clean_e = Some(eff);
+                }
+            }
+            let cur_m = clean_m.as_deref().unwrap_or("");
+            let low = cur_m.to_ascii_lowercase();
             for entry in catalog {
                 if entry.id.eq_ignore_ascii_case(&low) {
                     return (Some(entry.id.clone()), clean_e);
                 }
             }
-            if !m_val.contains('/') {
+            if !cur_m.contains('/') {
                 let suffix = format!("/{low}");
                 let matches: Vec<&str> = catalog
                     .iter()
@@ -908,7 +937,9 @@ pub fn resolve_session_model_state(
         cur_effort.as_deref(),
         allow_blocking,
     );
-    (cur_model, cur_effort, catalog)
+    let norm_model = non_empty_str(catalog.get("current_model")).or(cur_model);
+    let norm_effort = non_empty_str(catalog.get("current_effort")).or(cur_effort);
+    (norm_model, norm_effort, catalog)
 }
 
 pub fn discover_runtime_models(

@@ -93,16 +93,13 @@ pub fn render_right_area(frame: &mut Frame, area: Rect, app: &mut AppState) {
     }
 }
 
-fn chat_column_bounds(area: Rect) -> (u16, usize) {
-    let w = area.width as usize;
-    if w >= 100 {
-        let col_w = 92usize;
-        let pad_left = (w - col_w) / 2;
-        (area.x + pad_left as u16, col_w)
+fn chat_column(width: usize) -> (usize, usize) {
+    if width >= 100 {
+        let col_w = 92;
+        ((width - col_w) / 2, col_w)
     } else {
-        let pad = usize::from(w >= 10);
-        let col_w = w.saturating_sub(pad * 2).max(12.min(w));
-        (area.x + pad as u16, col_w)
+        let pad = usize::from(width >= 10);
+        (pad, width.saturating_sub(pad * 2).max(12.min(width)))
     }
 }
 
@@ -123,12 +120,12 @@ fn wrap_composer_lines(
     let mut cursor_placed = false;
 
     for (bi, ch) in text.char_indices() {
-        if !cursor_placed && bi == clamped_cursor {
-            cursor_row = lines.len();
-            cursor_col = cur_w;
-            cursor_placed = true;
-        }
         if ch == '\n' {
+            if bi == clamped_cursor {
+                cursor_row = lines.len();
+                cursor_col = cur_w;
+                cursor_placed = true;
+            }
             lines.push(std::mem::take(&mut cur_line));
             cur_w = 0;
             continue;
@@ -137,11 +134,11 @@ fn wrap_composer_lines(
         if cur_w + cw > max_w && !cur_line.is_empty() {
             lines.push(std::mem::take(&mut cur_line));
             cur_w = 0;
-            if !cursor_placed && bi == clamped_cursor {
-                cursor_row = lines.len();
-                cursor_col = 0;
-                cursor_placed = true;
-            }
+        }
+        if bi == clamped_cursor {
+            cursor_row = lines.len();
+            cursor_col = cur_w;
+            cursor_placed = true;
         }
         cur_line.push(ch);
         cur_w += cw;
@@ -152,6 +149,85 @@ fn wrap_composer_lines(
     }
     lines.push(cur_line);
     (lines, cursor_row, cursor_col)
+}
+
+#[test]
+fn composer_cursor_tracks_wrapped_character() {
+    for (text, cursor) in [("abcdx", 4), ("abc图", 3), ("中文a", 6)] {
+        let (_, row, col) = wrap_composer_lines(text, cursor, 4);
+        assert_eq!((row, col), (1, 0));
+    }
+    assert_eq!(wrap_composer_lines("ab\nc", 2, 4).2, 2);
+}
+
+struct ChatComposerLayout {
+    lines: Vec<String>,
+    cursor_row: usize,
+    cursor_col: usize,
+    stop_label: Option<String>,
+}
+
+impl ChatComposerLayout {
+    fn new(
+        text: &str,
+        cursor: usize,
+        field_w: usize,
+        stop_label: Option<String>,
+        available_rows: u16,
+    ) -> Self {
+        let text_w = field_w.saturating_sub(2);
+        let stop_label = stop_label.filter(|s| field_w > s.width() + 5);
+        let last_w = text_w.saturating_sub(stop_label.as_deref().map_or(0, str::width));
+        let wrap_w = if available_rows <= 1 { last_w } else { text_w };
+        let (mut lines, mut cursor_row, mut cursor_col) = wrap_composer_lines(text, cursor, wrap_w);
+        if last_w < wrap_w {
+            // Moving the button to a new final row releases the entire previous row.
+            // Reserve that row at the first column exceeding the single-row budget.
+            if lines.last().is_some_and(|line| line.width() > last_w) {
+                lines.push(String::new());
+            }
+            // The insertion caret after a full-width final line belongs on the next row.
+            if cursor_row + 1 < lines.len() && cursor_col >= text_w && cursor == text.len() {
+                cursor_row += 1;
+                cursor_col = 0;
+            }
+        }
+        Self {
+            lines,
+            cursor_row,
+            cursor_col,
+            stop_label,
+        }
+    }
+}
+
+fn chat_selectable_columns(line: &Line<'_>, pal: &Palette) -> Option<(usize, usize)> {
+    if let [lead, left, pad, right] = line.spans.as_slice() {
+        let corner = Style::default().fg(pal.chat_user_bg).bg(pal.background);
+        let fill = match (left.content.as_ref(), right.content.as_ref()) {
+            ("▗", "▖") => Some('▄'),
+            ("▝", "▘") => Some('▀'),
+            _ => None,
+        };
+        if lead.content.trim().is_empty()
+            && [left, pad, right].iter().all(|span| span.style == corner)
+            && fill.is_some_and(|fill| pad.content.chars().all(|ch| ch == fill))
+        {
+            return None;
+        }
+    }
+    let mut column = 0;
+    let mut first = None;
+    let mut end = 0;
+    for ch in line.spans.iter().flat_map(|span| span.content.chars()) {
+        let width = ch.width().unwrap_or(0);
+        if width > 0 && !ch.is_whitespace() {
+            first.get_or_insert(column);
+            end = column + width - 1;
+        }
+        column += width;
+    }
+    first.map(|start| (start, end))
 }
 
 fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: usize) {
@@ -170,21 +246,37 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
     let session_key_owned = app.panes[idx].session_key.clone();
     let is_external_readonly = app.is_pane_external_readonly(idx);
 
-    let (col_x, col_w) = chat_column_bounds(area);
-    let composer_h: u16 = if !is_chat || area.height < 5 {
-        0
-    } else if is_external_readonly {
-        1
-    } else {
-        let draft_text = app
+    let (col_pad, col_w) = chat_column(area.width as usize);
+    let col_x = area.x + col_pad as u16;
+    let composer = if is_chat && area.height >= 5 && !is_external_readonly {
+        let (draft_text, cursor_byte) = app
             .chat_drafts
             .get(&session_key_owned)
-            .map(|d| d.text.as_str())
-            .unwrap_or("");
-        let inner_w = col_w.saturating_sub(2).max(8);
-        let (wrapped, _, _) = wrap_composer_lines(draft_text, draft_text.len(), inner_w);
-        let visible_lines = wrapped.len().clamp(1, 5) as u16;
-        (visible_lines + 2).min(area.height.saturating_sub(3))
+            .map(|d| d.display())
+            .unwrap_or_default();
+        let pane = &app.panes[idx];
+        let is_running = pane.chat_sending
+            || (pane.tmux_name.is_some()
+                && (!pane.chat_streaming_text.is_empty()
+                    || pane.chat_working_status.is_some()
+                    || app.lookup_session(&session_key_owned).is_some_and(|s| {
+                        s.live && s.hosted_tmux_name.is_some() && s.dot == AttentionDot::Working
+                    })));
+        let stop = is_running.then(|| format!(" [{}]", app.lang.chat_stop_btn()));
+        Some(ChatComposerLayout::new(
+            &draft_text,
+            cursor_byte,
+            col_w,
+            stop,
+            area.height.saturating_sub(5),
+        ))
+    } else {
+        None
+    };
+    let composer_h = if let Some(layout) = &composer {
+        (layout.lines.len().clamp(1, 5) as u16 + 2).min(area.height.saturating_sub(3))
+    } else {
+        u16::from(is_chat && is_external_readonly && area.height >= 5)
     };
 
     let content_rect = Rect::new(area.x, area.y, area.width, area.height - 1 - composer_h);
@@ -202,6 +294,7 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
             idx,
             pane_has_kbd,
             is_external_readonly,
+            composer.as_ref(),
         );
     }
 
@@ -324,7 +417,6 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                 {
                     pane.detail_stick_bottom = true;
                 }
-                pane.preview_total_lines = chat_lines.len();
                 pane.preview_prompt_anchors = anchors;
                 pane.chat_tool_groups = tool_groups;
                 if let Some(sel) = pane.chat_selected_tool_group {
@@ -343,8 +435,21 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                 pane.chat_cache_streaming_hash = stream_hash;
                 app.preview_plain_stamp.remove(&idx);
             }
-            let total_lines = app.panes[idx].preview_total_lines;
-            let view_h = content_rect.height as usize;
+            let show_working = content_rect.height >= 2
+                && (app.panes[idx].chat_sending
+                    || (app.panes[idx].tmux_name.is_some()
+                        && (app.panes[idx].chat_working_status.is_some()
+                            || (s.live
+                                && s.hosted_tmux_name.is_some()
+                                && s.dot == AttentionDot::Working))));
+            // Include the footer in the scroll extent used by wheel and keyboard.
+            // Reuse the last paragraph gap instead of doubling it.
+            let reserved = if show_working { 2 } else { 0 };
+            let cached = &app.panes[idx].preview_cached_lines;
+            let trailing_gap = show_working && cached.last().is_some_and(|l| l.width() == 0);
+            let total_lines = cached.len().saturating_sub(usize::from(trailing_gap));
+            app.panes[idx].preview_total_lines = total_lines + reserved;
+            let view_h = (content_rect.height as usize).saturating_sub(reserved);
             let max_scroll = total_lines.saturating_sub(view_h);
             if max_scroll == 0 {
                 app.panes[idx].detail_stick_bottom = true;
@@ -364,7 +469,7 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                         || st.3 != total_lines
                 });
             if need_plain {
-                let end = (offset + view_h).min(app.panes[idx].preview_cached_lines.len());
+                let end = (offset + view_h).min(total_lines);
                 let plain: Vec<String> = app.panes[idx].preview_cached_lines[offset..end]
                     .iter()
                     .map(|l| {
@@ -383,7 +488,7 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
 
             let buf = frame.buffer_mut();
             let cached = &app.panes[idx].preview_cached_lines;
-            let end = (offset + view_h).min(cached.len());
+            let end = (offset + view_h).min(total_lines);
             let mut row_i = 0usize;
             for line in &cached[offset..end] {
                 let y = content_rect.y + row_i as u16;
@@ -392,9 +497,10 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                     if r < r0 || r > r1 {
                         None
                     } else {
-                        let s0 = if r == r0 { c0 as usize } else { 0 };
-                        let s1 = if r == r1 { c1 as usize } else { usize::MAX };
-                        Some((s0, s1))
+                        let (text_left, text_right) = chat_selectable_columns(line, &pal)?;
+                        let s0 = if r == r0 { c0 as usize } else { 0 }.max(text_left);
+                        let s1 = if r == r1 { c1 as usize } else { usize::MAX }.min(text_right);
+                        (s0 <= s1).then_some((s0, s1))
                     }
                 });
                 draw_line_direct(
@@ -438,15 +544,25 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                 }
             }
 
-            // Dynamic bottom overlay: [↓ Latest] pill when scrolled up, or quiet activity cue
+            // The status row belongs to the composer, never to the scrolling transcript.
             if content_rect.height >= 2 {
                 let bottom_y = content_rect.y + content_rect.height - 1;
+                let col_right = (col_x + col_w as u16).min(content_rect.x + content_rect.width);
+                let mut status_right = col_right;
+                if show_working {
+                    fill_rect(
+                        buf,
+                        Rect::new(content_rect.x, bottom_y - 1, content_rect.width, 2),
+                        pal.foreground,
+                        pal.background,
+                    );
+                }
                 if !app.panes[idx].detail_stick_bottom && offset < max_scroll {
                     let pill = format!(" {} ", app.lang.chat_latest_btn());
                     let pw = pill.width() as u16;
-                    let col_right = (col_x + col_w as u16).min(content_rect.x + content_rect.width);
-                    if col_right >= content_rect.x + pw {
+                    if col_right.saturating_sub(col_x) >= pw + if show_working { 12 } else { 0 } {
                         let px = col_right - pw;
+                        status_right = px;
                         draw_str(
                             buf,
                             px,
@@ -459,28 +575,26 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                             .chat_latest_rects
                             .push((Rect::new(px, bottom_y, pw, 1), idx));
                     }
-                } else if (app.panes[idx].chat_sending
-                    || (s.live && s.dot == AttentionDot::Working))
-                    && app.panes[idx].chat_streaming_text.trim().is_empty()
-                {
+                }
+                if show_working {
                     let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                     let tick = (std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_millis())
                         / 120) as usize;
                     let sp = frames[tick % frames.len()];
-                    let pulse = if (tick / 3).is_multiple_of(2) {
-                        "▍"
-                    } else {
-                        "▎"
-                    };
-                    let cue = format!(" {sp} {} {pulse}", app.lang.chat_activity_working());
+                    let status = app.panes[idx]
+                        .chat_working_status
+                        .as_deref()
+                        .unwrap_or(app.lang.chat_activity_working());
+                    let fitted =
+                        truncate_ellipsis(status, status_right.saturating_sub(col_x + 3) as usize);
                     draw_str(
                         buf,
                         col_x,
                         bottom_y,
-                        content_rect.x + content_rect.width,
-                        &cue,
+                        status_right,
+                        &format!(" {sp} {fitted}"),
                         CellStyle::bold(pal.primary, pal.background),
                     );
                 }
@@ -611,16 +725,16 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
         let tui_lbl = app.lang.tui_mode_label();
         let seg_chat = format!(" {chat_lbl} ");
         let seg_tui = format!(" {tui_lbl} ");
-        let seg_total_w = 1 + seg_chat.width() + 1 + seg_tui.width() + 1 + 1; // `[ Chat │ >_ TUI ] `
+        let seg_total_w = 1 + seg_chat.width() + 1 + seg_tui.width() + 1; // `[ Chat │ TUI ]` (close_btn has leading space)
         let single_target = if cur_mode == PaneViewMode::Chat {
             PaneViewMode::Terminal
         } else {
             PaneViewMode::Chat
         };
         let single_lbl = if single_target == PaneViewMode::Terminal {
-            format!("[ {tui_lbl} ] ")
+            format!("[ {tui_lbl} ]")
         } else {
-            format!("[ {chat_lbl} ] ")
+            format!("[ {chat_lbl} ]")
         };
 
         if usable_w >= seg_total_w + 10 {
@@ -656,7 +770,7 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                 idx,
                 PaneViewMode::Terminal,
             ));
-            draw_str(buf, x, by, right_edge_x, "] ", muted_st);
+            draw_str(buf, x, by, right_edge_x, "]", muted_st);
             right_edge_x = tx;
         } else if usable_w >= single_lbl.width() + 8 {
             let sw = single_lbl.width() as u16;
@@ -669,11 +783,9 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                 &single_lbl,
                 CellStyle::plain(pal.muted, bar_bg),
             );
-            app.hits.pane_mode_toggle_rects.push((
-                Rect::new(tx, by, sw.saturating_sub(1), 1),
-                idx,
-                single_target,
-            ));
+            app.hits
+                .pane_mode_toggle_rects
+                .push((Rect::new(tx, by, sw, 1), idx, single_target));
             right_edge_x = tx;
         }
     }
@@ -682,8 +794,21 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
     if is_chat && !is_shell {
         if let Some(info) = app.session_models.get(&session_key) {
             let avail_for_model = right_edge_x.saturating_sub(bar_rect.x + 1) as usize;
-            let full_badge = info.format_badge(false);
-            let compact_badge = info.format_badge(true);
+            let is_pi_without_model = info.model.is_none()
+                && app
+                    .lookup_session(&session_key)
+                    .is_some_and(|s| s.runtime == "pi");
+            let neutral = is_pi_without_model && !info.switching;
+            let full_badge = if neutral {
+                Some(app.lang.chat_model_label().to_owned())
+            } else {
+                info.format_badge(false)
+            };
+            let compact_badge = if neutral {
+                full_badge.clone()
+            } else {
+                info.format_badge(true)
+            };
             let chosen_lbl = full_badge
                 .as_deref()
                 .filter(|lbl| lbl.width() + 4 + 10 <= avail_for_model)
@@ -823,6 +948,7 @@ fn render_chat_composer(
     idx: usize,
     pane_has_kbd: bool,
     is_external_readonly: bool,
+    layout: Option<&ChatComposerLayout>,
 ) {
     let pal = app.palette;
     fill_rect(frame.buffer_mut(), area, pal.foreground, pal.background);
@@ -886,64 +1012,53 @@ fn render_chat_composer(
         return;
     }
 
-    let session_key = app.panes[idx].session_key.clone();
-    let is_running = app.panes[idx].chat_sending
-        || !app.panes[idx].chat_streaming_text.is_empty()
-        || app
-            .lookup_session(&session_key)
-            .is_some_and(|s| s.hosted_tmux_name.is_some() && s.dot == AttentionDot::Working);
-
+    let Some(layout) = layout else {
+        return;
+    };
     let buf = frame.buffer_mut();
-    let mut text_right = inner.x + inner.width;
-    if is_running {
-        let stop_lbl = format!(" [{}]", app.lang.chat_stop_btn());
-        let sw = stop_lbl.width() as u16;
-        if inner.width > sw + 5 {
-            let sx = inner.x + inner.width - sw;
-            draw_str(
-                buf,
-                sx,
-                inner.y,
-                inner.x + inner.width,
-                &stop_lbl,
-                CellStyle::bold(pal.error, pal.background),
-            );
-            app.hits
-                .chat_stop_rects
-                .push((Rect::new(sx, inner.y, sw, 1), idx));
-            text_right = sx;
-        }
+    let full_right = inner.x + inner.width;
+    let last_y = inner.y + inner.height - 1;
+    let mut last_right = full_right;
+    if let Some(label) = &layout.stop_label {
+        let width = label.width() as u16;
+        last_right -= width;
+        draw_str(
+            buf,
+            last_right,
+            last_y,
+            full_right,
+            label,
+            CellStyle::bold(pal.error, pal.background),
+        );
+        app.hits
+            .chat_stop_rects
+            .push((Rect::new(last_right, last_y, width, 1), idx));
     }
 
     let prompt_x = draw_str(
         buf,
         inner.x,
         inner.y,
-        text_right,
+        if last_y == inner.y {
+            last_right
+        } else {
+            full_right
+        },
         "› ",
         CellStyle::bold(
             if focused { pal.primary } else { pal.muted },
             pal.background,
         ),
     );
-    let text_w = text_right.saturating_sub(prompt_x) as usize;
-    if text_w == 0 {
-        return;
-    }
 
-    let (draft_text, cursor_byte) = app
-        .chat_drafts
-        .get(&session_key)
-        .map(|d| (d.text.as_str(), d.cursor_byte))
-        .unwrap_or(("", 0));
-
-    if draft_text.is_empty() {
+    if layout.lines.len() == 1 && layout.lines[0].is_empty() {
         let rt_name = app
-            .lookup_session(&session_key)
+            .lookup_session(&app.panes[idx].session_key)
             .map(|s| runtime_display_name(&s.runtime))
             .unwrap_or("Agent");
         let full_ph = app.lang.chat_composer_placeholder(rt_name);
         let short_ph = app.lang.chat_composer_short_placeholder(rt_name);
+        let text_w = last_right.saturating_sub(prompt_x) as usize;
         let ph = if full_ph.width() <= text_w {
             full_ph.as_str()
         } else {
@@ -954,7 +1069,7 @@ fn render_chat_composer(
             buf,
             prompt_x,
             inner.y,
-            text_right,
+            last_right,
             &clipped,
             CellStyle::plain(pal.muted, pal.background),
         );
@@ -962,31 +1077,28 @@ fn render_chat_composer(
             app.hits.chat_composer_cursor = Some((prompt_x, inner.y));
         }
     } else {
-        let (wrapped, cur_row, cur_col) = wrap_composer_lines(draft_text, cursor_byte, text_w);
         let vis_h = inner.height as usize;
-        let scroll_top = if cur_row >= vis_h {
-            cur_row + 1 - vis_h
-        } else {
-            0
-        };
+        let max_scroll = layout.lines.len().saturating_sub(vis_h);
+        let mut scroll_top = (layout.cursor_row + 1).saturating_sub(vis_h);
+        // When viewing the middle of a long draft, keep a caret that would
+        // land under Stop on the preceding full-width row where possible.
+        if vis_h > 1
+            && scroll_top < max_scroll
+            && layout.cursor_row + 1 == scroll_top + vis_h
+            && layout.cursor_col >= last_right.saturating_sub(prompt_x) as usize
+        {
+            scroll_top += 1;
+        }
         let plain_st = CellStyle::plain(pal.foreground, pal.background);
-        let skill_st = CellStyle::bold(pal.background, pal.primary);
-        let file_st = CellStyle::bold(pal.primary, pal.chat_capsule_bg);
-        for (vi, line_txt) in wrapped.iter().skip(scroll_top).take(vis_h).enumerate() {
+        for (vi, line_txt) in layout.lines.iter().skip(scroll_top).take(vis_h).enumerate() {
             let y = inner.y + vi as u16;
-            let mut cx = prompt_x;
-            for (seg, kind) in crate::app::chat_features::tokenize_composer_mentions(line_txt) {
-                let st = match kind {
-                    crate::app::chat_features::InlineTokenKind::Plain => plain_st,
-                    crate::app::chat_features::InlineTokenKind::Skill => skill_st,
-                    crate::app::chat_features::InlineTokenKind::File => file_st,
-                };
-                cx = draw_str(buf, cx, y, text_right, seg, st);
-            }
+            let right = if y == last_y { last_right } else { full_right };
+            draw_str(buf, prompt_x, y, right, line_txt, plain_st);
         }
         if focused {
-            let cy = inner.y + cur_row.saturating_sub(scroll_top) as u16;
-            let cx = (prompt_x + cur_col as u16).min(text_right.saturating_sub(1));
+            let cy = inner.y + layout.cursor_row.saturating_sub(scroll_top) as u16;
+            let right = if cy == last_y { last_right } else { full_right };
+            let cx = (prompt_x + layout.cursor_col as u16).min(right.saturating_sub(1));
             app.hits.chat_composer_cursor = Some((cx, cy));
         }
     }
@@ -1496,6 +1608,7 @@ fn build_chat_lines(
     out.push(Line::raw(""));
     let mut last_ts: Option<f64> = None;
     let mut pending_tools: Vec<ToolCallItem> = Vec::new();
+    let mut previous_was_user_bubble = false;
 
     let flush_tools = |pending: &mut Vec<ToolCallItem>,
                        out: &mut Vec<Line<'static>>,
@@ -1566,22 +1679,36 @@ fn build_chat_lines(
                         Span::styled(hhmm, muted_style),
                     ]));
                     out.push(Line::raw(""));
+                    previous_was_user_bubble = false;
                 }
             }
             last_ts = Some(ts);
         }
 
         if m.role == "user" {
+            let group_count = tool_groups.len();
             flush_tools(&mut pending_tools, &mut out, &mut tool_groups);
-            if is_human_user_prompt(&m.role, &m.text) {
-                anchors.push(out.len());
-            }
-            let raw_text = m.text.trim_end();
+            previous_was_user_bubble &= tool_groups.len() == group_count;
+            let (images, body) = crate::app::state::split_pasted_images(m.text.trim_end());
+            let compact;
+            let raw_text = if images.is_empty() {
+                body
+            } else {
+                compact = crate::app::state::image_labels(images.len()) + body;
+                compact.trim_end()
+            };
             if raw_text.is_empty() {
                 continue;
             }
-            // Rounded-rectangle pine-green bubble with top/bottom breathing rows,
-            // always right-aligned at any pane width.
+            if previous_was_user_bubble {
+                // The exposed halves of the previous lower cap and this upper cap
+                // already produce a whole row of visual separation.
+                out.pop();
+            }
+            if is_human_user_prompt(&m.role, &m.text) {
+                anchors.push(out.len());
+            }
+            // Rounded, right-aligned bubble with half-cell vertical padding.
             let max_bubble_w = if col_w > 56 {
                 (col_w * 72 / 100).max(24).min(col_w)
             } else {
@@ -1605,20 +1732,15 @@ fn build_chat_lines(
             let lead_spaces = " ".repeat(bubble_left);
             let bubble_style = Style::default().fg(pal.chat_user_fg).bg(pal.chat_user_bg);
             let cap_style = Style::default().fg(pal.chat_user_bg).bg(pal.background);
-            let inner_cap_w = bubble_w.saturating_sub(2);
-            // Top rounded edge row
-            out.push(Line::from(vec![
-                Span::raw(lead_spaces.clone()),
-                Span::styled(format!("▗{}▖", "▄".repeat(inner_cap_w)), cap_style),
-            ]));
-            let bubble_skill_style = Style::default()
-                .fg(pal.background)
-                .bg(pal.primary)
-                .add_modifier(Modifier::BOLD);
-            let bubble_file_style = Style::default()
-                .fg(pal.primary)
-                .bg(pal.chat_user_bg)
-                .add_modifier(Modifier::BOLD);
+            let edge_row = |left, fill: &str, right| {
+                Line::from(vec![
+                    Span::raw(lead_spaces.clone()),
+                    Span::styled(left, cap_style),
+                    Span::styled(fill.repeat(bubble_w.saturating_sub(2)), cap_style),
+                    Span::styled(right, cap_style),
+                ])
+            };
+            out.push(edge_row("▗", "▄", "▖"));
             // Padded message body rows (2-col left/right breathing room)
             for wl in wrapped_lines {
                 let lw = wl.width();
@@ -1627,44 +1749,56 @@ fn build_chat_lines(
                     Span::raw(lead_spaces.clone()),
                     Span::styled("  ".to_string(), bubble_style),
                 ];
-                for (seg, kind) in crate::app::chat_features::tokenize_composer_mentions(&wl) {
-                    let st = match kind {
-                        crate::app::chat_features::InlineTokenKind::Plain => bubble_style,
-                        crate::app::chat_features::InlineTokenKind::Skill => bubble_skill_style,
-                        crate::app::chat_features::InlineTokenKind::File => bubble_file_style,
-                    };
-                    row_spans.push(Span::styled(seg.to_string(), st));
-                }
+                row_spans.push(Span::styled(wl, bubble_style));
                 if right_pad > 0 {
                     row_spans.push(Span::styled(" ".repeat(right_pad), bubble_style));
                 }
                 out.push(Line::from(row_spans));
             }
-            // Bottom rounded edge row
-            out.push(Line::from(vec![
-                Span::raw(lead_spaces),
-                Span::styled(format!("▝{}▘", "▀".repeat(inner_cap_w)), cap_style),
-            ]));
+            out.push(edge_row("▝", "▀", "▘"));
             out.push(Line::raw(""));
+            previous_was_user_bubble = true;
         } else {
             if !m.tools.is_empty() {
                 pending_tools.extend(m.tools.iter().cloned());
             }
             let body = m.text.trim();
             if !body.is_empty() {
+                let group_count = tool_groups.len();
                 flush_tools(&mut pending_tools, &mut out, &mut tool_groups);
-                render_markdown_into(body, pad_left, col_w, fg_style, muted_style, pal, &mut out);
-                out.push(Line::raw(""));
+                previous_was_user_bubble &= tool_groups.len() == group_count;
+                let start = out.len();
+                render_chat_markdown_into(
+                    body,
+                    pad_left,
+                    col_w,
+                    fg_style,
+                    muted_style,
+                    pal,
+                    &mut out,
+                );
+                if out.len() > start {
+                    out.push(Line::raw(""));
+                    previous_was_user_bubble = false;
+                }
             }
         }
     }
 
     flush_tools(&mut pending_tools, &mut out, &mut tool_groups);
     let stream_body = streaming_text.trim();
-    if !stream_body.is_empty() {
+    let last_persisted_asst = if optimistic.is_empty() {
+        crate::app::chat_stream::current_reply(messages)
+    } else {
+        None
+    };
+    let stream_is_dup = !stream_body.is_empty()
+        && last_persisted_asst
+            .is_some_and(|la| crate::app::chat_stream::is_already_persisted(stream_body, la));
+    if !stream_body.is_empty() && !stream_is_dup {
         let stabilized = crate::app::chat_stream::stabilize_streaming_markdown(stream_body);
         let before_len = out.len();
-        render_markdown_into(
+        render_chat_markdown_into(
             &stabilized,
             pad_left,
             col_w,
@@ -1679,8 +1813,8 @@ fn build_chat_lines(
                     .spans
                     .push(Span::styled(" ▍", Style::default().fg(pal.primary)));
             }
+            out.push(Line::raw(""));
         }
-        out.push(Line::raw(""));
     }
     (out, anchors, tool_groups)
 }
@@ -1771,6 +1905,36 @@ fn parse_inline_md_spans(line: &str, base_style: Style, pal: &Palette) -> Vec<Sp
         spans.push(Span::styled(buf, base_style));
     }
     spans
+}
+
+// Blank Markdown formatting at visual block boundaries must not stack with the
+// chat separator; internal paragraph gaps and painted code rows are preserved.
+fn render_chat_markdown_into(
+    text: &str,
+    pad_left: usize,
+    body_w: usize,
+    fg_style: Style,
+    muted_style: Style,
+    pal: &Palette,
+    out: &mut Vec<Line<'static>>,
+) {
+    let start = out.len();
+    render_markdown_into(text, pad_left, body_w, fg_style, muted_style, pal, out);
+    let unpainted = |line: &Line<'_>| {
+        line.style.bg.is_none()
+            && line
+                .spans
+                .iter()
+                .all(|span| span.style.bg.is_none() && span.content.trim().is_empty())
+    };
+    while out.len() > start && out.last().is_some_and(unpainted) {
+        out.pop();
+    }
+    let leading = out[start..]
+        .iter()
+        .take_while(|line| unpainted(line))
+        .count();
+    out.drain(start..start + leading);
 }
 
 fn render_markdown_into(
@@ -2465,6 +2629,7 @@ fn render_composer_completion_popup(
     let px = col_x.max(content_rect.x);
     let py = content_rect.y + content_rect.height - popup_h;
     let popup_rect = Rect::new(px, py, popup_w, popup_h);
+    hits.chat_completion_popup = Some((popup_rect, comp.pane_idx));
     let bg = pal.panel;
     fill_rect(buf, popup_rect, pal.foreground, bg);
 

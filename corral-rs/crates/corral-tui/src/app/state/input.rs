@@ -1272,16 +1272,14 @@ Output:
                         KeyCode::Up | KeyCode::Char('k') => {
                             *cursor = cursor.saturating_sub(1);
                         }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            if *cursor + 1 < tools.len() {
-                                *cursor += 1;
-                            }
+                        KeyCode::Down | KeyCode::Char('j') if *cursor + 1 < tools.len() => {
+                            *cursor += 1;
                         }
-                        KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right => {
-                            if !tools.is_empty() {
-                                *selected_idx = Some((*cursor).min(tools.len() - 1));
-                                *detail_scroll = 0;
-                            }
+                        KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right
+                            if !tools.is_empty() =>
+                        {
+                            *selected_idx = Some((*cursor).min(tools.len() - 1));
+                            *detail_scroll = 0;
                         }
                         KeyCode::Char('y') => {
                             if let Some(t) = tools.get(*cursor) {
@@ -1312,17 +1310,19 @@ Output:
                     KeyCode::Up | KeyCode::Char('k') => {
                         *model_cursor = model_cursor.saturating_sub(1);
                         let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
-                        if eff_len > 0 && *effort_cursor >= eff_len {
+                        if eff_len == 0 {
+                            *effort_cursor = 0;
+                        } else if *effort_cursor >= eff_len {
                             *effort_cursor = eff_len - 1;
                         }
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if *model_cursor + 1 < models.len() {
-                            *model_cursor += 1;
-                            let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
-                            if eff_len > 0 && *effort_cursor >= eff_len {
-                                *effort_cursor = eff_len - 1;
-                            }
+                    KeyCode::Down | KeyCode::Char('j') if *model_cursor + 1 < models.len() => {
+                        *model_cursor += 1;
+                        let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
+                        if eff_len == 0 {
+                            *effort_cursor = 0;
+                        } else if *effort_cursor >= eff_len {
+                            *effort_cursor = eff_len - 1;
                         }
                     }
                     KeyCode::Left | KeyCode::Char('h') => {
@@ -2370,54 +2370,46 @@ Output:
         up: bool,
         effects: &mut Vec<Effect>,
     ) -> bool {
-        if !self.modals.is_empty() {
-            if let Some(Modal::Quotas { ref mut scroll }) = self.modals.last_mut() {
-                let max_s = self.quotas_max_scroll;
-                *scroll = if up {
-                    scroll.saturating_sub(3)
-                } else {
-                    scroll.saturating_add(3).min(max_s)
-                };
+        // Reuse the modal's navigation contract (including search pagination and
+        // disabled rows). Never let a wheel event fall through at a boundary.
+        if let Some(modal) = self.modals.last_mut() {
+            if !hit(self.hits.modal_rect, x, y) {
                 return true;
             }
-            if let Some(Modal::ToolActivity {
-                selected_idx: Some(_),
-                ref mut detail_scroll,
-                max_detail_scroll,
-                ..
-            }) = self.modals.last_mut()
-            {
-                let max_s = *max_detail_scroll;
-                *detail_scroll = if up {
-                    detail_scroll.saturating_sub(3)
-                } else {
-                    detail_scroll.saturating_add(3).min(max_s)
-                };
-                return true;
+            if let Modal::NewSession(ns) = modal {
+                if ns.custom_dir_mode {
+                    if let Some(tree) = ns.dir_tree.as_mut() {
+                        tree.focus_in_tree = true;
+                    }
+                } else if let Some(col) = self.hits.ns_columns.iter().position(|&r| hit(r, x, y)) {
+                    ns.column = col as u8;
+                }
             }
-            if let Some(Modal::ModelPicker {
-                models,
-                ref mut model_cursor,
-                ref mut effort_cursor,
-                ..
-            }) = self.modals.last_mut()
-            {
-                if !models.is_empty() {
-                    if up {
-                        *model_cursor = model_cursor.saturating_sub(1);
-                    } else if *model_cursor + 1 < models.len() {
-                        *model_cursor += 1;
-                    }
-                    let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
-                    if eff_len == 0 {
-                        *effort_cursor = 0;
-                    } else if *effort_cursor >= eff_len {
-                        *effort_cursor = eff_len - 1;
-                    }
+            let steps = match modal {
+                Modal::Quotas { .. }
+                | Modal::ToolActivity {
+                    selected_idx: Some(_),
+                    ..
+                } => 3,
+                _ => 1,
+            };
+            let code = if up { KeyCode::Up } else { KeyCode::Down };
+            for _ in 0..steps {
+                self.handle_modal_key(KeyEvent::new(code, KeyModifiers::NONE), effects);
+            }
+            return true;
+        }
+        if let Some((rect, idx)) = self.hits.chat_completion_popup {
+            if hit(rect, x, y) {
+                if let Some(comp) = self
+                    .composer_completion
+                    .as_mut()
+                    .filter(|c| c.pane_idx == idx)
+                {
+                    comp.move_selection(up);
                 }
                 return true;
             }
-            return false;
         }
         for &(r, pane_idx) in &self.hits.hud_rects {
             if hit(r, x, y) {
@@ -2611,13 +2603,12 @@ Output:
                 KeyCode::Right => {
                     self.chat_drafts.entry(sk).or_default().move_right();
                 }
-                KeyCode::Up => {
-                    if has_comp {
-                        if let Some(comp) = self.composer_completion.as_mut() {
-                            comp.cursor = comp.cursor.saturating_sub(1);
-                        }
-                        return;
+                KeyCode::Up | KeyCode::Down if has_comp => {
+                    if let Some(comp) = self.composer_completion.as_mut() {
+                        comp.move_selection(key.code == KeyCode::Up);
                     }
+                }
+                KeyCode::Up => {
                     let prompts: Vec<String> = self
                         .conversations
                         .get(&sk)
@@ -2629,7 +2620,9 @@ Output:
                         })
                         .unwrap_or_default();
                     let draft = self.chat_drafts.entry(sk).or_default();
-                    if !prompts.is_empty() && (draft.text.is_empty() || draft.history_idx.is_some())
+                    if !prompts.is_empty()
+                        && ((draft.images.is_empty() && draft.text.is_empty())
+                            || draft.history_idx.is_some())
                     {
                         let next_idx = match draft.history_idx {
                             None => prompts.len().saturating_sub(1),
@@ -2640,14 +2633,6 @@ Output:
                     }
                 }
                 KeyCode::Down => {
-                    if has_comp {
-                        if let Some(comp) = self.composer_completion.as_mut() {
-                            if comp.cursor + 1 < comp.items.len() {
-                                comp.cursor += 1;
-                            }
-                        }
-                        return;
-                    }
                     let prompts: Vec<String> = self
                         .conversations
                         .get(&sk)
@@ -2762,34 +2747,30 @@ Output:
                         p.detail_offset = max_scroll;
                     }
                 }
-                KeyCode::Tab => {
-                    if group_count > 0 {
-                        if let Some(p) = self.panes.get_mut(idx) {
-                            let next = match p.chat_selected_tool_group {
-                                None => 0,
-                                Some(cur) => (cur + 1) % group_count,
-                            };
-                            p.chat_selected_tool_group = Some(next);
-                            if let Some(g) = p.chat_tool_groups.get(next) {
-                                p.detail_stick_bottom = false;
-                                p.detail_offset = g.line_start.saturating_sub(2);
-                            }
+                KeyCode::Tab if group_count > 0 => {
+                    if let Some(p) = self.panes.get_mut(idx) {
+                        let next = match p.chat_selected_tool_group {
+                            None => 0,
+                            Some(cur) => (cur + 1) % group_count,
+                        };
+                        p.chat_selected_tool_group = Some(next);
+                        if let Some(g) = p.chat_tool_groups.get(next) {
+                            p.detail_stick_bottom = false;
+                            p.detail_offset = g.line_start.saturating_sub(2);
                         }
                     }
                 }
-                KeyCode::BackTab => {
-                    if group_count > 0 {
-                        if let Some(p) = self.panes.get_mut(idx) {
-                            let next = match p.chat_selected_tool_group {
-                                None => group_count - 1,
-                                Some(0) => group_count - 1,
-                                Some(cur) => cur - 1,
-                            };
-                            p.chat_selected_tool_group = Some(next);
-                            if let Some(g) = p.chat_tool_groups.get(next) {
-                                p.detail_stick_bottom = false;
-                                p.detail_offset = g.line_start.saturating_sub(2);
-                            }
+                KeyCode::BackTab if group_count > 0 => {
+                    if let Some(p) = self.panes.get_mut(idx) {
+                        let next = match p.chat_selected_tool_group {
+                            None => group_count - 1,
+                            Some(0) => group_count - 1,
+                            Some(cur) => cur - 1,
+                        };
+                        p.chat_selected_tool_group = Some(next);
+                        if let Some(g) = p.chat_tool_groups.get(next) {
+                            p.detail_stick_bottom = false;
+                            p.detail_offset = g.line_start.saturating_sub(2);
                         }
                     }
                 }

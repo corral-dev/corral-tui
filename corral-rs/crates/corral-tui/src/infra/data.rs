@@ -153,7 +153,7 @@ impl PaneViewMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ToolCallItem {
     pub id: String,
     pub name: String,
@@ -1390,118 +1390,6 @@ pub fn load_conversation(session: &SessionItem) -> Vec<ConversationMessage> {
 }
 
 #[cfg(feature = "embedded-seshkit")]
-fn clip_chat_chars(s: &str, limit: usize) -> String {
-    let trimmed = s.trim();
-    if trimmed.chars().count() <= limit {
-        return trimmed.to_string();
-    }
-    let mut out: String = trimmed.chars().take(limit).collect();
-    out.push('…');
-    out
-}
-
-#[cfg(feature = "embedded-seshkit")]
-fn compact_json_value(v: &serde_json::Value) -> String {
-    match v {
-        serde_json::Value::Null => String::new(),
-        serde_json::Value::String(s) => s.clone(),
-        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
-    }
-}
-
-#[cfg(feature = "embedded-seshkit")]
-fn summarize_activity_tool_input(
-    name: &str,
-    input: Option<&serde_json::Value>,
-) -> (String, String) {
-    const NOISE_PREFIXES: &[&str] = &["export ", "set -", "cd ", "#", "source ", "unset ", "PATH="];
-    let Some(val) = input else {
-        return (name.to_string(), String::new());
-    };
-    let detail = clip_chat_chars(&compact_json_value(val), 4_000);
-    if let Some(s) = val.as_str() {
-        let first = s
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("");
-        let preview = clip_chat_chars(first, 120);
-        let summary = if preview.is_empty() {
-            name.to_string()
-        } else {
-            format!("{name}: {preview}")
-        };
-        return (summary, detail);
-    }
-    if let Some(obj) = val.as_object() {
-        for key in [
-            "file_path",
-            "path",
-            "Path",
-            "target_file",
-            "TargetFile",
-            "filename",
-            "file",
-            "AbsolutePath",
-            "SearchPath",
-        ] {
-            if let Some(p) = obj.get(key).and_then(serde_json::Value::as_str) {
-                let p = p.trim();
-                if !p.is_empty() {
-                    let short = Path::new(p.trim_end_matches('/'))
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(p);
-                    return (format!("{name}: {short}"), detail);
-                }
-            }
-        }
-        for key in ["command", "CommandLine", "cmd", "script"] {
-            if let Some(cmd) = obj.get(key).and_then(serde_json::Value::as_str) {
-                let line = cmd
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| {
-                        !l.is_empty()
-                            && !NOISE_PREFIXES.iter().any(|p| l.starts_with(p))
-                            && *l != "&&"
-                            && *l != "||"
-                    })
-                    .or_else(|| cmd.lines().map(str::trim).find(|l| !l.is_empty()))
-                    .unwrap_or("");
-                let preview = clip_chat_chars(line, 120);
-                if !preview.is_empty() {
-                    return (format!("{name}: {preview}"), detail);
-                }
-            }
-        }
-        for key in [
-            "pattern",
-            "query",
-            "Query",
-            "url",
-            "Url",
-            "description",
-            "prompt",
-        ] {
-            if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
-                let first = s
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or("");
-                let preview = clip_chat_chars(first, 120);
-                if !preview.is_empty() {
-                    return (format!("{name}: {preview}"), detail);
-                }
-            }
-        }
-    }
-    (name.to_string(), detail)
-}
-
-#[cfg(feature = "embedded-seshkit")]
 fn format_epoch_hhmm(ts: Option<f64>) -> Option<String> {
     ts.and_then(|t| {
         Local
@@ -1512,22 +1400,31 @@ fn format_epoch_hhmm(ts: Option<f64>) -> Option<String> {
 }
 
 #[cfg(feature = "embedded-seshkit")]
-fn is_chat_injected_user(text: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "# AGENTS.md instructions",
-        "<environment_context>",
-        "<user_info>",
-        "<turn_aborted>",
-        "<subagent_notification>",
-        "<user_action>",
-        "<task-notification>",
-        "<local-command",
-        "<command-name>",
-        "<command-message>",
-        "<system-reminder>",
-    ];
-    let stripped = text.trim_start();
-    PREFIXES.iter().any(|p| stripped.starts_with(p))
+fn adapt_chat_messages(
+    messages: Vec<corral_core::chat_projection::ProjectedMessage>,
+) -> Vec<ConversationMessage> {
+    messages
+        .into_iter()
+        .map(|m| ConversationMessage {
+            role: m.role.to_owned(),
+            text: m.text,
+            timestamp: format_epoch_hhmm(m.ts),
+            ts_epoch: m.ts,
+            tools: m
+                .tools
+                .into_iter()
+                .map(|t| ToolCallItem {
+                    id: t.id,
+                    name: t.name,
+                    kind: t.kind,
+                    summary: t.summary,
+                    detail: t.detail,
+                    status: t.status,
+                    output: t.output,
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 #[cfg(feature = "embedded-seshkit")]
@@ -1535,246 +1432,10 @@ fn project_activity_to_chat_messages(
     runtime: &str,
     events: &[serde_json::Value],
 ) -> Vec<ConversationMessage> {
-    use serde_json::Value;
-    let mut messages: Vec<ConversationMessage> = Vec::new();
-    let mut groups: HashMap<String, usize> = HashMap::new();
-    let mut call_index: HashMap<String, (usize, usize)> = HashMap::new();
-
-    let group_key_for = |ev: &Value| -> String {
-        if matches!(runtime, "pi" | "antigravity") {
-            if let Some(mid) = ev
-                .get("message_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                return mid.to_string();
-            }
-        }
-        if let Some(rec) = ev
-            .get("evidence")
-            .and_then(|e| e.get("record"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            return rec.to_string();
-        }
-        ev.get("message_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    };
-
-    let get_or_create_host = |messages: &mut Vec<ConversationMessage>,
-                              groups: &mut HashMap<String, usize>,
-                              key: &str,
-                              role: &str,
-                              ts: Option<f64>|
-     -> usize {
-        if !key.is_empty() {
-            if let Some(&idx) = groups.get(key) {
-                if messages[idx].role == role {
-                    return idx;
-                }
-            }
-        }
-        let idx = messages.len();
-        messages.push(ConversationMessage {
-            role: role.to_string(),
-            text: String::new(),
-            timestamp: format_epoch_hhmm(ts),
-            ts_epoch: ts,
-            tools: Vec::new(),
-        });
-        if !key.is_empty() {
-            groups.insert(key.to_string(), idx);
-        }
-        idx
-    };
-
-    for (idx, ev) in events.iter().enumerate() {
-        let etype = ev.get("type").and_then(Value::as_str).unwrap_or("");
-        if etype == "thinking" {
-            continue;
-        }
-        if runtime == "opencode" && etype == "assistant_message" {
-            if let Some(err_msg) = ev
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-            {
-                let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
-                if text == err_msg {
-                    continue;
-                }
-            }
-        }
-        let ts = ev.get("ts").and_then(Value::as_f64);
-        let gkey = group_key_for(ev);
-
-        match etype {
-            "user_message" => {
-                if ev.get("origin").and_then(Value::as_str) == Some("injected") {
-                    continue;
-                }
-                let raw = ev.get("text").and_then(Value::as_str).unwrap_or("");
-                let clipped = clip_chat_chars(raw, 40_000);
-                if clipped.is_empty() || is_chat_injected_user(&clipped) {
-                    continue;
-                }
-                let msg_idx = messages.len();
-                messages.push(ConversationMessage {
-                    role: "user".to_string(),
-                    text: clipped,
-                    timestamp: format_epoch_hhmm(ts),
-                    ts_epoch: ts,
-                    tools: Vec::new(),
-                });
-                if !gkey.is_empty() {
-                    groups.insert(gkey, msg_idx);
-                }
-            }
-            "assistant_message" => {
-                let raw = ev.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                if raw.is_empty() {
-                    continue;
-                }
-                let clipped = clip_chat_chars(raw, 40_000);
-                if let Some(last) = messages.last() {
-                    if last.role == "assistant"
-                        && last.text == clipped
-                        && (runtime == "codex" || ev.get("error").is_some_and(|e| !e.is_null()))
-                    {
-                        continue;
-                    }
-                }
-                let host_idx =
-                    get_or_create_host(&mut messages, &mut groups, &gkey, "assistant", ts);
-                let host = &mut messages[host_idx];
-                if host.text.is_empty() {
-                    host.text = clipped;
-                } else {
-                    host.text = clip_chat_chars(&format!("{}\n\n{raw}", host.text), 40_000);
-                }
-                if host.ts_epoch.is_none() {
-                    host.ts_epoch = ts;
-                    host.timestamp = format_epoch_hhmm(ts);
-                }
-            }
-            "tool_call" => {
-                let name = ev
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("tool")
-                    .to_string();
-                let call_id = ev
-                    .get("call_id")
-                    .or_else(|| ev.get("id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("call-{idx}"));
-                let mut kind = seshkit_core::transcript::classify_tool(&name).to_string();
-                if kind != "question"
-                    && ev
-                        .get("interaction")
-                        .and_then(|i| i.get("purpose"))
-                        .and_then(Value::as_str)
-                        == Some("question")
-                {
-                    kind = "question".to_string();
-                }
-                let raw_input = ev.get("raw_input").or_else(|| ev.get("input"));
-                let (summary, detail) = summarize_activity_tool_input(&name, raw_input);
-                let tool = ToolCallItem {
-                    id: call_id.clone(),
-                    name,
-                    kind,
-                    summary,
-                    detail,
-                    status: "running".to_string(),
-                    output: String::new(),
-                };
-                let host_idx = if runtime == "codex"
-                    && messages.last().is_some_and(|m| m.role == "assistant")
-                {
-                    messages.len() - 1
-                } else {
-                    get_or_create_host(&mut messages, &mut groups, &gkey, "assistant", ts)
-                };
-                let tool_idx = messages[host_idx].tools.len();
-                messages[host_idx].tools.push(tool);
-                call_index.insert(call_id, (host_idx, tool_idx));
-            }
-            "tool_result" => {
-                let cid = ev
-                    .get("call_id")
-                    .or_else(|| ev.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let Some(&(host_idx, tool_idx)) = call_index.get(cid) else {
-                    continue;
-                };
-                let raw_out = ev
-                    .get("raw_output")
-                    .or_else(|| ev.get("output"))
-                    .map(compact_json_value)
-                    .or_else(|| ev.get("text").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_default();
-                let clipped_out = clip_chat_chars(&raw_out, 3_000);
-                let native_err = ev
-                    .get("result")
-                    .and_then(|r| r.get("status"))
-                    .and_then(Value::as_str)
-                    == Some("error");
-                let lower = clipped_out.trim_start().to_lowercase();
-                let looks_err = lower.starts_with("error:")
-                    || lower.starts_with("traceback ")
-                    || lower.starts_with("fatal:")
-                    || lower.contains("exit code: 1");
-                if let Some(tool) = messages
-                    .get_mut(host_idx)
-                    .and_then(|m| m.tools.get_mut(tool_idx))
-                {
-                    tool.output = clipped_out;
-                    tool.status = if native_err || looks_err {
-                        "error".to_string()
-                    } else {
-                        "ok".to_string()
-                    };
-                }
-            }
-            "lifecycle" if matches!(runtime, "pi" | "antigravity") => {
-                let err_msg = ev
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if err_msg.is_empty() {
-                    continue;
-                }
-                let has_existing = !gkey.is_empty()
-                    && groups.get(&gkey).is_some_and(|&i| {
-                        !messages[i].text.is_empty() || !messages[i].tools.is_empty()
-                    });
-                if has_existing {
-                    continue;
-                }
-                let host_idx =
-                    get_or_create_host(&mut messages, &mut groups, &gkey, "assistant", ts);
-                messages[host_idx].text = clip_chat_chars(err_msg, 40_000);
-            }
-            _ => {}
-        }
-    }
-
-    messages
-        .into_iter()
-        .filter(|m| !m.text.trim().is_empty() || !m.tools.is_empty())
-        .collect()
+    adapt_chat_messages(corral_core::chat_projection::project_activity(
+        runtime, events, 3_000,
+    ))
 }
-
 #[cfg(feature = "embedded-seshkit")]
 fn load_conversation_in_process(session: &SessionItem) -> Option<Vec<ConversationMessage>> {
     // Primary path: full `seshkit.activity/v1` projection so Chat mode renders
@@ -1838,28 +1499,9 @@ fn load_conversation_in_process(session: &SessionItem) -> Option<Vec<Conversatio
         }
     }
     let events = seshkit_core::transcript::load_events(&info).ok()?;
-    let mut out = Vec::new();
-    for ev in events {
-        let role = match ev.event_type {
-            "user_message" => "user",
-            "assistant_message" => "assistant",
-            _ => continue,
-        };
-        let Some(text) = ev.text else {
-            continue;
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        out.push(ConversationMessage {
-            role: role.to_string(),
-            text,
-            timestamp: format_epoch_hhmm(ev.ts),
-            ts_epoch: ev.ts,
-            tools: Vec::new(),
-        });
-    }
-    Some(out)
+    Some(adapt_chat_messages(
+        corral_core::chat_projection::project_transcript(&events),
+    ))
 }
 
 fn find_seshkit_bin() -> Option<PathBuf> {

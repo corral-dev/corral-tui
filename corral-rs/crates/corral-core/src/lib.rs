@@ -11,6 +11,7 @@
 pub mod a2a;
 pub mod attention;
 pub mod attention_signals;
+pub mod chat_projection;
 #[cfg(unix)]
 pub mod codex_proxy;
 #[cfg(not(unix))]
