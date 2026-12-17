@@ -13,11 +13,16 @@ use super::{find_executable, sort_efforts, ModelOption};
 
 pub(super) fn split_agy_slug_effort(slug: &str) -> Option<(&str, &'static str)> {
     const SUFFIXES: &[(&str, &str)] = &[
+        ("-extra-high", "xhigh"),
+        ("-extra_high", "xhigh"),
+        ("-minimal", "minimal"),
         ("-xhigh", "xhigh"),
         ("-medium", "medium"),
+        ("-ultra", "ultra"),
         ("-high", "high"),
         ("-low", "low"),
         ("-max", "max"),
+        ("-off", "off"),
     ];
     let lower = slug.to_ascii_lowercase();
     for &(suf, effort) in SUFFIXES {
@@ -36,11 +41,14 @@ pub(super) fn split_agy_label_effort(label: &str) -> Option<(&str, &'static str)
                 .trim()
                 .to_ascii_lowercase();
             let effort = match inner.as_str() {
+                "off" | "none" => Some("off"),
+                "minimal" | "min" => Some("minimal"),
                 "low" => Some("low"),
-                "medium" => Some("medium"),
+                "medium" | "med" => Some("medium"),
                 "high" => Some("high"),
-                "xhigh" => Some("xhigh"),
+                "xhigh" | "x-high" | "extra high" | "extra-high" | "extra_high" => Some("xhigh"),
                 "max" => Some("max"),
+                "ultra" => Some("ultra"),
                 _ => None,
             };
             if let Some(eff) = effort {
@@ -52,14 +60,19 @@ pub(super) fn split_agy_label_effort(label: &str) -> Option<(&str, &'static str)
         }
     }
     // Also handle unparenthesized trailing effort e.g. "Gemini 4 Neon Medium"
+    let lower = trimmed.to_ascii_lowercase();
     for &(word, effort) in &[
+        (" extra high", "xhigh"),
+        (" extra-high", "xhigh"),
+        (" extra_high", "xhigh"),
+        (" minimal", "minimal"),
         (" xhigh", "xhigh"),
         (" medium", "medium"),
+        (" ultra", "ultra"),
         (" high", "high"),
         (" low", "low"),
         (" max", "max"),
     ] {
-        let lower = trimmed.to_ascii_lowercase();
         if lower.ends_with(word) && trimmed.len() > word.len() {
             return Some((trimmed[..trimmed.len() - word.len()].trim(), effort));
         }

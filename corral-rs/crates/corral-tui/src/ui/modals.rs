@@ -15,6 +15,12 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
+// Pair the on-screen row with the absolute index used by clicks and keyboard selection.
+fn visible_items(count: usize, cursor: usize, capacity: usize) -> std::ops::Range<usize> {
+    let start = cursor.saturating_add(1).min(count).saturating_sub(capacity);
+    start..(start + capacity).min(count)
+}
+
 fn modal_block(border_fg: Color, bg: Color) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
@@ -665,6 +671,7 @@ fn render_new_session_modal(
         Rect::new(r_body.x + left_col_w, r_body.y, right_col_w, r_body.height),
     ];
 
+    app.hits.ns_columns = cols;
     let left_active = ns.column == 0 && ns.quick_cursor.is_none();
     let right_active = ns.column == 1 && ns.quick_cursor.is_none();
 
@@ -840,8 +847,10 @@ fn render_new_session_modal(
                 }),
         ),
     ])];
-    for (i, rt) in ns.runtimes.iter().enumerate() {
-        let row_y = cols[1].y + 1 + i as u16;
+    let capacity = cols[1].height.saturating_sub(1) as usize;
+    for (row, i) in visible_items(ns.runtimes.len(), ns.runtime_cursor, capacity).enumerate() {
+        let rt = &ns.runtimes[i];
+        let row_y = cols[1].y + 1 + row as u16;
         if row_y < cols[1].y + cols[1].height {
             app.hits
                 .ns_rt_rects
@@ -947,10 +956,12 @@ fn render_actions_modal(
             .add_modifier(Modifier::BOLD),
     ))];
 
-    for (i, ch) in choices.iter().enumerate() {
+    let capacity = inner.height.saturating_sub(2) as usize;
+    for (row, i) in visible_items(choices.len(), cursor, capacity).enumerate() {
+        let ch = &choices[i];
         if ch.is_selectable() {
             app.hits.modal_item_rects.push((
-                Rect::new(inner.x, inner.y + 1 + i as u16, inner.width, 1),
+                Rect::new(inner.x, inner.y + 1 + row as u16, inner.width, 1),
                 i,
             ));
         }
@@ -1250,9 +1261,10 @@ fn render_plugins_modal(
             Style::default().fg(pal.muted).bg(pal.panel),
         )));
     } else {
-        for (i, row) in rows.iter().take(max_items).enumerate() {
+        for (offset, i) in visible_items(rows.len(), cursor, max_items).enumerate() {
+            let row = &rows[i];
             app.hits.modal_item_rects.push((
-                Rect::new(inner.x, inner.y + 1 + i as u16, inner.width, 1),
+                Rect::new(inner.x, inner.y + 1 + offset as u16, inner.width, 1),
                 i,
             ));
             let focused = i == cursor;
@@ -1359,7 +1371,12 @@ fn render_agent_picker(frame: &mut Frame, area: Rect, app: &mut AppState, cursor
     let iw = inner.width as usize;
 
     let mut lines = Vec::new();
-    {
+    let visible = visible_items(
+        runtimes.len() + 1,
+        cursor,
+        inner.height.saturating_sub(1) as usize,
+    );
+    if visible.contains(&0) {
         let selected = app.runtime_filters.is_empty();
         let focused = cursor == 0;
         let bg = if focused { pal.selection_bg } else { pal.panel };
@@ -1378,14 +1395,14 @@ fn render_agent_picker(frame: &mut Frame, area: Rect, app: &mut AppState, cursor
             ),
         ]));
     }
-    for (i, rt) in runtimes.iter().enumerate() {
-        let item_idx = i + 1;
+    for item_idx in visible.filter(|&i| i != 0) {
+        let rt = &runtimes[item_idx - 1];
         let selected = app.runtime_filters.contains(*rt);
         let focused = item_idx == cursor;
         let bg = if focused { pal.selection_bg } else { pal.panel };
         let mark = if selected { "✓ " } else { "  " };
         app.hits.modal_item_rects.push((
-            Rect::new(inner.x, inner.y + item_idx as u16, inner.width, 1),
+            Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
             item_idx,
         ));
         lines.push(Line::from(vec![
@@ -1422,15 +1439,11 @@ fn render_project_picker(
     let anchor = app.hits.project_chip_rect;
     let w = 36u16.min(area.width.saturating_sub(2));
     let total_items = projects.len() + 1;
-    let max_visible = 12usize;
-    let visible_n = total_items.min(max_visible);
+    let visible_n = total_items
+        .min(12)
+        .min(area.height.saturating_sub(anchor.y + 5) as usize);
     let clamped_cursor = cursor.min(total_items.saturating_sub(1));
-    let start = if clamped_cursor >= visible_n {
-        (clamped_cursor + 1).saturating_sub(visible_n)
-    } else {
-        0
-    };
-    let end = (start + visible_n).min(total_items);
+    let visible = visible_items(total_items, clamped_cursor, visible_n);
     let h = ((visible_n as u16) + 4).min(area.height.saturating_sub(anchor.y + 1));
     let rx = anchor.x.min(area.x + area.width.saturating_sub(w));
     let rect = Rect::new(rx, anchor.y + 1, w, h);
@@ -1462,7 +1475,7 @@ fn render_project_picker(
                 .add_modifier(Modifier::BOLD),
         ),
     ]));
-    for (row_i, item_idx) in (start..end).enumerate() {
+    for (row_i, item_idx) in visible.enumerate() {
         let focused = item_idx == clamped_cursor;
         let bg = if focused { pal.selection_bg } else { pal.panel };
         app.hits.modal_item_rects.push((
@@ -1498,7 +1511,7 @@ fn render_project_picker(
             ]));
         }
     }
-    let footer = if total_items > max_visible {
+    let footer = if total_items > visible_n {
         format!(
             " {}/{} · Type to filter · Esc",
             clamped_cursor + 1,
@@ -1536,13 +1549,15 @@ fn render_new_pane_menu(frame: &mut Frame, area: Rect, app: &mut AppState, curso
     let iw = inner.width as usize;
 
     let mut lines = Vec::with_capacity(items.len() + 1);
-    for (i, &(rt_id, lbl)) in items.iter().enumerate() {
+    for i in visible_items(items.len(), cursor, inner.height.saturating_sub(1) as usize) {
+        let (rt_id, lbl) = items[i];
         let focused = i == cursor;
         let bg = if focused { pal.selection_bg } else { pal.panel };
         let rail = if focused { "▎" } else { " " };
-        app.hits
-            .modal_item_rects
-            .push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+        app.hits.modal_item_rects.push((
+            Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
+            i,
+        ));
         let st = if rt_id == "shell" {
             Style::default()
                 .fg(pal.foreground)
@@ -1622,11 +1637,12 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &mut AppState, curs
         Style::default().fg(pal.muted).bg(pal.panel),
     )));
 
-    for (i, &(label, desc)) in rows.iter().enumerate() {
+    for i in visible_items(rows.len(), cursor, inner.height.saturating_sub(3) as usize) {
+        let (label, desc) = rows[i];
         let focused = i == cursor;
         let bg = if focused { pal.selection_bg } else { pal.panel };
         let rail = if focused { "▎" } else { " " };
-        let row_y = inner.y + 2 + i as u16;
+        let row_y = inner.y + lines.len() as u16;
         app.hits
             .modal_item_rects
             .push((Rect::new(inner.x, row_y, inner.width, 1), i));
@@ -1695,14 +1711,16 @@ fn render_language_picker_modal(frame: &mut Frame, area: Rect, app: &mut AppStat
         Style::default().fg(pal.muted).bg(pal.panel),
     )));
 
-    for (i, &pref) in crate::core::i18n::UiLangPref::ALL.iter().enumerate() {
+    let prefs = crate::core::i18n::UiLangPref::ALL;
+    for i in visible_items(prefs.len(), cursor, inner.height.saturating_sub(3) as usize) {
+        let pref = prefs[i];
         let focused = i == cursor;
         let selected = pref == app.lang_pref;
         let bg = if focused { pal.selection_bg } else { pal.panel };
         let rail = if focused { "▎" } else { " " };
         let check = if selected { "✓ " } else { "  " };
         let label = lang.settings_language_value(pref);
-        let row_y = inner.y + 2 + i as u16;
+        let row_y = inner.y + lines.len() as u16;
         app.hits
             .modal_item_rects
             .push((Rect::new(inner.x, row_y, inner.width, 1), i));
@@ -1990,7 +2008,7 @@ fn render_model_picker_modal(
     current_effort: Option<&str>,
 ) {
     let pal = app.palette;
-    let w = area.width.saturating_sub(8).clamp(44, 68);
+    let w = area.width.saturating_sub(4).clamp(44, 76);
     let list_rows = models.len().clamp(1, 10) as u16;
     let h = (list_rows + 6).min(area.height.saturating_sub(4)).max(8);
     let modal = Rect::new(
@@ -2075,16 +2093,17 @@ fn render_model_picker_modal(
     {
         let y = inner.y + vi as u16;
         let is_sel = mi == model_cursor;
-        let is_cur = current_model.is_some_and(|cm| cm.eq_ignore_ascii_case(&opt.id));
+        let is_cur = current_model
+            .is_some_and(|cm| crate::app::chat_features::SessionModelInfo::matches_option(opt, cm));
         let row_bg = if is_sel { pal.pane_active } else { pal.panel };
         let prefix = if is_sel { " ▸ " } else { "   " };
         let dot = if is_cur { "● " } else { "  " };
         let label = if opt.label.trim().is_empty() {
             crate::app::chat_features::shorten_model_label(&opt.id)
         } else {
-            opt.label.clone()
+            crate::app::chat_features::shorten_model_label(&opt.label)
         };
-        let line = Line::from(vec![
+        let mut row_spans = vec![
             Span::styled(prefix, Style::default().fg(pal.primary).bg(row_bg)),
             Span::styled(
                 dot,
@@ -2093,7 +2112,7 @@ fn render_model_picker_modal(
                     .bg(row_bg),
             ),
             Span::styled(
-                label,
+                label.clone(),
                 Style::default()
                     .fg(pal.foreground)
                     .bg(row_bg)
@@ -2103,11 +2122,14 @@ fn render_model_picker_modal(
                         Modifier::empty()
                     }),
             ),
-            Span::styled(
+        ];
+        if !label.eq_ignore_ascii_case(&opt.id) {
+            row_spans.push(Span::styled(
                 format!("  {}", opt.id),
                 Style::default().fg(pal.muted).bg(row_bg),
-            ),
-        ]);
+            ));
+        }
+        let line = Line::from(row_spans);
         frame.render_widget(
             Paragraph::new(line).style(Style::default().bg(row_bg)),
             Rect::new(inner.x, y, inner.width, 1),

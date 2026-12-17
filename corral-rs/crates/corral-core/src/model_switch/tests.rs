@@ -148,6 +148,38 @@ Enter to confirm · s to use this session only";
 }
 
 #[test]
+fn pi_fresh_session_does_not_claim_a_global_default_as_active() {
+    let dir = std::env::temp_dir().join(format!("corral-cold-pi-resolve-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let history = dir.join("session.jsonl");
+    let overrides = dir.join("overrides.json");
+    fs::write(&history, r#"{"type":"session","version":3,"id":"new-pi"}"#).unwrap();
+    let active = || {
+        resolve_session_model_with_overrides_path(
+            "pi",
+            "new-pi",
+            history.to_str().unwrap(),
+            &overrides,
+        )
+    };
+    assert_eq!(active(), (None, None));
+    fs::write(&history, concat!(
+        "{\"type\":\"session\",\"version\":3,\"id\":\"new-pi\"}\n",
+        "{\"type\":\"model_change\",\"provider\":\"subswap-codex\",\"modelId\":\"gpt-6.3-astra\"}\n",
+        "{\"type\":\"thinking_level_change\",\"thinkingLevel\":\"high\"}\n",
+    )).unwrap();
+    assert_eq!(
+        active(),
+        (
+            Some("subswap-codex/gpt-6.3-astra".into()),
+            Some("high".into())
+        )
+    );
+    let _ = fs::remove_file(&history);
+    let _ = fs::remove_dir(&dir);
+}
+
+#[test]
 fn resolves_pi_provider_model_and_thinking_level_past_tail_window() {
     let dir = std::env::temp_dir().join(format!("corral-pi-model-resolve-{}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
@@ -521,5 +553,108 @@ fn newer_history_file_supersedes_stale_override_while_fresh_override_wins() {
         (Some("gpt-5.4-mini".into()), Some("medium".into()))
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_session_model_skips_claude_synthetic_placeholder() {
+    let dir = std::env::temp_dir().join(format!(
+        "corral-ms-synth-{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let history_file = dir.join("claude.jsonl");
+    let overrides_file = dir.join("overrides.json");
+    fs::write(
+        &history_file,
+        concat!(
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-4-6\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"<synthetic>\"}}\n",
+        ),
+    )
+    .unwrap();
+    let (m, _) = resolve_session_model_with_overrides_path(
+        "claude",
+        "synth-test",
+        history_file.to_str().unwrap(),
+        &overrides_file,
+    );
+    assert_eq!(m.as_deref(), Some("claude-opus-4-6"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn normalize_selection_strips_pi_colon_effort() {
+    let catalog = vec![ModelOption {
+        id: "subswap-opencode-go/deepseek-v4.1-flash".into(),
+        label: "deepseek-v4.1-flash".into(),
+        efforts: vec!["off".into(), "high".into(), "max".into()],
+        ..Default::default()
+    }];
+    assert_eq!(
+        normalize_selection(
+            "pi",
+            Some("subswap-opencode-go/deepseek-v4.1-flash:max"),
+            None,
+            &catalog
+        ),
+        (
+            Some("subswap-opencode-go/deepseek-v4.1-flash".into()),
+            Some("max".into())
+        )
+    );
+    assert_eq!(
+        normalize_selection(
+            "pi",
+            Some("deepseek-v4.1-flash:high"),
+            Some("max"),
+            &catalog
+        ),
+        (
+            Some("subswap-opencode-go/deepseek-v4.1-flash".into()),
+            Some("max".into())
+        )
+    );
+}
+
+#[test]
+fn resolve_session_model_state_returns_normalized_antigravity_model_and_effort() {
+    let dir = std::env::temp_dir().join(format!(
+        "corral-ms-agy-norm-{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let history_file = dir.join("agy.jsonl");
+    fs::write(
+        &history_file,
+        "{\"type\":\"assistant\",\"model\":\"Gemini 4 Neon High\",\"thinkingLevel\":\"high\"}\n",
+    )
+    .unwrap();
+    let (model, effort, catalog) = resolve_session_model_state(
+        "antigravity",
+        "agy-norm-test",
+        history_file.to_str().unwrap(),
+        false,
+    );
+    let m = model.expect("resolved model");
+    assert!(
+        !m.to_ascii_lowercase().ends_with(" high"),
+        "expected normalized antigravity model without trailing effort, got {m:?}"
+    );
+    assert_eq!(effort.as_deref(), Some("high"));
+    assert_eq!(
+        catalog.get("current_model").and_then(Value::as_str),
+        Some(m.as_str())
+    );
+    assert_eq!(
+        catalog.get("current_effort").and_then(Value::as_str),
+        Some("high")
+    );
     let _ = fs::remove_dir_all(&dir);
 }

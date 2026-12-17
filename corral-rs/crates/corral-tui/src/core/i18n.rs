@@ -1163,6 +1163,14 @@ impl UiLang {
         }
     }
 
+    pub fn chat_model_label(self) -> &'static str {
+        match self {
+            Self::En => "Model",
+            Self::Zh => "模型",
+            Self::Ja => "モデル",
+        }
+    }
+
     pub fn chat_stop_btn(self) -> &'static str {
         match self {
             Self::En => "■ Stop",

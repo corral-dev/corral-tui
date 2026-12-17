@@ -661,7 +661,7 @@ pub fn draw_line_direct(
             if cur_x.saturating_add(cw_u16) > clip_x {
                 break;
             }
-            let in_sel = col >= sel_start && col <= sel_end;
+            let in_sel = col.saturating_add(cw) > sel_start && col <= sel_end;
             let bg = if in_sel { sel_bg } else { base_bg };
             if cur_x >= bx {
                 let idx = row_base + (cur_x - bx) as usize;

@@ -6,6 +6,20 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.1.1
+
+### English
+
+- Pi replies appear progressively in terminal Chat without repeating after history catches up. Tool output stays out of reply text and the model badge reflects the active session.
+- Refined terminal Chat with compact half-height padding, even spacing between consecutive user bubbles, and text-only selection. Stop stays at the bottom right of multiline drafts, Working metrics remain stable, and popup lists support mouse-wheel navigation.
+- Restored non-Unix build compatibility for the search database.
+
+### 简体中文
+
+- 终端聊天模式逐步显示 Pi 正在生成的回复，历史记录补齐后不重复。工具输出不会混入正文，模型标记反映当前会话。
+- 终端聊天的用户气泡上下各留半格，同角色气泡间距更紧凑，拖选仅覆盖正文。多行草稿的停止按钮固定在右下角，工作状态的耗时与用量显示更稳定，弹窗列表支持滚轮。
+- 修复搜索数据库在非 Unix 平台上的编译兼容性。
+
 ## 1.1.0
 
 ### English
