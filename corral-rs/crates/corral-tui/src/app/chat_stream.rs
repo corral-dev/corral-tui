@@ -321,64 +321,6 @@ fn is_horizontal_rule(line: &str) -> bool {
     rule_chars >= 12
 }
 
-/// A new Pi process renders the selected model before it writes history.
-pub fn pi_footer_model(lines: &[String]) -> Option<(&str, Option<&str>)> {
-    let mut tail = lines.iter().rev().filter(|line| !line.trim().is_empty());
-    let footer = tail.next()?.trim();
-    if !tail.take(3).any(|line| is_horizontal_rule(line)) {
-        return None;
-    }
-    let (stats, label) = footer.rsplit_once("  ")?;
-    let stats = stats
-        .trim_end()
-        .strip_suffix(" (auto)")
-        .unwrap_or(stats.trim_end());
-    let token = stats.split_whitespace().next_back()?;
-    let (ratio, capacity) = token.split_once("%/")?;
-    if !ratio.parse::<f32>().is_ok_and(f32::is_finite)
-        || !matches!(capacity.as_bytes().first(), Some(b'0'..=b'9'))
-        || !capacity
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
-    {
-        return None;
-    }
-    let (model, effort) = match label.split_once(" • ") {
-        Some((model, effort))
-            if matches!(
-                effort,
-                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-            ) =>
-        {
-            (model, Some(effort))
-        }
-        Some(_) => return None,
-        None => (label, None),
-    };
-    if model.is_empty()
-        || model.len() > 160
-        || !model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
-        || !model.bytes().any(|b| b.is_ascii_alphabetic())
-    {
-        return None;
-    }
-    Some((model, effort))
-}
-
-#[test]
-fn pi_model_requires_the_exact_footer_not_an_assistant_reply() {
-    let footer = "0.0%/272k (auto)                  gpt-5.4 • low".to_owned();
-    let rule = "─".repeat(30);
-    assert_eq!(
-        pi_footer_model(&[rule.clone(), footer.clone()]),
-        Some(("gpt-5.4", Some("low")))
-    );
-    assert_eq!(pi_footer_model(std::slice::from_ref(&footer)), None);
-    assert_eq!(pi_footer_model(&[footer, rule]), None);
-}
-
 fn is_status_bar_line(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return false;

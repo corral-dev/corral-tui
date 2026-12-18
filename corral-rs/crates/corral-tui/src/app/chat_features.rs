@@ -4,7 +4,7 @@
 use corral_core::model_switch::ModelOption;
 use serde_json::Value;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionModelInfo {
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -143,33 +143,16 @@ impl SessionModelInfo {
     /// Returns a compact human-readable `(model_label, effort_label)` pair
     /// matching Corral Mac's `ComposerModelParts` formatting (e.g. `("Opus 4.6", Some("High"))`).
     pub fn display_parts(&self) -> (Option<String>, Option<String>) {
-        let cat_model = self
-            .catalog
-            .as_ref()
-            .and_then(|c| c.get("current_model"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let cat_effort = self
-            .catalog
-            .as_ref()
-            .and_then(|c| c.get("current_effort"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
         let raw_model = self
             .model
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(cat_model);
+            .filter(|s| !s.is_empty());
         let explicit_effort = self
             .effort
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(cat_effort);
+            .filter(|s| !s.is_empty());
 
         let options = self.model_options();
         let (stripped_model, embedded_effort) = match raw_model {
@@ -188,21 +171,7 @@ impl SessionModelInfo {
                 let (clean_lbl, _) = split_embedded_effort(lbl);
                 return shorten_model_label(&clean_lbl);
             }
-            // Fallback to catalog's normalized current_model if present and matches an option
-            if let Some(cm) = cat_model {
-                if let Some(opt) = options.iter().find(|opt| Self::matches_option(opt, cm)) {
-                    let (clean_m, _) = split_embedded_effort(m);
-                    if Self::matches_option(opt, &clean_m) {
-                        let lbl = if opt.label.trim().is_empty() {
-                            opt.id.as_str()
-                        } else {
-                            opt.label.as_str()
-                        };
-                        let (clean_lbl, _) = split_embedded_effort(lbl);
-                        return shorten_model_label(&clean_lbl);
-                    }
-                }
-            }
+
             shorten_model_label(&stripped_model)
         });
 

@@ -118,6 +118,7 @@ enum LedgerRow {
         frac: Option<f64>,
         pct_str: String,
         severity: QuotaSeverity,
+        unavailable: bool,
         reset: String,
     },
     NoteRow {
@@ -262,8 +263,68 @@ fn format_updated_label(
     }
 }
 
+// Subswap status v1 omits pool semantics. Only Cursor declares parallel product pools.
+fn account_exhausted(provider: &str, windows: &[QuotaWindow], snapshot: &SubswapSnapshot) -> bool {
+    let parallel = provider == "cursor"
+        && windows
+            .iter()
+            .any(|q| matches!(q.window.as_str(), "first_party_models" | "credits" | "api"));
+    let exhausted = |q: &QuotaWindow| {
+        q.limit > 0.0
+            && matches!(
+                q.severity(snapshot.warn_pct, snapshot.exhausted_pct),
+                QuotaSeverity::Exhausted
+            )
+    };
+    let mut gates = windows.iter().filter(|q| q.window != "reset_credits");
+    if parallel {
+        gates.all(exhausted)
+    } else {
+        gates.any(exhausted)
+    }
+}
+
+#[test]
+fn subswap_quotas_account_exhaustion_and_meter_colors() {
+    let snapshot = crate::infra::quotas::demo_quotas_snapshot();
+    let mut windows = snapshot.accounts[3].quotas.clone();
+    let blocked = account_exhausted("codex", &windows, &snapshot);
+    assert!(blocked);
+    let area = Rect::new(0, 0, 96, 1);
+    let grid = QuotaGrid::compute(area);
+    for pal in [Palette::dark(), Palette::light()] {
+        for (unavailable, expected) in [(blocked, pal.muted), (false, pal.warning)] {
+            let row = meter_row_from_window(
+                false,
+                unavailable,
+                LeftCell::Continuation { pipe: false },
+                &windows[1],
+                snapshot.warn_pct,
+                snapshot.exhausted_pct,
+                Utc::now(),
+            );
+            let mut buf = Buffer::empty(area);
+            draw_ledger_row(&mut buf, 0, area, &grid, &row, &pal, pal.background);
+            assert_eq!(buf[(grid.bar_x, 0)].fg, expected);
+            assert_eq!(buf[(grid.pct_x + 2, 0)].symbol(), "9");
+            assert_eq!(buf[(grid.pct_x + 2, 0)].fg, expected);
+            assert_eq!(buf[(grid.pct_x + 3, 0)].fg, expected);
+        }
+    }
+    windows[0].window = "reset_credits".into();
+    assert!(!account_exhausted("codex", &windows, &snapshot));
+    windows[0].window = "credits".into();
+    windows[1].window = "api".into();
+    assert!(!account_exhausted("cursor", &windows, &snapshot));
+    windows[1].status = "exhausted".into();
+    assert!(account_exhausted("cursor", &windows, &snapshot));
+    windows[1].status = "unknown".into();
+    assert!(!account_exhausted("cursor", &windows, &snapshot));
+}
+
 fn meter_row_from_window(
     active: bool,
+    unavailable: bool,
     left: LeftCell,
     q: &QuotaWindow,
     warn_pct: f64,
@@ -288,6 +349,7 @@ fn meter_row_from_window(
         win: q.short_window_label(),
         frac,
         pct_str,
+        unavailable,
         severity,
         reset,
     }
@@ -382,6 +444,7 @@ fn build_ledger_rows(
                 continue;
             }
 
+            let unavailable = account_exhausted(&acct.provider, &acct.quotas, snapshot);
             let mut pool_order: Vec<Option<String>> = Vec::new();
             for q in &acct.quotas {
                 let pk = q.pool_key();
@@ -400,6 +463,7 @@ fn build_ledger_rows(
                     };
                     rows.push(meter_row_from_window(
                         acct.active,
+                        unavailable,
                         left,
                         q,
                         snapshot.warn_pct,
@@ -434,6 +498,7 @@ fn build_ledger_rows(
                         };
                         rows.push(meter_row_from_window(
                             acct.active,
+                            unavailable,
                             left,
                             q,
                             snapshot.warn_pct,
@@ -633,6 +698,7 @@ fn draw_ledger_row(
             win,
             frac,
             pct_str,
+            unavailable,
             severity,
             reset,
         } => {
@@ -714,6 +780,7 @@ fn draw_ledger_row(
 
             // REMAINING thin half-cell gauge
             let accent = match severity {
+                _ if *unavailable => pal.muted,
                 QuotaSeverity::Ok => pal.success,
                 QuotaSeverity::Warn => pal.warning,
                 QuotaSeverity::Exhausted => pal.error,

@@ -225,7 +225,7 @@ impl Default for WorkspaceData {
             sidebar_visible: false,
             smart_list_enabled: false,
             default_pane_mode: PaneViewMode::Chat,
-            show_agent_activity: true,
+            show_agent_activity: false,
             ui_lang_pref: crate::core::i18n::UiLangPref::Auto,
             layout_revision: 0,
             last_focus_key: String::new(),
@@ -935,7 +935,7 @@ impl SidebarLayoutDb {
     pub fn load_into(&self, data: &mut WorkspaceData) {
         data.smart_list_enabled = true;
         data.default_pane_mode = PaneViewMode::Chat;
-        data.show_agent_activity = true;
+        data.show_agent_activity = false;
         let Ok(conn) =
             Connection::open_with_flags(self.store.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
         else {

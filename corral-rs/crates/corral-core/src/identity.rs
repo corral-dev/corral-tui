@@ -71,7 +71,7 @@ fn sanitize_ident(ident: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed creating dir {}", parent.display()))?;
@@ -119,6 +119,10 @@ pub struct CodexClaim {
     pub thread_id: String,
     #[serde(default)]
     pub rollout_path: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default)]
     pub pid: u32,
 }
@@ -173,6 +177,28 @@ pub fn write_codex_claim_to(path: &Path, claim: &CodexClaim) -> Result<()> {
     }
     let bytes = serde_json::to_vec(claim)?;
     atomic_write_private(path, &bytes)
+}
+
+pub(crate) fn codex_selection(id: &str) -> Option<(String, Option<String>)> {
+    let claim = if is_uuid_like(id) {
+        let c =
+            read_codex_claim_from(&cache_dir().join("codex-models").join(format!("{id}.json")))?;
+        if c.thread_id != id {
+            return None;
+        }
+        c
+    } else {
+        read_codex_claim(id)?
+    };
+    if !process_alive(claim.pid) {
+        return None;
+    }
+    Some((
+        crate::model_switch::validate_switch_value(claim.model.as_deref(), "model").ok()??,
+        crate::model_switch::validate_switch_value(claim.effort.as_deref(), "effort")
+            .ok()
+            .flatten(),
+    ))
 }
 
 pub fn write_codex_claim(short_ident: &str, claim: &CodexClaim) -> Result<PathBuf> {
@@ -418,6 +444,32 @@ pub fn prune_stale_opencode_claims_in(dir: &Path, max_age_secs: f64) -> usize {
     pruned
 }
 
+fn opencode_model_env(id: &str) -> Option<Vec<String>> {
+    let dir = opencode_claims_dir().join("model");
+    let plugin = dir.join("bridge");
+    let mut config = match std::env::var("OPENCODE_CLI_CONFIG_CONTENT") {
+        Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw).ok()?,
+        Err(std::env::VarError::NotPresent) => serde_json::json!({}),
+        _ => return None,
+    };
+    config
+        .as_object_mut()?
+        .entry("plugins")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()?
+        .push(serde_json::Value::String(plugin.to_str()?.to_owned()));
+    atomic_write_private(&plugin.join("tui.ts"), include_bytes!("opencode-model.ts")).ok()?;
+    Some(vec![
+        "-e".into(),
+        format!("OPENCODE_CLI_CONFIG_CONTENT={config}"),
+        "-e".into(),
+        format!(
+            "CORRAL_OPENCODE_SELECTION={}",
+            dir.join(format!("{id}.json")).display()
+        ),
+    ])
+}
+
 pub fn bind_opencode_hosted_ident_in(
     dir: &Path,
     argv: &[String],
@@ -473,13 +525,25 @@ pub struct PiManifest {
     pub sha256: String,
 }
 
+fn deserialize_pi_nullable_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PiClaim {
     #[serde(rename = "instanceId", default)]
     pub instance_id: String,
     #[serde(rename = "sessionId", default)]
     pub session_id: String,
-    #[serde(rename = "sessionFile", default)]
+    // Fresh Pi sessions have no JSONL yet and the extension writes `null`.
+    #[serde(
+        rename = "sessionFile",
+        default,
+        deserialize_with = "deserialize_pi_nullable_string"
+    )]
     pub session_file: String,
     #[serde(default)]
     pub cwd: String,
@@ -495,6 +559,12 @@ pub struct PiClaim {
     pub updated_at: Option<serde_json::Value>,
     #[serde(default)]
     pub pid: Option<u32>,
+    #[serde(rename = "modelProvider", default)]
+    pub model_provider: Option<String>,
+    #[serde(rename = "modelId", default)]
+    pub model_id: Option<String>,
+    #[serde(rename = "thinkingLevel", default)]
+    pub thinking_level: Option<String>,
 }
 
 pub fn pi_agent_dir(root: Option<&Path>) -> PathBuf {
@@ -611,6 +681,143 @@ pub fn load_active_pi_claims(root: Option<&Path>) -> Vec<PiClaim> {
         claims.push(claim);
     }
     claims
+}
+
+const PI_THINKING_LEVELS: [&str; 8] = [
+    "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+const PI_SELECTION_TOKEN_MAX_LEN: usize = 200;
+const PI_SELECTION_LOOKUP_MAX_LEN: usize = 256;
+
+pub(crate) fn process_alive(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill(pid, 0)` only probes process existence; no signal is delivered.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM means the process exists but belongs to another user.
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(handle: *mut std::ffi::c_void, code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code) != 0;
+            let _ = CloseHandle(handle);
+            ok && code == STILL_ACTIVE
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No portable liveness probe here; fail closed rather than trusting a dead claim.
+        false
+    }
+}
+
+fn sanitize_pi_lookup_id(session_id: &str) -> Option<&str> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > PI_SELECTION_LOOKUP_MAX_LEN
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn safe_pi_model_component(value: &str, allow_slash: bool) -> Option<&str> {
+    let trimmed = value.trim();
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '-' | '_' | ':' | '@' | '+')
+            || (allow_slash && c == '/')
+    };
+    if trimmed.is_empty()
+        || trimmed.len() > PI_SELECTION_TOKEN_MAX_LEN
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains("//")
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || !allowed(c))
+        || trimmed
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn pi_claim_identity_eligible(claim: &PiClaim) -> bool {
+    claim.state.as_deref() == Some("active") && claim.pid.is_some_and(process_alive)
+}
+
+fn pi_claim_selection(claim: &PiClaim) -> Option<(String, Option<String>)> {
+    let provider = safe_pi_model_component(claim.model_provider.as_deref()?, false)?;
+    let model = safe_pi_model_component(claim.model_id.as_deref()?, true)?;
+    // Pi returns a synthetic model before a provider is configured.
+    if model.eq_ignore_ascii_case("unknown") || provider.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    let thinking = claim
+        .thinking_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|level| PI_THINKING_LEVELS.contains(level))
+        .map(str::to_string);
+    Some((format!("{provider}/{model}"), thinking))
+}
+
+fn active_pi_selection_in(
+    root: Option<&Path>,
+    session_id: &str,
+) -> Option<(String, Option<String>)> {
+    let lookup = sanitize_pi_lookup_id(session_id)?;
+    let claims = load_active_pi_claims(root);
+    let mut matches = claims.iter().filter(|claim| {
+        pi_claim_identity_eligible(claim)
+            && ((!claim.instance_id.is_empty() && claim.instance_id == lookup)
+                || (!claim.session_id.is_empty() && claim.session_id == lookup))
+    });
+    let claim = matches.next()?;
+    if matches.next().is_some() {
+        // Two live claims answer to the same exact ID: refuse to pick one.
+        return None;
+    }
+    pi_claim_selection(claim)
+}
+
+/// Resolves the active Pi model selection for an exact claim instance ID or canonical session ID.
+///
+/// Only a single fresh `active` claim whose PID is alive may answer. Prefix, cwd
+/// and path lookups are never used; stale, shutdown, dead-PID, ambiguous and
+/// malformed claims return `None`. The first tuple item is a validated
+/// `provider/model` pair and the second is the optional thinking level.
+pub fn active_pi_selection(session_id: &str) -> Option<(String, Option<String>)> {
+    active_pi_selection_in(None, session_id)
 }
 
 /// Generates an RFC 4122 UUIDv4 whose leading 8 hex chars match `short_ident` when it is
@@ -756,7 +963,7 @@ pub fn bind_pi_hosted_ident(argv: &[String], ident: &str) -> Vec<String> {
 /// Computes hosted session identity bindings `(updated_argv, tmux_env_args)` for
 /// creating or resuming a hosted tmux session across runtimes.
 const PI_EXTENSION_SOURCE: &str = include_str!("corral-session-identity.ts");
-const PI_EXTENSION_VERSION: &str = "1.4.2";
+const PI_EXTENSION_VERSION: &str = "1.5.0";
 const PI_CLAIM_PROTOCOL: u32 = 1;
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -937,7 +1144,10 @@ pub fn hosted_identity_bindings(
     ident: &str,
 ) -> (Vec<String>, Vec<String>) {
     match runtime {
-        "claude" => (bind_claude_hosted_ident(argv, ident), Vec::new()),
+        "claude" => (
+            crate::model_switch::claude_hook::bind(bind_claude_hosted_ident(argv, ident), ident),
+            Vec::new(),
+        ),
         "codex" => {
             let env_pairs = codex_claim_env_pairs(ident);
             let wrapped = if is_interactive_codex_argv(argv) {
@@ -951,7 +1161,20 @@ pub fn hosted_identity_bindings(
             };
             (wrapped, env_pairs)
         }
-        "opencode" => bind_opencode_hosted_ident_in(&opencode_claims_dir(), argv, cwd, ident),
+        "opencode" => {
+            let (args, mut env) =
+                bind_opencode_hosted_ident_in(&opencode_claims_dir(), argv, cwd, ident);
+            if let Some(id) = env
+                .get(1)
+                .and_then(|v| v.split_once('='))
+                .map(|(_, id)| id.to_owned())
+            {
+                if let Some(extra) = opencode_model_env(&id) {
+                    env.extend(extra);
+                }
+            }
+            (args, env)
+        }
         "pi" => {
             let _ = ensure_pi_extension_installed();
             let instance_id = if sanitize_ident(ident).is_some() {
@@ -987,6 +1210,8 @@ mod tests {
         let claim = CodexClaim {
             thread_id: "01a1ca1b-38d4-7303-96a3-09fca336f68d".into(),
             rollout_path: "/tmp/rollout.jsonl".into(),
+            model: None,
+            effort: None,
             pid: 12345,
         };
         write_codex_claim_to(&path, &claim).unwrap();
@@ -996,6 +1221,8 @@ mod tests {
         let bad = CodexClaim {
             thread_id: "not-a-uuid".into(),
             rollout_path: String::new(),
+            model: None,
+            effort: None,
             pid: 1,
         };
         assert!(write_codex_claim_to(&path, &bad).is_err());
@@ -1067,13 +1294,13 @@ mod tests {
         fs::write(ext_dir.join(PI_EXTENSION_ENTRY), "// extension").unwrap();
         fs::write(
             ext_dir.join(PI_MANIFEST_NAME),
-            r#"{"owner":"corral","extensionVersion":"1.4.2","claimProtocol":1,"sha256":"abc"}"#,
+            r#"{"owner":"corral","extensionVersion":"1.5.0","claimProtocol":1,"sha256":"abc"}"#,
         )
         .unwrap();
 
         let manifest = verify_pi_extension_installed(Some(&root)).unwrap();
         assert_eq!(manifest.owner, "corral");
-        assert_eq!(manifest.extension_version, "1.4.2");
+        assert_eq!(manifest.extension_version, "1.5.0");
 
         // Auto-install into a fresh root produces a manifest accepted by verify_pi_extension_installed
         let auto_root = temp_dir("pi-auto");
@@ -1112,6 +1339,177 @@ mod tests {
             "/tmp/s.jsonl".to_string(),
         ];
         assert_eq!(bind_pi_hosted_ident(&resumed_pi, "deadbeef"), resumed_pi);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn write_pi_claim_fixture(root: &Path, claim: &PiClaim) -> PathBuf {
+        let dir = pi_claims_dir(Some(root));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{}.json", claim.instance_id));
+        fs::write(&path, serde_json::to_vec(claim).unwrap()).unwrap();
+        path
+    }
+
+    fn pi_selection_claim(instance: &str, session: &str) -> PiClaim {
+        PiClaim {
+            instance_id: instance.to_string(),
+            session_id: session.to_string(),
+            session_file: String::new(),
+            cwd: "/tmp/proj".to_string(),
+            state: Some("active".to_string()),
+            agent_phase: Some("idle".to_string()),
+            agent_phase_event: Some("startup".to_string()),
+            agent_phase_at: None,
+            updated_at: None,
+            pid: Some(std::process::id()),
+            model_provider: Some("anthropic".to_string()),
+            model_id: Some("claude-sonnet-4-5".to_string()),
+            thinking_level: Some("high".to_string()),
+        }
+    }
+
+    #[test]
+    fn pi_claim_null_session_file_is_accepted_for_fresh_sessions() {
+        let root = temp_dir("pi-null-session-file");
+        let dir = pi_claims_dir(Some(&root));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("native-fresh.json");
+        fs::write(
+            &path,
+            r#"{"instanceId":"native-fresh","sessionId":"fresh-session","sessionFile":null,"cwd":"/tmp/proj","state":"active","pid":1,"modelProvider":"anthropic","modelId":"claude-sonnet-4-5","thinkingLevel":"high"}"#,
+        )
+        .unwrap();
+
+        let claim = read_pi_claim_from(&path, 0.0).unwrap();
+        assert_eq!(claim.session_file, "");
+        assert_eq!(claim.session_id, "fresh-session");
+        assert_eq!(claim.model_provider.as_deref(), Some("anthropic"));
+        assert_eq!(claim.model_id.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(claim.thinking_level.as_deref(), Some("high"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unconfigured_pi_has_no_selection() {
+        let mut claim = pi_selection_claim("empty", "first-run");
+        claim.model_id = Some("unknown".into());
+        claim.thinking_level = Some("off".into());
+        assert_eq!(pi_claim_selection(&claim), None);
+    }
+
+    #[test]
+    fn active_pi_selection_matches_exact_instance_or_session_only() {
+        let root = temp_dir("pi-selection-exact");
+        write_pi_claim_fixture(&root, &pi_selection_claim("inst-abcd1234", "sess-5678"));
+        let expected = Some((
+            "anthropic/claude-sonnet-4-5".to_string(),
+            Some("high".to_string()),
+        ));
+
+        assert_eq!(
+            active_pi_selection_in(Some(&root), "inst-abcd1234"),
+            expected
+        );
+        assert_eq!(active_pi_selection_in(Some(&root), "sess-5678"), expected);
+        // Prefix, cwd and path lookups must never resolve a claim.
+        assert_eq!(active_pi_selection_in(Some(&root), "inst-abcd"), None);
+        assert_eq!(active_pi_selection_in(Some(&root), "sess-5678-extra"), None);
+        assert_eq!(active_pi_selection_in(Some(&root), "/tmp/proj"), None);
+        assert_eq!(
+            active_pi_selection_in(Some(&root), "../inst-abcd1234"),
+            None
+        );
+        assert_eq!(active_pi_selection_in(Some(&root), ""), None);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn active_pi_selection_rejects_ambiguous_and_untrusted_claims() {
+        let root = temp_dir("pi-selection-ambiguous");
+        write_pi_claim_fixture(&root, &pi_selection_claim("dup-id", "sess-a"));
+        write_pi_claim_fixture(&root, &pi_selection_claim("other-id", "dup-id"));
+        assert_eq!(active_pi_selection_in(Some(&root), "dup-id"), None);
+        let _ = fs::remove_dir_all(root);
+
+        let root = temp_dir("pi-selection-states");
+        let mut claim = pi_selection_claim("inst-state", "sess-state");
+
+        claim.state = Some("shutdown".to_string());
+        write_pi_claim_fixture(&root, &claim);
+        assert_eq!(active_pi_selection_in(Some(&root), "inst-state"), None);
+
+        claim.state = Some("switching".to_string());
+        write_pi_claim_fixture(&root, &claim);
+        assert_eq!(active_pi_selection_in(Some(&root), "inst-state"), None);
+
+        claim.state = Some("active".to_string());
+        claim.pid = Some(i32::MAX as u32);
+        write_pi_claim_fixture(&root, &claim);
+        assert_eq!(active_pi_selection_in(Some(&root), "inst-state"), None);
+
+        claim.pid = None;
+        write_pi_claim_fixture(&root, &claim);
+        assert_eq!(active_pi_selection_in(Some(&root), "inst-state"), None);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn active_pi_selection_rejects_stale_claims() {
+        let root = temp_dir("pi-selection-stale");
+        let path = write_pi_claim_fixture(&root, &pi_selection_claim("inst-stale", "sess-stale"));
+        let stale =
+            SystemTime::now() - std::time::Duration::from_secs(PI_CLAIM_TTL_SECS as u64 + 5);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(stale))
+            .unwrap();
+
+        assert_eq!(active_pi_selection_in(Some(&root), "inst-stale"), None);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn active_pi_selection_requires_safe_model_selection() {
+        let root = temp_dir("pi-selection-model");
+        let mut claim = pi_selection_claim("inst-model", "sess-model");
+
+        claim.model_provider = Some("bad/provider".to_string());
+        write_pi_claim_fixture(&root, &claim);
+        assert_eq!(active_pi_selection_in(Some(&root), "inst-model"), None);
+
+        claim.model_provider = Some("anthropic".to_string());
+        claim.model_id = Some("../escape".to_string());
+        write_pi_claim_fixture(&root, &claim);
+        assert_eq!(active_pi_selection_in(Some(&root), "inst-model"), None);
+
+        claim.model_id = Some("claude-sonnet-4-5".to_string());
+        claim.thinking_level = Some("turbo".to_string());
+        write_pi_claim_fixture(&root, &claim);
+        assert_eq!(
+            active_pi_selection_in(Some(&root), "inst-model"),
+            Some(("anthropic/claude-sonnet-4-5".to_string(), None))
+        );
+
+        // OpenRouter-style model IDs keep their provider path segment.
+        claim.model_provider = Some("openrouter".to_string());
+        claim.model_id = Some("anthropic/claude-sonnet-4-5".to_string());
+        claim.thinking_level = Some("off".to_string());
+        write_pi_claim_fixture(&root, &claim);
+        assert_eq!(
+            active_pi_selection_in(Some(&root), "inst-model"),
+            Some((
+                "openrouter/anthropic/claude-sonnet-4-5".to_string(),
+                Some("off".to_string())
+            ))
+        );
+
+        claim.model_provider = None;
+        write_pi_claim_fixture(&root, &claim);
+        assert_eq!(active_pi_selection_in(Some(&root), "inst-model"), None);
 
         let _ = fs::remove_dir_all(root);
     }

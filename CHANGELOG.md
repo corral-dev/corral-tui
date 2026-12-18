@@ -6,6 +6,22 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.1.2
+
+### English
+
+- New terminal users start in Chat with agent activity hidden. Corral keeps your saved view and activity preferences.
+- Chat now checks the current session for its model and reasoning level, even before your first message. When the agent hasn’t reported a model, the control reads **Model** instead of showing a guess.
+- Drag the scrollbar to move through long chats. Embedded terminals now follow pane size changes without taking focus.
+- In Subswap, all quota meters dim together when an account has reached its limit.
+
+### 简体中文
+
+- 首次使用终端界面时，默认打开聊天视图并隐藏智能体活动。已保存的视图和活动显示偏好保持不变。
+- 发送第一条消息前，聊天视图就会读取当前会话的模型和推理强度。智能体尚未提供模型信息时，按钮显示为「模型」，避免误报。
+- 长对话可以拖动滚动条浏览。调整窗格大小时，内嵌终端会跟随缩放，不会抢走焦点。
+- Subswap 账号触及用量上限时，该账号的所有额度条会一起变暗。
+
 ## 1.1.1
 
 ### English

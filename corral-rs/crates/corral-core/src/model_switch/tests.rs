@@ -148,6 +148,74 @@ Enter to confirm · s to use this session only";
 }
 
 #[test]
+fn structured_model_sources_are_session_scoped() {
+    let root = std::env::temp_dir().join(format!("corral-selection-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("events.jsonl");
+    let overrides = root.join("overrides.json");
+    let resolve = |rt: &str| {
+        resolve_session_model_with_overrides_path(
+            rt,
+            "test-unknown",
+            path.to_str().unwrap(),
+            &overrides,
+        )
+    };
+    fs::write(
+        &path,
+        r#"{"type":"user","model":"not-a-selection","payload":{"model":"fake"}}"#,
+    )
+    .unwrap();
+    for rt in crate::scanner::ACTIVE_RUNTIMES {
+        assert_eq!(resolve(rt), (None, None), "{rt} must not infer a selection");
+    }
+    for (rt, event, model) in [
+        (
+            "antigravity",
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","model":"gemini-4-neon-medium"}"#,
+            "gemini-4-neon-medium",
+        ),
+        (
+            "codex",
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.4","effort":"high"}}"#,
+            "gpt-5.4",
+        ),
+        (
+            "claude",
+            r#"{"type":"assistant","message":{"model":"claude-opus-4-6"}}"#,
+            "claude-opus-4-6",
+        ),
+        (
+            "pi",
+            r#"{"type":"model_change","provider":"local","modelId":"new"}"#,
+            "local/new",
+        ),
+    ] {
+        fs::write(
+            &path,
+            format!(
+                "{event}\n{{\"type\":\"user\",\"model\":\"fake\",\"text\":\"{}\"}}\n",
+                "a".repeat(82000)
+            ),
+        )
+        .unwrap();
+        assert_eq!(resolve(rt).0.as_deref(), Some(model), "{rt}");
+    }
+    let cursor = root.join("test-unknown");
+    fs::create_dir_all(&cursor).unwrap();
+    fs::write(cursor.join("meta.json"), r#"{"modelId":"cursor-test"}"#).unwrap();
+    assert_eq!(
+        session_store::selection("cursor", "test-unknown", cursor.to_str().unwrap()),
+        Some(("cursor-test".into(), None))
+    );
+    assert_eq!(
+        session_store::selection("cursor", "other", cursor.to_str().unwrap()),
+        None
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn pi_fresh_session_does_not_claim_a_global_default_as_active() {
     let dir = std::env::temp_dir().join(format!("corral-cold-pi-resolve-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -204,7 +272,7 @@ fn resolves_pi_provider_model_and_thinking_level_past_tail_window() {
     assert_eq!(m.as_deref(), Some("subswap-codex/gpt-6.2-sol"));
     assert_eq!(e.as_deref(), Some("high"));
 
-    // Partial override preserves history fallback for the unset field.
+    // Do not transfer the previous model’s thinking level across a switch.
     let (m2, e2) = resolve_session_model_from_history(
         "pi",
         path.to_str().unwrap(),
@@ -212,7 +280,7 @@ fn resolves_pi_provider_model_and_thinking_level_past_tail_window() {
         None,
     );
     assert_eq!(m2.as_deref(), Some("subswap-codex/gpt-6.1-sol"));
-    assert_eq!(e2.as_deref(), Some("high"));
+    assert_eq!(e2, None);
 
     let _ = fs::remove_file(&path);
     let _ = fs::remove_dir(&dir);
@@ -438,9 +506,10 @@ fn set_session_model_defers_while_working_and_converges_when_idle() {
     assert_eq!(restarted.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(has_pending_switch(&key));
     assert_eq!(
-        resolve_session_model("codex", &sid, ""),
-        (Some("gpt-6.2-sol".into()), Some("xhigh".into()))
+        load_pending_switch("codex", &sid),
+        Some((Some("gpt-6.2-sol".into()), Some("xhigh".into())))
     );
+    assert_eq!(resolve_session_model("codex", &sid, ""), (None, None));
 
     // Once idle: applies immediately via restart and clears pending switch.
     sess.attention = "none".into();

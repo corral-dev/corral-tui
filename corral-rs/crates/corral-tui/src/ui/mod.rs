@@ -5,6 +5,7 @@
 //! redundant full-screen overdraw, and zero per-frame `Paragraph`/`Graphemes`
 //! allocations.
 
+pub mod chat_empty_art;
 pub mod chrome;
 pub mod modals;
 pub mod pane;

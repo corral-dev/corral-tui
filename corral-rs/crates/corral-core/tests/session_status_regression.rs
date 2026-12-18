@@ -748,6 +748,9 @@ fn stale_dead_rows_swept_mark_turn_submitted_and_migrate_session_preserve_views(
         agent_phase_at: Some(serde_json::json!(now + 25.0)),
         updated_at: Some(serde_json::json!(now + 25.0)),
         pid: Some(std::process::id()),
+        model_provider: None,
+        model_id: None,
+        thinking_level: None,
     }];
     sync_from_snapshot_with_pi_claims(
         &db,
@@ -1049,6 +1052,9 @@ fn pi_agent_settled_overrides_interrupted_tool_use_working_tail() {
         agent_phase_at: Some(serde_json::json!(t0 + 5.0)),
         updated_at: Some(serde_json::json!(t0 + 5.0)),
         pid: Some(std::process::id()),
+        model_provider: None,
+        model_id: None,
+        thinking_level: None,
     };
 
     let ev = inspect_session(&sess, std::slice::from_ref(&settled_claim));

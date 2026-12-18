@@ -1651,6 +1651,9 @@ mod tests {
             agent_phase_at: Some(serde_json::json!(1700000200.0)),
             updated_at: Some(serde_json::json!(1700000200.0)),
             pid: Some(1234),
+            model_provider: None,
+            model_id: None,
+            thinking_level: None,
         };
         sync_from_snapshot_with_pi_claims(
             &db_path,
