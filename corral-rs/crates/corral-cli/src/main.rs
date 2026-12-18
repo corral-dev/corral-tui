@@ -635,6 +635,8 @@ enum A2aCommands {
 
 #[derive(Subcommand)]
 enum InternalCommands {
+    #[command(hide = true)]
+    ClaudeModelEvent { ident: String, id: String },
     /// Internal entrypoint invoked by ~/.config/corral/plugins/a2a/bin/corral-a2a
     A2aDispatch {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -2262,6 +2264,9 @@ fn dispatch_command(command: Commands) -> Result<()> {
                         }
                     }
                 }
+            }
+            InternalCommands::ClaudeModelEvent { ident, id } => {
+                corral_core::model_switch::claude_hook::receive(&ident, &id)
             }
             InternalCommands::CodexProxy { args } => {
                 let code = corral_core::codex_proxy::run_codex_proxy(&args)?;

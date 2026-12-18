@@ -1486,6 +1486,12 @@ Output:
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                let over_scrollbar = if self.modals.is_empty() {
+                    chat_scrollbar_hover_pane(&self.hits, x, y)
+                } else {
+                    None
+                };
+                self.hovering_chat_scrollbar = over_scrollbar;
                 if !self.modals.is_empty() {
                     for &(r, action) in &self.hits.footer_item_rects.clone() {
                         if hit(r, x, y) {
@@ -1814,6 +1820,49 @@ Output:
                         self.list_scroll_lines = 0;
                         self.scroll_to_selected = true;
                         self.rebuild_rows(None);
+                    }
+                    return true;
+                }
+                if let Some(hit_geo) = self
+                    .hits
+                    .chat_scrollbar_hits
+                    .iter()
+                    .copied()
+                    .find(|h| hit(h.hot_lane, x, y))
+                {
+                    let rel_y = y.saturating_sub(hit_geo.lane.y) as usize;
+                    let thumb_top = hit_geo.thumb_top.saturating_sub(hit_geo.lane.y) as usize;
+                    let thumb_len = hit_geo.thumb_len as usize;
+                    let pane_idx = hit_geo.pane_idx;
+                    self.active_pane_idx = pane_idx;
+                    self.base_focus = BaseFocus::Pane(pane_idx);
+                    self.hovering_chat_scrollbar = Some(pane_idx);
+                    self.selection = None;
+                    self.mouse_down_in_pane = None;
+                    if rel_y >= thumb_top && rel_y < thumb_top.saturating_add(thumb_len) {
+                        self.dragging_chat_scrollbar = Some(ChatScrollbarDrag {
+                            pane_idx,
+                            grab_offset: (rel_y - thumb_top) as u16,
+                            lane_y: hit_geo.lane.y,
+                            track_h: hit_geo.lane.height,
+                            view_h: hit_geo.view_h,
+                            max_scroll: hit_geo.max_scroll,
+                            thumb_len: hit_geo.thumb_len,
+                        });
+                    } else if let Some(p) = self.panes.get_mut(pane_idx) {
+                        let page = hit_geo.view_h.max(1);
+                        let cur = if p.detail_stick_bottom {
+                            hit_geo.max_scroll
+                        } else {
+                            p.detail_offset.min(hit_geo.max_scroll)
+                        };
+                        let next = if rel_y < thumb_top {
+                            cur.saturating_sub(page)
+                        } else {
+                            cur.saturating_add(page).min(hit_geo.max_scroll)
+                        };
+                        p.detail_offset = next;
+                        p.detail_stick_bottom = next >= hit_geo.max_scroll;
                     }
                     return true;
                 }
@@ -2186,6 +2235,29 @@ Output:
                 false
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(drag) = self.dragging_chat_scrollbar {
+                    let track_h = drag.track_h as usize;
+                    let thumb_len = drag.thumb_len as usize;
+                    let max_top = track_h.saturating_sub(thumb_len);
+                    let desired_top =
+                        (y as isize - drag.lane_y as isize - drag.grab_offset as isize)
+                            .clamp(0, max_top as isize) as usize;
+                    let offset = chat_scrollbar_offset_for_thumb_top(
+                        desired_top,
+                        track_h,
+                        drag.view_h,
+                        drag.max_scroll,
+                    );
+                    if let Some(p) = self.panes.get_mut(drag.pane_idx) {
+                        let prev_offset = p.detail_offset;
+                        let prev_stick = p.detail_stick_bottom;
+                        p.detail_offset = offset.min(drag.max_scroll);
+                        p.detail_stick_bottom = p.detail_offset >= drag.max_scroll;
+                        return p.detail_offset != prev_offset
+                            || p.detail_stick_bottom != prev_stick;
+                    }
+                    return true;
+                }
                 if self.dragging_resizer {
                     let right_total = self
                         .hits
@@ -2250,7 +2322,17 @@ Output:
                 false
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                let mut changed = false;
+                let over_scrollbar = if self.modals.is_empty() {
+                    chat_scrollbar_hover_pane(&self.hits, x, y)
+                } else {
+                    None
+                };
+                let hover_changed = self.hovering_chat_scrollbar != over_scrollbar;
+                self.hovering_chat_scrollbar = over_scrollbar;
+                if self.dragging_chat_scrollbar.take().is_some() {
+                    return true;
+                }
+                let mut changed = hover_changed;
                 if self.dragging_resizer {
                     self.dragging_resizer = false;
                     if self.drag_moved && !self.read_only {
@@ -2352,12 +2434,23 @@ Output:
             MouseEventKind::ScrollDown => self.handle_scroll(x, y, false, effects),
             MouseEventKind::Moved => {
                 let over = hit(self.hits.resizer_rect, x, y);
+                let over_scrollbar = if self.dragging_chat_scrollbar.is_some() {
+                    self.dragging_chat_scrollbar.map(|d| d.pane_idx)
+                } else if self.modals.is_empty() {
+                    chat_scrollbar_hover_pane(&self.hits, x, y)
+                } else {
+                    None
+                };
+                let mut changed = false;
                 if over != self.hovering_resizer {
                     self.hovering_resizer = over;
-                    true
-                } else {
-                    false
+                    changed = true;
                 }
+                if over_scrollbar != self.hovering_chat_scrollbar {
+                    self.hovering_chat_scrollbar = over_scrollbar;
+                    changed = true;
+                }
+                changed
             }
             _ => false,
         }
@@ -2802,6 +2895,13 @@ Output:
             },
         }
     }
+}
+
+fn chat_scrollbar_hover_pane(hits: &HitRegions, x: u16, y: u16) -> Option<usize> {
+    hits.chat_scrollbar_hits
+        .iter()
+        .find(|h| hit(h.hot_lane, x, y))
+        .map(|h| h.pane_idx)
 }
 
 pub fn hit(rect: Rect, x: u16, y: u16) -> bool {

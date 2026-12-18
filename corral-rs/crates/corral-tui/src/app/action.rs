@@ -141,6 +141,7 @@ pub enum Action {
     SmartListAvailability(bool),
     UpdateChecked(Option<UpdateOffer>),
     SessionModelLoaded {
+        started: std::time::Instant,
         key: String,
         model: Option<String>,
         effort: Option<String>,
@@ -160,6 +161,7 @@ pub enum Action {
         items: Vec<crate::app::chat_features::CompletionItem>,
     },
     ThemeChanged(ThemeMode),
+    RefreshSessionModels,
     Tick,
     Toast(String),
 }

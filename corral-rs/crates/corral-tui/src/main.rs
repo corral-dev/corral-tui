@@ -1482,6 +1482,11 @@ async fn run_event_loop(
             _ = liveness_tick.tick() => {
                 liveness_counter = liveness_counter.wrapping_add(1);
                 if !app.is_demo && app.window_focused && !app.dragging_resizer {
+                    // An empty Chat has no animation ticks. Keep watching session data
+                    // while the runtime starts, independently of text or input events.
+                    if liveness_counter.is_multiple_of(2) && app.panes.iter().any(|p| p.is_chat_view() && p.tmux_name.is_some()) {
+                        let _ = action_tx.send(Action::RefreshSessionModels);
+                    }
                     let fp = data::snapshot_fingerprint();
                     let snap_changed = fp != last_snap_fp;
                     let hosted_changed = if liveness_counter.is_multiple_of(4) {
@@ -2939,6 +2944,8 @@ fn execute_effects(
                 path,
                 allow_blocking,
             } => {
+                let started = std::time::Instant::now();
+                app.model_reads.insert(key.clone(), started);
                 let tx_m = tx.clone();
                 tokio::task::spawn_blocking(move || {
                     let (model, effort, catalog) =
@@ -2949,6 +2956,7 @@ fn execute_effects(
                             allow_blocking,
                         );
                     let _ = tx_m.send(Action::SessionModelLoaded {
+                        started,
                         key,
                         model,
                         effort,
@@ -3012,18 +3020,15 @@ fn execute_effects(
                                     &session.path,
                                     false,
                                 );
-                            let final_m = res
-                                .get("model")
-                                .and_then(serde_json::Value::as_str)
-                                .map(String::from)
-                                .or(cur_m)
-                                .or(model);
-                            let final_e = res
-                                .get("reasoning_level")
-                                .and_then(serde_json::Value::as_str)
-                                .map(String::from)
-                                .or(cur_e)
-                                .or(effort);
+                            // A queued request is not the running selection.
+                            let (final_m, final_e) = if res["applied"] == "deferred" {
+                                (cur_m, cur_e)
+                            } else {
+                                (
+                                    res["model"].as_str().map(String::from).or(cur_m),
+                                    res["reasoning_level"].as_str().map(String::from).or(cur_e),
+                                )
+                            };
                             let _ = tx_m.send(Action::SessionModelSwitched {
                                 key: session.key,
                                 model: final_m,
@@ -3443,6 +3448,9 @@ fn resolve_pointer_shape(app: &AppState, x: u16, y: u16) -> PointerShape {
     if app.dragging_resizer || hit(app.hits.resizer_rect, x, y) {
         return PointerShape::EwResize;
     }
+    if app.dragging_chat_scrollbar.is_some() {
+        return PointerShape::Pointer;
+    }
 
     let update_toast_visible = !app.update_dismissed && app.update_offer.is_some();
     let over_filter_clear = !app.filter_query.is_empty()
@@ -3485,6 +3493,11 @@ fn resolve_pointer_shape(app: &AppState, x: u16, y: u16) -> PointerShape {
             .any(|(r, _, _)| hit(*r, x, y))
         || app.hits.hud_latest_rects.iter().any(|(r, _)| hit(*r, x, y))
         || app.hits.hud_rects.iter().any(|(r, _)| hit(*r, x, y))
+        || app
+            .hits
+            .chat_scrollbar_hits
+            .iter()
+            .any(|h| hit(h.hot_lane, x, y))
         || app
             .hits
             .sticky_anchor_rects
@@ -3535,6 +3548,141 @@ mod tests {
 
     fn key(code: KeyCode, mods: KeyModifiers) -> Action {
         Action::Key(KeyEvent::new(code, mods))
+    }
+
+    fn test_screen_text(buf: &ratatui::buffer::Buffer, w: u16, h: u16) -> String {
+        let mut out = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn test_rect_text(buf: &ratatui::buffer::Buffer, rect: ratatui::layout::Rect) -> String {
+        let mut out = String::new();
+        for y in rect.y..rect.y + rect.height {
+            for x in rect.x..rect.x + rect.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn test_is_art_braille(sym: &str) -> bool {
+        sym.chars()
+            .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c) && c != '\u{2800}')
+    }
+
+    fn test_braille_bounds(
+        buf: &ratatui::buffer::Buffer,
+        rect: ratatui::layout::Rect,
+    ) -> Option<(u16, u16, u16, u16)> {
+        let mut bounds: Option<(u16, u16, u16, u16)> = None;
+        for y in rect.y..rect.y + rect.height {
+            for x in rect.x..rect.x + rect.width {
+                if test_is_art_braille(buf[(x, y)].symbol()) {
+                    bounds = Some(match bounds {
+                        None => (x, y, x, y),
+                        Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                    });
+                }
+            }
+        }
+        bounds
+    }
+
+    fn test_insert_empty_session(app: &mut AppState, runtime: &str, id: &str) -> String {
+        let key = format!("{runtime}:{id}");
+        app.data.sessions.insert(
+            key.clone(),
+            data::SessionItem {
+                key: key.clone(),
+                runtime: runtime.into(),
+                id: id.into(),
+                path: String::new(),
+                cwd: "/tmp/art-project".into(),
+                project_label: "art-project".into(),
+                title: format!("Empty {runtime}"),
+                mtime: 1_800_000_000.0,
+                live: false,
+                hosted_tmux_name: None,
+                loop_count: None,
+                first_user_msg: String::new(),
+                last_user_msg: String::new(),
+                last_agent_msg: String::new(),
+                status_tag: String::new(),
+                dot: data::AttentionDot::None,
+                needs_attention: false,
+                delegated_run: None,
+            },
+        );
+        if !app.data.order.contains(&key) {
+            app.data.order.push(key.clone());
+        }
+        app.conversations.remove(&key);
+        key
+    }
+
+    fn test_assert_empty_art(
+        buf: &ratatui::buffer::Buffer,
+        viewport: ratatui::layout::Rect,
+        runtime: &str,
+    ) {
+        let art = crate::ui::chat_empty_art::select_empty_art(
+            runtime,
+            viewport.width as usize,
+            viewport.height as usize,
+        )
+        .unwrap_or_else(|| panic!("missing art for {runtime}"));
+        let x0 = viewport.x + ((viewport.width as usize - art.width) / 2) as u16;
+        let y0 = viewport.y + ((viewport.height as usize - art.height) / 2) as u16;
+        for (row, line) in art.lines.iter().enumerate() {
+            for (col, ch) in line.chars().enumerate() {
+                let x = x0 + col as u16;
+                let y = y0 + row as u16;
+                let sym = buf[(x, y)].symbol();
+                assert_eq!(
+                    sym,
+                    ch.to_string(),
+                    "art mismatch for {runtime} at ({x},{y})"
+                );
+            }
+        }
+        for y in viewport.y..viewport.y + viewport.height {
+            for x in viewport.x..viewport.x + viewport.width {
+                let in_block =
+                    x >= x0 && x < x0 + art.width as u16 && y >= y0 && y < y0 + art.height as u16;
+                if !in_block {
+                    assert!(
+                        !test_is_art_braille(buf[(x, y)].symbol()),
+                        "unexpected Braille outside {runtime} art at ({x},{y})"
+                    );
+                }
+            }
+        }
+        let (bx0, by0, bx1, by1) = test_braille_bounds(buf, viewport).expect("art bounds");
+        assert_eq!((bx0, by0), (x0, y0), "{runtime} art origin");
+        assert_eq!(
+            (bx1 + 1 - bx0, by1 + 1 - by0),
+            (art.width as u16, art.height as u16),
+            "{runtime} art size"
+        );
+        let left = bx0 - viewport.x;
+        let right = viewport.x + viewport.width - 1 - bx1;
+        assert!(
+            left.abs_diff(right) <= 1,
+            "{runtime} art not horizontally centered: left={left} right={right} viewport={viewport:?}"
+        );
+        let top = by0 - viewport.y;
+        let bottom = viewport.y + viewport.height - 1 - by1;
+        assert!(
+            top.abs_diff(bottom) <= 1,
+            "{runtime} art not vertically centered: top={top} bottom={bottom} viewport={viewport:?}"
+        );
     }
 
     #[test]
@@ -8062,6 +8210,8 @@ mod tests {
     #[test]
     fn chat_mode_renders_tool_capsule_and_opens_two_level_tool_activity_modal() {
         let mut app = make_demo_app();
+        assert!(!app.show_agent_activity);
+        app.show_agent_activity = true;
         app.open_single_pane("claude:demo-auth", true);
         app.base_focus = crate::app::state::BaseFocus::Pane(0);
 
@@ -8159,7 +8309,8 @@ mod tests {
         }));
         assert!(app.panes[0].is_terminal_view());
 
-        // Settings modal toggles Default view (row 2) and Agent activity (row 3)
+        // FTUE defaults hide Agent activity; Settings toggles Default view (row 2) and Agent activity (row 3)
+        assert!(!app.show_agent_activity);
         app.update(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
         app.update(key(KeyCode::Down, KeyModifiers::NONE));
         app.update(key(KeyCode::Down, KeyModifiers::NONE));
@@ -8171,10 +8322,106 @@ mod tests {
 
         app.update(key(KeyCode::Down, KeyModifiers::NONE));
         let eff_act = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(!app.show_agent_activity);
+        assert!(app.show_agent_activity);
         assert!(eff_act
             .iter()
-            .any(|e| matches!(e, Effect::SetShowAgentActivity(false))));
+            .any(|e| matches!(e, Effect::SetShowAgentActivity(true))));
+    }
+
+    #[test]
+    fn ftue_empty_layout_defaults_to_chat_and_hides_agent_activity() {
+        let dir =
+            std::env::temp_dir().join(format!("corral-tui-ftue-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = SidebarLayoutDb::new(dir.join("sidebar-layout.sqlite3"));
+        db.set_sidebar_width(39);
+
+        let mut ws = data::WorkspaceData::default();
+        db.load_into(&mut ws);
+        assert_eq!(ws.default_pane_mode, data::PaneViewMode::Chat);
+        assert!(!ws.show_agent_activity);
+
+        let mut app = make_demo_app();
+        assert_eq!(app.default_pane_mode, data::PaneViewMode::Chat);
+        assert!(!app.show_agent_activity);
+        app.open_single_pane("claude:demo-auth", true);
+        assert!(app.panes[0].is_chat_view());
+
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        assert!(app.panes[0].chat_tool_groups.is_empty());
+        assert!(app.hits.chat_tool_capsule_rects.is_empty());
+
+        // Shell panes remain pure terminals even when Chat is the default view.
+        app.is_demo = false;
+        app.update(Action::HostedCreated {
+            key: "shell:ftue".into(),
+            pending_key: None,
+            tmux_name: "corral-shell-ftue".into(),
+            runtime: "shell".into(),
+            cwd: "/tmp".into(),
+            as_split: true,
+        });
+        let shell = app
+            .panes
+            .iter()
+            .find(|p| p.session_key == "shell:ftue")
+            .expect("shell pane mounted");
+        assert!(shell.is_terminal_view());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_layout_settings_override_ftue_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("corral-tui-saved-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = SidebarLayoutDb::new(dir.join("sidebar-layout.sqlite3"));
+
+        db.set_default_pane_mode(data::PaneViewMode::Terminal);
+        db.set_show_agent_activity(true);
+
+        let mut ws = data::WorkspaceData::default();
+        db.load_into(&mut ws);
+        assert_eq!(ws.default_pane_mode, data::PaneViewMode::Terminal);
+        assert!(ws.show_agent_activity);
+
+        let (mut fixture_ws, convs, ansi) = data::build_demo_workspace();
+        db.load_into(&mut fixture_ws);
+        let mut installed = HashMap::new();
+        for rt in ACTIVE_RUNTIMES {
+            installed.insert((*rt).to_string(), true);
+        }
+        let app = AppState::new(
+            fixture_ws,
+            Palette::dark(),
+            convs,
+            Some(ansi),
+            1.0,
+            installed,
+            true,
+            true,
+        );
+        assert_eq!(app.default_pane_mode, data::PaneViewMode::Terminal);
+        assert!(app.show_agent_activity);
+
+        // Saved off/chat values also override stale in-memory values.
+        db.set_default_pane_mode(data::PaneViewMode::Chat);
+        db.set_show_agent_activity(false);
+        let mut ws_off = data::WorkspaceData {
+            default_pane_mode: data::PaneViewMode::Terminal,
+            show_agent_activity: true,
+            ..Default::default()
+        };
+        db.load_into(&mut ws_off);
+        assert_eq!(ws_off.default_pane_mode, data::PaneViewMode::Chat);
+        assert!(!ws_off.show_agent_activity);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8476,6 +8723,66 @@ mod tests {
     }
 
     #[test]
+    fn chat_model_control_never_uses_another_sessions_catalog_selection() {
+        for runtime in ACTIVE_RUNTIMES {
+            let mut app = make_demo_app();
+            app.is_demo = false;
+            app.lang = crate::core::i18n::UiLang::En;
+            let key = format!("{runtime}:fresh");
+            app.update(Action::HostedCreated {
+                key: key.clone(),
+                pending_key: None,
+                tmux_name: format!("corral-{runtime}-fresh"),
+                runtime: runtime.to_string(),
+                cwd: "/tmp".into(),
+                as_split: false,
+            });
+            app.panes[0].view_mode = data::PaneViewMode::Chat;
+            let mut term = Terminal::new(TestBackend::new(128, 28)).unwrap();
+            app.pending_session_models.clear();
+            let effects = app.update(Action::RefreshSessionModels);
+            assert!(effects.iter().any(|effect| matches!(effect, Effect::LoadSessionModel {key:k, allow_blocking:false,..} if k==&key)));
+            assert!(app.update(Action::RefreshSessionModels).is_empty());
+            let stale = std::time::Instant::now();
+            app.model_reads
+                .insert(key.clone(), stale + std::time::Duration::from_nanos(1));
+            app.update(Action::SessionModelLoaded {
+                started: stale,
+                key: key.clone(),
+                model: Some("stale".into()),
+                effort: None,
+                catalog: None,
+            });
+            assert!(app.pending_session_models.contains(&key));
+            for (model, expected) in [
+                (None, "Model"),
+                (Some("gpt-5.4"), "GPT-5.4"),
+                (None, "Model"),
+            ] {
+                app.update(Action::SessionModelLoaded {
+                    started: std::time::Instant::now(),
+                    key: key.clone(),
+                    model: model.map(str::to_owned),
+                    effort: None,
+                    catalog: Some(
+                        serde_json::json!({"current_model":"wrong-model","current_effort":"high"}),
+                    ),
+                });
+                term.draw(|f| {
+                    ui::render(f, &mut app);
+                })
+                .unwrap();
+                let (badge, _) = app.hits.pane_model_rects[0];
+                let text = test_rect_text(term.backend().buffer(), badge);
+                assert!(
+                    text.contains(expected) && !text.contains("High"),
+                    "{runtime}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn chat_pi_model_badge_stays_neutral_until_active_model_is_known() {
         let mut app = make_demo_app();
         app.lang = crate::core::i18n::UiLang::En;
@@ -8503,7 +8810,9 @@ mod tests {
             history_offset: 0,
             gen: 1,
         });
+        assert!(app.session_models[key].model.is_none());
         app.update(Action::SessionModelLoaded {
+            started: std::time::Instant::now(),
             key: key.into(),
             model: None,
             effort: None,
@@ -8514,9 +8823,10 @@ mod tests {
         })
         .unwrap();
         let (badge, _) = app.hits.pane_model_rects[0];
-        assert!(label_at(&term, badge).contains("GPT-5.4"));
+        assert!(label_at(&term, badge).contains("Model"));
 
         app.update(Action::SessionModelLoaded {
+            started: std::time::Instant::now(),
             key: key.into(),
             model: Some("subswap-codex/gpt-6.3-astra".into()),
             effort: None,
@@ -9256,6 +9566,7 @@ mod tests {
         );
         assert!(matches!(app.modals.last(), Some(Modal::ModelPicker { .. })));
         let _ = app.update(Action::SessionModelLoaded {
+            started: std::time::Instant::now(),
             key: key.clone(),
             model: Some("gpt-5.4".into()),
             effort: Some("high".into()),
@@ -10148,5 +10459,1178 @@ mod tests {
             screen2.contains("Persistent"),
             "ModelPicker should fit all 7 effort levels including Persistent; got:\n{screen2}"
         );
+    }
+
+    #[test]
+    fn chat_empty_art_centers_in_transcript_viewport_not_composer_or_scrollback() {
+        let mut app = make_demo_app();
+        let key = test_insert_empty_session(&mut app, "claude", "empty-center");
+        app.open_single_pane(&key, false);
+        app.panes[0].detail_offset = 9;
+        app.panes[0].detail_stick_bottom = false;
+        app.panes[0].preview_total_lines = 11;
+
+        let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let viewport = app.hits.pane_rects[0];
+        assert!(
+            viewport.height >= 14,
+            "expected room for large art: {viewport:?}"
+        );
+        assert_eq!(app.hits.chat_composer_rects.len(), 1);
+        let composer = app.hits.chat_composer_rects[0].0;
+        assert!(viewport.y + viewport.height <= composer.y);
+        test_assert_empty_art(buf, viewport, "claude");
+        let full = test_screen_text(buf, 120, 36);
+        assert!(
+            !full.contains("Send a message below"),
+            "old empty-state hint must be gone; got:\n{full}"
+        );
+        assert!(
+            app.panes[0].preview_cached_lines.is_empty(),
+            "empty-state art must not be stored as scrollback lines"
+        );
+        assert_eq!(app.panes[0].preview_total_lines, 0);
+        assert_eq!(app.panes[0].detail_offset, 0);
+        assert!(app.panes[0].detail_stick_bottom);
+        let viewport_text = test_rect_text(buf, viewport);
+        assert!(!viewport_text.contains("Send a message"));
+    }
+
+    #[test]
+    fn chat_empty_art_selects_runtime_and_skips_kimi() {
+        let mut app = make_demo_app();
+        let mut rendered: Vec<(String, String)> = Vec::new();
+        for runtime in ["antigravity", "claude", "codex", "cursor", "opencode", "pi"] {
+            let key = test_insert_empty_session(&mut app, runtime, "empty-runtime");
+            app.open_single_pane(&key, false);
+            let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+            term.draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            let viewport = app.hits.pane_rects[0];
+            test_assert_empty_art(buf, viewport, runtime);
+            rendered.push((runtime.to_string(), test_rect_text(buf, viewport)));
+        }
+        for i in 0..rendered.len() {
+            for j in i + 1..rendered.len() {
+                assert_ne!(
+                    rendered[i].1, rendered[j].1,
+                    "runtime {} and {} must render distinct art",
+                    rendered[i].0, rendered[j].0
+                );
+            }
+        }
+
+        app.installed_runtimes.insert("kimi".into(), true);
+        let kimi_key = test_insert_empty_session(&mut app, "kimi", "empty-kimi");
+        app.open_single_pane(&kimi_key, false);
+        let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let viewport = app.hits.pane_rects[0];
+        assert!(
+            test_braille_bounds(term.backend().buffer(), viewport).is_none(),
+            "dormant Kimi must not render Braille art"
+        );
+    }
+
+    #[test]
+    fn chat_empty_art_adapts_large_compact_and_tiny_on_resize() {
+        let mut app = make_demo_app();
+        let key = test_insert_empty_session(&mut app, "claude", "empty-resize");
+        app.open_single_pane(&key, false);
+
+        let mut large_term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        large_term
+            .draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+        let large_vp = app.hits.pane_rects[0];
+        test_assert_empty_art(large_term.backend().buffer(), large_vp, "claude");
+        assert_eq!(
+            test_braille_bounds(large_term.backend().buffer(), large_vp)
+                .map(|(x0, y0, x1, y1)| (x1 + 1 - x0, y1 + 1 - y0)),
+            Some((28, 14))
+        );
+
+        let mut compact_term = Terminal::new(TestBackend::new(120, 14)).unwrap();
+        compact_term
+            .draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+        let compact_vp = app.hits.pane_rects[0];
+        test_assert_empty_art(compact_term.backend().buffer(), compact_vp, "claude");
+        assert_eq!(
+            test_braille_bounds(compact_term.backend().buffer(), compact_vp)
+                .map(|(x0, y0, x1, y1)| (x1 + 1 - x0, y1 + 1 - y0)),
+            Some((16, 8))
+        );
+
+        let mut tiny_term = Terminal::new(TestBackend::new(120, 8)).unwrap();
+        tiny_term
+            .draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+        let tiny_vp = app.hits.pane_rects[0];
+        test_assert_empty_art(tiny_term.backend().buffer(), tiny_vp, "claude");
+        assert_eq!(
+            test_braille_bounds(tiny_term.backend().buffer(), tiny_vp)
+                .map(|(x0, y0, x1, y1)| (x1 + 1 - x0, y1 + 1 - y0)),
+            Some((1, 1))
+        );
+    }
+
+    #[test]
+    fn chat_empty_art_disappears_for_optimistic_streaming_and_history() {
+        let mut app = make_demo_app();
+        let key = test_insert_empty_session(&mut app, "pi", "empty-hide");
+        app.open_single_pane(&key, false);
+        let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        let draw_art_present =
+            |app: &mut AppState, term: &mut Terminal<TestBackend>, expected: bool| {
+                term.draw(|f| {
+                    ui::render(f, app);
+                })
+                .unwrap();
+                let viewport = app.hits.pane_rects[0];
+                let present = test_braille_bounds(term.backend().buffer(), viewport).is_some();
+                assert_eq!(present, expected, "art presence mismatch");
+            };
+
+        draw_art_present(&mut app, &mut term, true);
+
+        app.panes[0]
+            .chat_optimistic_msgs
+            .push(data::ConversationMessage::text_only("user", "hello", None));
+        draw_art_present(&mut app, &mut term, false);
+        app.panes[0].chat_optimistic_msgs.clear();
+        draw_art_present(&mut app, &mut term, true);
+
+        app.panes[0].chat_streaming_text = "partial reply".into();
+        draw_art_present(&mut app, &mut term, false);
+        app.panes[0].chat_streaming_text = "   ".into();
+        draw_art_present(&mut app, &mut term, false);
+        app.panes[0].chat_streaming_text.clear();
+        draw_art_present(&mut app, &mut term, true);
+
+        app.conversations.insert(
+            key.clone(),
+            vec![data::ConversationMessage::text_only("user", "hello", None)],
+        );
+        draw_art_present(&mut app, &mut term, false);
+    }
+
+    #[test]
+    fn chat_empty_art_shows_for_new_session_and_pending_launch_chat() {
+        let mut app = make_demo_app();
+        app.update(Action::HostedCreated {
+            key: "codex:new-empty-session".into(),
+            pending_key: None,
+            tmux_name: "corral-codex-new-empty".into(),
+            runtime: "codex".into(),
+            cwd: "/tmp/art-project".into(),
+            as_split: false,
+        });
+        assert_eq!(app.panes[0].session_key, "codex:new-empty-session");
+        let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let viewport = app.hits.pane_rects[0];
+        test_assert_empty_art(term.backend().buffer(), viewport, "codex");
+
+        let mut pending_app = make_demo_app();
+        pending_app.is_demo = false;
+        let pending_key = "__pending__:claude:42";
+        pending_app.open_pending_pane(pending_key, "claude", false);
+        pending_app.panes[0].detail_offset = 7;
+        pending_app.panes[0].detail_stick_bottom = false;
+        pending_app.panes[0].preview_total_lines = 9;
+        pending_app.panes[0].preview_cached_lines = vec![ratatui::text::Line::raw("stale")];
+        term.draw(|f| {
+            ui::render(f, &mut pending_app);
+        })
+        .unwrap();
+        let pending_viewport = pending_app.hits.pane_rects[0];
+        let pending_buf = term.backend().buffer();
+        test_assert_empty_art(pending_buf, pending_viewport, "claude");
+        let pending_content = test_rect_text(pending_buf, pending_viewport);
+        assert!(!pending_content.contains("Starting"));
+        assert!(!pending_content.contains("Working"));
+        assert_eq!(pending_app.panes[0].detail_offset, 0);
+        assert!(pending_app.panes[0].detail_stick_bottom);
+        assert_eq!(pending_app.panes[0].preview_total_lines, 0);
+        assert!(pending_app.panes[0].preview_cached_lines.is_empty());
+
+        pending_app.update(Action::HostedCreated {
+            key: "claude:new-pending-session".into(),
+            pending_key: Some(pending_key.into()),
+            tmux_name: "corral-claude-new-pending".into(),
+            runtime: "claude".into(),
+            cwd: "/tmp/art-project".into(),
+            as_split: false,
+        });
+        term.draw(|f| {
+            ui::render(f, &mut pending_app);
+        })
+        .unwrap();
+        let hosted_viewport = pending_app.hits.pane_rects[0];
+        assert_eq!(pending_app.hits.chat_composer_rects.len(), 1);
+        test_assert_empty_art(term.backend().buffer(), hosted_viewport, "claude");
+    }
+
+    #[test]
+    fn chat_empty_art_preserves_failure_and_terminal_loading_states() {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        let pending_key = "__pending__:claude:43";
+        app.open_pending_pane(pending_key, "claude", false);
+        app.panes[0].view_mode = data::PaneViewMode::Terminal;
+        let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let viewport = app.hits.pane_rects[0];
+        assert!(
+            test_braille_bounds(term.backend().buffer(), viewport).is_none(),
+            "pending Terminal view must keep its loading state without art"
+        );
+        assert!(test_rect_text(term.backend().buffer(), viewport).contains("Starting claude"));
+
+        app.update(Action::HostedFailed {
+            pending_key: pending_key.into(),
+            runtime: "claude".into(),
+            error: "launch failed hard".into(),
+        });
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let viewport = app.hits.pane_rects[0];
+        let content = test_rect_text(term.backend().buffer(), viewport);
+        assert!(content.contains("claude exited during startup"));
+        assert!(content.contains("launch failed hard"));
+        assert!(test_braille_bounds(term.backend().buffer(), viewport).is_none());
+    }
+
+    fn test_draw(term: &mut Terminal<TestBackend>, app: &mut AppState) {
+        term.draw(|f| {
+            ui::render(f, app);
+        })
+        .unwrap();
+    }
+
+    fn test_mouse_action(kind: MouseEventKind, column: u16, row: u16) -> Action {
+        Action::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn test_rects_overlap(a: ratatui::layout::Rect, b: ratatui::layout::Rect) -> bool {
+        a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+    }
+
+    fn test_chat_column(width: usize) -> (usize, usize) {
+        if width >= 100 {
+            let col_w = 92;
+            ((width - col_w) / 2, col_w)
+        } else {
+            let pad = usize::from(width >= 10);
+            (pad, width.saturating_sub(pad * 2).max(12.min(width)))
+        }
+    }
+
+    fn test_chat_lane_x(pane: ratatui::layout::Rect) -> u16 {
+        let (pad, col_w) = test_chat_column(pane.width as usize);
+        pane.x + (pad + col_w) as u16
+    }
+
+    fn test_columns_text(
+        buf: &ratatui::buffer::Buffer,
+        x0: u16,
+        x1: u16,
+        y0: u16,
+        height: u16,
+    ) -> String {
+        let mut out = String::new();
+        for y in y0..y0 + height {
+            for x in x0..x1 {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn test_long_chat_app() -> AppState {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        let sk = "claude:demo-login".to_string();
+        app.open_single_pane(&sk, false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.panes[0].tmux_name = Some("corral-chat-scrollbar".into());
+        app.base_focus = crate::app::state::BaseFocus::Pane(0);
+        let mut msgs = Vec::new();
+        for i in 0..24 {
+            msgs.push(data::ConversationMessage::text_only(
+                if i % 2 == 0 { "user" } else { "assistant" },
+                format!("Scrollbar test line {i:02}"),
+                None,
+            ));
+        }
+        app.conversations.insert(sk, msgs);
+        app
+    }
+
+    #[test]
+    fn chat_scrollbar_tracks_top_mid_bottom_and_hides_when_fit() {
+        let mut app = test_long_chat_app();
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        test_draw(&mut term, &mut app);
+        let pane = app.hits.pane_rects[0];
+        assert_eq!(app.hits.chat_scrollbar_hits.len(), 1);
+        let hit = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(hit.pane_idx, 0);
+        assert_eq!(hit.lane.x, pane.x + pane.width - 1);
+        assert_eq!(hit.lane.y, pane.y);
+        assert_eq!(hit.lane.width, 1);
+        assert_eq!(hit.lane.height, pane.height);
+        assert_eq!(hit.view_h, pane.height as usize);
+        assert!(hit.max_scroll > 0);
+        assert_eq!(
+            hit.thumb_top + hit.thumb_len,
+            hit.lane.y + hit.lane.height,
+            "stick-bottom starts with thumb at the bottom endpoint"
+        );
+        let buf = term.backend().buffer();
+        for y in hit.lane.y..hit.lane.y + hit.lane.height {
+            let sym = buf[(hit.lane.x, y)].symbol();
+            assert!(
+                sym == "│" || sym == "┃",
+                "unexpected scrollbar symbol {sym:?} at row {y}"
+            );
+            let in_thumb = y >= hit.thumb_top && y < hit.thumb_top + hit.thumb_len;
+            assert_eq!(sym == "┃", in_thumb, "thumb mismatch at row {y}");
+        }
+        let plain = app.panes[0].rendered_plain_lines.join("\n");
+        assert!(
+            !plain.contains('┃') && !plain.contains('│'),
+            "scrollbar glyphs must never enter copied/plain transcript lines"
+        );
+        assert_eq!(app.panes[0].preview_cache_width, pane.width as usize);
+        let max_scroll = hit.max_scroll;
+        let lane_bottom = hit.lane.y + hit.lane.height;
+
+        // Top
+        app.panes[0].detail_stick_bottom = false;
+        app.panes[0].detail_offset = 0;
+        test_draw(&mut term, &mut app);
+        let hit_top = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(hit_top.thumb_top, hit_top.lane.y);
+        let buf = term.backend().buffer();
+        for y in hit_top.lane.y..hit_top.lane.y + hit_top.lane.height {
+            let sym = buf[(hit_top.lane.x, y)].symbol();
+            let in_thumb = y >= hit_top.thumb_top && y < hit_top.thumb_top + hit_top.thumb_len;
+            assert_eq!(sym == "┃", in_thumb, "top thumb mismatch at row {y}");
+        }
+
+        // Middle
+        app.panes[0].detail_offset = max_scroll / 2;
+        test_draw(&mut term, &mut app);
+        let hit_mid = app.hits.chat_scrollbar_hits[0];
+        assert!(hit_mid.thumb_top > hit_mid.lane.y);
+        assert!(
+            hit_mid.thumb_top + hit_mid.thumb_len < hit_mid.lane.y + hit_mid.lane.height,
+            "mid thumb must sit strictly inside the track"
+        );
+
+        // Bottom
+        app.panes[0].detail_offset = max_scroll;
+        app.panes[0].detail_stick_bottom = true;
+        test_draw(&mut term, &mut app);
+        let hit_bottom = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(hit_bottom.thumb_top + hit_bottom.thumb_len, lane_bottom);
+
+        // Fit: no overflow means no scrollbar and no lane glyphs.
+        let sk = "claude:demo-login".to_string();
+        app.conversations.insert(
+            sk,
+            vec![data::ConversationMessage::text_only(
+                "assistant",
+                "short reply",
+                None,
+            )],
+        );
+        test_draw(&mut term, &mut app);
+        assert!(app.hits.chat_scrollbar_hits.is_empty());
+        let pane = app.hits.pane_rects[0];
+        assert!(app.panes[0].preview_total_lines <= pane.height as usize);
+        let buf = term.backend().buffer();
+        for y in pane.y..pane.bottom() {
+            let sym = buf[(pane.right() - 1, y)].symbol();
+            assert!(
+                sym != "┃" && sym != "│",
+                "fit chat must not render scrollbar glyphs: {sym:?} at row {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_scrollbar_resizes_and_excludes_working_footer_and_terminal_views() {
+        let mut app = test_long_chat_app();
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        test_draw(&mut term, &mut app);
+        let old_hit = app.hits.chat_scrollbar_hits[0];
+        let old_pane = app.hits.pane_rects[0];
+
+        let mut small = Terminal::new(TestBackend::new(96, 24)).unwrap();
+        test_draw(&mut small, &mut app);
+        let pane = app.hits.pane_rects[0];
+        let hit = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(hit.lane.x, pane.x + pane.width - 1);
+        assert_eq!(hit.lane.y, pane.y);
+        assert_eq!(hit.lane.height, pane.height);
+        assert_ne!(
+            (pane.x, pane.y, pane.width, pane.height),
+            (old_pane.x, old_pane.y, old_pane.width, old_pane.height)
+        );
+        assert!(
+            hit.max_scroll > old_hit.max_scroll,
+            "narrower and shorter pane must reflow and grow scroll range"
+        );
+        let buf = small.backend().buffer();
+        for y in hit.lane.y..hit.lane.y + hit.lane.height {
+            let sym = buf[(hit.lane.x, y)].symbol();
+            let in_thumb = y >= hit.thumb_top && y < hit.thumb_top + hit.thumb_len;
+            assert_eq!(sym == "┃", in_thumb, "resized thumb mismatch at row {y}");
+        }
+
+        // Working footer owns the last two content rows; scrollbar excludes them.
+        app.panes[0].chat_sending = true;
+        app.panes[0].chat_working_status = Some("Working…".into());
+        test_draw(&mut small, &mut app);
+        let pane = app.hits.pane_rects[0];
+        let hit = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(hit.view_h, pane.height as usize - 2);
+        assert_eq!(hit.lane.height, pane.height - 2);
+        assert_eq!(hit.lane.y + hit.lane.height, pane.y + pane.height - 2);
+        let buf = small.backend().buffer();
+        for y in (pane.y + pane.height - 2)..pane.bottom() {
+            let sym = buf[(hit.lane.x, y)].symbol();
+            assert!(
+                sym != "┃" && sym != "│",
+                "working footer must not contain scrollbar glyphs: {sym:?} at row {y}"
+            );
+        }
+        let composer = app.hits.chat_composer_rects[0].0;
+        assert!(composer.y >= pane.bottom());
+        assert!(!test_rects_overlap(composer, hit.lane));
+
+        // Agent TUI (and the shared shell terminal path) never render the Chat scrollbar.
+        app.panes[0].view_mode = data::PaneViewMode::Terminal;
+        app.panes[0].chat_sending = false;
+        app.panes[0].chat_working_status = None;
+        test_draw(&mut small, &mut app);
+        assert!(app.hits.chat_scrollbar_hits.is_empty());
+        let pane = app.hits.pane_rects[0];
+        let buf = small.backend().buffer();
+        for y in pane.y..pane.bottom() {
+            assert_ne!(
+                buf[(pane.right() - 1, y)].symbol(),
+                "┃",
+                "terminal view must not render the Chat thumb"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_scrollbar_mouse_drag_and_track_pages_without_selection() {
+        let mut app = test_long_chat_app();
+        app.panes[0].detail_stick_bottom = false;
+        app.panes[0].detail_offset = 0;
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        test_draw(&mut term, &mut app);
+        let hit = app.hits.chat_scrollbar_hits[0];
+        assert!(hit.thumb_len >= 1);
+        let grab_offset = (hit.thumb_len / 2).min(hit.thumb_len.saturating_sub(1));
+        let grab_y = hit.thumb_top + grab_offset;
+        let down_effects = app.update(test_mouse_action(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.lane.x,
+            grab_y,
+        ));
+        assert!(down_effects
+            .iter()
+            .all(|e| !matches!(e, Effect::CopyClipboard(_))));
+        let drag = app
+            .dragging_chat_scrollbar
+            .expect("thumb drag must start on thumb hit");
+        assert_eq!(drag.pane_idx, 0);
+        assert_eq!(drag.grab_offset, grab_offset);
+        assert_eq!(drag.max_scroll, hit.max_scroll);
+        assert!(app.selection.is_none());
+        assert!(app.mouse_down_in_pane.is_none());
+
+        // Drag past the bottom endpoint clamps to max_scroll and re-engages stick-bottom.
+        let bottom_y = hit.lane.y + hit.lane.height + 6;
+        app.update(test_mouse_action(
+            MouseEventKind::Drag(MouseButton::Left),
+            hit.lane.x,
+            bottom_y,
+        ));
+        assert_eq!(app.panes[0].detail_offset, hit.max_scroll);
+        assert!(app.panes[0].detail_stick_bottom);
+        app.update(test_mouse_action(
+            MouseEventKind::Up(MouseButton::Left),
+            hit.lane.x,
+            bottom_y,
+        ));
+        assert!(app.dragging_chat_scrollbar.is_none());
+        assert!(app.selection.is_none());
+        test_draw(&mut term, &mut app);
+        let hit_bottom = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(
+            hit_bottom.thumb_top + hit_bottom.thumb_len,
+            hit_bottom.lane.y + hit_bottom.lane.height
+        );
+
+        // Drag from the bottom thumb to above the top endpoint clamps to offset 0.
+        let grab_y2 = hit_bottom.thumb_top;
+        app.update(test_mouse_action(
+            MouseEventKind::Down(MouseButton::Left),
+            hit_bottom.lane.x,
+            grab_y2,
+        ));
+        let drag2 = app
+            .dragging_chat_scrollbar
+            .expect("bottom thumb drag must start");
+        assert_eq!(drag2.grab_offset, 0);
+        let top_y = hit_bottom.lane.y.saturating_sub(4);
+        app.update(test_mouse_action(
+            MouseEventKind::Drag(MouseButton::Left),
+            hit_bottom.lane.x,
+            top_y,
+        ));
+        assert_eq!(app.panes[0].detail_offset, 0);
+        assert!(!app.panes[0].detail_stick_bottom);
+        let up_effects = app.update(test_mouse_action(
+            MouseEventKind::Up(MouseButton::Left),
+            hit_bottom.lane.x,
+            top_y,
+        ));
+        assert!(app.dragging_chat_scrollbar.is_none());
+        assert!(up_effects
+            .iter()
+            .all(|e| !matches!(e, Effect::CopyClipboard(_))));
+        assert!(app.selection.is_none());
+        test_draw(&mut term, &mut app);
+        let hit_top = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(hit_top.thumb_top, hit_top.lane.y);
+
+        // Track click below the thumb pages down; above the thumb pages back up.
+        assert!(
+            hit_top.thumb_len < hit_top.lane.height,
+            "long chat must leave track outside the thumb"
+        );
+        let below_y = hit_top.thumb_top + hit_top.thumb_len;
+        let page_effects = app.update(test_mouse_action(
+            MouseEventKind::Down(MouseButton::Left),
+            hit_top.lane.x,
+            below_y,
+        ));
+        assert!(app.dragging_chat_scrollbar.is_none());
+        assert!(app.selection.is_none());
+        assert!(app.mouse_down_in_pane.is_none());
+        assert!(page_effects
+            .iter()
+            .all(|e| !matches!(e, Effect::CopyClipboard(_))));
+        let expected_down = hit_top.view_h.min(hit_top.max_scroll);
+        assert_eq!(app.panes[0].detail_offset, expected_down);
+        assert_eq!(
+            app.panes[0].detail_stick_bottom,
+            expected_down >= hit_top.max_scroll
+        );
+        app.update(test_mouse_action(
+            MouseEventKind::Up(MouseButton::Left),
+            hit_top.lane.x,
+            below_y,
+        ));
+        assert!(app.selection.is_none());
+        test_draw(&mut term, &mut app);
+        let hit_mid = app.hits.chat_scrollbar_hits[0];
+        assert!(hit_mid.thumb_top > hit_mid.lane.y);
+        let above_y = hit_mid.lane.y;
+        app.update(test_mouse_action(
+            MouseEventKind::Down(MouseButton::Left),
+            hit_mid.lane.x,
+            above_y,
+        ));
+        assert_eq!(
+            app.panes[0].detail_offset,
+            expected_down.saturating_sub(hit_mid.view_h)
+        );
+        app.update(test_mouse_action(
+            MouseEventKind::Up(MouseButton::Left),
+            hit_mid.lane.x,
+            above_y,
+        ));
+
+        // Wheel and keyboard scrolling keep working and preserve stick-bottom.
+        app.panes[0].detail_stick_bottom = false;
+        app.panes[0].detail_offset = 5;
+        let pane = app.hits.pane_rects[0];
+        app.update(test_mouse_action(
+            MouseEventKind::ScrollUp,
+            pane.x + 2,
+            pane.y + 2,
+        ));
+        assert_eq!(app.panes[0].detail_offset, 2);
+        app.update(test_mouse_action(
+            MouseEventKind::ScrollDown,
+            pane.x + 2,
+            pane.y + 2,
+        ));
+        assert_eq!(app.panes[0].detail_offset, 5);
+        app.panes[0].chat_focus = crate::app::state::ChatFocus::Transcript;
+        app.update(key(KeyCode::End, KeyModifiers::NONE));
+        assert!(app.panes[0].detail_stick_bottom);
+        assert_eq!(app.panes[0].detail_offset, hit_mid.max_scroll);
+        app.update(key(KeyCode::Home, KeyModifiers::NONE));
+        assert!(!app.panes[0].detail_stick_bottom);
+        assert_eq!(app.panes[0].detail_offset, 0);
+    }
+
+    #[test]
+    fn chat_scrollbar_105x21_fixture_avoids_hud_and_latest_hits() {
+        let mut app = make_demo_app();
+        app.open_single_pane("claude:demo-login", false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.base_focus = crate::app::state::BaseFocus::Pane(0);
+        let mut term = Terminal::new(TestBackend::new(105, 21)).unwrap();
+        test_draw(&mut term, &mut app);
+        let pane = app.hits.pane_rects[0];
+        assert_eq!(app.hits.chat_scrollbar_hits.len(), 1);
+        let hit = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(hit.lane.x, 104);
+        assert_eq!(hit.lane.x, pane.x + pane.width - 1);
+        assert_eq!(hit.lane.y, pane.y);
+        assert_eq!(hit.lane.height, pane.height);
+        assert!(hit.max_scroll > 0);
+        let buf = term.backend().buffer();
+        let top_sym = buf[(hit.lane.x, hit.lane.y)].symbol();
+        assert!(
+            top_sym == "│" || top_sym == "┃",
+            "scrollbar lane top must stay visible beside prompt chip: {top_sym:?}"
+        );
+        let hud_rect = app.hits.hud_rects[0].0;
+        assert!(!test_rects_overlap(hud_rect, hit.lane));
+        assert!(hud_rect.right() <= hit.lane.x);
+        let hud_text = test_rect_text(buf, hud_rect);
+        assert!(
+            hud_text.contains("4 prompts"),
+            "expected compact prompt chip in fixture: {hud_text:?}"
+        );
+        for (r, _, _) in &app.hits.hud_prompt_rects {
+            assert!(!test_rects_overlap(*r, hit.lane));
+        }
+        for (r, _) in &app.hits.hud_latest_rects {
+            assert!(!test_rects_overlap(*r, hit.lane));
+        }
+
+        // Scroll up to surface the jump-latest pill and re-check lane reservation.
+        app.panes[0].detail_stick_bottom = false;
+        app.panes[0].detail_offset = 0;
+        test_draw(&mut term, &mut app);
+        let hit = app.hits.chat_scrollbar_hits[0];
+        let buf = term.backend().buffer();
+        assert!(
+            !app.hits.chat_latest_rects.is_empty(),
+            "scrolled fixture must show the jump-latest button"
+        );
+        for (r, _) in &app.hits.chat_latest_rects {
+            assert!(!test_rects_overlap(*r, hit.lane));
+            assert!(r.right() <= hit.lane.x);
+            let sym = buf[(hit.lane.x, r.y)].symbol();
+            assert!(
+                sym == "│" || sym == "┃",
+                "latest row must keep the scrollbar lane visible: {sym:?}"
+            );
+        }
+        for (r, _) in &app.hits.hud_rects {
+            assert!(!test_rects_overlap(*r, hit.lane));
+        }
+        let plain = app.panes[0].rendered_plain_lines.join("\n");
+        assert!(
+            !plain.contains('┃'),
+            "scrollbar thumb leaked into copied lines"
+        );
+        assert_eq!(app.panes[0].preview_cache_width, pane.width as usize);
+
+        app.panes[0].view_mode = data::PaneViewMode::Terminal;
+        test_draw(&mut term, &mut app);
+        assert!(app.hits.chat_scrollbar_hits.is_empty());
+    }
+
+    #[test]
+    fn chat_scrollbar_wide_hugs_text_edge_and_hover_expands_pair_without_reflow() {
+        let mut app = test_long_chat_app();
+        let mut term = Terminal::new(TestBackend::new(220, 30)).unwrap();
+        test_draw(&mut term, &mut app);
+        let pane = app.hits.pane_rects[0];
+        assert!(pane.width >= 180, "expected wide pane, got {}", pane.width);
+        let (pad, col_w) = test_chat_column(pane.width as usize);
+        let col_x = pane.x + pad as u16;
+        let lane_x = col_x + col_w as u16;
+        assert_eq!(lane_x, test_chat_lane_x(pane));
+        assert!(
+            lane_x < pane.right() - 1,
+            "wide lane must not hug pane edge"
+        );
+
+        let hit = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(hit.lane.x, lane_x);
+        assert_eq!(hit.lane.width, 1);
+        assert_eq!(hit.lane.height, pane.height);
+        assert_eq!(hit.hot_lane.x, lane_x);
+        assert_eq!(hit.hot_lane.width, 2);
+        assert!(hit.hot_lane.right() <= pane.right());
+        let outer_x = lane_x + 1;
+        let buf = term.backend().buffer();
+        for y in hit.lane.y..hit.lane.y + hit.lane.height {
+            let sym = buf[(hit.lane.x, y)].symbol();
+            let in_thumb = y >= hit.thumb_top && y < hit.thumb_top + hit.thumb_len;
+            assert_eq!(sym == "┃", in_thumb, "idle thumb mismatch at row {y}");
+            assert!(sym == "│" || sym == "┃");
+            assert_eq!(
+                buf[(outer_x, y)].symbol(),
+                " ",
+                "idle outer hot column must stay blank at row {y}"
+            );
+        }
+        assert_eq!(app.panes[0].preview_cache_width, pane.width as usize);
+        let baseline_plain = app.panes[0].rendered_plain_lines.clone();
+        let baseline_columns = test_columns_text(buf, pane.x, lane_x, hit.lane.y, hit.lane.height);
+        assert!(!app.hits.hud_rects.is_empty());
+        for (r, _) in &app.hits.hud_rects {
+            assert!(r.right() <= hit.lane.x, "HUD must align to text edge");
+            assert!(!test_rects_overlap(*r, hit.hot_lane));
+        }
+
+        // Entering via the second outward hot column widens the thumb into `▐▌`.
+        let thumb_y = hit.thumb_top + hit.thumb_len / 2;
+        app.dirty = false;
+        app.update(test_mouse_action(MouseEventKind::Moved, outer_x, thumb_y));
+        assert!(app.dirty, "hover enter must request one redraw");
+        assert_eq!(app.hovering_chat_scrollbar, Some(0));
+        test_draw(&mut term, &mut app);
+        let hit_hover = app.hits.chat_scrollbar_hits[0];
+        let buf = term.backend().buffer();
+        for y in hit_hover.lane.y..hit_hover.lane.y + hit_hover.lane.height {
+            let in_thumb =
+                y >= hit_hover.thumb_top && y < hit_hover.thumb_top + hit_hover.thumb_len;
+            let left = buf[(lane_x, y)].symbol();
+            let right = buf[(outer_x, y)].symbol();
+            if in_thumb {
+                assert_eq!(left, "▐", "hover thumb inner half at row {y}");
+                assert_eq!(right, "▌", "hover thumb outer half at row {y}");
+            } else {
+                assert_eq!(left, "│", "hover track inner column at row {y}");
+                assert_eq!(
+                    right, " ",
+                    "hover track outer cell must stay blank at row {y}"
+                );
+            }
+        }
+        assert_eq!(app.panes[0].preview_cache_width, pane.width as usize);
+        assert_eq!(app.panes[0].rendered_plain_lines, baseline_plain);
+        assert_eq!(
+            test_columns_text(buf, pane.x, lane_x, hit_hover.lane.y, hit_hover.lane.height),
+            baseline_columns,
+            "hover expansion must not shift transcript content"
+        );
+
+        // Moving within the same hot lane does not trigger another event-loop redraw.
+        app.dirty = false;
+        app.update(test_mouse_action(MouseEventKind::Moved, lane_x, thumb_y));
+        assert!(!app.dirty, "same-lane move must not request redraw");
+        assert_eq!(app.hovering_chat_scrollbar, Some(0));
+        assert_eq!(
+            resolve_pointer_shape(&app, outer_x, thumb_y),
+            PointerShape::Pointer
+        );
+        assert_eq!(
+            resolve_pointer_shape(&app, lane_x, thumb_y),
+            PointerShape::Pointer
+        );
+        assert_eq!(
+            resolve_pointer_shape(&app, lane_x.saturating_sub(1), thumb_y),
+            PointerShape::Default
+        );
+
+        // Latest/HUD stay clear of both the lane and its widened outer hot column.
+        app.panes[0].detail_stick_bottom = false;
+        app.panes[0].detail_offset = 0;
+        test_draw(&mut term, &mut app);
+        let hit_top = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(hit_top.hot_lane.width, 2);
+        assert!(!app.hits.chat_latest_rects.is_empty());
+        for (r, _) in &app.hits.chat_latest_rects {
+            assert!(r.right() <= hit_top.lane.x);
+            assert!(!test_rects_overlap(*r, hit_top.hot_lane));
+        }
+        for (r, _) in &app.hits.hud_rects {
+            assert!(r.right() <= hit_top.lane.x);
+            assert!(!test_rects_overlap(*r, hit_top.hot_lane));
+        }
+        for (r, _, _) in &app.hits.hud_prompt_rects {
+            assert!(!test_rects_overlap(*r, hit_top.hot_lane));
+        }
+        for (r, _) in &app.hits.hud_latest_rects {
+            assert!(!test_rects_overlap(*r, hit_top.hot_lane));
+        }
+
+        // Leaving collapses immediately; moving back and resizing clears stale hover.
+        app.dirty = false;
+        app.update(test_mouse_action(
+            MouseEventKind::Moved,
+            lane_x.saturating_sub(2),
+            thumb_y,
+        ));
+        assert!(app.dirty, "hover leave must request redraw");
+        assert_eq!(app.hovering_chat_scrollbar, None);
+        test_draw(&mut term, &mut app);
+        let hit_left = app.hits.chat_scrollbar_hits[0];
+        let buf = term.backend().buffer();
+        for y in hit_left.lane.y..hit_left.lane.y + hit_left.lane.height {
+            let sym = buf[(lane_x, y)].symbol();
+            assert!(
+                sym == "│" || sym == "┃",
+                "collapsed glyph at row {y}: {sym:?}"
+            );
+            assert_eq!(buf[(outer_x, y)].symbol(), " ");
+        }
+        app.update(test_mouse_action(MouseEventKind::Moved, outer_x, thumb_y));
+        assert_eq!(app.hovering_chat_scrollbar, Some(0));
+        app.update(Action::Resize);
+        assert_eq!(app.hovering_chat_scrollbar, None);
+        assert!(app.dragging_chat_scrollbar.is_none());
+        test_draw(&mut term, &mut app);
+        let hit_resized = app.hits.chat_scrollbar_hits[0];
+        let buf = term.backend().buffer();
+        for y in hit_resized.lane.y..hit_resized.lane.y + hit_resized.lane.height {
+            assert_eq!(
+                buf[(outer_x, y)].symbol(),
+                " ",
+                "resize must clear stale hover expansion at row {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_scrollbar_compact_margin_expands_single_column_thumb_to_full_block() {
+        let mut app = test_long_chat_app();
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        test_draw(&mut term, &mut app);
+        let pane = app.hits.pane_rects[0];
+        assert!(
+            pane.width < 100,
+            "expected compact pane, got {}",
+            pane.width
+        );
+        let hit = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(hit.lane.x, test_chat_lane_x(pane));
+        assert_eq!(hit.lane.x, pane.right() - 1);
+        assert_eq!(hit.hot_lane.width, 1);
+        assert_eq!(hit.hot_lane, hit.lane);
+        let baseline_plain = app.panes[0].rendered_plain_lines.clone();
+        let thumb_y = hit.thumb_top + hit.thumb_len / 2;
+
+        app.dirty = false;
+        app.update(test_mouse_action(
+            MouseEventKind::Moved,
+            hit.lane.x,
+            thumb_y,
+        ));
+        assert!(app.dirty);
+        assert_eq!(app.hovering_chat_scrollbar, Some(0));
+        test_draw(&mut term, &mut app);
+        let hit_hover = app.hits.chat_scrollbar_hits[0];
+        let buf = term.backend().buffer();
+        for y in hit_hover.lane.y..hit_hover.lane.y + hit_hover.lane.height {
+            let sym = buf[(hit_hover.lane.x, y)].symbol();
+            let in_thumb =
+                y >= hit_hover.thumb_top && y < hit_hover.thumb_top + hit_hover.thumb_len;
+            if in_thumb {
+                assert_eq!(sym, "█", "compact hover thumb must expand to full block");
+            } else {
+                assert_eq!(sym, "│", "compact hover track stays subtle");
+            }
+        }
+        assert_eq!(app.panes[0].preview_cache_width, pane.width as usize);
+        assert_eq!(app.panes[0].rendered_plain_lines, baseline_plain);
+
+        app.dirty = false;
+        app.update(test_mouse_action(
+            MouseEventKind::Moved,
+            pane.x + 2,
+            thumb_y,
+        ));
+        assert!(app.dirty);
+        assert_eq!(app.hovering_chat_scrollbar, None);
+        test_draw(&mut term, &mut app);
+        let hit_idle = app.hits.chat_scrollbar_hits[0];
+        let buf = term.backend().buffer();
+        for y in hit_idle.lane.y..hit_idle.lane.y + hit_idle.lane.height {
+            let sym = buf[(hit_idle.lane.x, y)].symbol();
+            let in_thumb = y >= hit_idle.thumb_top && y < hit_idle.thumb_top + hit_idle.thumb_len;
+            assert_eq!(
+                sym == "┃",
+                in_thumb,
+                "compact idle thumb mismatch at row {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_scrollbar_drag_via_outer_hot_cell_stays_expanded_outside_until_release() {
+        let mut app = test_long_chat_app();
+        app.panes[0].detail_stick_bottom = false;
+        app.panes[0].detail_offset = 0;
+        let mut term = Terminal::new(TestBackend::new(220, 30)).unwrap();
+        test_draw(&mut term, &mut app);
+        let pane = app.hits.pane_rects[0];
+        let hit = app.hits.chat_scrollbar_hits[0];
+        assert_eq!(hit.hot_lane.width, 2);
+        let lane_x = hit.lane.x;
+        let outer_x = lane_x + 1;
+        let grab_offset = (hit.thumb_len / 2).min(hit.thumb_len.saturating_sub(1));
+        let grab_y = hit.thumb_top + grab_offset;
+
+        let down_effects = app.update(test_mouse_action(
+            MouseEventKind::Down(MouseButton::Left),
+            outer_x,
+            grab_y,
+        ));
+        assert!(down_effects
+            .iter()
+            .all(|e| !matches!(e, Effect::CopyClipboard(_))));
+        assert_eq!(app.hovering_chat_scrollbar, Some(0));
+        let drag = app
+            .dragging_chat_scrollbar
+            .expect("outer hot column thumb press must start drag");
+        assert_eq!(drag.pane_idx, 0);
+        assert_eq!(drag.grab_offset, grab_offset);
+        assert!(app.selection.is_none());
+        assert!(app.mouse_down_in_pane.is_none());
+        test_draw(&mut term, &mut app);
+        let hit_drag = app.hits.chat_scrollbar_hits[0];
+        let buf = term.backend().buffer();
+        for y in hit_drag.lane.y..hit_drag.lane.y + hit_drag.lane.height {
+            let in_thumb = y >= hit_drag.thumb_top && y < hit_drag.thumb_top + hit_drag.thumb_len;
+            if in_thumb {
+                assert_eq!(buf[(lane_x, y)].symbol(), "▐");
+                assert_eq!(buf[(outer_x, y)].symbol(), "▌");
+            } else {
+                assert_eq!(buf[(lane_x, y)].symbol(), "│");
+                assert_eq!(buf[(outer_x, y)].symbol(), " ");
+            }
+        }
+
+        // Drag outside the lane: stays expanded until release, clamps to bottom.
+        let outside_x = pane.x + 2;
+        let bottom_y = hit.lane.y + hit.lane.height + 6;
+        app.dirty = false;
+        app.update(test_mouse_action(
+            MouseEventKind::Drag(MouseButton::Left),
+            outside_x,
+            bottom_y,
+        ));
+        assert_eq!(app.panes[0].detail_offset, hit.max_scroll);
+        assert!(app.panes[0].detail_stick_bottom);
+        test_draw(&mut term, &mut app);
+        let hit_bottom = app.hits.chat_scrollbar_hits[0];
+        let buf = term.backend().buffer();
+        for y in hit_bottom.thumb_top..hit_bottom.thumb_top + hit_bottom.thumb_len {
+            assert_eq!(buf[(lane_x, y)].symbol(), "▐");
+            assert_eq!(buf[(outer_x, y)].symbol(), "▌");
+        }
+
+        // Release outside: drag ends, hover collapses, outer column clears.
+        let up_effects = app.update(test_mouse_action(
+            MouseEventKind::Up(MouseButton::Left),
+            outside_x,
+            bottom_y,
+        ));
+        assert!(up_effects
+            .iter()
+            .all(|e| !matches!(e, Effect::CopyClipboard(_))));
+        assert!(app.dragging_chat_scrollbar.is_none());
+        assert_eq!(app.hovering_chat_scrollbar, None);
+        assert!(app.selection.is_none());
+        test_draw(&mut term, &mut app);
+        let hit_released = app.hits.chat_scrollbar_hits[0];
+        let buf = term.backend().buffer();
+        for y in hit_released.lane.y..hit_released.lane.y + hit_released.lane.height {
+            let sym = buf[(lane_x, y)].symbol();
+            assert!(
+                sym == "│" || sym == "┃",
+                "release outside must collapse: {sym:?}"
+            );
+            assert_eq!(buf[(outer_x, y)].symbol(), " ");
+        }
+
+        // Track click on the outer hot column pages by one viewport without selecting.
+        app.panes[0].detail_stick_bottom = false;
+        app.panes[0].detail_offset = 0;
+        test_draw(&mut term, &mut app);
+        let hit_top = app.hits.chat_scrollbar_hits[0];
+        assert!(hit_top.thumb_len < hit_top.lane.height);
+        let below_y = hit_top.thumb_top + hit_top.thumb_len;
+        let page_effects = app.update(test_mouse_action(
+            MouseEventKind::Down(MouseButton::Left),
+            outer_x,
+            below_y,
+        ));
+        assert!(app.dragging_chat_scrollbar.is_none());
+        assert!(app.selection.is_none());
+        assert!(page_effects
+            .iter()
+            .all(|e| !matches!(e, Effect::CopyClipboard(_))));
+        let expected_down = hit_top.view_h.min(hit_top.max_scroll);
+        assert_eq!(app.panes[0].detail_offset, expected_down);
+        app.update(test_mouse_action(
+            MouseEventKind::Up(MouseButton::Left),
+            outer_x,
+            below_y,
+        ));
+        assert_eq!(app.hovering_chat_scrollbar, Some(0));
+        app.update(test_mouse_action(MouseEventKind::Moved, outside_x, below_y));
+        assert_eq!(app.hovering_chat_scrollbar, None);
+    }
+
+    #[test]
+    fn chat_scrollbar_hover_is_per_pane_and_resize_clears_it() {
+        let mut app = test_long_chat_app();
+        app.add_split_pane("antigravity:demo-rate");
+        assert_eq!(app.panes.len(), 2);
+        let second_key = app.panes[1].session_key.clone();
+        app.panes[1].view_mode = data::PaneViewMode::Chat;
+        app.panes[1].tmux_name = Some("corral-chat-scrollbar-2".into());
+        let mut msgs = Vec::new();
+        for i in 0..24 {
+            msgs.push(data::ConversationMessage::text_only(
+                if i % 2 == 0 { "user" } else { "assistant" },
+                format!("Second pane scrollbar line {i:02}"),
+                None,
+            ));
+        }
+        app.conversations.insert(second_key, msgs);
+        let mut term = Terminal::new(TestBackend::new(260, 30)).unwrap();
+        test_draw(&mut term, &mut app);
+        assert_eq!(app.hits.chat_scrollbar_hits.len(), 2);
+        let hit0 = *app
+            .hits
+            .chat_scrollbar_hits
+            .iter()
+            .find(|h| h.pane_idx == 0)
+            .unwrap();
+        let hit1 = *app
+            .hits
+            .chat_scrollbar_hits
+            .iter()
+            .find(|h| h.pane_idx == 1)
+            .unwrap();
+        assert_eq!(hit0.hot_lane.width, 2);
+        assert_eq!(hit1.hot_lane.width, 2);
+        let thumb0_y = hit0.thumb_top + hit0.thumb_len / 2;
+        let thumb1_y = hit1.thumb_top + hit1.thumb_len / 2;
+
+        app.dirty = false;
+        app.update(test_mouse_action(
+            MouseEventKind::Moved,
+            hit0.hot_lane.x + 1,
+            thumb0_y,
+        ));
+        assert!(app.dirty);
+        assert_eq!(app.hovering_chat_scrollbar, Some(0));
+        test_draw(&mut term, &mut app);
+        let buf = term.backend().buffer();
+        for y in hit0.lane.y..hit0.lane.y + hit0.lane.height {
+            let in_thumb = y >= hit0.thumb_top && y < hit0.thumb_top + hit0.thumb_len;
+            if in_thumb {
+                assert_eq!(buf[(hit0.lane.x, y)].symbol(), "▐");
+                assert_eq!(buf[(hit0.lane.x + 1, y)].symbol(), "▌");
+            } else {
+                assert_eq!(buf[(hit0.lane.x, y)].symbol(), "│");
+                assert_eq!(buf[(hit0.lane.x + 1, y)].symbol(), " ");
+            }
+        }
+        for y in hit1.lane.y..hit1.lane.y + hit1.lane.height {
+            let sym = buf[(hit1.lane.x, y)].symbol();
+            let in_thumb = y >= hit1.thumb_top && y < hit1.thumb_top + hit1.thumb_len;
+            assert_eq!(sym == "┃", in_thumb, "other pane must stay idle at row {y}");
+            assert_eq!(buf[(hit1.lane.x + 1, y)].symbol(), " ");
+        }
+
+        app.dirty = false;
+        app.update(test_mouse_action(
+            MouseEventKind::Moved,
+            hit1.hot_lane.x + 1,
+            thumb1_y,
+        ));
+        assert!(app.dirty);
+        assert_eq!(app.hovering_chat_scrollbar, Some(1));
+        test_draw(&mut term, &mut app);
+        let buf = term.backend().buffer();
+        for y in hit0.lane.y..hit0.lane.y + hit0.lane.height {
+            let sym = buf[(hit0.lane.x, y)].symbol();
+            let in_thumb = y >= hit0.thumb_top && y < hit0.thumb_top + hit0.thumb_len;
+            assert_eq!(sym == "┃", in_thumb, "first pane must collapse at row {y}");
+            assert_eq!(buf[(hit0.lane.x + 1, y)].symbol(), " ");
+        }
+        for y in hit1.thumb_top..hit1.thumb_top + hit1.thumb_len {
+            assert_eq!(buf[(hit1.lane.x, y)].symbol(), "▐");
+            assert_eq!(buf[(hit1.lane.x + 1, y)].symbol(), "▌");
+        }
+
+        app.update(test_mouse_action(
+            MouseEventKind::Moved,
+            hit0.lane.x,
+            thumb0_y,
+        ));
+        assert_eq!(app.hovering_chat_scrollbar, Some(0));
+        app.update(Action::Resize);
+        assert_eq!(app.hovering_chat_scrollbar, None);
+        assert!(app.dragging_chat_scrollbar.is_none());
+        test_draw(&mut term, &mut app);
+        let buf = term.backend().buffer();
+        for hit in &app.hits.chat_scrollbar_hits {
+            let outer_x = hit.lane.x + 1;
+            for y in hit.lane.y..hit.lane.y + hit.lane.height {
+                assert_eq!(
+                    buf[(outer_x, y)].symbol(),
+                    " ",
+                    "resize must collapse pane {} at row {y}",
+                    hit.pane_idx
+                );
+            }
+        }
     }
 }

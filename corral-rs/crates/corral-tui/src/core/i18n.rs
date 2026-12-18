@@ -1249,14 +1249,6 @@ impl UiLang {
         }
     }
 
-    pub fn chat_empty_conversation(self) -> &'static str {
-        match self {
-            Self::En => "Send a message below to start the conversation.",
-            Self::Zh => "在下方输入消息即可开始对话。",
-            Self::Ja => "下の入力欄からメッセージを送信してください。",
-        }
-    }
-
     pub fn chat_transcript_mode_hint(self) -> &'static str {
         match self {
             Self::En => "Browse: ↑/↓ Scroll · Tab Tools · i Type · Esc Sidebar",

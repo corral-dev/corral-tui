@@ -11,8 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub mod claude_hook;
 mod claude_tui;
 mod discovery;
+mod session_store;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -216,7 +218,7 @@ fn extract_history_model(v: &Value, rt: &str) -> Option<String> {
                 && !s.eq_ignore_ascii_case("<synthetic>")
                 && !s.eq_ignore_ascii_case("synthetic")
         })?;
-    if rt != "pi" || raw_model.contains('/') {
+    if rt != "pi" {
         return Some(raw_model.to_string());
     }
     let provider = v
@@ -254,36 +256,90 @@ fn resolve_session_model_from_history(
     if model.is_some() && effort.is_some() {
         return (model, effort);
     }
-    if !history_path.is_empty() && Path::new(history_path).is_file() {
-        if let Ok(raw) = fs::read_to_string(history_path) {
-            for line in raw.lines().rev() {
-                let want_model = model.is_none();
-                let want_effort = effort.is_none();
-                if !want_model && !want_effort {
-                    break;
+    if matches!(rt, "cursor" | "opencode") || !Path::new(history_path).is_file() {
+        return (model, effort);
+    }
+    // Walk newest records first, stopping at the previous selection boundary.
+    // Ignore non-runtime records and skip oversized inline attachments without
+    // repeatedly copying a multi-megabyte line on each backwards read.
+    let Ok(file) = fs::File::open(history_path) else {
+        return (model, effort);
+    };
+    use std::io::{BufReader, Seek, SeekFrom};
+    let mut reader = BufReader::new(file);
+    let len = reader.get_ref().metadata().map_or(0, |m| m.len());
+    let mut end = len;
+    let mut carry = Vec::new();
+    let mut skipping = false;
+    while end > 0 {
+        let start = end.saturating_sub(65536);
+        if reader.seek(SeekFrom::Start(start)).is_err() {
+            break;
+        }
+        let mut data = vec![0; (end - start) as usize];
+        if std::io::Read::read_exact(&mut reader, &mut data).is_err() {
+            break;
+        }
+        if skipping {
+            let Some(last) = data.iter().rposition(|b| *b == b'\n') else {
+                end = start;
+                continue;
+            };
+            data.truncate(last + 1);
+            skipping = false;
+        } else {
+            data.append(&mut carry);
+        }
+        let cut = if start == 0 {
+            0
+        } else {
+            data.iter()
+                .position(|b| *b == b'\n')
+                .map_or(data.len(), |i| i + 1)
+        };
+        for line in data[cut..].rsplit(|b| *b == b'\n') {
+            let Ok(line) = std::str::from_utf8(line) else {
+                continue;
+            };
+            if !line.contains("\"model") && !line.contains("thinking_level_change") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let kind = v["type"].as_str().unwrap_or("");
+            let valid = match rt {
+                "pi" => {
+                    matches!(kind, "model_change" | "thinking_level_change")
+                        || (kind == "message" && v["message"]["role"] == "assistant")
                 }
-                let maybe_model =
-                    want_model && (line.contains("\"model\"") || line.contains("\"modelId\""));
-                let maybe_effort = want_effort
-                    && (line.contains("\"thinkingLevel\"")
-                        || line.contains("\"thinking_level\"")
-                        || line.contains("\"reasoning_effort\"")
-                        || line.contains("\"reasoning_level\"")
-                        || line.contains("\"effort\""));
-                if !maybe_model && !maybe_effort {
-                    continue;
+                "claude" => kind == "assistant" && v["isSidechain"] != true,
+                "codex" => kind == "turn_context",
+                "antigravity" => {
+                    kind == "assistant" || (kind == "PLANNER_RESPONSE" && v["source"] == "MODEL")
                 }
-                let Ok(v) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                if want_model {
-                    model = extract_history_model(&v, rt);
+                _ => false,
+            };
+            if !valid {
+                continue;
+            }
+            if let Some(m) = extract_history_model(&v, rt) {
+                if model.as_ref().is_some_and(|prev| prev != &m) {
+                    return (model, effort);
                 }
-                if want_effort {
-                    effort = extract_history_effort(&v);
-                }
+                model = Some(m);
+            }
+            effort = effort.or_else(|| extract_history_effort(&v));
+            if model.is_some() && (effort.is_some() || kind == "model_change" || rt != "pi") {
+                return (model, effort);
             }
         }
+        if cut > 2 * 1024 * 1024 {
+            skipping = true;
+        } else {
+            carry.extend_from_slice(&data[..cut]);
+        }
+        end = start;
     }
     (model, effort)
 }
@@ -487,7 +543,14 @@ pub fn resolve_session_model_with_overrides_path(
     overrides_file: &Path,
 ) -> (Option<String>, Option<String>) {
     let rt = runtime.trim().to_ascii_lowercase();
-    let key = format!("{rt}:{}", session_id.trim());
+    let id = session_id.trim();
+    if id.is_empty() {
+        return (None, None);
+    }
+    if let Some((m, e)) = session_store::selection(&rt, id, history_path) {
+        return (Some(m), e);
+    }
+    let key = format!("{rt}:{}", id);
     let map = load_overrides_from(overrides_file);
     let (override_model, override_effort, override_updated_at) = map
         .get(&key)
@@ -522,14 +585,13 @@ pub fn resolve_session_model_with_overrides_path(
     } else {
         resolve_session_model_from_history(&rt, history_path, override_model, override_effort)
     };
-    // Pi may choose a provider-specific fallback, a project override, or a
-    // launch-time model even when its global default names a different model.
-    // Until Pi records the actual selection, a default is not session evidence.
-    if model.is_some() || rt == "pi" {
-        return (model, effort);
+    if model.is_none() && rt == "codex" {
+        if let Some((m, e)) = crate::identity::codex_selection(id) {
+            return (Some(m), e);
+        }
     }
-    let (default_model, default_effort) = resolve_runtime_default_model(&rt);
-    (default_model, effort.or(default_effort))
+    // No runtime-wide setting proves which model this session is using.
+    (model, effort)
 }
 
 pub fn validate_switch_value(v: Option<&str>, field: &str) -> Result<Option<String>, String> {
@@ -1107,12 +1169,7 @@ pub fn set_session_model(
             effective_model.as_deref(),
             effective_effort.as_deref(),
         );
-        record_switch_override(
-            &s.runtime,
-            &s.id,
-            effective_model.as_deref(),
-            effective_effort.as_deref(),
-        );
+
         let model_known = catalog.is_empty()
             || effective_model
                 .as_deref()

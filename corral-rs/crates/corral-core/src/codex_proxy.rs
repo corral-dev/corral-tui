@@ -324,6 +324,26 @@ pub fn write_verified_codex_claim(
     sessions_root_override: Option<&Path>,
     claims_dir_override: Option<&Path>,
 ) -> bool {
+    write_thread_claim(
+        claim_path,
+        thread_id,
+        rollout_path,
+        pid,
+        sessions_root_override,
+        claims_dir_override,
+        &Value::Null,
+    )
+}
+
+fn write_thread_claim(
+    claim_path: &Path,
+    thread_id: &str,
+    rollout_path: &str,
+    pid: u32,
+    sessions_root_override: Option<&Path>,
+    claims_dir_override: Option<&Path>,
+    result: &Value,
+) -> bool {
     if !is_uuid_like(thread_id) {
         return false;
     }
@@ -395,9 +415,20 @@ pub fn write_verified_codex_claim(
     let claim = CodexClaim {
         thread_id: thread_id.to_string(),
         rollout_path: resolved_rollout.to_string_lossy().into_owned(),
+        model: result["model"].as_str().map(str::to_owned),
+        effort: result["reasoningEffort"].as_str().map(str::to_owned),
         pid,
     };
-    write_codex_claim_to(claim_path, &claim).is_ok()
+    if write_codex_claim_to(claim_path, &claim).is_err() {
+        return false;
+    }
+    if claims_dir_override.is_none() && claim.model.is_some() {
+        let by_thread = crate::paths::cache_dir()
+            .join("codex-models")
+            .join(format!("{thread_id}.json"));
+        let _ = write_codex_claim_to(&by_thread, &claim);
+    }
+    true
 }
 
 /// Inspects an outgoing `app-server` JSON-RPC line, updates `pending` / `root_thread_id`,
@@ -429,13 +460,14 @@ pub fn observe_rpc_line_with_tap(
                     if let (Some(path_str), Some(dest)) =
                         (thread.get("path").and_then(Value::as_str), claim_path)
                     {
-                        wrote_claim = write_verified_codex_claim(
+                        wrote_claim = write_thread_claim(
                             dest,
                             thread_id,
                             path_str,
                             pid,
                             sessions_root_override,
                             claims_dir_override,
+                            &msg["result"],
                         );
                     }
                 }
@@ -917,6 +949,7 @@ mod tests {
         let resp = serde_json::json!({
             "id": 7,
             "result": {
+                "model": "gpt-5.4", "reasoningEffort": "high",
                 "thread": {
                     "id": tid,
                     "path": rollout.display().to_string()
@@ -936,6 +969,8 @@ mod tests {
         assert_eq!(root_tid.as_deref(), Some(tid));
         let claim = read_codex_claim_from(&claim_path).unwrap();
         assert_eq!(claim.thread_id, tid);
+        assert_eq!(claim.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(claim.effort.as_deref(), Some("high"));
         assert_eq!(claim.pid, 4242);
 
         // Path outside sessions root must be rejected.

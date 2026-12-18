@@ -465,6 +465,108 @@ pub enum FooterAction {
     ModalKey(KeyEvent),
 }
 
+/// Shared geometry for a rendered Chat scrollbar. `lane` is the one-column
+/// track at the right edge of the centered chat text column; `hot_lane` also
+/// includes the second outward column when at least two free columns exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatScrollbarHit {
+    pub pane_idx: usize,
+    pub lane: Rect,
+    pub hot_lane: Rect,
+    pub thumb_top: u16,
+    pub thumb_len: u16,
+    pub max_scroll: usize,
+    pub view_h: usize,
+}
+
+/// Active mouse drag on a Chat scrollbar thumb, anchored at the grab offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatScrollbarDrag {
+    pub pane_idx: usize,
+    pub grab_offset: u16,
+    pub lane_y: u16,
+    pub track_h: u16,
+    pub view_h: usize,
+    pub max_scroll: usize,
+    pub thumb_len: u16,
+}
+
+/// Matches `ratatui-widgets` 0.3.2 `Scrollbar::part_lengths` for a vertical
+/// scrollbar with arrows disabled and `viewport_content_length` set.
+pub fn chat_scrollbar_thumb_bounds(
+    track_len: usize,
+    view_h: usize,
+    max_scroll: usize,
+    offset: usize,
+) -> (usize, usize) {
+    if track_len == 0 {
+        return (0, 0);
+    }
+    let content_length = max_scroll.saturating_add(1);
+    let max_position = content_length.saturating_sub(1);
+    let position = offset.min(max_position);
+    let viewport_length = if view_h != 0 { view_h } else { track_len };
+    let max_viewport_position = max_position.saturating_add(viewport_length);
+    if max_viewport_position == 0 {
+        return (0, track_len);
+    }
+    let rounding_divide =
+        |numerator: usize, denominator: usize| (numerator + denominator / 2) / denominator;
+    let thumb_len = rounding_divide(
+        viewport_length.saturating_mul(track_len),
+        max_viewport_position,
+    )
+    .clamp(1, track_len);
+    let thumb_start = rounding_divide(position.saturating_mul(track_len), max_viewport_position)
+        .clamp(0, track_len.saturating_sub(thumb_len));
+    (thumb_start, thumb_len)
+}
+
+/// Inverse of the rendered thumb geometry: finds the offset whose rendered
+/// thumb top is closest to `thumb_top`, preserving both endpoints exactly.
+pub fn chat_scrollbar_offset_for_thumb_top(
+    thumb_top: usize,
+    track_len: usize,
+    view_h: usize,
+    max_scroll: usize,
+) -> usize {
+    if max_scroll == 0 {
+        return 0;
+    }
+    let (_, thumb_len) = chat_scrollbar_thumb_bounds(track_len, view_h, max_scroll, 0);
+    let max_top = track_len.saturating_sub(thumb_len);
+    if max_top == 0 {
+        return 0;
+    }
+    let target = thumb_top.min(max_top);
+    if target == 0 {
+        return 0;
+    }
+    if target >= max_top {
+        return max_scroll;
+    }
+    let mut lo = 0usize;
+    let mut hi = max_scroll;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (start, _) = chat_scrollbar_thumb_bounds(track_len, view_h, max_scroll, mid);
+        if start < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let after = lo;
+    let before = after.saturating_sub(1);
+    let (start_after, _) = chat_scrollbar_thumb_bounds(track_len, view_h, max_scroll, after);
+    let (start_before, _) = chat_scrollbar_thumb_bounds(track_len, view_h, max_scroll, before);
+    if start_after.saturating_sub(target) < target.saturating_sub(start_before) {
+        after
+    } else {
+        before
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HitRegions {
     pub sidebar_rect: Rect,
@@ -490,6 +592,7 @@ pub struct HitRegions {
     pub chat_stop_rects: Vec<(Rect, usize)>,
     pub chat_latest_rects: Vec<(Rect, usize)>,
     pub chat_tool_capsule_rects: Vec<(Rect, usize, usize)>,
+    pub chat_scrollbar_hits: Vec<ChatScrollbarHit>,
     pub chat_completion_popup: Option<(Rect, usize)>,
     pub ns_columns: [Rect; 2],
     pub chat_completion_rects: Vec<(Rect, usize, usize)>,
@@ -522,6 +625,7 @@ pub struct AppState {
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
     pub hovering_resizer: bool,
+    pub hovering_chat_scrollbar: Option<usize>,
     pub dragging_resizer: bool,
     pub drag_start_x: u16,
     pub drag_start_width: u16,
@@ -587,6 +691,7 @@ pub struct AppState {
     pub active_pane_idx: usize,
     pub selection: Option<TextSelection>,
     pub mouse_down_in_pane: Option<(usize, u16, u16)>,
+    pub dragging_chat_scrollbar: Option<ChatScrollbarDrag>,
     #[allow(dead_code)]
     pub last_pane_activate: Option<std::time::Instant>,
     pub default_pane_mode: PaneViewMode,
@@ -596,6 +701,7 @@ pub struct AppState {
     pub chat_fast_poll_until: Option<std::time::Instant>,
     pub session_models: HashMap<String, crate::app::chat_features::SessionModelInfo>,
     pub pending_session_models: HashSet<String>,
+    pub model_reads: HashMap<String, std::time::Instant>,
     pub composer_completion: Option<crate::app::chat_features::ComposerCompletionState>,
     pub composer_completion_dismissed: Option<String>,
     pub hud_overrides: HashMap<String, bool>,
@@ -670,6 +776,7 @@ impl AppState {
             sidebar_visible,
             sidebar_width,
             hovering_resizer: false,
+            hovering_chat_scrollbar: None,
             dragging_resizer: false,
             drag_start_x: 0,
             drag_start_width: sidebar_width,
@@ -719,6 +826,7 @@ impl AppState {
             active_pane_idx: 0,
             selection: None,
             mouse_down_in_pane: None,
+            dragging_chat_scrollbar: None,
             last_pane_activate: None,
             default_pane_mode,
             show_agent_activity,
@@ -727,6 +835,7 @@ impl AppState {
             chat_fast_poll_until: None,
             session_models: HashMap::new(),
             pending_session_models: HashSet::new(),
+            model_reads: HashMap::new(),
             composer_completion: None,
             composer_completion_dismissed: None,
             hud_overrides: HashMap::new(),
@@ -1071,6 +1180,10 @@ impl AppState {
                 }
             }
             Action::Resize => {
+                // Layout geometry changes invalidate hover/drag anchors; clear them so
+                // a resized scrollbar never renders expanded from stale coordinates.
+                self.hovering_chat_scrollbar = None;
+                self.dragging_chat_scrollbar = None;
                 // Defer tmux resize + capture until 90ms debounce completes in main loop
                 self.dirty = true;
             }
@@ -1289,22 +1402,7 @@ impl AppState {
                                 .get(&sk)
                                 .is_some_and(|s| s.live && s.dot == AttentionDot::Working);
                             let is_pi = self.lookup_session(&sk).is_some_and(|s| s.runtime == "pi");
-                            if is_pi
-                                && history_offset == 0
-                                && self
-                                    .session_models
-                                    .get(&sk)
-                                    .is_none_or(|info| info.model.is_none() && !info.switching)
-                            {
-                                let lines = self.panes[pi].vt.plain_lines();
-                                if let Some((model, effort)) =
-                                    crate::app::chat_stream::pi_footer_model(&lines)
-                                {
-                                    let info = self.session_models.entry(sk.clone()).or_default();
-                                    info.model = Some(model.into());
-                                    info.effort = effort.map(str::to_owned);
-                                }
-                            }
+
                             let active_stream = self.panes[pi].chat_sending
                                 || self.panes[pi].chat_stream_anchor_prompt.is_some()
                                 || is_working
@@ -1979,8 +2077,25 @@ impl AppState {
                     self.dirty = true;
                 }
             }
+            Action::RefreshSessionModels => {
+                if !self.modals.is_empty() {
+                    return effects;
+                }
+                let keys: Vec<_> = self
+                    .panes
+                    .iter()
+                    .filter(|p| p.is_chat_view() && p.tmux_name.is_some() && !p.pending_launch)
+                    .map(|p| p.session_key.clone())
+                    .collect();
+                for key in keys {
+                    if !self.session_models.get(&key).is_some_and(|m| m.switching) {
+                        self.queue_session_model_refresh(&key, false, &mut effects);
+                    }
+                }
+            }
             Action::Tick => {
                 let now = std::time::Instant::now();
+
                 let mut changed = false;
                 for p in &mut self.panes {
                     if let Some((loc_idx, started_at)) = p.hud_locating {
@@ -2064,30 +2179,32 @@ impl AppState {
                 self.dirty = true;
             }
             Action::SessionModelLoaded {
+                started,
                 key,
                 model,
                 effort,
                 catalog,
             } => {
+                if self
+                    .model_reads
+                    .get(&key)
+                    .is_some_and(|latest| *latest > started)
+                {
+                    return effects;
+                }
                 self.pending_session_models.remove(&key);
-                // A cold history/catalog read may have started before the live
-                // Pi footer was rendered. Empty history must not erase that proof.
-                let is_pi = self.lookup_session(&key).is_some_and(|s| s.runtime == "pi");
-                let (model, effort) = if is_pi && model.is_none() {
-                    self.session_models
-                        .get(&key)
-                        .map_or((None, effort.clone()), |info| {
-                            (info.model.clone(), effort.or_else(|| info.effort.clone()))
-                        })
-                } else {
-                    (model, effort)
-                };
+                if self.session_models.get(&key).is_some_and(|m| m.switching) {
+                    return effects;
+                }
                 let info = crate::app::chat_features::SessionModelInfo {
                     model,
                     effort,
                     catalog,
                     switching: false,
                 };
+                if self.modals.is_empty() && self.session_models.get(&key) == Some(&info) {
+                    return effects;
+                }
                 let fresh_models = info.model_options();
                 let fresh_model = info.model.clone();
                 let fresh_effort = info.effort.clone();
@@ -2150,6 +2267,9 @@ impl AppState {
                 catalog,
                 error,
             } => {
+                self.model_reads
+                    .insert(key.clone(), std::time::Instant::now());
+                self.pending_session_models.remove(&key);
                 if let Some(err) = error {
                     if let Some(info) = self.session_models.get_mut(&key) {
                         info.switching = false;

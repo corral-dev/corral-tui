@@ -3,7 +3,8 @@
 //! floating `Your prompts` HUD.
 
 use crate::app::state::{
-    normalize_selection, AppState, BaseFocus, ChatFocus, ChatToolGroup, HitRegions,
+    chat_scrollbar_thumb_bounds, normalize_selection, AppState, BaseFocus, ChatFocus,
+    ChatScrollbarHit, ChatToolGroup, HitRegions,
 };
 use crate::core::i18n::UiLang;
 use crate::core::theme::{runtime_display_name, Palette};
@@ -11,14 +12,16 @@ use crate::infra::data::{
     AttentionDot, ConversationMessage, PaneViewMode, SessionItem, ToolCallItem,
 };
 use crate::ui::{
-    chrome, draw_line_direct, draw_str, draw_vertical_rail, fill_rect, fill_row, fit_cell,
-    truncate_ellipsis, wrap_text, CellStyle, RowSpan,
+    chat_empty_art, chrome, draw_line_direct, draw_str, draw_vertical_rail, fill_rect, fill_row,
+    fit_cell, truncate_ellipsis, wrap_text, CellStyle, RowSpan,
 };
 use chrono::{Local, TimeZone};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{
+    Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
+};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -152,6 +155,71 @@ fn wrap_composer_lines(
 }
 
 #[test]
+fn chat_scrollbar_geometry_matches_ratatui_rendering() {
+    use crate::app::state::{chat_scrollbar_offset_for_thumb_top, chat_scrollbar_thumb_bounds};
+    use ratatui::buffer::Buffer;
+
+    for track_len in 1usize..=12 {
+        for view_h in 1usize..=track_len {
+            for max_scroll in [1usize, 2, 5, 17, 60, 200] {
+                let offsets = [
+                    0,
+                    max_scroll / 3,
+                    max_scroll / 2,
+                    max_scroll.saturating_sub(1),
+                    max_scroll,
+                ];
+                for offset in offsets {
+                    let mut buf = Buffer::empty(Rect::new(0, 0, 1, track_len as u16));
+                    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                        .begin_symbol(None)
+                        .end_symbol(None)
+                        .track_symbol(Some("│"))
+                        .thumb_symbol("┃");
+                    let mut state = ScrollbarState::new(max_scroll + 1)
+                        .position(offset)
+                        .viewport_content_length(view_h);
+                    scrollbar.render(Rect::new(0, 0, 1, track_len as u16), &mut buf, &mut state);
+                    let (expected_start, expected_len) =
+                        chat_scrollbar_thumb_bounds(track_len, view_h, max_scroll, offset);
+                    let mut thumb_rows = Vec::new();
+                    for y in 0..track_len {
+                        let sym = buf[(0, y as u16)].symbol();
+                        if sym == "┃" {
+                            thumb_rows.push(y);
+                        } else {
+                            assert_eq!(sym, "│", "track_len={track_len} y={y}");
+                        }
+                    }
+                    assert_eq!(
+                        thumb_rows.len(),
+                        expected_len,
+                        "track={track_len} view={view_h} max={max_scroll} offset={offset}"
+                    );
+                    assert_eq!(
+                        thumb_rows.first().copied().unwrap_or(usize::MAX),
+                        expected_start,
+                        "track={track_len} view={view_h} max={max_scroll} offset={offset}"
+                    );
+                }
+                let (_, thumb_len) = chat_scrollbar_thumb_bounds(track_len, view_h, max_scroll, 0);
+                let max_top = track_len.saturating_sub(thumb_len);
+                assert_eq!(
+                    chat_scrollbar_offset_for_thumb_top(0, track_len, view_h, max_scroll),
+                    0
+                );
+                if max_top > 0 {
+                    assert_eq!(
+                        chat_scrollbar_offset_for_thumb_top(max_top, track_len, view_h, max_scroll),
+                        max_scroll
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn composer_cursor_tracks_wrapped_character() {
     for (text, cursor) in [("abcdx", 4), ("abc图", 3), ("中文a", 6)] {
         let (_, row, col) = wrap_composer_lines(text, cursor, 4);
@@ -281,6 +349,7 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
 
     let content_rect = Rect::new(area.x, area.y, area.width, area.height - 1 - composer_h);
     let bar_rect = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+    let mut chat_scrollbar_reserve = 0u16;
 
     app.hits.pane_rects.push(content_rect);
     if composer_h > 0 {
@@ -349,17 +418,33 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
             .pending_runtime
             .clone()
             .unwrap_or_else(|| "session".to_string());
-        let label = app.lang.starting_pending(&rt_name);
-        let y = content_rect.y.saturating_add(1);
-        if y < content_rect.y.saturating_add(content_rect.height) {
-            draw_str(
-                frame.buffer_mut(),
-                content_rect.x.saturating_add(2),
-                y,
-                content_rect.x.saturating_add(content_rect.width),
-                &label,
-                CellStyle::bold(pal.primary, pal.background),
-            );
+        let pending_chat_art = !app.panes[idx].session_key.starts_with("shell:")
+            && app.panes[idx].view_mode == PaneViewMode::Chat
+            && chat_empty_art::supports_runtime_art(&rt_name);
+        if pending_chat_art {
+            chat_empty_art::draw_empty_art(frame.buffer_mut(), content_rect, &rt_name, &pal);
+            let pane = &mut app.panes[idx];
+            pane.detail_offset = 0;
+            pane.detail_stick_bottom = true;
+            pane.preview_total_lines = 0;
+            pane.preview_cached_lines.clear();
+            pane.rendered_plain_lines.clear();
+            pane.chat_tool_groups.clear();
+            pane.preview_prompt_anchors.clear();
+            app.preview_plain_stamp.remove(&idx);
+        } else {
+            let label = app.lang.starting_pending(&rt_name);
+            let y = content_rect.y.saturating_add(1);
+            if y < content_rect.y.saturating_add(content_rect.height) {
+                draw_str(
+                    frame.buffer_mut(),
+                    content_rect.x.saturating_add(2),
+                    y,
+                    content_rect.x.saturating_add(content_rect.width),
+                    &label,
+                    CellStyle::bold(pal.primary, pal.background),
+                );
+            }
         }
     } else {
         let width_usize = content_rect.width as usize;
@@ -369,6 +454,10 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                 .conversations
                 .get(&session_key_owned)
                 .map_or(0, Vec::len);
+            let has_empty_transcript = is_chat
+                && msg_count == 0
+                && app.panes[idx].chat_optimistic_msgs.is_empty()
+                && app.panes[idx].chat_streaming_text.is_empty();
             let conv_gen = app
                 .conv_generations
                 .get(&session_key_owned)
@@ -531,6 +620,15 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                     pal.background,
                 );
             }
+            if has_empty_transcript {
+                let empty_viewport = Rect::new(
+                    content_rect.x,
+                    content_rect.y,
+                    content_rect.width,
+                    view_h.min(content_rect.height as usize) as u16,
+                );
+                chat_empty_art::draw_empty_art(buf, empty_viewport, &s.runtime, &pal);
+            }
 
             // Register clickable hit regions for visible collapsed tool capsules
             for (gi, g) in app.panes[idx].chat_tool_groups.iter().enumerate() {
@@ -599,6 +697,82 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                     );
                 }
             }
+
+            // Chat scrollbar hugs the right edge of the centered chat text column
+            // at the first unused column after `chat_column`, so transcript wrapping
+            // and text columns never shift. It spans only the transcript viewport
+            // (never the working footer or composer).
+            let free_cols = (area.width as usize).saturating_sub(col_pad + col_w);
+            if is_chat && max_scroll > 0 && view_h > 0 && free_cols > 0 {
+                let lane = Rect::new(
+                    col_x + col_w as u16,
+                    content_rect.y,
+                    1,
+                    view_h.min(u16::MAX as usize) as u16,
+                );
+                let hot_width = if free_cols >= 2 { 2 } else { 1 };
+                let hot_lane = Rect::new(lane.x, lane.y, hot_width, lane.height);
+                let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .track_symbol(Some("│"))
+                    .track_style(Style::default().fg(pal.time_tiers[3]).bg(pal.background))
+                    .thumb_symbol("┃")
+                    .thumb_style(Style::default().fg(pal.muted).bg(pal.background));
+                let mut state = ScrollbarState::new(max_scroll + 1)
+                    .position(offset)
+                    .viewport_content_length(view_h);
+                scrollbar.render(lane, buf, &mut state);
+                let (thumb_start, thumb_len) =
+                    chat_scrollbar_thumb_bounds(lane.height as usize, view_h, max_scroll, offset);
+                let expanded = app
+                    .dragging_chat_scrollbar
+                    .is_some_and(|d| d.pane_idx == idx)
+                    || app.hovering_chat_scrollbar == Some(idx);
+                if expanded {
+                    let track_style = CellStyle::plain(pal.time_tiers[3], pal.background);
+                    let thumb_style = CellStyle::plain(pal.muted, pal.background);
+                    if hot_width == 2 {
+                        let blank_style = CellStyle::plain(pal.foreground, pal.background);
+                        for row in 0..lane.height {
+                            let y = lane.y + row;
+                            let in_thumb = row as usize >= thumb_start
+                                && (row as usize) < thumb_start + thumb_len;
+                            if in_thumb {
+                                draw_str(buf, lane.x, y, lane.x + 1, "▐", thumb_style);
+                                draw_str(buf, lane.x + 1, y, lane.x + 2, "▌", thumb_style);
+                            } else {
+                                draw_str(buf, lane.x, y, lane.x + 1, "│", track_style);
+                                draw_str(buf, lane.x + 1, y, lane.x + 2, " ", blank_style);
+                            }
+                        }
+                    } else {
+                        for row in thumb_start..thumb_start + thumb_len {
+                            draw_str(
+                                buf,
+                                lane.x,
+                                lane.y + row as u16,
+                                lane.x + 1,
+                                "█",
+                                thumb_style,
+                            );
+                        }
+                    }
+                }
+                app.hits.chat_scrollbar_hits.push(ChatScrollbarHit {
+                    pane_idx: idx,
+                    lane,
+                    hot_lane,
+                    thumb_top: lane.y.saturating_add(thumb_start as u16),
+                    thumb_len: thumb_len as u16,
+                    max_scroll,
+                    view_h,
+                });
+                chat_scrollbar_reserve = free_cols as u16;
+            } else if app.hovering_chat_scrollbar == Some(idx) {
+                // The pane no longer renders a scrollbar (fit/terminal/no free column).
+                app.hovering_chat_scrollbar = None;
+            }
         } else {
             fill_rect(
                 frame.buffer_mut(),
@@ -666,6 +840,7 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                         prompt_indices,
                         hud_expanded,
                         is_chat,
+                        chat_scrollbar_reserve,
                         hud_scroll,
                         hud_locating,
                         hud_locate_error.as_ref(),
@@ -792,13 +967,11 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
 
     // Chat mode bottom row: display active model & reasoning effort (clickable -> ModelPicker)
     if is_chat && !is_shell {
-        if let Some(info) = app.session_models.get(&session_key) {
+        {
+            let empty = crate::app::chat_features::SessionModelInfo::default();
+            let info = app.session_models.get(&session_key).unwrap_or(&empty);
             let avail_for_model = right_edge_x.saturating_sub(bar_rect.x + 1) as usize;
-            let is_pi_without_model = info.model.is_none()
-                && app
-                    .lookup_session(&session_key)
-                    .is_some_and(|s| s.runtime == "pi");
-            let neutral = is_pi_without_model && !info.switching;
+            let neutral = info.model.is_none() && !info.switching;
             let full_badge = if neutral {
                 Some(app.lang.chat_model_label().to_owned())
             } else {
@@ -816,6 +989,10 @@ fn render_single_pane(frame: &mut Frame, area: Rect, app: &mut AppState, idx: us
                     compact_badge
                         .as_deref()
                         .filter(|lbl| lbl.width() + 4 + 8 <= avail_for_model)
+                })
+                .or_else(|| {
+                    (avail_for_model >= app.lang.chat_model_label().width() + 6)
+                        .then(|| app.lang.chat_model_label())
                 });
             if let Some(lbl) = chosen_lbl {
                 let pill = format!("◇ {lbl} ");
@@ -1286,6 +1463,7 @@ fn render_hud(
     prompt_indices: &[usize],
     hud_expanded: bool,
     is_chat: bool,
+    reserve_right: u16,
     hud_scroll: usize,
     hud_locating: Option<(usize, std::time::Instant)>,
     hud_locate_error: Option<&(usize, String, std::time::Instant)>,
@@ -1297,9 +1475,12 @@ fn render_hud(
 ) {
     let p_count = prompt_indices.len();
     let pane_w = pane_rect.width as usize;
-    if pane_w < 20 {
+    let reserve = (reserve_right as usize).min(pane_rect.width.saturating_sub(1) as usize);
+    let avail_w = pane_w.saturating_sub(reserve);
+    if avail_w < 20 {
         return;
     }
+    let hud_right = pane_rect.x + pane_rect.width.saturating_sub(reserve as u16);
     let bg = if is_active {
         pal.hud_active_bg
     } else {
@@ -1324,9 +1505,9 @@ fn render_hud(
         if is_chat || pane_w < 68 {
             // Narrow / split pane: render a compact 1-row pill flush right so it never buries
             // the session title (row 1) or conversation body (row 2+).
-            max_w = header_lbl.width().min(pane_w.saturating_sub(4));
+            max_w = header_lbl.width().min(avail_w.saturating_sub(4));
             hud_w = max_w as u16;
-            hud_x = pane_rect.x + pane_rect.width.saturating_sub(hud_w);
+            hud_x = hud_right.saturating_sub(hud_w);
             lines.push(Line::from(Span::styled(
                 fit_cell(&header_lbl, max_w),
                 Style::default()
@@ -1351,11 +1532,12 @@ fn render_hud(
             // Never occupy more than half the pane width (and cap at 46 cells)
             max_w = natural_w
                 .min(46)
-                .min(pane_w / 2)
-                .max(header_lbl.width().min(pane_w - 2));
+                .min(avail_w / 2)
+                .max(header_lbl.width().min(avail_w.saturating_sub(2)));
             hud_w = max_w as u16;
-            // Flush right so zero stray characters bleed out past the right edge
-            hud_x = pane_rect.x + pane_rect.width.saturating_sub(hud_w);
+            // Flush right (before any reserved scrollbar lane) so zero stray
+            // characters bleed out past the right edge.
+            hud_x = hud_right.saturating_sub(hud_w);
             let val_w = max_w.saturating_sub(lbl_w + 1);
             lines.push(Line::from(Span::styled(
                 fit_cell(&header_lbl, max_w),
@@ -1390,12 +1572,12 @@ fn render_hud(
             ]));
         }
     } else {
-        max_w = 52usize.min(pane_w.saturating_sub(2));
+        max_w = 52usize.min(avail_w.saturating_sub(2));
         if max_w < 18 {
             return;
         }
         hud_w = max_w as u16;
-        hud_x = pane_rect.x + pane_rect.width.saturating_sub(hud_w);
+        hud_x = hud_right.saturating_sub(hud_w);
 
         let header = format!(" ▼ {}", lang.your_prompts(p_count));
         lines.push(Line::from(Span::styled(
@@ -1593,15 +1775,9 @@ fn build_chat_lines(
     let muted_style = Style::default().fg(pal.muted);
 
     let total_msgs = messages.len() + optimistic.len();
-    if total_msgs == 0 && streaming_text.trim().is_empty() {
-        out.push(Line::raw(""));
-        let hint = lang.chat_empty_conversation();
-        let hw = hint.width();
-        let left = pad_left + col_w.saturating_sub(hw) / 2;
-        out.push(Line::from(vec![
-            Span::raw(" ".repeat(left)),
-            Span::styled(hint.to_string(), muted_style),
-        ]));
+    if total_msgs == 0 && streaming_text.is_empty() {
+        // The empty transcript is rendered as runtime Braille art anchored to
+        // the actual viewport (never as scrollback lines) in render_single_pane.
         return (out, anchors, tool_groups);
     }
 

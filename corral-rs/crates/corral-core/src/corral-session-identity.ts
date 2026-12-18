@@ -33,12 +33,18 @@ import { execFileSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 
 const PROTOCOL_VERSION = 1;
-const EXTENSION_VERSION = "1.4.2";
+const EXTENSION_VERSION = "1.5.0";
 const IDENTITY_DIRNAME = "corral-session-identity";
 /** 心跳间隔；Corral 读取侧按 4 个周期（60s）判定 claim 过期。 */
 const HEARTBEAT_MS = 15_000;
 
 type AgentPhase = "idle" | "working";
+
+type Selection = {
+	provider: string;
+	model: string;
+	thinkingLevel: string;
+};
 
 interface ClaimIdentity {
 	sessionId: string;
@@ -79,6 +85,8 @@ export default function (pi: ExtensionAPI): void {
 	let agentPhase: AgentPhase = "idle";
 	let agentPhaseEvent = "startup";
 	let agentPhaseAt = new Date().toISOString();
+	// Optional live model/effort selection; Corral reads it from the active claim.
+	let selection: Selection = { provider: "", model: "", thinkingLevel: "" };
 
 	function resolveClaimPath(): string {
 		if (!claimPath) {
@@ -375,6 +383,35 @@ export default function (pi: ExtensionAPI): void {
 		}
 	}
 
+	function normalizeSelectionToken(value: unknown, maxLength = 200): string {
+		if (typeof value !== "string") return "";
+		return value
+			.trim()
+			.replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+			.slice(0, maxLength);
+	}
+
+	function currentThinkingLevel(ctx: ExtensionContext): string {
+		const fromContext = normalizeSelectionToken(ctx.thinkingLevel);
+		if (fromContext) return fromContext;
+		try {
+			return normalizeSelectionToken(pi.getThinkingLevel());
+		} catch {
+			return "";
+		}
+	}
+
+	function refreshSelection(
+		ctx: ExtensionContext,
+		model: ExtensionContext["model"] = ctx.model,
+	): void {
+		selection = {
+			provider: normalizeSelectionToken(model?.provider),
+			model: normalizeSelectionToken(model?.id),
+			thinkingLevel: currentThinkingLevel(ctx),
+		};
+	}
+
 	function writeClaim(
 		state: "active" | "switching" | "shutdown",
 		reason: string,
@@ -397,6 +434,12 @@ export default function (pi: ExtensionAPI): void {
 			parentSession: identity.parentSession,
 			reason,
 			targetSessionFile,
+			// Optional v1 fields: Corral readers ignore unknowns. Readers only
+			// trust these while the claim is active, fresh and uniquely bound.
+			modelProvider:
+				selection.provider && selection.model ? selection.provider : undefined,
+			modelId: selection.provider && selection.model ? selection.model : undefined,
+			thinkingLevel: selection.thinkingLevel || undefined,
 			// Optional v1 fields: Corral readers ignore unknowns; 1.1+ consume these
 			// so sidebar dots track TUI Working before jsonl catches up.
 			agentPhase,
@@ -445,6 +488,9 @@ export default function (pi: ExtensionAPI): void {
 		if (heartbeat !== undefined) return;
 		heartbeat = setInterval(() => {
 			if (lastState === "active" && lastIdentity) {
+				// Re-read ctx on every heartbeat so external model/effort changes
+				// still refresh the claim even if an event was missed.
+				if (lastCtx) refreshSelection(lastCtx);
 				writeClaim("active", "heartbeat", lastIdentity);
 			}
 		}, HEARTBEAT_MS);
@@ -473,6 +519,7 @@ export default function (pi: ExtensionAPI): void {
 	pi.on("session_start", async (event, ctx) => {
 		if (ctx.mode !== "tui") return;
 		lastCtx = ctx;
+		refreshSelection(ctx);
 		resumeSequence();
 		const identity = currentIdentity(ctx);
 		if (!identity) return;
@@ -505,6 +552,26 @@ export default function (pi: ExtensionAPI): void {
 		if (ctx.mode !== "tui") return;
 		lastCtx = ctx;
 		setAgentPhase("idle", "agent_settled");
+	});
+
+	pi.on("model_select", async (event, ctx) => {
+		if (ctx.mode !== "tui") return;
+		lastCtx = ctx;
+		refreshSelection(ctx, event.model);
+		if (lastState === "active" && lastIdentity) {
+			writeClaim("active", "model_select", lastIdentity);
+		}
+	});
+
+	pi.on("thinking_level_select", async (event, ctx) => {
+		if (ctx.mode !== "tui") return;
+		lastCtx = ctx;
+		refreshSelection(ctx);
+		const level = normalizeSelectionToken(event.level);
+		if (level) selection.thinkingLevel = level;
+		if (lastState === "active" && lastIdentity) {
+			writeClaim("active", "thinking_level_select", lastIdentity);
+		}
 	});
 
 	pi.on("session_before_switch", async (event, ctx) => {
