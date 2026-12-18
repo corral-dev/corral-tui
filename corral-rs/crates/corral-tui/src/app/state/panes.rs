@@ -282,6 +282,7 @@ impl AppState {
             chat_working_status: None,
             vt,
             synced_size,
+            size_heal: crate::app::state::PaneSizeHeal::default(),
             rendered_plain_lines: Vec::new(),
             pane_state: PaneState::default(),
             history_offset: 0,

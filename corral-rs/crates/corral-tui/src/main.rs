@@ -803,6 +803,11 @@ async fn run_event_loop(
     viewer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut liveness_tick = tokio::time::interval(Duration::from_secs(1));
     liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut idle_capture_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
+    idle_capture_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut liveness_counter: u64 = 0;
     let mut rescan_backoff_secs: u64 = 3;
     let mut next_rescan_at = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -1604,6 +1609,17 @@ async fn run_event_loop(
                     }
                 }
             }
+            _ = idle_capture_tick.tick() => {
+                if !app.is_demo && !app.dragging_resizer {
+                    capture_sched.mark_all_open_dirty(app, Instant::now());
+                    capture_sched.flush_due(
+                        app,
+                        last_input_at,
+                        &action_tx,
+                        &mut capture_flush_deadline,
+                    );
+                }
+            }
             _ = clock_tick.tick() => {
                 if app.window_focused {
                     app.dirty = true;
@@ -1850,6 +1866,34 @@ fn execute_effects(
                     if let Some((raw_ansi, state)) =
                         tmux::sync_pane_size_and_capture(&tmux_name, width, height, history_offset)
                     {
+                        let _ = tx_c.send(Action::LiveSnapshot {
+                            tmux_name,
+                            raw_ansi,
+                            state,
+                            history_offset,
+                            gen,
+                        });
+                    }
+                });
+            }
+            Effect::HealLivePaneSize {
+                tmux_name,
+                width,
+                height,
+                history_offset,
+                actual_width,
+                actual_height,
+            } => {
+                let tx_c = tx.clone();
+                let gen = ctx.capture_sched.next_gen(&tmux_name);
+                tokio::task::spawn_blocking(move || {
+                    if let Some((raw_ansi, state)) = tmux::heal_pane_size_and_capture(
+                        &tmux_name,
+                        width,
+                        height,
+                        history_offset,
+                        (actual_width, actual_height),
+                    ) {
                         let _ = tx_c.send(Action::LiveSnapshot {
                             tmux_name,
                             raw_ansi,
@@ -3894,6 +3938,113 @@ mod tests {
         assert!(slot.sync_open);
         slot.observe_output(b"6l", now);
         assert!(!slot.sync_open);
+    }
+
+    #[test]
+    fn pane_size_heal_backoff_retries_and_cools_down() {
+        use crate::app::state::{
+            PaneSizeHeal, HOST_SIZE_HEAL_COOLDOWN, HOST_SIZE_HEAL_INTERVAL, HOST_SIZE_HEAL_MAX,
+        };
+        let mut heal = PaneSizeHeal::default();
+        let t0 = Instant::now();
+        let expected = (78, 55);
+        let actual = (78, 33);
+        assert!(heal.on_snapshot(expected, actual, t0));
+        assert!(!heal.on_snapshot(expected, actual, t0 + Duration::from_millis(500)));
+        let t1 = t0 + HOST_SIZE_HEAL_INTERVAL;
+        assert!(heal.on_snapshot(expected, actual, t1));
+        let t2 = t1 + HOST_SIZE_HEAL_INTERVAL;
+        assert!(heal.on_snapshot(expected, actual, t2));
+        assert_eq!(HOST_SIZE_HEAL_MAX, 3);
+        // Three attempts reached: wait for the cooldown before retrying.
+        assert!(!heal.on_snapshot(expected, actual, t2 + HOST_SIZE_HEAL_INTERVAL));
+        assert!(!heal.on_snapshot(
+            expected,
+            actual,
+            t2 + HOST_SIZE_HEAL_COOLDOWN - Duration::from_millis(1)
+        ));
+        let t3 = t2 + HOST_SIZE_HEAL_COOLDOWN;
+        assert!(heal.on_snapshot(expected, actual, t3));
+        // Matching dimensions reset the counter and cooldown.
+        assert!(!heal.on_snapshot(expected, expected, t3 + Duration::from_millis(1)));
+        assert!(heal.on_snapshot(expected, actual, t3 + Duration::from_millis(2)));
+        // A new pane layout also resets backoff.
+        assert!(heal.on_snapshot((80, 55), actual, t3 + Duration::from_millis(3)));
+    }
+
+    #[test]
+    fn live_snapshot_emits_size_heal_effect_on_drift() {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.read_only = false;
+        let key = app.panes[0].session_key.clone();
+        app.open_single_pane(&key, false);
+        app.panes[0].tmux_name = Some("corral-pi-heal".into());
+        app.panes[0].view_mode = data::PaneViewMode::Terminal;
+        app.sidebar_visible = true;
+        let mut term = Terminal::new(TestBackend::new(118, 58)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let rect = app.hits.pane_rects[0];
+        assert_eq!((rect.width, rect.height), (78, 55));
+        let drifted = crate::infra::tmux::PaneState {
+            pane_width: rect.width,
+            pane_height: 33,
+            ..Default::default()
+        };
+        let snapshot = |gen, state: crate::infra::tmux::PaneState| Action::LiveSnapshot {
+            tmux_name: "corral-pi-heal".into(),
+            raw_ansi: "SIZEHEAL 78x33".into(),
+            state,
+            history_offset: 0,
+            gen,
+        };
+
+        let effects = app.update(snapshot(1, drifted.clone()));
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::HealLivePaneSize {
+                    tmux_name,
+                    width: 78,
+                    height: 55,
+                    history_offset: 0,
+                    actual_width: 78,
+                    actual_height: 33,
+                } if tmux_name == "corral-pi-heal"
+            )),
+            "expected size heal effect, got {effects:?}"
+        );
+
+        // Backoff suppresses an immediate duplicate heal.
+        let effects = app.update(snapshot(2, drifted.clone()));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::HealLivePaneSize { .. })));
+
+        // Matching actual dimensions reset the heal state.
+        let mut matched = drifted.clone();
+        matched.pane_height = rect.height;
+        let effects = app.update(snapshot(3, matched));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::HealLivePaneSize { .. })));
+        let effects = app.update(snapshot(4, drifted.clone()));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::HealLivePaneSize { .. })));
+
+        // A stale generation and legacy states without dimensions never heal.
+        let effects = app.update(snapshot(3, drifted.clone()));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::HealLivePaneSize { .. })));
+        let effects = app.update(snapshot(5, crate::infra::tmux::PaneState::default()));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::HealLivePaneSize { .. })));
     }
 
     #[test]

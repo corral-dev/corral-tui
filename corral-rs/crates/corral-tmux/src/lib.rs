@@ -39,6 +39,8 @@ pub struct PaneState {
     pub history_size: usize,
     pub cursor_visible: bool,
     pub alternate_on: bool,
+    pub pane_width: u16,
+    pub pane_height: u16,
 }
 
 impl Default for PaneState {
@@ -50,6 +52,8 @@ impl Default for PaneState {
             history_size: 0,
             cursor_visible: true,
             alternate_on: false,
+            pane_width: 0,
+            pane_height: 0,
         }
     }
 }
@@ -732,6 +736,8 @@ pub fn parse_pane_state_line(text: &str) -> Option<PaneState> {
         history_size: parts[3].parse().unwrap_or(0),
         cursor_visible: parts.get(4).is_none_or(|v| *v != "0"),
         alternate_on: parts.get(5).is_some_and(|v| *v == "1"),
+        pane_width: parts.get(6).and_then(|v| v.parse().ok()).unwrap_or(0),
+        pane_height: parts.get(7).and_then(|v| v.parse().ok()).unwrap_or(0),
     })
 }
 
@@ -750,7 +756,7 @@ fn apply_windows_psmux_state_compat(state: &mut PaneState) {
 /// Queries cursor, mouse flag, scrollback size, cursor visibility, and alternate-screen state via an existing `ControlChannel`.
 pub fn query_pane_state_via(ch: &ControlChannel, tmux_name: &str) -> Option<PaneState> {
     let cmd = format!(
-        "display-message -t {} -p \"#{{cursor_x}}\t#{{cursor_y}}\t#{{mouse_any_flag}}\t#{{history_size}}\t#{{cursor_flag}}\t#{{alternate_on}}\"",
+        "display-message -t {} -p \"#{{cursor_x}}\t#{{cursor_y}}\t#{{mouse_any_flag}}\t#{{history_size}}\t#{{cursor_flag}}\t#{{alternate_on}}\t#{{pane_width}}\t#{{pane_height}}\"",
         tmux_quote(tmux_name)
     );
     let out = ch.request(&cmd, Duration::from_millis(400)).ok()?;
@@ -763,7 +769,7 @@ pub fn query_pane_state_via(ch: &ControlChannel, tmux_name: &str) -> Option<Pane
 
 /// Queries cursor, mouse flag, scrollback size, cursor visibility, and alternate-screen state via a one-shot `tmux display-message`.
 pub fn query_pane_state_external(tmux_name: &str) -> Option<PaneState> {
-    let fmt = "#{cursor_x}\t#{cursor_y}\t#{mouse_any_flag}\t#{history_size}\t#{cursor_flag}\t#{alternate_on}";
+    let fmt = "#{cursor_x}\t#{cursor_y}\t#{mouse_any_flag}\t#{history_size}\t#{cursor_flag}\t#{alternate_on}\t#{pane_width}\t#{pane_height}";
     let out = tmux_cmd()
         .args(["display-message", "-t", tmux_name, "-p", fmt])
         .output()
@@ -1434,8 +1440,12 @@ mod tests {
                 history_size: 420,
                 cursor_visible: true,
                 alternate_on: false,
+                pane_width: 0,
+                pane_height: 0,
             }
         );
+        let sized = parse_pane_state_line("3\t4\t0\t10\t1\t1\t79\t55\r\n").unwrap();
+        assert_eq!((sized.pane_width, sized.pane_height), (79, 55));
         let hidden = parse_pane_state_line("4\t9\t0\t12\t0\t1\r\n").unwrap();
         assert!(!hidden.cursor_visible);
         assert!(!hidden.mouse_any_flag);

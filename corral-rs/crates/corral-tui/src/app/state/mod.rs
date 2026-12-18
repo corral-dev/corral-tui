@@ -338,6 +338,64 @@ pub struct ChatToolGroup {
     pub line_end: usize,
 }
 
+pub const HOST_SIZE_HEAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+pub const HOST_SIZE_HEAL_MAX: u8 = 3;
+pub const HOST_SIZE_HEAL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Bounded background host-size reconciliation state for one live pane.
+#[derive(Clone, Debug, Default)]
+pub struct PaneSizeHeal {
+    layout: Option<(u16, u16)>,
+    target: Option<(u16, u16)>,
+    attempts: u8,
+    last_at: Option<std::time::Instant>,
+}
+
+impl PaneSizeHeal {
+    pub fn on_snapshot(
+        &mut self,
+        expected: (u16, u16),
+        actual: (u16, u16),
+        now: std::time::Instant,
+    ) -> bool {
+        if self.layout != Some(expected) {
+            self.layout = Some(expected);
+            self.target = None;
+            self.attempts = 0;
+            self.last_at = None;
+        }
+        if actual == expected {
+            self.target = None;
+            self.attempts = 0;
+            self.last_at = None;
+            return false;
+        }
+        if self.target != Some(actual) {
+            self.target = Some(actual);
+            self.attempts = 0;
+            self.last_at = None;
+        }
+        if self.attempts >= HOST_SIZE_HEAL_MAX {
+            let cooled = self
+                .last_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= HOST_SIZE_HEAL_COOLDOWN);
+            if !cooled {
+                return false;
+            }
+            self.attempts = 0;
+        }
+        if self
+            .last_at
+            .is_some_and(|t| now.saturating_duration_since(t) < HOST_SIZE_HEAL_INTERVAL)
+        {
+            return false;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        self.last_at = Some(now);
+        true
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OpenPane {
     pub session_key: String,
@@ -354,6 +412,7 @@ pub struct OpenPane {
     pub chat_working_status: Option<String>,
     pub vt: VtScreen,
     pub synced_size: Option<(u16, u16)>,
+    pub size_heal: PaneSizeHeal,
     pub rendered_plain_lines: Vec<String>,
     pub pane_state: PaneState,
     pub history_offset: usize,
@@ -1176,6 +1235,7 @@ impl AppState {
                 gen,
             } => {
                 let mut matched_panes: Vec<usize> = Vec::new();
+                let snapshot_now = std::time::Instant::now();
                 for (i, p) in self.panes.iter_mut().enumerate() {
                     if p.tmux_name.as_deref() == Some(tmux_name.as_str()) {
                         if p.history_offset != history_offset {
@@ -1190,6 +1250,24 @@ impl AppState {
                         if let Some(r) = self.hits.pane_rects.get(i) {
                             p.vt.resize(r.width as usize, r.height as usize);
                             p.synced_size = Some((r.width, r.height));
+                            if tmux_name != "__demo_live__"
+                                && state.pane_width > 0
+                                && state.pane_height > 0
+                                && p.size_heal.on_snapshot(
+                                    (r.width, r.height),
+                                    (state.pane_width, state.pane_height),
+                                    snapshot_now,
+                                )
+                            {
+                                effects.push(Effect::HealLivePaneSize {
+                                    tmux_name: tmux_name.clone(),
+                                    width: r.width,
+                                    height: r.height,
+                                    history_offset,
+                                    actual_width: state.pane_width,
+                                    actual_height: state.pane_height,
+                                });
+                            }
                         }
                         p.vt.load_full_capture(&raw_ansi);
                         p.vt.set_cursor(state.cursor_x as usize, state.cursor_y as usize);
