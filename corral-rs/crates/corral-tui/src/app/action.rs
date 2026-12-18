@@ -208,6 +208,14 @@ pub enum Effect {
         height: u16,
         history_offset: usize,
     },
+    HealLivePaneSize {
+        tmux_name: String,
+        width: u16,
+        height: u16,
+        history_offset: usize,
+        actual_width: u16,
+        actual_height: u16,
+    },
     #[allow(dead_code)]
     EnsureHostViewActive {
         tmux_name: String,

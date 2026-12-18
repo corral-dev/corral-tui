@@ -396,6 +396,29 @@ pub fn sync_pane_size_and_capture(
     capture_pane(tmux_name, history_offset, height)
 }
 
+/// Reconciles a drifted hosted pane back to the live-viewer arbitrated size without
+/// claiming `used_at` (a background heal must never steal the latest-used viewer's grid),
+/// then recaptures only when a resize was issued.
+pub fn heal_pane_size_and_capture(
+    tmux_name: &str,
+    width: u16,
+    height: u16,
+    history_offset: usize,
+    actual: (u16, u16),
+) -> Option<(String, PaneState)> {
+    let (win_w, win_h) =
+        crate::infra::data::claim_host_view_and_desired(tmux_name, width, height, false)
+            .unwrap_or((width, height));
+    if actual == (win_w, win_h) {
+        return None;
+    }
+    if !corral_tmux::resize_pane_window(tmux_name, win_w, win_h) {
+        return None;
+    }
+    thread::sleep(Duration::from_millis(25));
+    capture_pane(tmux_name, history_offset, win_h)
+}
+
 pub use corral_tmux::prompt_nav::{
     at_conversation_top, codex_backtrack_ready, codex_in_find_mode, extract_prompt_rows,
     find_prompt_candidates, jump_to_prompt, normalize_whitespace_query,
