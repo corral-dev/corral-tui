@@ -6,7 +6,8 @@ Runs a completely isolated outer+inner PTY harness without touching user session
 - Inner `CORRAL_TMUX_SOCKET` hosts deterministic mock fullscreen agent & normal-shell panes.
 - Uses persistent `-C` control channels for sub-millisecond `capture-pane` / `display-message`
   polling and batched `send-keys` bursts.
-- Verifies 11 core real-PTY capabilities (+ optional real `pi` smoke via `--with-real-pi`):
+- Verifies 12 core real-PTY capabilities (+ optional real `pi` smoke via `--with-real-pi`):
+  0. `visible_chat_terminal_round_trip`: Click the visible Chat/Terminal controls and confirm real inner PTY output
   1. `alt_screen_ime_cursor_anchor`: ASCII + CJK typing & outer hardware cursor/IME anchor
   2. `alt_screen_mouse_wheel_scroll`: SGR mouse wheel forwarding & viewport scrolling in alt-screen TUI
   3. `alt_screen_mouse_click_forward`: SGR mouse click forwarding into alt-screen TUI
@@ -141,6 +142,16 @@ def main():
     text = ""
     buf = b""
     last_size = get_size()
+    resize_generation = 0
+    seen_resize_generation = 0
+    if not IS_WIN:
+        import signal
+
+        def note_resize(_sig, _frame):
+            nonlocal resize_generation
+            resize_generation += 1
+
+        signal.signal(signal.SIGWINCH, note_resize)
 
     def render():
         cols, rows = get_size()
@@ -197,7 +208,11 @@ def main():
         while True:
             chunk = read_chunk(0.03)
             cur_size = get_size()
-            dirty = cur_size != last_size
+            # A->B->A can clip the PTY screen even when both size samples are A.
+            # Honor the resize event in addition to checking current dimensions.
+            latest_resize_generation = resize_generation
+            dirty = cur_size != last_size or latest_resize_generation != seen_resize_generation
+            seen_resize_generation = latest_resize_generation
             last_size = cur_size
             if chunk:
                 buf += chunk
@@ -564,6 +579,18 @@ def find_pane_coords(screen: str, marker: str) -> tuple[int, int] | None:
     return None
 
 
+def find_mode_toggle(screen: str) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    # The installed footer now says Chat │ Terminal; older builds say Chat │ TUI.
+    # The adjacent labelled segments identify the real control, not a string in an
+    # arbitrary menu. Calculate terminal columns, not Python character offsets.
+    for y, line in reversed(list(enumerate(screen.splitlines()))):
+        match = re.search(r"\b(Chat) +│ +(?:>_ +)?(Terminal|TUI)(?=\s|\]|$)", line)
+        if match:
+            return ((display_width(line[:match.start(1)]), y),
+                    (display_width(line[:match.start(2)]), y))
+    return None
+
+
 def find_divider_col(screen: str) -> int | None:
     lines = screen.splitlines()
     for y in range(2, min(15, len(lines))):
@@ -663,17 +690,36 @@ def run_local_suite(tui_bin_arg: str | None, *, with_real_pi: bool = False) -> d
         outer.attach_control(outer_mock)
         outer.attach_control(outer_shell)
 
-        # Agent panes default to Chat mode; verify Chat renders then toggle to Agent TUI via ^t -> Enter
-        ready_chat = wait_until(lambda: "[ Chat │ TUI ]" in outer.capture(outer_mock) or "MOCK_AGENT" in outer.capture(outer_mock), timeout=8.0)
+        # Exercise the visible footer action, not the default action-menu choice.
+        # Require the actual inner PTY marker after clicking Terminal, then round-trip
+        # through Chat so a stale outer frame cannot satisfy the remaining checks.
+        ready_chat = wait_until(lambda: find_mode_toggle(outer.capture(outer_mock)) is not None, timeout=8.0)
         if not ready_chat:
-            raise RuntimeError(f"corral-tui-rs did not render Chat pane: {outer.capture(outer_mock)[-400:]!r}")
-        if "MOCK_AGENT" not in outer.capture(outer_mock):
-            outer.send_key(outer_mock, "C-t")
-            time.sleep(0.15)
-            outer.send_key(outer_mock, "Enter")
+            raise RuntimeError(f"corral-tui-rs did not render the pane-mode control: {outer.capture(outer_mock)[-400:]!r}")
+        if "MOCK_AGENT" in outer.capture(outer_mock):
+            raise RuntimeError("Fixture did not start in Chat mode")
+        controls = find_mode_toggle(outer.capture(outer_mock))
+        assert controls is not None
+        outer.send_hex(outer_mock, sgr_click(*controls[1]))
         ready_outer = wait_until(lambda: "MOCK_AGENT" in outer.capture(outer_mock), timeout=8.0)
         if not ready_outer:
-            raise RuntimeError(f"corral-tui-rs did not render MOCK_AGENT after switching to TUI: {outer.capture(outer_mock)[-400:]!r}")
+            raise RuntimeError(f"corral-tui-rs did not render MOCK_AGENT after clicking Terminal: {outer.capture(outer_mock)[-400:]!r}")
+        controls = find_mode_toggle(outer.capture(outer_mock))
+        assert controls is not None
+        outer.send_hex(outer_mock, sgr_click(*controls[0]))
+        def chat_restored() -> bool:
+            screen = outer.capture(outer_mock)
+            return "Message Pi" in screen and "MOCK_AGENT" not in screen
+
+        if not wait_until(chat_restored, timeout=5.0):
+            raise RuntimeError("Clicking Chat did not restore the composer and hide the inner PTY")
+        controls = find_mode_toggle(outer.capture(outer_mock))
+        assert controls is not None
+        outer.send_hex(outer_mock, sgr_click(*controls[1]))
+        if not wait_until(lambda: "MOCK_AGENT" in outer.capture(outer_mock), timeout=8.0):
+            raise RuntimeError(f"Inner PTY did not return after the Chat → Terminal round trip: {outer.capture(outer_mock)[-550:]!r}; inner={inner.has_session(mock_sess)}")
+        results.append(CaseResult("visible_chat_terminal_round_trip", True, round(time.monotonic() - t_start, 3),
+                                  "Actual footer clicks reveal, hide, and restore the same mock PTY marker"))
         time.sleep(0.15)
 
         # Case 1: alt_screen_ime_cursor_anchor

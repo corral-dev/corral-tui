@@ -1,12 +1,14 @@
 //! On-demand stdio JSON-RPC bridge for the official `smartlist` external plugin.
 //!
-//! Strictly respects plugin decoupling: `corral-tui` only probes whether an enabled plugin
-//! provides the `smartlist.` namespace via `corral_core::plugins`, spawns `<entrypoint> --rpc-stdio`
-//! lazily when Smart mode is activated, and tears the child down cleanly on deactivation or drop.
+//! Domain types, SWR disk cache, and pure sidebar projection live in `corral_core::smartlist`.
+//! This module retains only the TUI's `SessionItem` fallback adapter and lazy stdio RPC client.
 
 use crate::app::action::Action;
 use crate::infra::data::{AttentionDot, SessionItem};
-use serde::{Deserialize, Serialize};
+pub use corral_core::smartlist::{
+    is_smartlist_available, load_cached_snapshot, save_cached_snapshot, SmartListFailureState,
+    SmartListGroup, SmartListMember, SmartListSnapshot,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -14,188 +16,61 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SmartListMember {
-    pub key: String,
-    #[serde(rename = "ref", default, deserialize_with = "null_as_default")]
-    pub ref_id: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub title: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub runtime: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub mtime: f64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub effective_active_at: f64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub live: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub attention_kind: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub project: String,
-}
-
-impl SmartListMember {
-    /// Synthesizes a lightweight fallback `SessionItem` when a smart-group member lies outside
-    /// the local TUI session window (same contract as Apple `SmartListMember.fallbackSessionSummary`).
-    pub fn to_fallback_session_item(&self) -> SessionItem {
-        let (rt_from_key, id_from_key) = self
-            .key
-            .split_once(':')
-            .map(|(r, id)| (r.to_string(), id.to_string()))
-            .unwrap_or_else(|| (self.runtime.clone(), self.key.clone()));
-        let runtime = if self.runtime.is_empty() {
-            rt_from_key
+/// Synthesizes a lightweight fallback `SessionItem` when a smart-group member lies outside
+/// the local TUI session window (same contract as Apple `SmartListMember.fallbackSessionSummary`).
+pub fn fallback_session_item(member: &SmartListMember) -> SessionItem {
+    let (rt_from_key, id_from_key) = member
+        .key
+        .split_once(':')
+        .map(|(r, id)| (r.to_string(), id.to_string()))
+        .unwrap_or_else(|| (member.runtime.clone(), member.key.clone()));
+    let runtime = if member.runtime.is_empty() {
+        rt_from_key
+    } else {
+        member.runtime.clone()
+    };
+    let dot = match member.attention_kind.as_str() {
+        "waiting" => AttentionDot::Waiting,
+        "working" => AttentionDot::Working,
+        "unread" => AttentionDot::Unread,
+        _ => AttentionDot::None,
+    };
+    let mtime = if member.effective_active_at > 0.0 {
+        member.effective_active_at
+    } else {
+        member.mtime
+    };
+    let project_label = if member.project.is_empty() {
+        "~".to_string()
+    } else {
+        member.project.clone()
+    };
+    SessionItem {
+        key: member.key.clone(),
+        runtime,
+        id: id_from_key,
+        path: String::new(),
+        cwd: member.project.clone(),
+        project_label,
+        title: if member.title.is_empty() {
+            member.key.clone()
         } else {
-            self.runtime.clone()
-        };
-        let dot = match self.attention_kind.as_str() {
-            "waiting" => AttentionDot::Waiting,
-            "working" => AttentionDot::Working,
-            "unread" => AttentionDot::Unread,
-            _ => AttentionDot::None,
-        };
-        let mtime = if self.effective_active_at > 0.0 {
-            self.effective_active_at
-        } else {
-            self.mtime
-        };
-        let project_label = if self.project.is_empty() {
-            "~".to_string()
-        } else {
-            self.project.clone()
-        };
-        SessionItem {
-            key: self.key.clone(),
-            runtime,
-            id: id_from_key,
-            path: String::new(),
-            cwd: self.project.clone(),
-            project_label,
-            title: if self.title.is_empty() {
-                self.key.clone()
-            } else {
-                self.title.clone()
-            },
-            mtime,
-            live: self.live,
-            hosted_tmux_name: None,
-            loop_count: None,
-            first_user_msg: String::new(),
-            last_user_msg: String::new(),
-            last_agent_msg: String::new(),
-            status_tag: String::new(),
+            member.title.clone()
+        },
+        mtime,
+        live: member.live,
+        hosted_tmux_name: None,
+        loop_count: None,
+        first_user_msg: String::new(),
+        last_user_msg: String::new(),
+        last_agent_msg: String::new(),
+        status_tag: String::new(),
+        dot,
+        needs_attention: matches!(
             dot,
-            needs_attention: matches!(
-                dot,
-                AttentionDot::Waiting | AttentionDot::Working | AttentionDot::Unread
-            ),
-            delegated_run: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SmartListGroup {
-    pub id: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub name: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub desc: String,
-    #[serde(default)]
-    pub parent_domain_id: Option<String>,
-    #[serde(default)]
-    pub parent_domain_name: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub locked_name: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub last_active_at: f64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub session_count: usize,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub sessions: Vec<SmartListMember>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SmartListFailureState {
-    #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub failed_at: f64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub cooldown_until: f64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub consecutive_failures: u32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SmartListSnapshot {
-    #[serde(default = "default_schema_version")]
-    pub schema_version: u32,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub revision: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub generated_at: f64,
-    #[serde(default = "default_ttl_seconds")]
-    pub session_ttl_seconds: f64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub staging_new: Vec<SmartListMember>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub groups: Vec<SmartListGroup>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub fallback_recent: Vec<SmartListMember>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub pinned_active: Vec<SmartListMember>,
-    #[serde(default)]
-    pub failure_state: Option<SmartListFailureState>,
-}
-
-fn default_schema_version() -> u32 {
-    1
-}
-
-fn default_ttl_seconds() -> f64 {
-    129600.0
-}
-
-/// Checks whether an enabled plugin provides the `smartlist.` RPC namespace.
-pub fn is_smartlist_available() -> bool {
-    corral_core::plugins::resolve_remote_namespace_plugin("smartlist.").is_some()
-}
-
-fn cached_snapshot_path() -> PathBuf {
-    corral_core::paths::cache_dir().join("smartlist-tui-snapshot.json")
-}
-
-/// Loads the last persisted `SmartListSnapshot` for instant frame-0 SWR hydration.
-pub fn load_cached_snapshot() -> Option<SmartListSnapshot> {
-    let bytes = std::fs::read(cached_snapshot_path()).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-/// Atomically persists the latest `SmartListSnapshot` for frame-0 hydration on next launch.
-pub fn save_cached_snapshot(snapshot: &SmartListSnapshot) {
-    let path = cached_snapshot_path();
-    let Some(dir) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let Ok(bytes) = serde_json::to_vec(snapshot) else {
-        return;
-    };
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+            AttentionDot::Waiting | AttentionDot::Working | AttentionDot::Unread
+        ),
+        delegated_run: None,
     }
 }
 

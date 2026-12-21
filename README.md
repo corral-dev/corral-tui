@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/built%20with-Rust-CE422B" alt="Built with Rust">
   <a href="https://github.com/x0c/homebrew-tap"><img src="https://img.shields.io/badge/homebrew-x0c%2Ftap%2Fcorral-256B4C" alt="Homebrew"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-256B4C" alt="Platforms: macOS, Linux, and Windows">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MITNC-1.0 license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
 <h4 align="center"><a href="#install">Install</a> &nbsp;·&nbsp; <a href="#pure-rust-performance">Performance</a> &nbsp;·&nbsp; <a href="#features">Features</a> &nbsp;·&nbsp; <a href="#shortcuts--cli-reference">Shortcuts &amp; CLI</a></h4>
@@ -234,7 +234,7 @@ See [docs/SKILL.md](docs/SKILL.md) for JSON/TSV/JSONL schemas and A2A contracts.
 | **[corral-relay](https://github.com/corral-dev/corral-relay)** | Self-hosted, end-to-end encrypted WebSocket relay and optional APNs bridge for away-from-LAN access · AGPL-3.0-only |
 | **[subswap](https://github.com/x0c/subswap)** | Check remaining quota and switch Claude Code, Codex, Cursor, Kimi Code, OpenCode, Command Code, and Antigravity accounts without logging out. |
 | **[agentsync](https://github.com/x0c/agentsync)** | Sync `AGENTS.md`, `CLAUDE.md`, skills, and MCP configs across coding agents from one local source of truth. |
-| **[agent-doc-skills](https://github.com/x0c/agent-doc-skills)** | Navigable project knowledge base skills (`doc-init`, `doc-update`, `doc-compact`) so coding agents do not rediscover your repo every session. |
+| **[repomem](https://github.com/x0c/repomem)** | Navigable project memory toolkit (`repomem-xray`, `repomem-sync`, `repomem-compact`) so coding agents do not rediscover your repo every session. |
 | **[seshkit](https://github.com/x0c/seshkit)** | Parse and export local session transcripts from Claude Code, Codex, OpenCode, Cursor, Pi, and Antigravity. |
 
-[MITNC-1.0 License](LICENSE)
+[MIT License](LICENSE)

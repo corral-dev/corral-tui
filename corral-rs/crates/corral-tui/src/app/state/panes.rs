@@ -280,6 +280,7 @@ impl AppState {
             chat_stream_anchor_prompt: None,
             chat_stream_base_assistant_count: 0,
             chat_working_status: None,
+            question_panel: crate::app::question::QuestionPanelState::default(),
             vt,
             synced_size,
             size_heal: crate::app::state::PaneSizeHeal::default(),
@@ -618,6 +619,14 @@ impl AppState {
         if !pane.is_chat_view() || pane.chat_sending {
             return;
         }
+        if pane.question_panel.blocks_input() && !pane.question_panel.submitting {
+            let notice = self.lang.chat_question_blocked_hint().to_string();
+            if let Some(p) = self.panes.get_mut(idx) {
+                p.question_panel.mark_blocked_notice(notice.clone());
+            }
+            self.status_toast = Some(notice);
+            return;
+        }
         let sk = pane.session_key.clone();
         let tmux_name = pane.tmux_name.clone();
         let text = self
@@ -669,6 +678,19 @@ Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
             }
             return;
         }
+        let attention_hint = if session.live && session.dot == AttentionDot::Waiting {
+            Some("waiting".to_string())
+        } else if session.live
+            && (session.dot == AttentionDot::Working
+                || self
+                    .panes
+                    .get(idx)
+                    .is_some_and(|p| p.chat_working_status.is_some()))
+        {
+            Some("working".to_string())
+        } else {
+            None
+        };
         let base_asst = self.conversations.get(&sk).map_or(0, |ms| {
             ms.iter()
                 .filter(|m| m.role != "user" && !m.text.trim().is_empty())
@@ -690,8 +712,56 @@ Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
             session,
             tmux_name,
             text,
+            attention_hint,
             width,
             height,
+        });
+    }
+
+    pub fn submit_chat_question(&mut self, idx: usize, effects: &mut Vec<Effect>) {
+        let Some((sk, tmux_name, request_id, answers)) = self.panes.get(idx).and_then(|p| {
+            if !p.question_panel.can_submit() {
+                return None;
+            }
+            let req = p.question_panel.request_id()?.to_string();
+            Some((
+                p.session_key.clone(),
+                p.tmux_name.clone(),
+                req,
+                p.question_panel.build_answers(),
+            ))
+        }) else {
+            return;
+        };
+        let Some(session) = self.lookup_session(&sk).cloned() else {
+            return;
+        };
+        if !crate::app::question::QuestionPanelState::can_answer_runtime(&session.runtime) {
+            let msg = self.lang.chat_question_open_tui_hint().to_string();
+            if let Some(p) = self.panes.get_mut(idx) {
+                p.question_panel.status_notice = Some(msg.clone());
+            }
+            self.status_toast = Some(msg);
+            return;
+        }
+        if self.is_demo {
+            let sent_msg = self.lang.chat_question_sent().to_string();
+            if let Some(p) = self.panes.get_mut(idx) {
+                p.question_panel.clear();
+            }
+            self.status_toast = Some(sent_msg);
+            return;
+        }
+        if let Some(p) = self.panes.get_mut(idx) {
+            p.question_panel.submitting = true;
+            p.question_panel.editing_custom = false;
+            p.question_panel.status_notice = None;
+        }
+        effects.push(Effect::AnswerChatQuestion {
+            session,
+            tmux_name,
+            request_id,
+            answers,
         });
     }
 

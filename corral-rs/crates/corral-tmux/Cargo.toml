@@ -3,7 +3,7 @@ name = "corral-tmux"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 description = "Shared tmux -C control-channel pool, octal unescaper, pane state query, and resize primitives for Corral"
 
 [dependencies]

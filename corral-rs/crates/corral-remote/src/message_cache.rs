@@ -311,7 +311,10 @@ impl MessageCache {
         }
 
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let (msgs, revision) = load_session_rich_messages(info, include_tool_bodies)?;
+        let (mut msgs, revision) = load_session_rich_messages(info, include_tool_bodies)?;
+        if corral_core::paths::is_coco_workspace_cwd(&info.cwd) {
+            sanitize_coco_sync_prefixes(&mut msgs);
+        }
         let arc_msgs = Arc::new(msgs);
 
         if fp.exists {
@@ -376,6 +379,43 @@ pub fn load_cached_rich_messages(
     include_tool_bodies: bool,
 ) -> Result<(Arc<Vec<Value>>, String), String> {
     global_message_cache().get_or_load(info, include_tool_bodies)
+}
+
+fn sanitize_coco_sync_prefixes(msgs: &mut [Value]) {
+    for msg in msgs {
+        let Some(obj) = msg.as_object_mut() else {
+            continue;
+        };
+        if obj.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        if let Some(text_val) = obj.get_mut("text") {
+            if let Some(raw) = text_val.as_str() {
+                let stripped = corral_core::coco_timeline::strip_turn_sync_prefix(raw);
+                if stripped.len() != raw.len() {
+                    *text_val = Value::String(stripped.to_string());
+                }
+            }
+        }
+        if let Some(blocks) = obj.get_mut("blocks").and_then(Value::as_array_mut) {
+            for block in blocks {
+                let Some(bobj) = block.as_object_mut() else {
+                    continue;
+                };
+                if bobj.get("type").and_then(Value::as_str) != Some("text") {
+                    continue;
+                }
+                if let Some(text_val) = bobj.get_mut("text") {
+                    if let Some(raw) = text_val.as_str() {
+                        let stripped = corral_core::coco_timeline::strip_turn_sync_prefix(raw);
+                        if stripped.len() != raw.len() {
+                            *text_val = Value::String(stripped.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -554,5 +594,32 @@ mod tests {
         assert_eq!(fp2.companion_wal_size_bytes, 17);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_coco_sync_prefixes_strips_user_text_and_blocks() {
+        let mut msgs = vec![
+            serde_json::json!({
+                "role": "user",
+                "text": "[Coco Core Memory]\n- `user.name` (profile): User's name is Max\n---\n我现在叫什么名字？",
+                "blocks": [
+                    {
+                        "type": "text",
+                        "text": "[Coco Core Memory]\n- `user.name` (profile): User's name is Max\n---\n我现在叫什么名字？"
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "text": "[Coco Core Memory]\n---\nShould not touch assistant"
+            }),
+        ];
+        sanitize_coco_sync_prefixes(&mut msgs);
+        assert_eq!(msgs[0]["text"], "我现在叫什么名字？");
+        assert_eq!(msgs[0]["blocks"][0]["text"], "我现在叫什么名字？");
+        assert_eq!(
+            msgs[1]["text"],
+            "[Coco Core Memory]\n---\nShould not touch assistant"
+        );
     }
 }

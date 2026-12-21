@@ -12,6 +12,7 @@ Read only the relevant section (via TOC/anchor) of documents whose described con
 
 - [Agent workflow](~/Codes/Corral/cli/docs/AGENT_WORKFLOW_GUIDE.md): Readiness, resource ownership, resumable delivery and checkpoints.
 - [Corral workflow orchestration](~/Codes/Corral/cli/docs/design/CORRAL_WORKFLOW_DESIGN.md): **Removed** workflow direction (plugin + Mac DAG UI deleted 2026-12-14), Skill-style capability-to-model index, and sleep-time memory pivot notes.
+- [Corral plan runner](~/Codes/Corral/cli/docs/design/CORRAL_PLAN_RUNNER_DESIGN.md): Upfront general-purpose planning (`corral planner`), dynamic role DAG, Anthropic-style JSON E2E acceptance cases, Rust control plane (`corral-planner` + `planner.*` RPC), and embedded responsive `WKWebView` (Mac + iPhone, consuming `@caozc/grove-dag-canvas`).
 - [Plugin architecture & core decoupling](~/Codes/Corral/cli/docs/design/PLUGIN_ARCHITECTURE_DESIGN.md): External plugin model (`plugin.json`, `corral plugin`, Homebrew-safe storage), Core extension contracts, client UI and `plugin.*` RPC.
 - [Smart session list plugin](~/Codes/Corral/cli/docs/design/SMART_SESSION_LIST_DESIGN.md): `smartlist` external plugin backend, dynamic domain areas with hysteresis, three-tier LLM pipeline and `smartlist.*` stdio RPC.
 - [Product task routing](~/Codes/Corral/cli/docs/PROJECT_TASK_ROUTING_GUIDE.md): Cross-component preconditions and investigation routes.
@@ -28,6 +29,7 @@ Read only the relevant section (via TOC/anchor) of documents whose described con
 - [Mobile data plane](~/Codes/Corral/cli/docs/design/MOBILE_REMOTE_DATA_PLANE_DESIGN.md): History loading, live data isolation, chat streaming, question state and reconnect recovery.
 - [Managed session identity](~/Codes/Corral/cli/docs/design/PI_SESSION_IDENTITY_EXTENSION_DESIGN.md): Pi/Codex ownership, claims, plugins and legacy migration.
 - [Completion notifications](~/Codes/Corral/cli/docs/design/AGENT_COMPLETION_NOTIFICATIONS_DESIGN.md): Completed/interrupted evidence, preferences/sounds, deduplication and delivery.
+- [Coco personal assistant](~/Codes/Corral/apple/docs/design/PERSONAL_AGENT_PROACTIVE_COMMUNICATION.md): Coco full-autonomy architecture, single-thread/multi-loop timeline, daemon proactive triage & push, shared memory, legacy retirement, and Mac/iPhone/MAS parity.
 - [Activity card (agentflex)](~/Codes/Corral/cli/docs/design/SHAREABLE_WRAP_CARD_DESIGN.md): `corral wrap` history, owner decisions, standalone agentflex card (npx/Rust/SeshKit/Windows) and `corral flex`.
 - [Historical multi-agent report](~/Codes/Corral/docs/2026-08-16-多助手会话专项汇报.md): Single-day archive, not current behavior authority.
 - [UI change-request adapter](~/Codes/Corral/docs/design/IOS_UI_CHANGE_REQUEST_DESIGN.md): Corral's optional adapter for independent UI annotation.
@@ -48,7 +50,7 @@ Read only the relevant section (via TOC/anchor) of documents whose described con
 - Keep dependency direction **Corral → SeshKit** (never reverse); Corral's allowlist does not narrow SeshKit's runtime support.
 - Upstream fix flow: publish versioned SeshKit artifact, update Corral pin, invalidate derived caches via provider version, verify host + clients ([session scanning KB](~/Codes/Corral/cli/docs/SESSION_SCANNING_KNOWLEDGE_BASE.md)).
 
-## 领域地图（doc-init）
+## 领域地图
 
 <!-- 覆盖度复核基线：2026-12-05 · 纯 Rust 单一 Workspace（corral-rs）+ SwiftUI（apple）+ Go（relay） -->
 
@@ -71,7 +73,7 @@ Read only the relevant section (via TOC/anchor) of documents whose described con
 | CI 流水线与自检 | `cli/.github/workflows/test.yml` · `cli/scripts/ci-test.py` · `cli/.githooks/pre-push` · `cli/selftest.sh` |
 | 隐私与本地数据边界 | `cli/PRIVACY.md` |
 
-## 待补充知识库（doc-init backlog）
+## 待补充知识库
 
 （当前无待补充项；开源自建中继看 `relay/README.md`；维护者公网运维只在私有 agentsync，禁止当开源默认地址。覆盖度扫描必须跳过 `apple/.derivedData*`。）
 
@@ -110,7 +112,7 @@ Read the documents whose described content is relevant before deciding or editin
 - [Performance KB](docs/PERFORMANCE_KNOWLEDGE_BASE.md) · [Memory budgets](docs/design/MEMORY_OPTIMIZATION_DESIGN.md) · [Observability KB](docs/OBSERVABILITY_KNOWLEDGE_BASE.md) · [TCC KB](docs/TCC_KNOWLEDGE_BASE.md): Latency, RSS budgets, diagnostics and macOS permissions.
 - [Remote KB](docs/REMOTE_KNOWLEDGE_BASE.md) · [Mobile data plane](docs/design/MOBILE_REMOTE_DATA_PLANE_DESIGN.md) · [Mobile actions](docs/design/MOBILE_SESSION_ACTIONS_DESIGN.md) · [Remote gateway](docs/design/REMOTE_GATEWAY_ARCHITECTURE_DESIGN.md): Encrypted remote transport, streaming and gateway architecture.
 - [Delegation design](docs/design/AGENT_SESSION_DELEGATION_DESIGN.md) · [Hosted lifecycle](docs/design/HOSTED_SESSION_LIFECYCLE_DESIGN.md) · [Session identity](docs/design/PI_SESSION_IDENTITY_EXTENSION_DESIGN.md) · [Bundled skills](docs/design/BUNDLED_AGENT_SKILLS_DESIGN.md) · [SKILL](docs/SKILL.md): Agent control, [model selection](docs/design/AGENT_SESSION_DELEGATION_DESIGN.md#fresh-creation-and-model-selection), lifecycle and CLI contracts.
-- [Plugin architecture](docs/design/PLUGIN_ARCHITECTURE_DESIGN.md) · [Plugin dev guide](docs/PLUGIN_DEVELOPMENT_GUIDE.md) · [Workflow design](docs/design/CORRAL_WORKFLOW_DESIGN.md) · [Ideas mixed input](docs/design/IDEAS_MIXED_INPUT_DESIGN.md) · [Web task butler](docs/design/WEB_TASK_BUTLER_DESIGN.md): External plugins and orchestration.
+- [Plugin architecture](docs/design/PLUGIN_ARCHITECTURE_DESIGN.md) · [Plugin dev guide](docs/PLUGIN_DEVELOPMENT_GUIDE.md) · [Workflow design](docs/design/CORRAL_WORKFLOW_DESIGN.md) · [Plan runner](docs/design/CORRAL_PLAN_RUNNER_DESIGN.md) · [Ideas mixed input](docs/design/IDEAS_MIXED_INPUT_DESIGN.md) · [Web task butler](docs/design/WEB_TASK_BUTLER_DESIGN.md): External plugins and orchestration.
 - [Session title](docs/design/SESSION_TITLE_DESIGN.md) · [Windows compat](docs/design/WINDOWS_COMPATIBILITY_DESIGN.md): Title generation/sync and native Windows (`psmux`) support.
 
 ## 架构与产品硬约束
@@ -122,14 +124,16 @@ Read the documents whose described content is relevant before deciding or editin
 - **权限放行与模型默认**：默认跳过全部权限问询是既定产品默认（2026-08-01 拍板，禁改默认关或以安全为由再征询；仅运行时自身硬拒绝时省略，旧版不支持按升级处理 2026-08-04），声明于适配器 `auto_approve_args` 禁硬编码散落。模型/推理默认由用户拥有，Corral 继承运行时默认（例外：显式直启参数、Agent 新建单次指定、`CORRAL_TITLE_MODEL`）。
 - **多版本兼容（永久，2026-10-31）**：核心启动路径（恢复/分叉/接力/新建/直启）不得只按单一版本 `--help` 写死 argv；新旧共存或缓存探测分流（禁每次启动 fork 探版本），注释写明实测版本并留双回归断言（2026-08-04 裁定仅限放行参数）。
 - **跨语言迁移前置行为契约清单**：执行跨语言或核心运行时迁移前，先核对既有行为契约（进程自动回收、原生提问卡片契约、退出清理、静默保活），在测试矩阵补齐回归断言后再切换默认实现。
+- **Coco 个人代理记忆（2026-12-18 拍板）**：记忆唯一真源在 `corral-rs` 守护进程侧（`corral-core/src/coco_memory.rs` 管 `~/.local/state/corral/coco/memory.sqlite3` WAL、`memory_audit_log`、密钥拦截、CJK bigram 检索与原子重绘只读投影 `AGENTS.md` 上限 25 条），统一经 `corral memory <remember|forget|list|search|get|audit|render>` CLI 与 `coco.memory.*` RPC 暴露给全部运行时及多端客户端；**禁止**把 Agent 记忆放在客户端 Swift 包里（`Corral/apple` 侧 `PersonalMarkdownMemory.swift` 已弃用），也禁止 Agent 直接手改 `AGENTS.md` 或全局 `~/.config/agentsync/AGENTS.md`。
 
 ## 开发、验证与发版
 
 - **当前实现**：纯 Rust 单一 Workspace（`corral-rs/`，含 `corral-core` / `corral-tmux` / `corral-daemon` / `corral-remote` / `corral-cli` / `corral-tui`）；Python 仅保留于 `scripts/` 与 `plugins/smartlist/`。旧 Python `src/corral/`、`pickup` 入口与 `workflow` 插件已移除（禁加回）。
 - **门禁验证**：改动后运行 `python3 scripts/ci-test.py`（执行 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、二进制冒烟与 `corral-tui-rs --demo --render-test 80x24 / --bench`；含源码+环境双指纹完整戳）。用户可见 UI / 终端 / 扫描改动须走真实界面/tmux/真实记录验收，截图与日志禁含真实会话正文。
 - **提交与发版**：验证后提交推送自己改动至 `origin` 与 `github`，禁动其他 Agent 未提交文件；确认本机 `corral --version` 已加载新构建并在受影响端验收。发版一律走 `scripts/release.py`（[发版手册](docs/RELEASE_RUNBOOK.md)），禁手改版本文件或以 CI 队列代实际发布。
+- **本地开发防 `MacCLISync` 回滚**：本机开发构建须将 `~/.local/bin/corral` 软链至 `target/release/corral-rs`（确认 `corral update --status --json` 为 `channel: "dev", editable_like: true`）；若仅通过 `install-local.sh` 复制旧版本号二进制，运行中的新版 `Corral.app` 会通过 `MacCLISync` 将其识别为旧版 `script` 渠道并在数十秒内静默覆盖回滚。
 
-## 领域地图（doc-init）
+## 领域地图
 
 <!-- 覆盖度复核基线：2026-12-14 · 纯 Rust 单一 Workspace（corral-rs）+ smartlist Python 插件 -->
 
@@ -146,6 +150,6 @@ Read the documents whose described content is relevant before deciding or editin
 | 插件系统 | `corral-rs/crates/corral-core/src/plugins.rs` · `docs/design/PLUGIN_ARCHITECTURE_DESIGN.md` |
 | 开源发布、CI 与隐私 | `scripts/{release.py,ci-test.py,build-dist.sh}` · `docs/RELEASE_RUNBOOK.md` · `.github/workflows/test.yml` · `PRIVACY.md` |
 
-## 待补充知识库（doc-init backlog）
+## 待补充知识库
 
 （当前无待补充项；会话保活、标题补全、Agent 只读查询、直启、开源发布仍以维护指南 / SKILL 为主，需要独立知识库时再登记。）

@@ -3,6 +3,7 @@
 //! - Host-bound `ServerBinding` `TmuxBackend` sharing Corral's cross-process pane lock.
 //! - Single-source-of-truth runtime discovery and launch/resume argv planning.
 
+pub mod fork;
 pub mod steering;
 
 use std::collections::HashMap;

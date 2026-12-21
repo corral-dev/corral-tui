@@ -7,13 +7,14 @@ members = [
     "crates/corral-remote",
     "crates/corral-cli",
     "crates/corral-tui",
+    "crates/corral-planner",
 ]
 
 [workspace.package]
-version = "1.1.2"
+version = "1.1.3"
 edition = "2021"
 rust-version = "1.89"
-license-file = "../LICENSE"
+license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -27,7 +28,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-seshkit-core = { git = "https://github.com/x0c/seshkit", rev = "2ad38af973f0982cfd907cabb343aff18f4b68f5" }
+seshkit-core = { git = "https://github.com/x0c/seshkit", rev = "08be65f583ef0a5b6f2997346a9dc7ae2d123836" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 unicode-width = "0.2"
 

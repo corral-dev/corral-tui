@@ -6,6 +6,7 @@
 use crate::app::modal::{PluginRow, SearchHit};
 use crate::core::theme::ThemeMode;
 use crate::infra::data::{ConversationMessage, PaneViewMode, SessionItem, WorkspaceData};
+use crate::infra::interactive_update::{InstallGate, ReadyToRestart, UpdatePhase, UpdateResult};
 use crate::infra::quotas::QuotaFetchResult;
 use crate::infra::smartlist::SmartListSnapshot;
 use crate::infra::tmux::PaneState;
@@ -54,6 +55,16 @@ pub enum Action {
         messages: Vec<ConversationMessage>,
         stamp: SessionConvStamp,
         file_fp: u64,
+    },
+    SessionPromptsLoaded {
+        key: String,
+        prompts: Vec<corral_core::questions::PendingPrompt>,
+    },
+    ChatQuestionAnswered {
+        key: String,
+        request_id: String,
+        status: String,
+        detail: Option<String>,
     },
     LiveSnapshot {
         tmux_name: String,
@@ -140,6 +151,14 @@ pub enum Action {
     SmartListError(String),
     SmartListAvailability(bool),
     UpdateChecked(Option<UpdateOffer>),
+    UpgradePhase {
+        job: InstallGate,
+        phase: UpdatePhase,
+    },
+    UpgradeFinished {
+        job: InstallGate,
+        result: UpdateResult,
+    },
     SessionModelLoaded {
         started: std::time::Instant,
         key: String,
@@ -169,12 +188,20 @@ pub enum Action {
 #[derive(Clone, Debug)]
 pub enum Effect {
     Quit,
-    UpgradeAndRestart {
-        version: String,
-        channel: String,
+    StartUpdate {
+        offer: UpdateOffer,
+        gate: InstallGate,
     },
+    RestartUpdated(ReadyToRestart),
     DismissUpdate(String),
     LoadConversation(SessionItem),
+    LoadSessionPrompts(SessionItem),
+    AnswerChatQuestion {
+        session: SessionItem,
+        tmux_name: Option<String>,
+        request_id: String,
+        answers: Vec<corral_core::questions::QuestionAnswerInput>,
+    },
     MarkSessionRead {
         runtime: String,
         session_id: String,
@@ -275,6 +302,7 @@ pub enum Effect {
         session: SessionItem,
         tmux_name: Option<String>,
         text: String,
+        attention_hint: Option<String>,
         width: u16,
         height: u16,
     },

@@ -293,6 +293,11 @@ pub fn list_workspace_files(cwd: &str, query: &str, limit: usize) -> Vec<Value> 
     let mut entries: Vec<(String, bool)> = Vec::new();
     let mut used_git = false;
     if let Ok(out) = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_PREFIX")
         .args([
             "-C",
             cwd,

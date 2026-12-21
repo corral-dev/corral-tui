@@ -1101,25 +1101,18 @@ impl SearchSnapshot {
             let (mut total_hits, mut lines) =
                 extract_matched_lines(&decoded_lines, &terms, max_lines);
             if total_hits == 0 {
-                let (role, src) = if !c.title.is_empty()
-                    && terms.iter().any(|t| text_contains_term(&c.title, t))
-                {
-                    ("title", c.title.as_str())
-                } else if !c.first_user_msg.is_empty()
-                    && terms
-                        .iter()
-                        .any(|t| text_contains_term(&c.first_user_msg, t))
-                {
-                    ("user", c.first_user_msg.as_str())
-                } else if !c.last_agent_msg.is_empty()
-                    && terms
-                        .iter()
-                        .any(|t| text_contains_term(&c.last_agent_msg, t))
-                {
-                    ("assistant", c.last_agent_msg.as_str())
-                } else {
-                    ("title", c.title.as_str())
-                };
+                let (role, src) = crate::search::choose_matching_meta_fallback(
+                    &[
+                        ("title", c.title.as_str()),
+                        ("user", c.first_user_msg.as_str()),
+                        ("user", c.last_user_msg.as_str()),
+                        ("assistant", c.last_agent_msg.as_str()),
+                        ("title", c.cwd.as_str()),
+                        ("title", c.id.as_str()),
+                    ],
+                    &terms,
+                    c.title.as_str(),
+                );
                 let (snippet, spans) = build_fulltext_snippet_and_spans(src, &terms, 220);
                 total_hits = 1;
                 lines.push(FulltextLine {
@@ -1205,35 +1198,26 @@ fn choose_meta_fallback<'a>(
     title: &'a str,
     terms: &[String],
 ) -> (&'static str, &'a str) {
-    if !title.is_empty() && terms.iter().any(|t| text_contains_term(title, t)) {
-        ("title", title)
-    } else if !s.first_user_msg.is_empty()
-        && terms
-            .iter()
-            .any(|t| text_contains_term(&s.first_user_msg, t))
-    {
-        ("user", s.first_user_msg.as_str())
-    } else if !s.last_user_msg.is_empty()
-        && terms
-            .iter()
-            .any(|t| text_contains_term(&s.last_user_msg, t))
-    {
-        ("user", s.last_user_msg.as_str())
-    } else if !s.last_agent_msg.is_empty()
-        && terms
-            .iter()
-            .any(|t| text_contains_term(&s.last_agent_msg, t))
-    {
-        ("assistant", s.last_agent_msg.as_str())
-    } else if !s.cwd_display.is_empty()
-        && terms.iter().any(|t| text_contains_term(&s.cwd_display, t))
-    {
-        ("title", s.cwd_display.as_str())
-    } else if !title.is_empty() {
-        ("title", title)
+    let default_title = if !title.is_empty() {
+        title
     } else {
-        ("title", s.cwd_display.as_str())
-    }
+        s.cwd_display.as_str()
+    };
+    crate::search::choose_matching_meta_fallback(
+        &[
+            ("title", title),
+            ("user", s.first_user_msg.as_str()),
+            ("user", s.last_user_msg.as_str()),
+            ("assistant", s.last_agent_msg.as_str()),
+            ("title", s.cwd_display.as_str()),
+            ("title", s.cwd.as_str()),
+            ("title", s.fallback_title.as_str()),
+            ("title", s.native_title.as_deref().unwrap_or("")),
+            ("title", s.id.as_str()),
+        ],
+        terms,
+        default_title,
+    )
 }
 
 fn extract_matched_lines(
@@ -2152,5 +2136,56 @@ mod tests {
         let absent_mask = bloom_mask_for_term("completely_absent_token_xyz987");
         assert!(!from_cb01.may_contain_term_mask(&absent_mask));
         assert_eq!(from_cb01.decode_lines(), lines);
+    }
+
+    #[test]
+    fn choose_meta_fallback_highlights_cwd_or_id_only_matches() {
+        let s = SnapshotSession {
+            source: "pi".into(),
+            id: "alpha-session-99".into(),
+            short_id: "alpha-se".into(),
+            keepalive_name: None,
+            path: String::new(),
+            cwd: "/Users/alice/Codes".into(),
+            cwd_display: "~/Codes".into(),
+            mtime: 100.0,
+            display_time: "just now".into(),
+            time_source: "provisional".into(),
+            event_time: None,
+            file_mtime: 100.0,
+            size_bytes: 0,
+            size_kb: 0.0,
+            native_title: None,
+            fallback_title: "Pi · 新会话".into(),
+            status_tag: String::new(),
+            completion_id: String::new(),
+            terminal_error_kind: None,
+            terminal_error_retryable: None,
+            superseded_by: None,
+            live: true,
+            pid: None,
+            pid_started_at: None,
+            first_user_msg: String::new(),
+            last_user_msg: String::new(),
+            last_agent_msg: String::new(),
+            last_msg_role: None,
+            loop_count: None,
+            viewed_at: None,
+        };
+
+        // Match exists only in `cwd` (not in `title` "Pi · 新会话" or `cwd_display` "~/Codes").
+        let terms = split_terms("alice");
+        let (role, src) = choose_meta_fallback(&s, "Pi · 新会话", &terms);
+        let (snippet, spans) = build_fulltext_snippet_and_spans(src, &terms, 220);
+        assert_eq!(role, "title");
+        assert_eq!(snippet, "/Users/alice/Codes");
+        assert!(!spans.is_empty());
+
+        // Match exists only in `id`.
+        let id_terms = split_terms("session-99");
+        let (_, id_src) = choose_meta_fallback(&s, "Pi · 新会话", &id_terms);
+        let (id_snippet, id_spans) = build_fulltext_snippet_and_spans(id_src, &id_terms, 220);
+        assert_eq!(id_snippet, "alpha-session-99");
+        assert!(!id_spans.is_empty());
     }
 }

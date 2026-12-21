@@ -61,7 +61,17 @@ pub fn receive(ident: &str, id: &str) {
         _ => return,
     };
     let model = super::validate_switch_value(raw, "model").ok().flatten();
-    let data = json!({"session":id,"instance":ident,"model":model}).to_string();
+    let raw_effort = event
+        .get("to_effort")
+        .or_else(|| event.get("effort"))
+        .or_else(|| event.get("effort_level"))
+        .or_else(|| event.get("effortLevel"))
+        .and_then(Value::as_str);
+    let effort = super::validate_switch_value(raw_effort, "effort")
+        .ok()
+        .flatten()
+        .map(|e| e.to_ascii_lowercase());
+    let data = json!({"session":id,"instance":ident,"model":model,"effort":effort}).to_string();
     for p in [full, short] {
         let _ = identity::atomic_write_private(&p, data.as_bytes());
     }
@@ -77,8 +87,12 @@ pub(super) fn selection(id: &str) -> Option<(String, Option<String>)> {
     if v["session"] != id && v["instance"] != id {
         return None;
     }
+    let effort = super::validate_switch_value(v["effort"].as_str(), "effort")
+        .ok()
+        .flatten()
+        .map(|e| e.to_ascii_lowercase());
     Some((
         super::validate_switch_value(v["model"].as_str(), "model").ok()??,
-        None,
+        effort,
     ))
 }

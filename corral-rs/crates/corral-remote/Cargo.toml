@@ -3,7 +3,7 @@ name = "corral-remote"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 description = "Pure-Rust high-availability WebSocket/UDS remote gateway, E2E crypto, and worker for Corral (zero PyO3)"
 
 [dependencies]
@@ -12,6 +12,7 @@ seshctl-core.workspace = true
 aws-lc-rs = "1"
 base64 = "0.22"
 corral-core = { path = "../corral-core" }
+corral-planner = { path = "../corral-planner" }
 corral-tmux = { path = "../corral-tmux" }
 data-encoding = "2.11"
 flate2 = "1.1"

@@ -199,6 +199,64 @@ impl LayoutStore {
         next
     }
 
+    /// Fast single-row indexed lookup of `layout_meta.revision` without scanning all
+    /// split groups and members.
+    pub fn read_revision(&self) -> i64 {
+        let Ok(conn) = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return 0;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(500));
+        conn.query_row(
+            "SELECT value FROM layout_meta WHERE key = 'revision'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+    }
+
+    /// Reads the requested `layout_meta` keys in a single read-only query.
+    pub fn read_meta_keys(&self, keys: &[&str]) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        if keys.is_empty() {
+            return out;
+        }
+        let Ok(conn) = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return out;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(500));
+        let placeholders = std::iter::repeat_n("?", keys.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT key, value FROM layout_meta WHERE key IN ({placeholders})");
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            let params = rusqlite::params_from_iter(keys.iter().copied());
+            if let Ok(rows) = stmt.query_map(params, |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (k, v) in rows.flatten() {
+                    out.insert(k, v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Upserts a single `layout_meta` key/value pair under WAL mode with `busy_timeout`.
+    pub fn set_meta_key(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.open_rw()?;
+        conn.execute(
+            "INSERT INTO layout_meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        self.invalidate_cache();
+        Ok(())
+    }
+
     /// Reads the current layout snapshot strictly read-only (never creates DB if missing).
     pub fn read_snapshot(&self) -> LayoutSnapshot {
         let Some(sig) = layout_wal_sig(&self.path) else {
@@ -217,6 +275,7 @@ impl LayoutStore {
         else {
             return LayoutSnapshot::default();
         };
+        let _ = conn.busy_timeout(Duration::from_millis(500));
         let mut snap = LayoutSnapshot {
             revision: conn
                 .query_row(
@@ -715,6 +774,51 @@ mod tests {
             )
             .unwrap());
         assert_eq!(store.read_snapshot().revision, rev_before + 1);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn layout_store_meta_helpers_roundtrip() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("corral-layout-meta-test-{nanos}.sqlite3"));
+        let store = LayoutStore::new(path.clone());
+
+        assert_eq!(store.read_revision(), 0);
+        assert!(store.read_meta_keys(&["sidebar_width"]).is_empty());
+
+        store.set_meta_key("sidebar_width", "44").unwrap();
+        store.set_meta_key("smart_list_enabled", "0").unwrap();
+        let meta = store.read_meta_keys(&["sidebar_width", "smart_list_enabled", "missing"]);
+        assert_eq!(meta.get("sidebar_width").map(String::as_str), Some("44"));
+        assert_eq!(
+            meta.get("smart_list_enabled").map(String::as_str),
+            Some("0")
+        );
+        assert!(!meta.contains_key("missing"));
+
+        let s1 = store.toggle_pin_session("codex:meta").unwrap();
+        assert_eq!(store.read_revision(), s1.revision);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn set_meta_key_revision_invalidates_snapshot_cache() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("corral-layout-cache-test-{nanos}.sqlite3"));
+        let store = LayoutStore::new(path.clone());
+        let s1 = store.toggle_pin_session("codex:cache").unwrap();
+        assert_eq!(store.read_snapshot().revision, s1.revision);
+
+        store.set_meta_key("revision", "99").unwrap();
+        assert_eq!(store.read_snapshot().revision, 99);
 
         let _ = std::fs::remove_file(path);
     }

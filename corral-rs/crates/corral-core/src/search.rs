@@ -357,6 +357,21 @@ pub(crate) fn text_contains_term(text: &str, term_lower: &str) -> bool {
     }
 }
 
+/// Picks the first non-empty `(role, text)` candidate containing any search term
+/// (case-insensitive), falling back to `("title", default_title)`.
+pub(crate) fn choose_matching_meta_fallback<'a>(
+    candidates: &[(&'static str, &'a str)],
+    terms: &[String],
+    default_title: &'a str,
+) -> (&'static str, &'a str) {
+    for &(role, text) in candidates {
+        if !text.is_empty() && terms.iter().any(|t| text_contains_term(text, t)) {
+            return (role, text);
+        }
+    }
+    ("title", default_title)
+}
+
 #[inline]
 pub(crate) fn text_contains_all_terms(text: &str, terms: &[String]) -> bool {
     if terms.iter().all(|t| t.is_ascii()) {
@@ -553,17 +568,18 @@ pub(crate) fn search_one_candidate(
     }
 
     if total_hits == 0 && (title_matches || meta_matches) {
-        let (fallback_role, fallback_src) = if title_matches {
-            ("title", c.title.as_str())
-        } else if !c.first_user_msg.is_empty() && text_contains_all_terms(&c.first_user_msg, terms)
-        {
-            ("user", c.first_user_msg.as_str())
-        } else if !c.last_agent_msg.is_empty() && text_contains_all_terms(&c.last_agent_msg, terms)
-        {
-            ("assistant", c.last_agent_msg.as_str())
-        } else {
-            ("title", c.title.as_str())
-        };
+        let (fallback_role, fallback_src) = choose_matching_meta_fallback(
+            &[
+                ("title", c.title.as_str()),
+                ("user", c.first_user_msg.as_str()),
+                ("user", c.last_user_msg.as_str()),
+                ("assistant", c.last_agent_msg.as_str()),
+                ("title", c.cwd.as_str()),
+                ("title", c.id.as_str()),
+            ],
+            terms,
+            c.title.as_str(),
+        );
         let (snippet, spans) = build_fulltext_snippet_and_spans(fallback_src, terms, 220);
         total_hits = 1;
         lines.push(FulltextLine {
@@ -798,23 +814,18 @@ pub fn search_fulltext_in_home(
                     }
 
                     if total_hits == 0 && (title_matches || meta_matches) {
-                        let (fallback_role, fallback_src) = if title_matches {
-                            ("title", title.as_str())
-                        } else if !session.first_user_msg.is_empty()
-                            && terms_ref
-                                .iter()
-                                .all(|t| session.first_user_msg.to_lowercase().contains(t.as_str()))
-                        {
-                            ("user", session.first_user_msg.as_str())
-                        } else if !session.last_agent_msg.is_empty()
-                            && terms_ref
-                                .iter()
-                                .all(|t| session.last_agent_msg.to_lowercase().contains(t.as_str()))
-                        {
-                            ("assistant", session.last_agent_msg.as_str())
-                        } else {
-                            ("title", title.as_str())
-                        };
+                        let (fallback_role, fallback_src) = choose_matching_meta_fallback(
+                            &[
+                                ("title", title.as_str()),
+                                ("user", session.first_user_msg.as_str()),
+                                ("user", session.last_user_msg.as_str()),
+                                ("assistant", session.last_agent_msg.as_str()),
+                                ("title", session.cwd.as_str()),
+                                ("title", session.id.as_str()),
+                            ],
+                            terms_ref,
+                            title.as_str(),
+                        );
                         let (snippet, spans) =
                             build_fulltext_snippet_and_spans(fallback_src, terms_ref, 220);
                         total_hits = 1;

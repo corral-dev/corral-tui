@@ -47,3 +47,7 @@ fp:9f9340284d6fa437
 
 # p2p_transport.rs: synthetic RFC 1918 unit-test pairing fixture, not a real host endpoint
 fp:02160cec91a3ca4f
+
+# Synthetic test fixtures verifying secret rejection in coco_memory.rs
+fp:b293aa48bd06fe9c
+fp:82193d9e3c2f6fa7

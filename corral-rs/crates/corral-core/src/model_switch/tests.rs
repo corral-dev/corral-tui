@@ -727,3 +727,52 @@ fn resolve_session_model_state_returns_normalized_antigravity_model_and_effort()
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn normalize_selection_clears_stale_effort_for_effortless_orchestrator_model() {
+    let catalog = vec![
+        ModelOption {
+            id: "gemini-pro-orchestrator-neon".into(),
+            label: "Orchestrator (Neon)".into(),
+            efforts: vec![],
+            provider: None,
+            default_effort: None,
+            variant_ids: std::collections::BTreeMap::new(),
+            cacheable: Some(true),
+        },
+        ModelOption {
+            id: "gemini-4-neon".into(),
+            label: "Gemini Neon".into(),
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
+            provider: None,
+            default_effort: Some("medium".into()),
+            variant_ids: std::collections::BTreeMap::from([(
+                "high".into(),
+                "gemini-4-neon-high".into(),
+            )]),
+            cacheable: Some(true),
+        },
+    ];
+    assert_eq!(
+        normalize_selection(
+            "antigravity",
+            Some("Orchestrator (Neon)"),
+            Some("high"),
+            &catalog
+        ),
+        (Some("gemini-pro-orchestrator-neon".into()), None)
+    );
+    assert_eq!(
+        normalize_selection(
+            "antigravity",
+            Some("gemini-pro-orchestrator-neon"),
+            Some("medium"),
+            &catalog
+        ),
+        (Some("gemini-pro-orchestrator-neon".into()), None)
+    );
+    assert_eq!(
+        normalize_selection("antigravity", Some("gemini-4-neon-high"), None, &catalog),
+        (Some("gemini-4-neon".into()), Some("high".into()))
+    );
+}

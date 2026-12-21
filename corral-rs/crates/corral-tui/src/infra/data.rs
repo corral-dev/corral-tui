@@ -5,7 +5,10 @@
 
 use crate::infra::tmux::{self, LiveHostEntry};
 use chrono::{DateTime, Datelike, Local, TimeZone};
-use rusqlite::{params, Connection, OpenFlags};
+#[cfg(test)]
+use rusqlite::params;
+#[cfg(test)]
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -324,71 +327,13 @@ pub fn snapshot_fingerprint() -> (u64, u64, u64) {
     )
 }
 
-fn file_meta_sig(path: &Path) -> u64 {
-    let Ok(m) = std::fs::metadata(path) else {
-        return 0;
-    };
-    let nanos = m
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let mix = nanos ^ m.len().wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    if mix == 0 {
-        1
-    } else {
-        mix
-    }
-}
-
-fn antigravity_companion_db(path: &Path) -> Option<PathBuf> {
-    let item = path.parent()?.parent()?.parent()?;
-    let brain = item.parent()?;
-    if brain.file_name()? != "brain" {
-        return None;
-    }
-    let mut name = item.file_name()?.to_os_string();
-    name.push(".db");
-    Some(brain.parent()?.join("conversations").join(name))
-}
-
 /// Fast backing-file freshness fingerprint for an open pane's conversation transcript.
 ///
 /// Includes SQLite `-wal`/`-shm` sidecars (Cursor) and Antigravity's companion
 /// `conversations/<cid>.db` (+ `-wal`). Returns `0` for shared-DB runtimes (`opencode`)
-/// so writes from unrelated sessions never falsely invalidate an open OpenCode pane
-/// (OpenCode refreshes via per-session metadata stamps from `WorkspaceReloaded`).
+/// so writes from unrelated sessions never falsely invalidate an open OpenCode pane.
 pub fn conversation_file_fingerprint(session: &SessionItem) -> u64 {
-    if session.runtime == "opencode" || session.path.is_empty() {
-        return 0;
-    }
-    let path = Path::new(&session.path);
-    let main_sig = file_meta_sig(path);
-    let wal_sig = file_meta_sig(Path::new(&format!("{}-wal", session.path)));
-    let shm_sig = file_meta_sig(Path::new(&format!("{}-shm", session.path)));
-    let (comp_sig, comp_wal_sig) = if let Some(db) = antigravity_companion_db(path) {
-        let db_raw = db.to_string_lossy();
-        (
-            file_meta_sig(&db),
-            file_meta_sig(Path::new(&format!("{db_raw}-wal"))),
-        )
-    } else {
-        (0, 0)
-    };
-    if main_sig == 0 && wal_sig == 0 && comp_sig == 0 && comp_wal_sig == 0 {
-        return 0;
-    }
-    let combined = main_sig
-        ^ wal_sig.rotate_left(13)
-        ^ shm_sig.rotate_left(27)
-        ^ comp_sig.rotate_left(39)
-        ^ comp_wal_sig.rotate_left(51);
-    if combined == 0 {
-        1
-    } else {
-        combined
-    }
+    corral_core::chat_projection::conversation_file_fingerprint(&session.runtime, &session.path)
 }
 
 pub fn quick_start_path() -> PathBuf {
@@ -912,151 +857,82 @@ impl SidebarLayoutDb {
         Some(conn)
     }
 
-    /// Fast single-row indexed lookup of `layout_meta.revision` without scanning all
-    /// split groups and members (40x faster than `read_snapshot().revision`).
+    /// Fast single-row indexed lookup of `layout_meta.revision` via `corral_core::layout::LayoutStore`.
     pub fn read_revision(&self) -> i64 {
-        let Ok(conn) =
-            Connection::open_with_flags(self.store.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
-            return 0;
-        };
-        conn.query_row(
-            "SELECT value FROM layout_meta WHERE key = 'revision'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0)
+        self.store.read_revision()
     }
 
-    /// Loads revision, pins, split groups, sidebar width, and sidebar visibility in a single
-    /// read-only SQLite connection.
+    /// Loads revision, pins, split groups, sidebar width, and sidebar visibility via `LayoutStore`.
     pub fn load_into(&self, data: &mut WorkspaceData) {
         data.smart_list_enabled = true;
         data.default_pane_mode = PaneViewMode::Chat;
         data.show_agent_activity = false;
-        let Ok(conn) =
-            Connection::open_with_flags(self.store.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
+        if !self.store.path().exists() {
             data.layout_revision = 0;
             data.pinned_sessions.clear();
             data.groups.clear();
             return;
-        };
-
-        data.layout_revision = 0;
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT key, value FROM layout_meta WHERE key IN ('revision', 'sidebar_width', 'sidebar_visible', 'smart_list_enabled', 'default_pane_mode', 'show_agent_activity', 'ui_lang', 'last_focus_key', 'last_project')",
-        ) {
-            if let Ok(rows) =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            {
-                for (k, val) in rows.flatten() {
-                    match k.as_str() {
-                        "revision" => {
-                            if let Ok(rev) = val.parse::<i64>() {
-                                data.layout_revision = rev;
-                            }
-                        }
-                        "sidebar_width" => {
-                            if let Ok(w) = val.parse::<u16>() {
-                                data.sidebar_width = w.clamp(28, 72);
-                            }
-                        }
-                        "sidebar_visible" => {
-                            data.sidebar_visible = val != "0";
-                        }
-                        "smart_list_enabled" => {
-                            data.smart_list_enabled = val == "1";
-                        }
-                        "default_pane_mode" => {
-                            data.default_pane_mode = PaneViewMode::from_storage_str(&val);
-                        }
-                        "show_agent_activity" => {
-                            data.show_agent_activity = val != "0";
-                        }
-                        "ui_lang" => {
-                            data.ui_lang_pref = crate::core::i18n::UiLangPref::from_storage_str(&val);
-                        }
-                        "last_focus_key" => {
-                            data.last_focus_key = val;
-                        }
-                        "last_project" => {
-                            data.last_project = val;
-                        }
-                        _ => {}
-                    }
-                }
-            }
         }
 
-        data.pinned_sessions.clear();
-        if let Ok(mut stmt) = conn.prepare("SELECT session_key, pinned_at FROM pinned_session") {
-            if let Ok(rows) =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
-            {
-                for (k, ts) in rows.flatten() {
-                    data.pinned_sessions.insert(k, ts);
-                }
-            }
-        }
-
-        let mut members_by_group: HashMap<String, Vec<String>> = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT group_id, session_key FROM split_group_member ORDER BY group_id, position ASC",
-        ) {
-            if let Ok(rows) =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            {
-                for (gid, sk) in rows.flatten() {
-                    members_by_group.entry(gid).or_default().push(sk);
-                }
-            }
-        }
-
-        data.groups.clear();
-        if let Ok(mut stmt) = conn.prepare("SELECT group_id, collapsed, pinned_at FROM split_group")
+        let snap = self.store.read_snapshot();
+        let meta = self.store.read_meta_keys(&[
+            "revision",
+            "sidebar_width",
+            "sidebar_visible",
+            "smart_list_enabled",
+            "default_pane_mode",
+            "show_agent_activity",
+            "ui_lang",
+            "last_focus_key",
+            "last_project",
+        ]);
+        data.layout_revision = meta
+            .get("revision")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(snap.revision);
+        if let Some(w) = meta
+            .get("sidebar_width")
+            .and_then(|v| v.parse::<u16>().ok())
         {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)? != 0,
-                    r.get::<_, Option<f64>>(2)?,
-                ))
-            }) {
-                for (gid, collapsed, pinned_at) in rows.flatten() {
-                    let members = members_by_group.remove(&gid).unwrap_or_default();
-                    if members.len() >= 2 {
-                        data.groups.push(SplitGroup {
-                            group_id: gid,
-                            collapsed,
-                            pinned_at,
-                            members,
-                        });
-                    }
-                }
-            }
-        };
+            data.sidebar_width = w.clamp(28, 72);
+        }
+        if let Some(v) = meta.get("sidebar_visible") {
+            data.sidebar_visible = v != "0";
+        }
+        if let Some(v) = meta.get("smart_list_enabled") {
+            data.smart_list_enabled = v == "1";
+        }
+        if let Some(v) = meta.get("default_pane_mode") {
+            data.default_pane_mode = PaneViewMode::from_storage_str(v);
+        }
+        if let Some(v) = meta.get("show_agent_activity") {
+            data.show_agent_activity = v != "0";
+        }
+        if let Some(v) = meta.get("ui_lang") {
+            data.ui_lang_pref = crate::core::i18n::UiLangPref::from_storage_str(v);
+        }
+        if let Some(v) = meta.get("last_focus_key") {
+            data.last_focus_key = v.clone();
+        }
+        if let Some(v) = meta.get("last_project") {
+            data.last_project = v.clone();
+        }
+
+        data.pinned_sessions = snap.pinned_sessions;
+        data.groups = snap
+            .groups
+            .into_iter()
+            .map(|g| SplitGroup {
+                group_id: g.group_id,
+                collapsed: g.collapsed,
+                pinned_at: g.pinned_at,
+                members: g.members,
+            })
+            .collect();
     }
 
     fn set_meta_key(&self, key: &str, value: &str) {
-        if let Some(parent) = self.store.path().parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(conn) = Connection::open(self.store.path()) {
-            let _ = conn.busy_timeout(std::time::Duration::from_millis(1500));
-            let _ = conn.execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 PRAGMA synchronous=NORMAL;
-                 CREATE TABLE IF NOT EXISTS layout_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-            );
-            let _ = conn.execute(
-                "INSERT INTO layout_meta(key, value) VALUES(?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![key, value],
-            );
-        }
+        let _ = self.store.set_meta_key(key, value);
     }
 
     pub fn toggle_pin_session(&self, session_key: &str) -> Option<(bool, i64)> {
@@ -1428,80 +1304,76 @@ fn adapt_chat_messages(
 }
 
 #[cfg(feature = "embedded-seshkit")]
-fn project_activity_to_chat_messages(
-    runtime: &str,
-    events: &[serde_json::Value],
-) -> Vec<ConversationMessage> {
-    adapt_chat_messages(corral_core::chat_projection::project_activity(
-        runtime, events, 3_000,
-    ))
-}
-#[cfg(feature = "embedded-seshkit")]
 fn load_conversation_in_process(session: &SessionItem) -> Option<Vec<ConversationMessage>> {
-    // Primary path: full `seshkit.activity/v1` projection so Chat mode renders
-    // collapsed tool-call capsules with full Input/Output detail matching Mac/iPhone.
-    if !session.path.is_empty() {
-        if let Ok(snap) = seshkit_core::activity::read_activity(
-            &session.runtime,
-            &session.id,
-            Path::new(&session.path),
-        ) {
-            if let Ok(val) = serde_json::to_value(&snap) {
-                if let Some(events) = val.get("events").and_then(serde_json::Value::as_array) {
-                    let projected = project_activity_to_chat_messages(&session.runtime, events);
-                    if !projected.is_empty() {
-                        return Some(projected);
-                    }
-                }
-            }
-        }
-        if let Ok(msgs) = seshkit_core::commands::read_history(
-            &session.runtime,
-            &session.id,
-            &session.path,
-            false,
-        ) {
-            let out: Vec<ConversationMessage> = msgs
-                .into_iter()
-                .filter(|m| !m.text.trim().is_empty())
-                .map(|m| ConversationMessage {
-                    role: m.role.to_string(),
-                    text: m.text,
-                    timestamp: format_epoch_hhmm(m.timestamp),
-                    ts_epoch: m.timestamp,
-                    tools: Vec::new(),
-                })
-                .collect();
-            if !out.is_empty() {
-                return Some(out);
-            }
-        }
-    }
+    let loaded = corral_core::chat_projection::load_session_conversation(
+        &session.runtime,
+        &session.id,
+        &session.path,
+        3_000,
+    )?;
+    Some(adapt_chat_messages(loaded.messages))
+}
 
-    let home = corral_core::paths::home_dir();
-    let opts = seshkit_core::parsers::ScanOptions {
-        limit: 500,
-        include_missing_cwd: true,
-        home,
+/// Loads both conversation messages and typed pending interactive prompts in a single
+/// `seshkit-core` read (zero duplicate disk parsing).
+pub fn load_conversation_with_prompts(
+    session: &SessionItem,
+) -> (
+    Vec<ConversationMessage>,
+    Vec<corral_core::questions::PendingPrompt>,
+) {
+    let qs = corral_core::questions::QuestionSession {
+        key: session.key.clone(),
+        runtime: session.runtime.clone(),
+        id: session.id.clone(),
+        cwd: session.cwd.clone(),
+        path: session.path.clone(),
+        pane: session.hosted_tmux_name.clone(),
+        live: session.live,
     };
-    let sref = format!("{}:{}", session.runtime, session.id);
-    let info = seshkit_core::commands::resolve_ref(&sref, &opts).ok()?;
-    if let Ok(snap) =
-        seshkit_core::activity::read_activity(&info.source, &info.id, Path::new(&info.path))
-    {
-        if let Ok(val) = serde_json::to_value(&snap) {
-            if let Some(events) = val.get("events").and_then(serde_json::Value::as_array) {
-                let projected = project_activity_to_chat_messages(&info.source, events);
-                if !projected.is_empty() {
-                    return Some(projected);
-                }
-            }
+    #[cfg(feature = "embedded-seshkit")]
+    if let Some(loaded) = corral_core::chat_projection::load_session_conversation(
+        &session.runtime,
+        &session.id,
+        &session.path,
+        3_000,
+    ) {
+        let wire_msgs: Vec<serde_json::Value> = loaded
+            .messages
+            .iter()
+            .map(|m| m.to_wire_value(true))
+            .collect();
+        let prompts = corral_core::questions::pending_prompts_typed(&qs, &wire_msgs);
+        let msgs = adapt_chat_messages(loaded.messages);
+        if !msgs.is_empty() || !prompts.is_empty() {
+            return (msgs, prompts);
         }
     }
-    let events = seshkit_core::transcript::load_events(&info).ok()?;
-    Some(adapt_chat_messages(
-        corral_core::chat_projection::project_transcript(&events),
-    ))
+    let msgs = load_conversation(session);
+    let prompts = if session.runtime.eq_ignore_ascii_case("opencode") {
+        corral_core::questions::pending_prompts_typed(&qs, &[])
+    } else {
+        Vec::new()
+    };
+    (msgs, prompts)
+}
+
+/// Loads wire JSON messages with full tool bodies for `corral_core::questions`.
+pub fn load_wire_messages_for_questions(session: &SessionItem) -> Vec<serde_json::Value> {
+    #[cfg(feature = "embedded-seshkit")]
+    if let Some(loaded) = corral_core::chat_projection::load_session_conversation(
+        &session.runtime,
+        &session.id,
+        &session.path,
+        3_000,
+    ) {
+        return loaded
+            .messages
+            .iter()
+            .map(|m| m.to_wire_value(true))
+            .collect();
+    }
+    Vec::new()
 }
 
 fn find_seshkit_bin() -> Option<PathBuf> {
@@ -1748,61 +1620,11 @@ fn load_titles_cached(dir: &Path) -> Arc<HashMap<String, String>> {
 use corral_core::attention::AttentionRow;
 
 fn load_attention_and_views(dir: &Path) -> (HashMap<String, AttentionRow>, HashMap<String, f64>) {
-    let mut att_map = HashMap::new();
-    let mut view_map = HashMap::new();
     let db_path = dir.join("session-attention.sqlite3");
-    let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return (att_map, view_map);
-    };
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT runtime_id, session_id, phase, activity_token, question_token,
-                seen_token, observed_at, updated_at
-         FROM session_attention",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                AttentionRow {
-                    phase: r.get::<_, String>(2)?,
-                    activity_token: r.get::<_, Option<String>>(3)?,
-                    question_token: r.get::<_, Option<String>>(4)?,
-                    seen_token: r.get::<_, Option<String>>(5)?,
-                    observed_at: r.get::<_, f64>(6).unwrap_or(0.0),
-                    updated_at: r.get::<_, f64>(7).unwrap_or(0.0),
-                },
-            ))
-        }) {
-            att_map.reserve(1024);
-            for (rt, sid, row) in rows.flatten() {
-                let mut k = String::with_capacity(rt.len() + 1 + sid.len());
-                k.push_str(&rt);
-                k.push(':');
-                k.push_str(&sid);
-                att_map.insert(k, row);
-            }
-        }
-    }
-    if let Ok(mut stmt) =
-        conn.prepare("SELECT runtime_id, session_id, viewed_at FROM session_views")
-    {
-        if let Ok(iter) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, f64>(2)?,
-            ))
-        }) {
-            for (rt, sid, ts) in iter.flatten() {
-                let mut k = String::with_capacity(rt.len() + 1 + sid.len());
-                k.push_str(&rt);
-                k.push(':');
-                k.push_str(&sid);
-                view_map.insert(k, ts);
-            }
-        }
-    }
-    (att_map, view_map)
+    (
+        corral_core::attention::load_attention_map(&db_path),
+        corral_core::attention::load_views_map(&db_path),
+    )
 }
 
 fn resolve_tui_attention(

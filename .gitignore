@@ -22,3 +22,6 @@ env/
 .doc-init-*.json
 
 archive/
+
+node_modules/
+web/plan/dist/

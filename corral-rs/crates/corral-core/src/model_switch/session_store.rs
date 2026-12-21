@@ -108,6 +108,8 @@ pub(super) fn selection(rt: &str, id: &str, path: &str) -> Option<Selection> {
     match rt {
         "pi" => identity::active_pi_selection(id),
         "claude" => super::claude_hook::selection(id),
+        "codex" => identity::codex_selection(id),
+        "antigravity" => super::agy_state::selection(id, path),
         "opencode" => {
             let canonical = if identity::is_full_opencode_session_id(id) {
                 id.to_owned()

@@ -160,9 +160,11 @@ impl SessionModelInfo {
             None => (String::new(), None),
         };
 
-        let model_label = raw_model.map(|m| {
+        let matched_opt =
+            raw_model.and_then(|m| options.iter().find(|opt| Self::matches_option(opt, m)));
+        let model_label = raw_model.map(|_| {
             // Prefer catalog's human label if it matches this model (ID, label, variant, or stripped base)
-            if let Some(opt) = options.iter().find(|opt| Self::matches_option(opt, m)) {
+            if let Some(opt) = matched_opt {
                 let lbl = if opt.label.trim().is_empty() {
                     opt.id.as_str()
                 } else {
@@ -175,7 +177,12 @@ impl SessionModelInfo {
             shorten_model_label(&stripped_model)
         });
 
-        let raw_effort = explicit_effort.or(embedded_effort.as_deref());
+        let suppresses_effort = matched_opt.is_some_and(|opt| opt.efforts.is_empty());
+        let raw_effort = if suppresses_effort {
+            None
+        } else {
+            explicit_effort.or(embedded_effort.as_deref())
+        };
         let mut effort_label = raw_effort
             .map(format_effort_label)
             .filter(|e| !e.is_empty());

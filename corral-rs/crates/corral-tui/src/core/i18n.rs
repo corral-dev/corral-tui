@@ -1256,4 +1256,84 @@ impl UiLang {
             Self::Ja => "閲覧中: ↑/↓ スクロール · Tab ツール · i 入力 · Esc サイドバー",
         }
     }
+
+    pub fn chat_question_title(self) -> &'static str {
+        match self {
+            Self::En => "Question",
+            Self::Zh => "提问",
+            Self::Ja => "質問",
+        }
+    }
+
+    pub fn chat_question_submit(self) -> &'static str {
+        match self {
+            Self::En => "Submit",
+            Self::Zh => "提交",
+            Self::Ja => "送信",
+        }
+    }
+
+    pub fn chat_question_sending(self) -> &'static str {
+        match self {
+            Self::En => "Sending…",
+            Self::Zh => "提交中…",
+            Self::Ja => "送信中…",
+        }
+    }
+
+    pub fn chat_question_custom_placeholder(self) -> &'static str {
+        match self {
+            Self::En => "Type a custom answer…",
+            Self::Zh => "输入自定义回答…",
+            Self::Ja => "自由入力…",
+        }
+    }
+
+    pub fn chat_question_note_placeholder(self) -> &'static str {
+        match self {
+            Self::En => "Add a note…",
+            Self::Zh => "补充说明…",
+            Self::Ja => "補足を入力…",
+        }
+    }
+
+    pub fn chat_question_blocked_hint(self) -> &'static str {
+        match self {
+            Self::En => "Answer the active question first",
+            Self::Zh => "请先回答上方提问",
+            Self::Ja => "先に上の質問に回答してください",
+        }
+    }
+
+    pub fn chat_question_sent(self) -> &'static str {
+        match self {
+            Self::En => "Answer submitted",
+            Self::Zh => "已提交回答",
+            Self::Ja => "回答を送信しました",
+        }
+    }
+
+    pub fn chat_question_stale(self) -> &'static str {
+        match self {
+            Self::En => "This question is no longer active",
+            Self::Zh => "该提问已失效",
+            Self::Ja => "この質問は既に終了しています",
+        }
+    }
+
+    pub fn chat_question_open_tui_hint(self) -> &'static str {
+        match self {
+            Self::En => "Switch to >_ TUI to answer",
+            Self::Zh => "请切换到 >_ 终端模式作答",
+            Self::Ja => ">_ 端末モードで回答してください",
+        }
+    }
+
+    pub fn chat_question_keys_hint(self) -> &'static str {
+        match self {
+            Self::En => "↑/↓ · 1-9 · Tab Next · Ctrl+Enter Submit",
+            Self::Zh => "↑/↓ 选择 · 1-9 快选 · Tab 切题 · Ctrl+Enter 提交",
+            Self::Ja => "↑/↓ · 1-9 · Tab 次へ · Ctrl+Enter 送信",
+        }
+    }
 }

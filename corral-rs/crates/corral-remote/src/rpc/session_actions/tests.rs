@@ -1,0 +1,379 @@
+use super::handlers::*;
+use super::spawn::*;
+use super::*;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[test]
+fn input_submit_key_steers_busy_antigravity_and_keeps_enter_elsewhere() {
+    // Antigravity in default `queue` mode: steer with M-m unless answering a question.
+    for attention in [Some("working"), Some("none"), Some("unread"), None] {
+        assert_eq!(
+            choose_input_submit_key("M-m", || attention.map(str::to_string)),
+            "M-m",
+            "attention {attention:?}"
+        );
+    }
+    assert_eq!(
+        choose_input_submit_key("M-m", || Some("waiting".into())),
+        "Enter"
+    );
+    // `send-immediately` mode or any Enter-steering runtime never resolves attention.
+    assert_eq!(
+        choose_input_submit_key("Enter", || panic!("attention must stay lazy")),
+        "Enter"
+    );
+    for rt in ["claude", "codex", "opencode", "cursor", "pi"] {
+        assert_eq!(
+            input_submit_key(rt, || panic!("attention must stay lazy for {rt}")),
+            "Enter"
+        );
+    }
+    assert_eq!(
+        input_submit_key("antigravity", || Some("working".into())),
+        seshctl_core::runtime::steering_submit_key("antigravity")
+    );
+}
+
+/// Regression (Rust cutover dropped legacy `_submit_key_for_session`): a
+/// chat-mode message to a busy Antigravity pane must steer into the
+/// running turn instead of landing in agy's follow-up queue.
+#[test]
+fn chat_input_to_busy_antigravity_steers_instead_of_queueing_follow_up() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("corral_agy_steer_{nanos}"));
+    std::fs::create_dir_all(&root).expect("temp dir");
+    let backend = seshctl_core::terminal::TmuxBackend::new(root.clone(), "agysteer", None);
+    if !backend.available() {
+        let _ = std::fs::remove_dir_all(root);
+        return;
+    }
+    // Fake agy honoring the same `queuedMessages` mode the host machine has
+    // configured: in `queue` mode Enter queues and ESC-m steers; in
+    // `send-immediately` mode the keys swap.
+    let mode = if seshctl_core::runtime::steering_submit_key("antigravity") == "M-m" {
+        "queue"
+    } else {
+        "send-immediately"
+    };
+    let script = r#"
+import sys, tty, termios, os
+out, mode = sys.argv[1], sys.argv[2]
+rule = "─" * 60
+queued = []
+def render(buf):
+    sys.stdout.write("\x1b[2J\x1b[H")
+    sys.stdout.write("Fake Antigravity\r\n⣾  Running command... 3s\r\n")
+    for q in queued:
+        sys.stdout.write(f"▸ {q} (alt+m to send immediately)\r\n")
+    sys.stdout.write(f"{rule}\r\n> {buf}\r\n{rule}\r\nfake │ Gemini 4 Neon │ Medium │ 1k/1.0M\r\n")
+    sys.stdout.flush()
+def submit(buf, alternate):
+    steer = alternate if mode == "queue" else not alternate
+    if steer:
+        kind = "STEERED"
+    else:
+        kind = "QUEUED"
+        queued.append(buf)
+    with open(out, "a") as fh:
+        fh.write(f"{kind}:{buf}\n")
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+buf, pending = "", ""
+render(buf)
+try:
+    while True:
+        data = os.read(fd, 4096).decode("utf-8", "ignore")
+        if not data:
+            break
+        data = (pending + data).replace("\x1b[200~", "").replace("\x1b[201~", "")
+        pending = ""
+        i = 0
+        while i < len(data):
+            c = data[i]
+            if c == "\x1b":
+                if i + 1 >= len(data):
+                    pending = c
+                    break
+                if data[i + 1] == "m" and buf:
+                    submit(buf, True)
+                    buf = ""
+                i += 2
+                continue
+            if c in ("\r", "\n"):
+                if buf:
+                    submit(buf, False)
+                    buf = ""
+            else:
+                buf += c
+            i += 1
+        render(buf)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"#;
+    let out = root.join("agy-out.txt");
+    let (pane, _) = backend
+        .host(
+            "antigravity",
+            &[
+                "python3".into(),
+                "-u".into(),
+                "-c".into(),
+                script.into(),
+                out.to_string_lossy().into_owned(),
+                mode.into(),
+            ],
+            Some("/tmp"),
+            &std::collections::BTreeMap::new(),
+            Some("eeee7777"),
+        )
+        .expect("host fake busy antigravity");
+
+    submit_input_text(
+        &backend,
+        &pane,
+        "改用 steering probe-9031",
+        "antigravity",
+        true,
+        || Some("working".into()),
+    )
+    .expect("chat input delivery");
+
+    let mut recorded = String::new();
+    for _ in 0..40 {
+        recorded = std::fs::read_to_string(&out).unwrap_or_default();
+        if !recorded.trim().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = backend.close(&pane);
+    backend.kill_server();
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(
+        recorded.trim(),
+        "STEERED:改用 steering probe-9031",
+        "busy Antigravity chat input must steer, not queue a follow-up"
+    );
+}
+
+#[test]
+fn assert_cwd_allowed_enforces_known_projects_and_whitelist() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("corral-cwd-check-{nanos}"));
+    let known = root.join("KnownRepo");
+    let known_sub = known.join("subdir");
+    let whitelisted = root.join("AlphaForge");
+    let unlisted = root.join("SecretDir");
+    std::fs::create_dir_all(&known_sub).unwrap();
+    std::fs::create_dir_all(&whitelisted).unwrap();
+    std::fs::create_dir_all(&unlisted).unwrap();
+
+    let known_list = vec![known.to_string_lossy().into_owned()];
+    let whitelist = vec![whitelisted.to_string_lossy().into_owned()];
+
+    assert!(assert_cwd_allowed(known.to_str().unwrap(), &known_list, &whitelist).is_ok());
+    assert!(assert_cwd_allowed(known_sub.to_str().unwrap(), &known_list, &whitelist).is_ok());
+    assert!(assert_cwd_allowed(whitelisted.to_str().unwrap(), &known_list, &whitelist).is_ok());
+    assert!(assert_cwd_allowed(unlisted.to_str().unwrap(), &known_list, &whitelist).is_err());
+    assert!(assert_cwd_allowed(
+        root.join("missing").to_str().unwrap(),
+        &known_list,
+        &whitelist
+    )
+    .is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cursor_clone_session_dir_duplicates_and_updates_meta() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("corral-cursor-clone-{nanos}"));
+    let src_dir = root.join("11111111-1111-4111-8111-111111111111");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(src_dir.join("meta.json"), r#"{"title":"Original Chat"}"#).unwrap();
+    {
+        let conn = rusqlite::Connection::open(src_dir.join("store.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO meta (key, value) VALUES ('0', '7b7d')", [])
+            .unwrap();
+    }
+
+    let (new_id, dst_dir) = clone_cursor_session_dir(src_dir.to_str().unwrap()).unwrap();
+    assert_ne!(new_id, "11111111-1111-4111-8111-111111111111");
+    assert!(dst_dir.join("store.db").is_file());
+    let meta: Value =
+        serde_json::from_str(&std::fs::read_to_string(dst_dir.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["title"], "Original Chat (copy)");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn session_stop_requires_confirm_true() {
+    let resp = handle_session_action_rpc(
+        json!(1),
+        "session.stop",
+        &json!({ "key": "codex:abc" }),
+        None,
+    );
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["e"]["code"], "usage_error");
+}
+
+#[test]
+fn input_text_unhosted_shell_returns_not_found_and_fails_receipt() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cmd_id = format!("test-shell-unhosted-{nanos}");
+    let resp = handle_session_action_rpc(
+        json!(1),
+        "input.text",
+        &json!({
+            "key": "shell:nonexistent-pane",
+            "text": "hello",
+            "command_id": cmd_id,
+        }),
+        None,
+    );
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["e"]["code"], "not_found");
+    assert_eq!(
+        crate::command_receipts::global_receipts().status(&cmd_id)["status"],
+        "rejected"
+    );
+}
+
+#[test]
+fn input_text_unhosted_dormant_runtime_rejects_and_fails_receipt() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cmd_id = format!("test-dormant-unhosted-{nanos}");
+    let resp = handle_session_action_rpc(
+        json!(2),
+        "input.text",
+        &json!({
+            "key": "kimi:deadbeef",
+            "text": "hello",
+            "command_id": cmd_id,
+        }),
+        None,
+    );
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["e"]["code"], "usage_error");
+    assert_eq!(
+        crate::command_receipts::global_receipts().status(&cmd_id)["status"],
+        "rejected"
+    );
+}
+
+#[test]
+fn wait_for_resumed_pane_ready_waits_for_startup_and_fails_on_early_exit() {
+    if std::process::Command::new(tmux_bin())
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let socket = format!("corral-test-settle-{nanos}");
+    let pane_ok = "pane-settle-ok";
+    let pane_dead = "pane-settle-dead";
+
+    // 1. Pane that prints startup output, updates after 150ms, then settles.
+    let status = std::process::Command::new(tmux_bin())
+        .args([
+            "-L",
+            &socket,
+            "new-session",
+            "-d",
+            "-s",
+            pane_ok,
+            "sh",
+            "-c",
+            "echo booting; sleep 0.15; echo ready-prompt; sleep 5",
+        ])
+        .status()
+        .expect("spawn tmux ok pane");
+    assert!(status.success());
+
+    let settled = wait_for_resumed_pane_ready_on_socket(
+        &socket,
+        pane_ok,
+        Duration::from_secs(5),
+        Duration::from_millis(80),
+    );
+    assert!(settled.is_ok(), "expected settled ok, got {settled:?}");
+    let cap = std::process::Command::new(tmux_bin())
+        .args(["-L", &socket, "capture-pane", "-p", "-t", pane_ok])
+        .output()
+        .expect("capture ok pane");
+    let screen = String::from_utf8_lossy(&cap.stdout);
+    assert!(
+        screen.contains("ready-prompt"),
+        "expected ready-prompt before settling, got: {screen:?}"
+    );
+
+    // 2. Pane that exits immediately with non-zero status.
+    let status = std::process::Command::new(tmux_bin())
+        .args([
+            "-L",
+            &socket,
+            "new-session",
+            "-d",
+            "-s",
+            pane_dead,
+            "sh",
+            "-c",
+            "exit 1",
+        ])
+        .status()
+        .expect("spawn tmux dead pane");
+    assert!(status.success());
+    let _ = std::process::Command::new(tmux_bin())
+        .args([
+            "-L",
+            &socket,
+            "set-option",
+            "-p",
+            "-t",
+            pane_dead,
+            "remain-on-exit",
+            "on",
+        ])
+        .status();
+    std::thread::sleep(Duration::from_millis(120));
+
+    let err = wait_for_resumed_pane_ready_on_socket(
+        &socket,
+        pane_dead,
+        Duration::from_secs(2),
+        Duration::from_millis(50),
+    );
+    assert!(err.is_err(), "expected error on dead pane, got {err:?}");
+
+    let _ = std::process::Command::new(tmux_bin())
+        .args(["-L", &socket, "kill-server"])
+        .status();
+}

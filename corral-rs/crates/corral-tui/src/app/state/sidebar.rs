@@ -61,7 +61,71 @@ pub fn head_truncate_path(path: &str, max_width: usize) -> String {
     out
 }
 
+pub(crate) fn sidebar_row_anim_keys(rows: &[SidebarRow]) -> Vec<String> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut current_smart: Option<String> = None;
+    for (i, row) in rows.iter().enumerate() {
+        let base = match row {
+            SidebarRow::GroupCard { group_id, .. } => format!("group:{group_id}"),
+            SidebarRow::SessionCard { session_key, .. } => format!("session:{session_key}"),
+            SidebarRow::Separator { label } => format!("separator:{label}"),
+            SidebarRow::OlderStack { .. } => "older-stack".to_string(),
+            SidebarRow::SmartSectionHeader { section_id, .. } => {
+                current_smart = Some(section_id.clone());
+                format!("smart.header:{section_id}")
+            }
+            SidebarRow::SmartShowMore { section_id, .. } => format!("smart.more:{section_id}"),
+            SidebarRow::Divider => {
+                let next = rows[i + 1..]
+                    .iter()
+                    .find_map(|r| match r {
+                        SidebarRow::SmartSectionHeader { section_id, .. } => {
+                            Some(section_id.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| format!("end-{i}"));
+                format!("smart.divider:{next}")
+            }
+            SidebarRow::Spacer => format!(
+                "smart.spacer:{}",
+                current_smart.as_deref().unwrap_or("root")
+            ),
+        };
+        let count = seen.entry(base.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            out.push(base);
+        } else {
+            out.push(format!("{base}#{count}"));
+        }
+    }
+    out
+}
+
 impl AppState {
+    pub fn has_sidebar_animation(&self) -> bool {
+        self.sidebar_animation.is_some()
+    }
+
+    /// Advances/clears the brief sidebar transition clock. Returns true while the
+    /// animation was active so the caller can schedule one final dirty frame.
+    pub fn advance_sidebar_animation_at(&mut self, now: std::time::Instant) -> bool {
+        let Some(anim) = self.sidebar_animation.as_ref() else {
+            return false;
+        };
+        if now.saturating_duration_since(anim.started_at) >= anim.duration {
+            self.sidebar_animation = None;
+        }
+        true
+    }
+
+    pub fn rebuild_rows_without_animation(&mut self, keep_key: Option<&str>) {
+        self.suppress_sidebar_animation_next = true;
+        self.rebuild_rows(keep_key);
+    }
+
     pub fn installed_runtime_ids(&self) -> impl Iterator<Item = &'static str> + '_ {
         corral_core::control::installed_runtime_ids(&self.installed_runtimes)
     }
@@ -322,12 +386,14 @@ impl AppState {
     }
 
     pub fn rebuild_rows(&mut self, keep_key: Option<&str>) {
+        let suppress_anim = self.suppress_sidebar_animation_next;
+        self.suppress_sidebar_animation_next = false;
         let prev_key = keep_key
             .map(|s| s.to_string())
             .or_else(|| self.selected_session_key());
 
         if self.is_smart_mode_active() {
-            self.rebuild_smart_rows(prev_key);
+            self.rebuild_smart_rows(prev_key, suppress_anim);
             return;
         }
 
@@ -728,7 +794,7 @@ impl AppState {
             acc += r.height() as usize;
             offsets.push(acc);
         }
-        self.section_anchors = raw_sections
+        let anchors: Vec<SidebarSectionAnchor> = raw_sections
             .into_iter()
             .map(|(label, count, first_row_idx, end_row_idx)| {
                 let mut status_dot = AttentionDot::None;
@@ -772,37 +838,34 @@ impl AppState {
                 }
             })
             .collect();
-        self.rows = rows;
-        self.row_line_offsets = offsets;
 
-        if let Some(pk) = prev_key {
-            if let Some(pos) = self.rows.iter().position(|r| match r {
+        let selected_row = if let Some(pk) = prev_key {
+            if let Some(pos) = rows.iter().position(|r| match r {
                 SidebarRow::SessionCard { session_key, .. } => session_key == &pk,
                 SidebarRow::GroupCard { member_keys, .. } => member_keys.contains(&pk),
                 _ => false,
             }) {
-                self.selected_row = pos;
-                return;
+                pos
+            } else {
+                rows.iter().position(|r| r.is_selectable()).unwrap_or(0)
             }
-        }
-        self.selected_row = self
-            .rows
-            .iter()
-            .position(|r| r.is_selectable())
-            .unwrap_or(0);
+        } else {
+            rows.iter().position(|r| r.is_selectable()).unwrap_or(0)
+        };
+        self.commit_rows(rows, offsets, anchors, selected_row, suppress_anim);
     }
 
-    fn rebuild_smart_rows(&mut self, prev_key: Option<String>) {
-        const OPTIMISTIC_STAGING_RECENCY_SECS: f64 = 300.0;
-        const SMART_GROUP_PREVIEW_LIMIT: usize = 3;
-        const SMART_DEFAULT_EXPANDED_GROUP_COUNT: usize = 4;
+    fn rebuild_smart_rows(&mut self, prev_key: Option<String>, suppress_anim: bool) {
+        use corral_core::smartlist::{
+            project_smart_sections, SmartCandidate, SmartProjectionState, SmartSectionLabels,
+            SMART_GROUP_PREVIEW_LIMIT,
+        };
 
         let has_scope = !self.runtime_filters.is_empty() || !self.project_filters.is_empty();
         let now = now_epoch();
 
-        // Build live candidate lookup respecting runtime/project filters and tombstones.
-        let mut live_by_key: HashMap<String, SessionItem> = HashMap::new();
-        let mut filtered_live_order: Vec<String> = Vec::new();
+        // Build filtered live candidates respecting runtime/project filters and tombstones.
+        let mut live_candidates: Vec<SmartCandidate> = Vec::new();
         for key in &self.data.order {
             if self.tombstones.contains(key) {
                 continue;
@@ -816,254 +879,71 @@ impl AppState {
             if !self.session_matches_project_filter(s) {
                 continue;
             }
-            live_by_key.insert(key.clone(), s.clone());
-            filtered_live_order.push(key.clone());
-        }
-
-        let mut fallback_store: HashMap<String, SessionItem> = HashMap::new();
-
-        struct SmartSection {
-            id: String,
-            title: String,
-            is_staging: bool,
-            is_pinned_active: bool,
-            is_smart_group: bool,
-            keys: Vec<String>,
-        }
-
-        let mut sections: Vec<SmartSection> = Vec::new();
-        let mut total_visible = 0usize;
-
-        if let Some(snapshot) = self.smart_snapshot.clone() {
-            let mut seen: HashSet<String> = HashSet::new();
-
-            let mut resolve_members = |members: &[crate::infra::smartlist::SmartListMember],
-                                       allow_fallback: bool,
-                                       fb_map: &mut HashMap<String, SessionItem>|
-             -> Vec<String> {
-                let mut out = Vec::new();
-                for m in members {
-                    if self.tombstones.contains(&m.key)
-                        || (!m.ref_id.is_empty() && self.tombstones.contains(&m.ref_id))
-                    {
-                        continue;
-                    }
-                    if !seen.insert(m.key.clone()) {
-                        continue;
-                    }
-                    if live_by_key.contains_key(&m.key) {
-                        out.push(m.key.clone());
-                    } else if allow_fallback {
-                        let fb = m.to_fallback_session_item();
-                        if !self.runtime_is_visible(&fb.runtime)
-                            || (!self.runtime_filters.is_empty()
-                                && !self.runtime_filters.contains(&fb.runtime))
-                        {
-                            continue;
-                        }
-                        if !self.session_matches_project_filter(&fb) {
-                            continue;
-                        }
-                        fb_map.insert(fb.key.clone(), fb);
-                        out.push(m.key.clone());
-                    }
-                }
-                out
-            };
-
-            let mut staging_keys =
-                resolve_members(&snapshot.staging_new, false, &mut fallback_store);
-            let pinned_keys = resolve_members(&snapshot.pinned_active, true, &mut fallback_store);
-
-            let mut ordered_groups: Vec<(f64, usize, SmartSection)> = Vec::new();
-            for (idx, group) in snapshot.groups.iter().enumerate() {
-                let keys = resolve_members(&group.sessions, true, &mut fallback_store);
-                if !keys.is_empty() {
-                    let last_active = keys
-                        .iter()
-                        .filter_map(|k| {
-                            live_by_key
-                                .get(k)
-                                .or_else(|| fallback_store.get(k))
-                                .map(|s| s.mtime)
-                        })
-                        .fold(group.last_active_at, f64::max);
-                    ordered_groups.push((
-                        last_active,
-                        idx,
-                        SmartSection {
-                            id: format!("smart.group.{}", group.id),
-                            title: if group.name.is_empty() {
-                                group.id.clone()
-                            } else {
-                                group.name.clone()
-                            },
-                            is_staging: false,
-                            is_pinned_active: false,
-                            is_smart_group: true,
-                            keys,
-                        },
-                    ));
-                }
-            }
-
-            let fallback_keys =
-                resolve_members(&snapshot.fallback_recent, true, &mut fallback_store);
-            if !fallback_keys.is_empty() {
-                let last_active = fallback_keys
-                    .iter()
-                    .filter_map(|k| {
-                        live_by_key
-                            .get(k)
-                            .or_else(|| fallback_store.get(k))
-                            .map(|s| s.mtime)
-                    })
-                    .fold(0.0_f64, f64::max);
-                let fallback_entry = (
-                    last_active,
-                    snapshot.groups.len(),
-                    SmartSection {
-                        id: "smart.fallback".to_string(),
-                        title: self.lang.smart_fallback_title().to_string(),
-                        is_staging: false,
-                        is_pinned_active: false,
-                        is_smart_group: false,
-                        keys: fallback_keys,
-                    },
-                );
-                // Interleave Recent Other by its latest member activity ahead of older groups
-                // (matching Mac DesktopSidebarProjection and iOS SessionListStore) so fresh
-                // uncategorized sessions stay near the top instead of getting pinned to the bottom.
-                if let Some(insert_idx) = ordered_groups
-                    .iter()
-                    .position(|(group_last_active, _, _)| *group_last_active < last_active)
-                {
-                    ordered_groups.insert(insert_idx, fallback_entry);
-                } else {
-                    ordered_groups.push(fallback_entry);
-                }
-            }
-
-            // Register unseen groups & members respecting the host-persisted snapshot order on
-            // initial load and locking already-visible groups/members against live mtime ticks.
-            let seed_groups = self.smart_group_order.is_empty();
-            let seed_members = self.smart_member_order.is_empty();
-            let register_first_seen =
-                |order: &mut Vec<(String, f64)>,
-                 id: &str,
-                 time: f64,
-                 preserve_input_order: bool| {
-                    if order.iter().any(|(existing, _)| existing == id) {
-                        return;
-                    }
-                    if preserve_input_order {
-                        order.push((id.to_string(), time));
-                        return;
-                    }
-                    let pos = order
-                        .iter()
-                        .position(|(_, existing_t)| *existing_t < time)
-                        .unwrap_or(order.len());
-                    order.insert(pos, (id.to_string(), time));
-                };
-
-            for (last_active, _, sec) in &mut ordered_groups {
-                for key in &sec.keys {
-                    let t = live_by_key
-                        .get(key)
-                        .or_else(|| fallback_store.get(key))
-                        .map(|s| s.mtime)
-                        .unwrap_or(0.0);
-                    register_first_seen(&mut self.smart_member_order, key, t, seed_members);
-                }
-                sec.keys.sort_by_key(|k| {
-                    self.smart_member_order
-                        .iter()
-                        .position(|(id, _)| id == k)
-                        .unwrap_or(usize::MAX)
-                });
-                register_first_seen(
-                    &mut self.smart_group_order,
-                    &sec.id,
-                    *last_active,
-                    seed_groups,
-                );
-            }
-
-            ordered_groups.sort_by(|a, b| {
-                let ra = self
-                    .smart_group_order
-                    .iter()
-                    .position(|(id, _)| id == &a.2.id)
-                    .unwrap_or(usize::MAX);
-                let rb = self
-                    .smart_group_order
-                    .iter()
-                    .position(|(id, _)| id == &b.2.id)
-                    .unwrap_or(usize::MAX);
-                ra.cmp(&rb).then_with(|| a.1.cmp(&b.1))
-            });
-
-            // 0ms optimistic staging for brand-new live sessions active within 5 minutes.
-            for key in &filtered_live_order {
-                if let Some(s) = live_by_key.get(key) {
-                    if s.live
-                        && (now - s.mtime) <= OPTIMISTIC_STAGING_RECENCY_SECS
-                        && seen.insert(key.clone())
-                    {
-                        staging_keys.insert(0, key.clone());
-                    }
-                }
-            }
-
-            if !staging_keys.is_empty() {
-                sections.push(SmartSection {
-                    id: "smart.staging".to_string(),
-                    title: self.lang.smart_staging_title().to_string(),
-                    is_staging: true,
-                    is_pinned_active: false,
-                    is_smart_group: false,
-                    keys: staging_keys,
-                });
-            }
-            if !pinned_keys.is_empty() {
-                sections.push(SmartSection {
-                    id: "smart.pinned_active".to_string(),
-                    title: self.lang.smart_pinned_active_title().to_string(),
-                    is_staging: false,
-                    is_pinned_active: true,
-                    is_smart_group: false,
-                    keys: pinned_keys,
-                });
-            }
-            for (_, _, sec) in ordered_groups {
-                sections.push(sec);
-            }
-        }
-        self.smart_fallback_sessions = fallback_store;
-
-        // Cold-start or empty-snapshot fallback: show live sessions under Recent Other.
-        if sections.is_empty() && !filtered_live_order.is_empty() {
-            sections.push(SmartSection {
-                id: "smart.fallback".to_string(),
-                title: self.lang.smart_fallback_title().to_string(),
-                is_staging: false,
-                is_pinned_active: false,
-                is_smart_group: false,
-                keys: filtered_live_order,
+            live_candidates.push(SmartCandidate {
+                key: key.clone(),
+                mtime: s.mtime,
+                live: s.live,
+                has_first_user_msg: !s.first_user_msg.trim().is_empty(),
             });
         }
 
-        // Count non-pinned/non-staging group sections to apply the 4-group default expansion rule.
-        let group_section_count = sections
+        let open_pane_keys: HashSet<&str> = self
+            .panes
             .iter()
-            .filter(|s| !s.is_staging && !s.is_pinned_active)
-            .count();
+            .map(|p| p.session_key.as_str())
+            .filter(|k| !k.starts_with("shell:"))
+            .collect();
+
+        let installed_runtimes = &self.installed_runtimes;
+        let runtime_filters = &self.runtime_filters;
+        let project_filters = &self.project_filters;
+        let mut fallback_store: HashMap<String, SessionItem> = HashMap::new();
+        let mut proj_state = SmartProjectionState {
+            group_order: &mut self.smart_group_order,
+            member_order: &mut self.smart_member_order,
+            section_collapsed: &mut self.smart_section_collapsed,
+            expanded_full_groups: &mut self.smart_expanded_full_groups,
+        };
+        let sections = project_smart_sections(
+            self.smart_snapshot.as_ref(),
+            &live_candidates,
+            &self.tombstones,
+            &open_pane_keys,
+            &self.recent_created_keys,
+            has_scope,
+            now,
+            SmartSectionLabels {
+                staging: self.lang.smart_staging_title(),
+                pinned_active: self.lang.smart_pinned_active_title(),
+                fallback: self.lang.smart_fallback_title(),
+            },
+            &mut proj_state,
+            |member| {
+                let fb = crate::infra::smartlist::fallback_session_item(member);
+                if installed_runtimes.get(&fb.runtime) != Some(&true) {
+                    return None;
+                }
+                if !runtime_filters.is_empty() && !runtime_filters.contains(&fb.runtime) {
+                    return None;
+                }
+                if !project_filters.is_empty() {
+                    let canon = canonical_project_cwd(&fb.cwd);
+                    let matched_cwd = !canon.is_empty() && project_filters.contains(&canon);
+                    if !matched_cwd && !project_filters.contains(&fb.project_label) {
+                        return None;
+                    }
+                }
+                let mtime = fb.mtime;
+                fallback_store.insert(fb.key.clone(), fb);
+                Some(mtime)
+            },
+        );
+        self.smart_fallback_sessions = fallback_store;
 
         let mut rows: Vec<SidebarRow> = Vec::with_capacity(64);
         let mut raw_sections: Vec<(String, usize, usize, usize, AttentionDot, bool)> =
             Vec::with_capacity(sections.len());
-        let mut group_ord = 0usize;
+        let mut total_visible = 0usize;
 
         for (sec_idx, sec) in sections.into_iter().enumerate() {
             let count = sec.keys.len();
@@ -1077,56 +957,29 @@ impl AppState {
                         None => acc,
                     });
 
-            let default_collapsed = if has_scope || sec.is_staging || sec.is_pinned_active {
-                false
-            } else {
-                let ord = group_ord;
-                group_ord += 1;
-                if group_section_count <= 1 {
-                    false
-                } else {
-                    ord >= SMART_DEFAULT_EXPANDED_GROUP_COUNT
-                }
-            };
-            let collapsed = if has_scope {
-                false
-            } else {
-                self.smart_section_collapsed
-                    .get(&sec.id)
-                    .copied()
-                    .unwrap_or(default_collapsed)
-            };
-
             if sec_idx > 0 {
                 rows.push(SidebarRow::Divider);
             }
             let status_dot =
-                rollup_dot.header_dot(crate::infra::data::SmartHeaderSurface::Inline { collapsed });
+                rollup_dot.header_dot(crate::infra::data::SmartHeaderSurface::Inline {
+                    collapsed: sec.collapsed,
+                });
             let first_row = rows.len();
             rows.push(SidebarRow::SmartSectionHeader {
                 section_id: sec.id.clone(),
                 title: sec.title.clone(),
                 count,
-                collapsed,
+                collapsed: sec.collapsed,
                 is_staging: sec.is_staging,
                 status_dot,
             });
 
-            if !collapsed {
-                let show_all = has_scope
-                    || !sec.is_smart_group
-                    || self.smart_expanded_full_groups.contains(&sec.id)
-                    || count <= SMART_GROUP_PREVIEW_LIMIT;
-                let display_count = if show_all {
-                    count
-                } else {
-                    SMART_GROUP_PREVIEW_LIMIT
-                };
-                if display_count > 0 {
+            if !sec.collapsed {
+                if sec.display_count > 0 {
                     rows.push(SidebarRow::Spacer);
                 }
-                for (idx, key) in sec.keys.iter().take(display_count).enumerate() {
-                    let stripe = (display_count - 1 - idx) % 2 == 1;
+                for (idx, key) in sec.keys.iter().take(sec.display_count).enumerate() {
+                    let stripe = (sec.display_count - 1 - idx) % 2 == 1;
                     rows.push(SidebarRow::SessionCard {
                         session_key: key.clone(),
                         in_group: None,
@@ -1136,21 +989,21 @@ impl AppState {
                     });
                 }
                 if sec.is_smart_group && !has_scope && count > SMART_GROUP_PREVIEW_LIMIT {
-                    let hidden_dot = if show_all {
+                    let hidden_dot = if sec.show_all {
                         AttentionDot::None
                     } else {
-                        sec.keys
-                            .iter()
-                            .skip(display_count)
-                            .fold(AttentionDot::None, |acc, k| match self.lookup_session(k) {
+                        sec.keys.iter().skip(sec.display_count).fold(
+                            AttentionDot::None,
+                            |acc, k| match self.lookup_session(k) {
                                 Some(s) => acc.merge_rollup(s.dot),
                                 None => acc,
-                            })
+                            },
+                        )
                     };
                     rows.push(SidebarRow::SmartShowMore {
                         section_id: sec.id.clone(),
                         hidden_count: count - SMART_GROUP_PREVIEW_LIMIT,
-                        expanded: show_all,
+                        expanded: sec.show_all,
                         status_dot: hidden_dot,
                     });
                 }
@@ -1162,7 +1015,7 @@ impl AppState {
                 first_row,
                 rows.len(),
                 rollup_dot,
-                collapsed,
+                sec.collapsed,
             ));
         }
 
@@ -1175,7 +1028,7 @@ impl AppState {
             acc += r.height() as usize;
             offsets.push(acc);
         }
-        self.section_anchors = raw_sections
+        let anchors: Vec<SidebarSectionAnchor> = raw_sections
             .into_iter()
             .map(
                 |(label, count, first_row_idx, end_row_idx, status_dot, collapsed)| {
@@ -1191,24 +1044,180 @@ impl AppState {
                 },
             )
             .collect();
-        self.rows = rows;
-        self.row_line_offsets = offsets;
 
-        if let Some(pk) = prev_key {
-            if let Some(pos) = self.rows.iter().position(|r| match r {
+        let selected_row = if let Some(pk) = prev_key {
+            if let Some(pos) = rows.iter().position(|r| match r {
                 SidebarRow::SessionCard { session_key, .. } => session_key == &pk,
                 _ => false,
             }) {
-                self.selected_row = pos;
-                return;
+                pos
+            } else {
+                rows.iter()
+                    .position(|r| matches!(r, SidebarRow::SessionCard { .. }))
+                    .or_else(|| rows.iter().position(|r| r.is_selectable()))
+                    .unwrap_or(0)
             }
+        } else {
+            rows.iter()
+                .position(|r| matches!(r, SidebarRow::SessionCard { .. }))
+                .or_else(|| rows.iter().position(|r| r.is_selectable()))
+                .unwrap_or(0)
+        };
+        self.commit_rows(rows, offsets, anchors, selected_row, suppress_anim);
+    }
+
+    fn commit_rows(
+        &mut self,
+        new_rows: Vec<SidebarRow>,
+        new_offsets: Vec<usize>,
+        new_anchors: Vec<SidebarSectionAnchor>,
+        selected_row: usize,
+        suppress_animation: bool,
+    ) {
+        let old_rows = std::mem::replace(&mut self.rows, new_rows);
+        let old_offsets = std::mem::replace(&mut self.row_line_offsets, new_offsets);
+        self.section_anchors = new_anchors;
+        self.selected_row = selected_row;
+
+        let old_scroll = self.list_scroll_lines;
+        let old_keys = sidebar_row_anim_keys(&old_rows);
+        let new_keys = sidebar_row_anim_keys(&self.rows);
+        let structural_change = old_keys != new_keys;
+        let new_total = self.row_line_offsets.last().copied().unwrap_or(0);
+
+        // Preserve the reading position by keeping the first visible row anchored at
+        // the same offset unless the user is navigating selection or already at the top.
+        let mut new_scroll = old_scroll;
+        if self.rows.is_empty() {
+            new_scroll = 0;
+        } else if !self.scroll_to_selected && old_scroll > 0 && !old_rows.is_empty() {
+            let anchor_idx = old_offsets[1..]
+                .partition_point(|&end| end <= old_scroll)
+                .min(old_rows.len().saturating_sub(1));
+            let intra = old_scroll.saturating_sub(old_offsets[anchor_idx]);
+            let new_map: HashMap<&str, usize> = new_keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.as_str(), i))
+                .collect();
+            let mut chosen: Option<(usize, usize)> = None;
+            for d in 0..old_keys.len() {
+                if anchor_idx + d < old_keys.len() {
+                    if let Some(&ni) = new_map.get(old_keys[anchor_idx + d].as_str()) {
+                        chosen = Some((ni, if d == 0 { intra } else { 0 }));
+                        break;
+                    }
+                }
+                if d > 0 && anchor_idx >= d {
+                    if let Some(&ni) = new_map.get(old_keys[anchor_idx - d].as_str()) {
+                        chosen = Some((ni, 0));
+                        break;
+                    }
+                }
+            }
+            if let Some((ni, off)) = chosen {
+                let row_start = self.row_line_offsets.get(ni).copied().unwrap_or(0);
+                let max_line = new_total.saturating_sub(1);
+                new_scroll = row_start.saturating_add(off).min(max_line);
+            }
+        } else if old_scroll > 0 && new_total > 0 {
+            new_scroll = old_scroll.min(new_total.saturating_sub(1));
         }
-        self.selected_row = self
-            .rows
-            .iter()
-            .position(|r| matches!(r, SidebarRow::SessionCard { .. }))
-            .or_else(|| self.rows.iter().position(|r| r.is_selectable()))
-            .unwrap_or(0);
+        self.list_scroll_lines = new_scroll;
+
+        let old_anim = self.sidebar_animation.take();
+        let now = std::time::Instant::now();
+        let can_animate = !suppress_animation
+            && self.sidebar_animations_primed
+            && !old_rows.is_empty()
+            && structural_change;
+        let mut next_anim = None;
+        if can_animate {
+            let old_map: HashMap<&str, usize> = old_keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.as_str(), i))
+                .collect();
+            let new_map: HashMap<&str, usize> = new_keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.as_str(), i))
+                .collect();
+            let old_t = old_anim.as_ref().map(|a| a.eased_progress_at(now));
+            let old_visual = |key: &str, old_top: f64| -> f64 {
+                if let (Some(a), Some(t)) = (old_anim.as_ref(), old_t) {
+                    if let Some(m) = a.rows.get(key) {
+                        return m.from_visual
+                            + (m.to_visual - m.from_visual) * t
+                            + (a.base_scroll as f64 - old_scroll as f64);
+                    }
+                }
+                old_top - old_scroll as f64
+            };
+            let mut rows_motion = HashMap::with_capacity(new_keys.len());
+            for (ni, key) in new_keys.iter().enumerate() {
+                let new_top = self.row_line_offsets.get(ni).copied().unwrap_or(0) as f64;
+                let to_visual = new_top - new_scroll as f64;
+                if let Some(&oi) = old_map.get(key.as_str()) {
+                    let old_top = old_offsets.get(oi).copied().unwrap_or(0) as f64;
+                    let from_visual = old_visual(key, old_top);
+                    let kind = if (from_visual - to_visual).abs() < 0.01 {
+                        SidebarRowMotionKind::Stable
+                    } else {
+                        SidebarRowMotionKind::Moved
+                    };
+                    rows_motion.insert(
+                        key.clone(),
+                        SidebarRowMotion {
+                            from_visual,
+                            to_visual,
+                            kind,
+                        },
+                    );
+                } else {
+                    rows_motion.insert(
+                        key.clone(),
+                        SidebarRowMotion {
+                            from_visual: to_visual,
+                            to_visual,
+                            kind: SidebarRowMotionKind::Entering,
+                        },
+                    );
+                }
+            }
+            let mut exits = Vec::new();
+            for (oi, key) in old_keys.iter().enumerate() {
+                if new_map.contains_key(key.as_str()) {
+                    continue;
+                }
+                let old_top = old_offsets.get(oi).copied().unwrap_or(0) as f64;
+                let from_visual = old_visual(key, old_top);
+                exits.push(SidebarExitMotion {
+                    key: key.clone(),
+                    row: old_rows[oi].clone(),
+                    from_visual,
+                    height: old_rows[oi].height(),
+                });
+            }
+            next_anim = Some(SidebarAnimation {
+                started_at: now,
+                duration: SIDEBAR_ANIM_DURATION,
+                base_scroll: new_scroll,
+                rows: rows_motion,
+                exits,
+            });
+        }
+
+        if suppress_animation || !self.sidebar_animations_primed || old_rows.is_empty() {
+            self.sidebar_animation = None;
+        } else if let Some(anim) = next_anim {
+            self.sidebar_animation = Some(anim);
+            self.dirty = true;
+        } else if structural_change {
+            self.sidebar_animation = None;
+        } else {
+            self.sidebar_animation = old_anim;
+        }
     }
 
     pub fn move_selection(&mut self, delta: isize) {

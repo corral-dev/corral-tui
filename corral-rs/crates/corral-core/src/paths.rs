@@ -142,6 +142,65 @@ pub fn state_dir() -> PathBuf {
     home_dir().join(".local").join("state").join("corral")
 }
 
+/// Dedicated isolated working directory for Coco personal-agent sessions
+/// (`CORRAL_COCO_DIR` > `$CORRAL_STATE_DIR/coco` > `~/.local/state/corral/coco`).
+pub fn coco_workspace_dir() -> PathBuf {
+    if let Some(dir) = corral_env("COCO_DIR") {
+        return PathBuf::from(dir);
+    }
+    state_dir().join("coco")
+}
+
+/// Creates Coco's isolated workspace directory, initializes `memory.sqlite3`,
+/// and atomically renders `AGENTS.md` (plus `CLAUDE.md -> AGENTS.md` on Unix).
+pub fn ensure_coco_workspace() -> PathBuf {
+    crate::coco_memory::ensure_coco_workspace()
+}
+
+/// Returns true when `cwd` belongs to Coco's isolated workspace directory so
+/// workspace session lists (`sessions.list`) can cleanly separate Coco sessions
+/// from coding sessions across restarts and provisional->canonical key migrations.
+pub fn is_coco_workspace_cwd(cwd: &str) -> bool {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let home = home_dir();
+    let expanded = if trimmed == "~" {
+        home.display().to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        format!("{}/{rest}", home.display())
+    } else {
+        trimmed.to_string()
+    };
+    let norm = expanded.trim_end_matches(['/', '\\']);
+    if norm.is_empty() {
+        return false;
+    }
+    let coco_root = coco_workspace_dir();
+    let coco_str = coco_root.display().to_string();
+    let coco_norm = coco_str.trim_end_matches(['/', '\\']);
+    if norm == coco_norm
+        || norm
+            .strip_prefix(coco_norm)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+    {
+        return true;
+    }
+    if let Ok(canon_coco) = std::fs::canonicalize(&coco_root) {
+        let canon_str = canon_coco.display().to_string();
+        let canon_norm = canon_str.trim_end_matches(['/', '\\']);
+        if norm == canon_norm
+            || norm
+                .strip_prefix(canon_norm)
+                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Shared plugin/host state under the config root (`~/.config/corral/state`), where
 /// the workflow plugin writes `host-leases.sqlite3` and `hidden-sessions.sqlite3`.
 pub fn config_state_dir() -> PathBuf {

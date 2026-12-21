@@ -4,7 +4,10 @@
 //! per-frame `Paragraph`/`Graphemes` overhead, `Layout::split` solver work, and O(N) row scans.
 
 use crate::app::modal::Modal;
-use crate::app::state::{AppState, BaseFocus, SidebarRow, SidebarSectionAnchor};
+use crate::app::state::sidebar::sidebar_row_anim_keys;
+use crate::app::state::{
+    AppState, BaseFocus, SidebarRow, SidebarRowMotionKind, SidebarSectionAnchor,
+};
 use crate::core::theme::{loop_count_style, runtime_display_name, runtime_label_style};
 use crate::infra::data::{
     format_loop_count, format_relative_time_lang, now_epoch, AttentionDot, QuickFilterMode,
@@ -17,6 +20,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::Frame;
 use std::fmt::Write as _;
+use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
@@ -451,575 +455,202 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
         s
     };
 
-    let mut render_y = list_area.y.saturating_add(top_h);
+    let body_top = list_area.y.saturating_add(top_h);
     let bottom_y = list_area
         .y
         .saturating_add(list_area.height)
         .saturating_sub(bot_h);
 
-    for (idx, row) in app.rows.iter().enumerate().skip(start_idx) {
-        if render_y >= bottom_y {
-            break;
+    let anim_plan = app.sidebar_animation.as_ref().and_then(|anim| {
+        let now = Instant::now();
+        let raw = anim.raw_progress_at(now);
+        if raw >= 1.0 {
+            return None;
         }
-        let avail_h = (bottom_y - render_y).min(row.height());
-        let row_rect = Rect::new(x0, render_y, w, avail_h);
-        app.hits.list_row_rects.push((row_rect, idx));
-
-        let is_selected = idx == app.selected_row;
-
-        match row {
-            SidebarRow::Separator { label } => {
-                draw_section_divider_row(buf, x0, render_y, w, right_edge, label, &pal);
-            }
-            SidebarRow::Divider => {
-                let rule_st = CellStyle::plain(pal.time_tiers[2], pal.surface);
-                draw_repeat_sym(buf, x0, render_y, right_edge, w, "─", rule_st);
-            }
-            SidebarRow::Spacer => {
-                fill_row(buf, x0, render_y, w, pal.foreground, pal.surface);
-            }
-            SidebarRow::SmartSectionHeader {
-                title,
-                count,
-                collapsed,
-                status_dot,
-                ..
-            } => {
-                let bg = if is_selected {
-                    pal.block_cursor
-                } else {
-                    pal.surface
-                };
-                fill_row(buf, x0, render_y, w, pal.primary, bg);
-                let rail = if is_selected { "▎" } else { " " };
-                let rail_st =
-                    CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg);
-                let arrow = if *collapsed { "▶ " } else { "▼ " };
-                let dot_color = match status_dot {
-                    AttentionDot::Unread => Some(pal.error),
-                    AttentionDot::Waiting => Some(pal.warning),
-                    AttentionDot::Working => Some(pal.success),
-                    AttentionDot::None => None,
-                };
-                let count_txt = format!(" {count} ");
-                let count_w = count_txt.width() as u16;
-                let dot_w: u16 = if dot_color.is_some() { 2 } else { 0 }; // " ●"
-                let count_x = right_edge.saturating_sub(count_w);
-                let right_cluster_x = count_x.saturating_sub(dot_w);
-                let mut hx = draw_str(buf, x0, render_y, right_edge, rail, rail_st);
-                hx = draw_str(
-                    buf,
-                    hx,
-                    render_y,
-                    right_cluster_x,
-                    arrow,
-                    CellStyle::plain(pal.primary, bg),
-                );
-                let title_max = right_cluster_x.saturating_sub(hx) as usize;
-                let shown = truncate_ellipsis(title, title_max);
-                draw_str(
-                    buf,
-                    hx,
-                    render_y,
-                    right_cluster_x,
-                    &shown,
-                    CellStyle::bold(pal.primary, bg),
-                );
-                if let Some(col) = dot_color {
-                    draw_str(
-                        buf,
-                        right_cluster_x,
-                        render_y,
-                        count_x,
-                        " ●",
-                        CellStyle::plain(col, bg),
-                    );
-                }
-                draw_str(
-                    buf,
-                    count_x,
-                    render_y,
-                    right_edge,
-                    &count_txt,
-                    CellStyle::plain(pal.primary, bg),
-                );
-            }
-            SidebarRow::SmartShowMore {
-                hidden_count,
-                expanded,
-                status_dot,
-                ..
-            } => {
-                let bg = if is_selected {
-                    pal.block_cursor
-                } else {
-                    pal.surface
-                };
-                fill_row(buf, x0, render_y, w, pal.muted, bg);
-                let rail = if is_selected { "▎" } else { " " };
-                let rail_st =
-                    CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg);
-                let mut mx = draw_str(buf, x0, render_y, right_edge, rail, rail_st);
-                let label = if *expanded {
-                    format!("  ▴ {}", lang.smart_show_less())
-                } else {
-                    format!("  ▾ {}", lang.smart_show_more(*hidden_count))
-                };
-                let dot_reserve: u16 = if !*expanded && *status_dot != AttentionDot::None {
-                    2
-                } else {
-                    0
-                };
-                let label_right = right_edge.saturating_sub(dot_reserve);
-                mx = draw_str(
-                    buf,
-                    mx,
-                    render_y,
-                    label_right,
-                    &truncate_ellipsis(&label, label_right.saturating_sub(mx) as usize),
-                    CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg),
-                );
-                if let Some(dot_col) = (!*expanded).then_some(*status_dot).and_then(|d| match d {
-                    AttentionDot::Unread => Some(pal.error),
-                    AttentionDot::Waiting => Some(pal.warning),
-                    AttentionDot::Working => Some(pal.success),
-                    AttentionDot::None => None,
-                }) {
-                    let _ = draw_str(
-                        buf,
-                        mx,
-                        render_y,
-                        right_edge,
-                        " ●",
-                        CellStyle::plain(dot_col, bg),
-                    );
-                }
-            }
-            SidebarRow::OlderStack { count, expanded } => {
-                let bg = if is_selected {
-                    pal.block_cursor
-                } else {
-                    pal.panel
-                };
-                let rail = if is_selected { "▎" } else { " " };
-                let rail_st =
-                    CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg);
-                let border_st = CellStyle::plain(pal.muted, bg);
-                let arrow = if *expanded { "▼" } else { "▶" };
-                let box_w = w.saturating_sub(4) as usize;
-
-                fill_rect(buf, row_rect, pal.foreground, bg);
-                for dy in 0..avail_h {
-                    draw_str(buf, x0, render_y + dy, right_edge, rail, rail_st);
-                }
-                if box_w >= 10 {
-                    let inner_w = box_w.saturating_sub(2);
-                    if avail_h >= 1 {
-                        let top = format!("┌{}┐", "─".repeat(inner_w));
-                        draw_str(buf, x0 + 1, render_y, right_edge, &top, border_st);
-                    }
-                    if avail_h >= 2 {
-                        let older_txt = truncate_ellipsis(
-                            &format!(" {arrow} {}", lang.older_count(*count)),
-                            inner_w,
-                        );
-                        let pad = inner_w.saturating_sub(older_txt.width());
-                        let mut cx =
-                            draw_str(buf, x0 + 1, render_y + 1, right_edge, "│", border_st);
-                        cx = draw_str(
-                            buf,
-                            cx,
-                            render_y + 1,
-                            right_edge,
-                            &older_txt,
-                            CellStyle::bold(pal.foreground, bg),
-                        );
-                        if pad > 0 {
-                            cx = draw_str(
-                                buf,
-                                cx,
-                                render_y + 1,
-                                right_edge,
-                                &" ".repeat(pad),
-                                border_st,
-                            );
-                        }
-                        draw_str(buf, cx, render_y + 1, right_edge, "││", border_st);
-                    }
-                    if avail_h >= 3 {
-                        let hint_txt = truncate_ellipsis(
-                            &format!(" {} ", lang.older_hint(*expanded)),
-                            inner_w,
-                        );
-                        let rem = inner_w.saturating_sub(hint_txt.width());
-                        let mut cx =
-                            draw_str(buf, x0 + 1, render_y + 2, right_edge, "└", border_st);
-                        cx = draw_str(buf, cx, render_y + 2, right_edge, &hint_txt, border_st);
-                        if rem > 0 {
-                            cx = draw_str(
-                                buf,
-                                cx,
-                                render_y + 2,
-                                right_edge,
-                                &"─".repeat(rem),
-                                border_st,
-                            );
-                        }
-                        draw_str(buf, cx, render_y + 2, right_edge, "┘│", border_st);
-                    }
-                } else {
-                    if avail_h >= 2 {
-                        let older_txt = format!(" {arrow} {}", lang.older_count(*count));
-                        draw_str(
-                            buf,
-                            x0 + 1,
-                            render_y + 1,
-                            right_edge,
-                            &older_txt,
-                            CellStyle::bold(pal.foreground, bg),
-                        );
-                    }
-                    if avail_h >= 3 {
-                        let hint_txt = format!("   {}", lang.older_hint(*expanded));
-                        draw_str(buf, x0 + 1, render_y + 2, right_edge, &hint_txt, border_st);
-                    }
-                }
-            }
-            SidebarRow::GroupCard {
-                project_label,
-                member_count,
-                collapsed,
-                pinned,
-                member_keys,
-                stripe,
-                ..
-            } => {
-                let group_in_split = is_split
-                    && app
-                        .panes
-                        .iter()
-                        .all(|p| member_keys.iter().any(|m| m == &p.session_key));
-                let bg = if group_in_split && is_selected {
-                    pal.split_cursor
-                } else if group_in_split {
-                    pal.split_bg
-                } else if is_selected {
-                    pal.block_cursor
-                } else if *stripe {
-                    pal.stripe_bg
-                } else {
-                    pal.surface
-                };
-                let rail = if is_selected { "▎" } else { " " };
-                let arrow = if *collapsed { "▶" } else { "▼" };
-                let pin_mark = if *pinned { " ↑" } else { "" };
-
-                fill_rect(buf, row_rect, pal.foreground, bg);
-                let rail_st = CellStyle::plain(pal.primary, bg);
-                let title_st = CellStyle::bold(pal.foreground, bg);
-                let muted_st = CellStyle::plain(pal.muted, bg);
-                for dy in 0..avail_h {
-                    draw_str(buf, x0, render_y + dy, right_edge, rail, rail_st);
-                }
-                if avail_h >= 1 {
-                    let mut gx = draw_str(buf, x0 + 1, render_y, right_edge, arrow, title_st);
-                    if !pin_mark.is_empty() {
-                        gx = draw_str(buf, gx, render_y, right_edge, pin_mark, title_st);
-                    }
-                    let split_sep = format!(" {} · ", lang.split_view());
-                    gx = draw_str(buf, gx, render_y, right_edge, &split_sep, title_st);
-                    draw_str(buf, gx, render_y, right_edge, project_label, title_st);
-                }
-                if avail_h >= 2 {
-                    let trunk = if *collapsed { "  " } else { "│ " };
-                    let count_lbl = format!("{trunk}{}", lang.sessions_count(*member_count));
-                    draw_str(buf, x0 + 1, render_y + 1, right_edge, &count_lbl, muted_st);
-                }
-                if avail_h >= 3 {
-                    if *collapsed {
-                        let mut waiting_n = 0usize;
-                        let mut working_n = 0usize;
-                        let mut unread_n = 0usize;
-                        let mut latest = 0.0_f64;
-                        for k in member_keys {
-                            if let Some(ms) = app.lookup_session(k) {
-                                latest = latest.max(ms.mtime);
-                                match ms.dot {
-                                    AttentionDot::Waiting => waiting_n += 1,
-                                    AttentionDot::Working => working_n += 1,
-                                    AttentionDot::Unread => unread_n += 1,
-                                    AttentionDot::None => {}
-                                }
-                            }
-                        }
-                        let (t_str, tier, bold_t) = format_relative_time_lang(latest, now, lang);
-                        let t_mod = if bold_t {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        };
-                        let tx = right_edge.saturating_sub(t_str.width() as u16 + 1);
-                        let sum_max = tx.saturating_sub(1);
-                        let mut sx = x0 + 3;
-                        if waiting_n == 0 && working_n == 0 && unread_n == 0 {
-                            let all_read = lang.group_all_read(*member_count);
-                            draw_str(buf, sx, render_y + 2, sum_max, &all_read, muted_st);
-                        } else {
-                            for (cnt, col) in [
-                                (waiting_n, pal.warning),
-                                (working_n, pal.success),
-                                (unread_n, pal.error),
-                            ] {
-                                if cnt > 0 && sx + 3 <= sum_max {
-                                    sx = draw_str(
-                                        buf,
-                                        sx,
-                                        render_y + 2,
-                                        sum_max,
-                                        "●",
-                                        CellStyle::plain(col, bg),
-                                    );
-                                    let num = format!("{cnt} ");
-                                    sx = draw_str(buf, sx, render_y + 2, sum_max, &num, muted_st);
-                                }
-                            }
-                        }
-                        draw_str(
-                            buf,
-                            tx,
-                            render_y + 2,
-                            right_edge,
-                            &t_str,
-                            CellStyle::new(pal.time_tiers[tier], bg, t_mod),
-                        );
-                    } else {
-                        draw_str(buf, x0 + 1, render_y + 2, right_edge, "│", muted_st);
-                    }
-                }
-            }
-            SidebarRow::SessionCard {
-                session_key,
-                in_group,
-                is_last_member,
-                stripe,
-                title_match_indices,
-            } => {
-                if let Some(s) = app.lookup_session(session_key) {
-                    let in_split =
-                        is_split && app.panes.iter().any(|p| p.session_key == *session_key);
-                    let is_active_pane = active_pane_key == Some(session_key.as_str());
-                    let group_selected = !selected_group_members.is_empty()
-                        && selected_group_members.iter().any(|m| m == session_key);
-                    let cursor_hi = is_selected || group_selected;
-                    let bg = if in_split && is_active_pane && cursor_hi {
-                        pal.split_active_cursor
-                    } else if in_split && is_active_pane {
-                        pal.split_active
-                    } else if in_split && cursor_hi {
-                        pal.split_cursor
-                    } else if in_split {
-                        pal.split_bg
-                    } else if cursor_hi {
-                        pal.block_cursor
-                    } else if *stripe {
-                        pal.stripe_bg
-                    } else {
-                        pal.surface
-                    };
-
-                    let rail = if is_selected || is_active_pane {
-                        "▎"
-                    } else {
-                        " "
-                    };
-                    let rail_fg = if is_selected { pal.primary } else { pal.muted };
-                    let tree_r1 = if in_group.is_some() {
-                        if *is_last_member {
-                            "└─ "
-                        } else {
-                            "├─ "
-                        }
-                    } else {
-                        ""
-                    };
-                    let tree_cont = if in_group.is_some() {
-                        if *is_last_member {
-                            "   "
-                        } else {
-                            "│  "
-                        }
-                    } else {
-                        ""
-                    };
-
-                    let rail_st = CellStyle::plain(rail_fg, bg);
-                    let muted_st = CellStyle::plain(pal.muted, bg);
-                    let muted_bold = CellStyle::bold(pal.muted, bg);
-
-                    // Row 1: rail + multi-select + tree + dot + project + title
-                    if avail_h >= 1 {
-                        let mut rx = draw_str(buf, x0, render_y, right_edge, rail, rail_st);
-                        if !app.multi_selected.is_empty()
-                            && app.multi_selected.iter().any(|k| k == session_key)
-                        {
-                            rx = draw_str(
-                                buf,
-                                rx,
-                                render_y,
-                                right_edge,
-                                "✓ ",
-                                CellStyle::bold(pal.primary, bg),
-                            );
-                        }
-                        if !tree_r1.is_empty() {
-                            rx = draw_str(buf, rx, render_y, right_edge, tree_r1, muted_st);
-                        }
-                        match s.dot {
-                            AttentionDot::Waiting => {
-                                rx = draw_str(
-                                    buf,
-                                    rx,
-                                    render_y,
-                                    right_edge,
-                                    "● ",
-                                    CellStyle::plain(pal.warning, bg),
-                                );
-                            }
-                            AttentionDot::Working => {
-                                rx = draw_str(
-                                    buf,
-                                    rx,
-                                    render_y,
-                                    right_edge,
-                                    "● ",
-                                    CellStyle::plain(pal.success, bg),
-                                );
-                            }
-                            AttentionDot::Unread => {
-                                rx = draw_str(
-                                    buf,
-                                    rx,
-                                    render_y,
-                                    right_edge,
-                                    "● ",
-                                    CellStyle::plain(pal.error, bg),
-                                );
-                            }
-                            AttentionDot::None => {}
-                        }
-                        if in_group.is_none() && rx < right_edge {
-                            let rem = right_edge.saturating_sub(rx) as usize;
-                            let max_proj = (rem / 2).clamp(6, 16);
-                            let proj_disp = truncate_ellipsis(&s.project_label, max_proj);
-                            rx = draw_str(buf, rx, render_y, right_edge, &proj_disp, muted_bold);
-                            if rx < right_edge {
-                                rx = draw_str(buf, rx, render_y, right_edge, " ", muted_bold);
-                            }
-                        }
-                        draw_str_highlighted_padded(
-                            buf,
-                            RowSpan::new(rx, render_y, right_edge),
-                            &s.title,
-                            title_match_indices,
-                            CellStyle::bold(pal.foreground, bg),
-                            pal.match_fg,
-                        );
-                    }
-
-                    // Row 2: rail + tree_cont + loop count + right-aligned runtime
-                    if avail_h >= 2 {
-                        let y2 = render_y + 1;
-                        fill_row(buf, x0, y2, w, pal.foreground, bg);
-                        let mut rx = draw_str(buf, x0, y2, right_edge, rail, rail_st);
-                        if !tree_cont.is_empty() {
-                            rx = draw_str(buf, rx, y2, right_edge, tree_cont, muted_st);
-                        }
-                        let rt_name = runtime_display_name(&s.runtime);
-                        let rt_st = runtime_label_style(&s.runtime, pal.is_dark);
-                        let rt_w = (rt_name.len() + 1) as u16;
-                        let rt_x = right_edge.saturating_sub(rt_w);
-                        if let Some(lc) = s.loop_count {
-                            let loop_str = format_loop_count(lc);
-                            let avail_loop = rt_x.saturating_sub(rx + 2) as usize;
-                            if loop_str.width() <= avail_loop {
-                                let l_st = loop_count_style(lc as usize, &pal);
-                                let lst = CellStyle::new(
-                                    l_st.fg.unwrap_or(pal.muted),
-                                    bg,
-                                    l_st.add_modifier,
-                                );
-                                let lx = draw_str(buf, rx, y2, rt_x, " ", lst);
-                                draw_str(buf, lx, y2, rt_x, &loop_str, lst);
-                            }
-                        }
-                        draw_str(
-                            buf,
-                            rt_x,
-                            y2,
-                            right_edge,
-                            rt_name,
-                            CellStyle::new(
-                                rt_st.fg.unwrap_or(pal.foreground),
-                                bg,
-                                rt_st.add_modifier,
-                            ),
-                        );
-                    }
-
-                    // Row 3: rail + tree_cont + delegated badge + right-aligned relative time
-                    if avail_h >= 3 {
-                        let y3 = render_y + 2;
-                        fill_row(buf, x0, y3, w, pal.foreground, bg);
-                        let mut rx = draw_str(buf, x0, y3, right_edge, rail, rail_st);
-                        if !tree_cont.is_empty() {
-                            rx = draw_str(buf, rx, y3, right_edge, tree_cont, muted_st);
-                        }
-                        let (t_str, tier, bold_t) = format_relative_time_lang(s.mtime, now, lang);
-                        let t_mod = if bold_t {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        };
-                        let tx = right_edge.saturating_sub(t_str.width() as u16 + 1);
-                        if let Some(ref run) = s.delegated_run {
-                            let badge = run.badge_label();
-                            let rem = tx.saturating_sub(rx + 2) as usize;
-                            if badge.len() < rem {
-                                let badge_fg =
-                                    if run.has_questions || run.execution == "waiting_input" {
-                                        pal.warning
-                                    } else {
-                                        pal.primary
-                                    };
-                                let bst = CellStyle::bold(badge_fg, bg);
-                                let bx = draw_str(buf, rx, y3, tx, " ", bst);
-                                draw_str(buf, bx, y3, tx, badge, bst);
-                            }
-                        }
-                        draw_str(
-                            buf,
-                            tx,
-                            y3,
-                            right_edge,
-                            &t_str,
-                            CellStyle::new(pal.time_tiers[tier], bg, t_mod),
-                        );
-                    }
-                }
+        let t = anim.eased_progress_at(now);
+        let keys = sidebar_row_anim_keys(&app.rows);
+        let delta = anim.base_scroll as f64 - app.list_scroll_lines as f64;
+        let mut rows = Vec::with_capacity(app.rows.len());
+        for (i, row) in app.rows.iter().enumerate() {
+            let key = keys.get(i).map(String::as_str).unwrap_or("");
+            if let Some(m) = anim.rows.get(key) {
+                let top = m.from_visual + (m.to_visual - m.from_visual) * t + delta;
+                rows.push(AnimatedRowPlan {
+                    top,
+                    entering: m.kind == SidebarRowMotionKind::Entering,
+                    height: row.height(),
+                });
+            } else {
+                let top = app.row_line_offsets.get(i).copied().unwrap_or(0) as f64
+                    - app.list_scroll_lines as f64;
+                rows.push(AnimatedRowPlan {
+                    top,
+                    entering: false,
+                    height: row.height(),
+                });
             }
         }
+        let exits = anim
+            .exits
+            .iter()
+            .map(|ex| AnimatedExitPlan {
+                row: ex.row.clone(),
+                top: ex.from_visual + delta,
+                height: ex.height,
+            })
+            .collect();
+        Some(SidebarAnimPlan { t, rows, exits })
+    });
 
-        render_y = render_y.saturating_add(avail_h);
-    }
-
-    // Fill any remaining space below the last visible card
-    if render_y < bottom_y {
+    if let Some(plan) = anim_plan {
         fill_rect(
             buf,
-            Rect::new(x0, render_y, w, bottom_y - render_y),
+            Rect::new(x0, body_top, w, bottom_y.saturating_sub(body_top)),
             pal.foreground,
             pal.surface,
         );
+        let mut scratch = ratatui::buffer::Buffer::empty(Rect::new(0, 0, w, 3));
+        let mut hit_rects: Vec<(Rect, usize)> = Vec::new();
+        let ctx = SidebarRowDrawCtx {
+            app: &*app,
+            pal,
+            lang,
+            now,
+            is_split,
+            active_pane_key,
+            selected_group_members,
+        };
+        for exit in &plan.exits {
+            if let SidebarRow::SessionCard { session_key, .. } = &exit.row {
+                if app.lookup_session(session_key).is_none() {
+                    continue;
+                }
+            }
+            let avail = (((1.0 - plan.t) * exit.height as f64).ceil() as u16).min(exit.height);
+            if avail == 0 {
+                continue;
+            }
+            let target = (list_area.y as f64 + exit.top).round() as i32;
+            if target + avail as i32 <= body_top as i32 || target >= bottom_y as i32 {
+                continue;
+            }
+            fill_rect(
+                &mut scratch,
+                Rect::new(0, 0, w, 3),
+                pal.foreground,
+                pal.surface,
+            );
+            let row_rect = Rect::new(0, 0, w, avail);
+            draw_sidebar_row(
+                &mut scratch,
+                0,
+                w,
+                w,
+                0,
+                row_rect,
+                avail,
+                &exit.row,
+                false,
+                &ctx,
+            );
+            blit_scratch(buf, &scratch, x0, w, target, avail, body_top, bottom_y);
+        }
+        let mut order: Vec<usize> = (0..app.rows.len()).collect();
+        order.sort_by(|&a, &b| {
+            plan.rows[a]
+                .top
+                .total_cmp(&plan.rows[b].top)
+                .then_with(|| a.cmp(&b))
+        });
+        for idx in order {
+            let row = &app.rows[idx];
+            let pos = &plan.rows[idx];
+            let mut avail = row.height();
+            if pos.entering {
+                avail = ((plan.t * row.height() as f64).ceil() as u16).min(row.height());
+            }
+            if avail == 0 {
+                continue;
+            }
+            let target = (list_area.y as f64 + pos.top).round() as i32;
+            if target + avail as i32 <= body_top as i32 || target >= bottom_y as i32 {
+                continue;
+            }
+            fill_rect(
+                &mut scratch,
+                Rect::new(0, 0, w, 3),
+                pal.foreground,
+                pal.surface,
+            );
+            let row_rect = Rect::new(0, 0, w, avail);
+            draw_sidebar_row(
+                &mut scratch,
+                0,
+                w,
+                w,
+                0,
+                row_rect,
+                avail,
+                row,
+                idx == app.selected_row,
+                &ctx,
+            );
+            blit_scratch(buf, &scratch, x0, w, target, avail, body_top, bottom_y);
+            let vis_top = target.max(body_top as i32) as u16;
+            let vis_bottom = (target + avail as i32).min(bottom_y as i32) as u16;
+            if vis_bottom > vis_top {
+                hit_rects.push((Rect::new(x0, vis_top, w, vis_bottom - vis_top), idx));
+            }
+        }
+        // Mouse hit-testing selects the first matching rect; record in reverse draw
+        // order so a later-painted (topmost) overlapping row wins the click.
+        hit_rects.reverse();
+        app.hits.list_row_rects.extend(hit_rects);
+    } else {
+        let mut render_y = body_top;
+        for (idx, row) in app.rows.iter().enumerate().skip(start_idx) {
+            if render_y >= bottom_y {
+                break;
+            }
+            let avail_h = (bottom_y - render_y).min(row.height());
+            let row_rect = Rect::new(x0, render_y, w, avail_h);
+            app.hits.list_row_rects.push((row_rect, idx));
+
+            let is_selected = idx == app.selected_row;
+            let ctx = SidebarRowDrawCtx {
+                app: &*app,
+                pal,
+                lang,
+                now,
+                is_split,
+                active_pane_key,
+                selected_group_members,
+            };
+            draw_sidebar_row(
+                buf,
+                x0,
+                w,
+                right_edge,
+                render_y,
+                row_rect,
+                avail_h,
+                row,
+                is_selected,
+                &ctx,
+            );
+
+            render_y = render_y.saturating_add(avail_h);
+        }
+
+        // Fill any remaining space below the last visible card
+        if render_y < bottom_y {
+            fill_rect(
+                buf,
+                Rect::new(x0, render_y, w, bottom_y - render_y),
+                pal.foreground,
+                pal.surface,
+            );
+        }
     }
 
     // Render bottom vertical stacked sticky section headers
@@ -1031,6 +662,626 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
             .sticky_anchor_rects
             .push((rect, anchor.start_line, anchor.first_row_idx));
         draw_sticky_anchor_row(buf, x0, ay, w, right_edge, anchor, &pal);
+    }
+    app.sidebar_animations_primed = true;
+}
+
+struct SidebarRowDrawCtx<'a> {
+    app: &'a AppState,
+    pal: crate::core::theme::Palette,
+    lang: crate::core::i18n::UiLang,
+    now: f64,
+    is_split: bool,
+    active_pane_key: Option<&'a str>,
+    selected_group_members: &'a [String],
+}
+
+struct AnimatedRowPlan {
+    top: f64,
+    entering: bool,
+    #[allow(dead_code)]
+    height: u16,
+}
+
+struct AnimatedExitPlan {
+    row: SidebarRow,
+    top: f64,
+    height: u16,
+}
+
+struct SidebarAnimPlan {
+    t: f64,
+    rows: Vec<AnimatedRowPlan>,
+    exits: Vec<AnimatedExitPlan>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sidebar_row(
+    buf: &mut ratatui::buffer::Buffer,
+    x0: u16,
+    w: u16,
+    right_edge: u16,
+    render_y: u16,
+    row_rect: Rect,
+    avail_h: u16,
+    row: &SidebarRow,
+    is_selected: bool,
+    ctx: &SidebarRowDrawCtx<'_>,
+) {
+    let app = ctx.app;
+    let pal = ctx.pal;
+    let lang = ctx.lang;
+    let now = ctx.now;
+    let is_split = ctx.is_split;
+    let active_pane_key = ctx.active_pane_key;
+    let selected_group_members = ctx.selected_group_members;
+    match row {
+        SidebarRow::Separator { label } => {
+            draw_section_divider_row(buf, x0, render_y, w, right_edge, label, &pal);
+        }
+        SidebarRow::Divider => {
+            let rule_st = CellStyle::plain(pal.time_tiers[2], pal.surface);
+            draw_repeat_sym(buf, x0, render_y, right_edge, w, "─", rule_st);
+        }
+        SidebarRow::Spacer => {
+            fill_row(buf, x0, render_y, w, pal.foreground, pal.surface);
+        }
+        SidebarRow::SmartSectionHeader {
+            title,
+            count,
+            collapsed,
+            status_dot,
+            ..
+        } => {
+            let bg = if is_selected {
+                pal.block_cursor
+            } else {
+                pal.surface
+            };
+            fill_row(buf, x0, render_y, w, pal.primary, bg);
+            let rail = if is_selected { "▎" } else { " " };
+            let rail_st = CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg);
+            let arrow = if *collapsed { "▶ " } else { "▼ " };
+            let dot_color = match status_dot {
+                AttentionDot::Unread => Some(pal.error),
+                AttentionDot::Waiting => Some(pal.warning),
+                AttentionDot::Working => Some(pal.success),
+                AttentionDot::None => None,
+            };
+            let count_txt = format!(" {count} ");
+            let count_w = count_txt.width() as u16;
+            let dot_w: u16 = if dot_color.is_some() { 2 } else { 0 }; // " ●"
+            let count_x = right_edge.saturating_sub(count_w);
+            let right_cluster_x = count_x.saturating_sub(dot_w);
+            let mut hx = draw_str(buf, x0, render_y, right_edge, rail, rail_st);
+            hx = draw_str(
+                buf,
+                hx,
+                render_y,
+                right_cluster_x,
+                arrow,
+                CellStyle::plain(pal.primary, bg),
+            );
+            let title_max = right_cluster_x.saturating_sub(hx) as usize;
+            let shown = truncate_ellipsis(title, title_max);
+            draw_str(
+                buf,
+                hx,
+                render_y,
+                right_cluster_x,
+                &shown,
+                CellStyle::bold(pal.primary, bg),
+            );
+            if let Some(col) = dot_color {
+                draw_str(
+                    buf,
+                    right_cluster_x,
+                    render_y,
+                    count_x,
+                    " ●",
+                    CellStyle::plain(col, bg),
+                );
+            }
+            draw_str(
+                buf,
+                count_x,
+                render_y,
+                right_edge,
+                &count_txt,
+                CellStyle::plain(pal.primary, bg),
+            );
+        }
+        SidebarRow::SmartShowMore {
+            hidden_count,
+            expanded,
+            status_dot,
+            ..
+        } => {
+            let bg = if is_selected {
+                pal.block_cursor
+            } else {
+                pal.surface
+            };
+            fill_row(buf, x0, render_y, w, pal.muted, bg);
+            let rail = if is_selected { "▎" } else { " " };
+            let rail_st = CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg);
+            let mut mx = draw_str(buf, x0, render_y, right_edge, rail, rail_st);
+            let label = if *expanded {
+                format!("  ▴ {}", lang.smart_show_less())
+            } else {
+                format!("  ▾ {}", lang.smart_show_more(*hidden_count))
+            };
+            let dot_reserve: u16 = if !*expanded && *status_dot != AttentionDot::None {
+                2
+            } else {
+                0
+            };
+            let label_right = right_edge.saturating_sub(dot_reserve);
+            mx = draw_str(
+                buf,
+                mx,
+                render_y,
+                label_right,
+                &truncate_ellipsis(&label, label_right.saturating_sub(mx) as usize),
+                CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg),
+            );
+            if let Some(dot_col) = (!*expanded).then_some(*status_dot).and_then(|d| match d {
+                AttentionDot::Unread => Some(pal.error),
+                AttentionDot::Waiting => Some(pal.warning),
+                AttentionDot::Working => Some(pal.success),
+                AttentionDot::None => None,
+            }) {
+                let _ = draw_str(
+                    buf,
+                    mx,
+                    render_y,
+                    right_edge,
+                    " ●",
+                    CellStyle::plain(dot_col, bg),
+                );
+            }
+        }
+        SidebarRow::OlderStack { count, expanded } => {
+            let bg = if is_selected {
+                pal.block_cursor
+            } else {
+                pal.panel
+            };
+            let rail = if is_selected { "▎" } else { " " };
+            let rail_st = CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg);
+            let border_st = CellStyle::plain(pal.muted, bg);
+            let arrow = if *expanded { "▼" } else { "▶" };
+            let box_w = w.saturating_sub(4) as usize;
+
+            fill_rect(buf, row_rect, pal.foreground, bg);
+            for dy in 0..avail_h {
+                draw_str(buf, x0, render_y + dy, right_edge, rail, rail_st);
+            }
+            if box_w >= 10 {
+                let inner_w = box_w.saturating_sub(2);
+                if avail_h >= 1 {
+                    let top = format!("┌{}┐", "─".repeat(inner_w));
+                    draw_str(buf, x0 + 1, render_y, right_edge, &top, border_st);
+                }
+                if avail_h >= 2 {
+                    let older_txt = truncate_ellipsis(
+                        &format!(" {arrow} {}", lang.older_count(*count)),
+                        inner_w,
+                    );
+                    let pad = inner_w.saturating_sub(older_txt.width());
+                    let mut cx = draw_str(buf, x0 + 1, render_y + 1, right_edge, "│", border_st);
+                    cx = draw_str(
+                        buf,
+                        cx,
+                        render_y + 1,
+                        right_edge,
+                        &older_txt,
+                        CellStyle::bold(pal.foreground, bg),
+                    );
+                    if pad > 0 {
+                        cx = draw_str(
+                            buf,
+                            cx,
+                            render_y + 1,
+                            right_edge,
+                            &" ".repeat(pad),
+                            border_st,
+                        );
+                    }
+                    draw_str(buf, cx, render_y + 1, right_edge, "││", border_st);
+                }
+                if avail_h >= 3 {
+                    let hint_txt =
+                        truncate_ellipsis(&format!(" {} ", lang.older_hint(*expanded)), inner_w);
+                    let rem = inner_w.saturating_sub(hint_txt.width());
+                    let mut cx = draw_str(buf, x0 + 1, render_y + 2, right_edge, "└", border_st);
+                    cx = draw_str(buf, cx, render_y + 2, right_edge, &hint_txt, border_st);
+                    if rem > 0 {
+                        cx = draw_str(
+                            buf,
+                            cx,
+                            render_y + 2,
+                            right_edge,
+                            &"─".repeat(rem),
+                            border_st,
+                        );
+                    }
+                    draw_str(buf, cx, render_y + 2, right_edge, "┘│", border_st);
+                }
+            } else {
+                if avail_h >= 2 {
+                    let older_txt = format!(" {arrow} {}", lang.older_count(*count));
+                    draw_str(
+                        buf,
+                        x0 + 1,
+                        render_y + 1,
+                        right_edge,
+                        &older_txt,
+                        CellStyle::bold(pal.foreground, bg),
+                    );
+                }
+                if avail_h >= 3 {
+                    let hint_txt = format!("   {}", lang.older_hint(*expanded));
+                    draw_str(buf, x0 + 1, render_y + 2, right_edge, &hint_txt, border_st);
+                }
+            }
+        }
+        SidebarRow::GroupCard {
+            project_label,
+            member_count,
+            collapsed,
+            pinned,
+            member_keys,
+            stripe,
+            ..
+        } => {
+            let group_in_split = is_split
+                && app
+                    .panes
+                    .iter()
+                    .all(|p| member_keys.iter().any(|m| m == &p.session_key));
+            let bg = if group_in_split && is_selected {
+                pal.split_cursor
+            } else if group_in_split {
+                pal.split_bg
+            } else if is_selected {
+                pal.block_cursor
+            } else if *stripe {
+                pal.stripe_bg
+            } else {
+                pal.surface
+            };
+            let rail = if is_selected { "▎" } else { " " };
+            let arrow = if *collapsed { "▶" } else { "▼" };
+            let pin_mark = if *pinned { " ↑" } else { "" };
+
+            fill_rect(buf, row_rect, pal.foreground, bg);
+            let rail_st = CellStyle::plain(pal.primary, bg);
+            let title_st = CellStyle::bold(pal.foreground, bg);
+            let muted_st = CellStyle::plain(pal.muted, bg);
+            for dy in 0..avail_h {
+                draw_str(buf, x0, render_y + dy, right_edge, rail, rail_st);
+            }
+            if avail_h >= 1 {
+                let mut gx = draw_str(buf, x0 + 1, render_y, right_edge, arrow, title_st);
+                if !pin_mark.is_empty() {
+                    gx = draw_str(buf, gx, render_y, right_edge, pin_mark, title_st);
+                }
+                let split_sep = format!(" {} · ", lang.split_view());
+                gx = draw_str(buf, gx, render_y, right_edge, &split_sep, title_st);
+                draw_str(buf, gx, render_y, right_edge, project_label, title_st);
+            }
+            if avail_h >= 2 {
+                let trunk = if *collapsed { "  " } else { "│ " };
+                let count_lbl = format!("{trunk}{}", lang.sessions_count(*member_count));
+                draw_str(buf, x0 + 1, render_y + 1, right_edge, &count_lbl, muted_st);
+            }
+            if avail_h >= 3 {
+                if *collapsed {
+                    let mut waiting_n = 0usize;
+                    let mut working_n = 0usize;
+                    let mut unread_n = 0usize;
+                    let mut latest = 0.0_f64;
+                    for k in member_keys {
+                        if let Some(ms) = app.lookup_session(k) {
+                            latest = latest.max(ms.mtime);
+                            match ms.dot {
+                                AttentionDot::Waiting => waiting_n += 1,
+                                AttentionDot::Working => working_n += 1,
+                                AttentionDot::Unread => unread_n += 1,
+                                AttentionDot::None => {}
+                            }
+                        }
+                    }
+                    let (t_str, tier, bold_t) = format_relative_time_lang(latest, now, lang);
+                    let t_mod = if bold_t {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    };
+                    let tx = right_edge.saturating_sub(t_str.width() as u16 + 1);
+                    let sum_max = tx.saturating_sub(1);
+                    let mut sx = x0 + 3;
+                    if waiting_n == 0 && working_n == 0 && unread_n == 0 {
+                        let all_read = lang.group_all_read(*member_count);
+                        draw_str(buf, sx, render_y + 2, sum_max, &all_read, muted_st);
+                    } else {
+                        for (cnt, col) in [
+                            (waiting_n, pal.warning),
+                            (working_n, pal.success),
+                            (unread_n, pal.error),
+                        ] {
+                            if cnt > 0 && sx + 3 <= sum_max {
+                                sx = draw_str(
+                                    buf,
+                                    sx,
+                                    render_y + 2,
+                                    sum_max,
+                                    "●",
+                                    CellStyle::plain(col, bg),
+                                );
+                                let num = format!("{cnt} ");
+                                sx = draw_str(buf, sx, render_y + 2, sum_max, &num, muted_st);
+                            }
+                        }
+                    }
+                    draw_str(
+                        buf,
+                        tx,
+                        render_y + 2,
+                        right_edge,
+                        &t_str,
+                        CellStyle::new(pal.time_tiers[tier], bg, t_mod),
+                    );
+                } else {
+                    draw_str(buf, x0 + 1, render_y + 2, right_edge, "│", muted_st);
+                }
+            }
+        }
+        SidebarRow::SessionCard {
+            session_key,
+            in_group,
+            is_last_member,
+            stripe,
+            title_match_indices,
+        } => {
+            if let Some(s) = app.lookup_session(session_key) {
+                let in_split = is_split && app.panes.iter().any(|p| p.session_key == *session_key);
+                let is_active_pane = active_pane_key == Some(session_key.as_str());
+                let group_selected = !selected_group_members.is_empty()
+                    && selected_group_members.iter().any(|m| m == session_key);
+                let cursor_hi = is_selected || group_selected;
+                let bg = if in_split && is_active_pane && cursor_hi {
+                    pal.split_active_cursor
+                } else if in_split && is_active_pane {
+                    pal.split_active
+                } else if in_split && cursor_hi {
+                    pal.split_cursor
+                } else if in_split {
+                    pal.split_bg
+                } else if cursor_hi {
+                    pal.block_cursor
+                } else if *stripe {
+                    pal.stripe_bg
+                } else {
+                    pal.surface
+                };
+
+                let rail = if is_selected || is_active_pane {
+                    "▎"
+                } else {
+                    " "
+                };
+                let rail_fg = if is_selected { pal.primary } else { pal.muted };
+                let tree_r1 = if in_group.is_some() {
+                    if *is_last_member {
+                        "└─ "
+                    } else {
+                        "├─ "
+                    }
+                } else {
+                    ""
+                };
+                let tree_cont = if in_group.is_some() {
+                    if *is_last_member {
+                        "   "
+                    } else {
+                        "│  "
+                    }
+                } else {
+                    ""
+                };
+
+                let rail_st = CellStyle::plain(rail_fg, bg);
+                let muted_st = CellStyle::plain(pal.muted, bg);
+                let muted_bold = CellStyle::bold(pal.muted, bg);
+
+                // Row 1: rail + multi-select + tree + dot + project + title
+                if avail_h >= 1 {
+                    let mut rx = draw_str(buf, x0, render_y, right_edge, rail, rail_st);
+                    if !app.multi_selected.is_empty()
+                        && app.multi_selected.iter().any(|k| k == session_key)
+                    {
+                        rx = draw_str(
+                            buf,
+                            rx,
+                            render_y,
+                            right_edge,
+                            "✓ ",
+                            CellStyle::bold(pal.primary, bg),
+                        );
+                    }
+                    if !tree_r1.is_empty() {
+                        rx = draw_str(buf, rx, render_y, right_edge, tree_r1, muted_st);
+                    }
+                    match s.dot {
+                        AttentionDot::Waiting => {
+                            rx = draw_str(
+                                buf,
+                                rx,
+                                render_y,
+                                right_edge,
+                                "● ",
+                                CellStyle::plain(pal.warning, bg),
+                            );
+                        }
+                        AttentionDot::Working => {
+                            rx = draw_str(
+                                buf,
+                                rx,
+                                render_y,
+                                right_edge,
+                                "● ",
+                                CellStyle::plain(pal.success, bg),
+                            );
+                        }
+                        AttentionDot::Unread => {
+                            rx = draw_str(
+                                buf,
+                                rx,
+                                render_y,
+                                right_edge,
+                                "● ",
+                                CellStyle::plain(pal.error, bg),
+                            );
+                        }
+                        AttentionDot::None => {}
+                    }
+                    if in_group.is_none() && rx < right_edge {
+                        let rem = right_edge.saturating_sub(rx) as usize;
+                        let max_proj = (rem / 2).clamp(6, 16);
+                        let proj_disp = truncate_ellipsis(&s.project_label, max_proj);
+                        rx = draw_str(buf, rx, render_y, right_edge, &proj_disp, muted_bold);
+                        if rx < right_edge {
+                            rx = draw_str(buf, rx, render_y, right_edge, " ", muted_bold);
+                        }
+                    }
+                    draw_str_highlighted_padded(
+                        buf,
+                        RowSpan::new(rx, render_y, right_edge),
+                        &s.title,
+                        title_match_indices,
+                        CellStyle::bold(pal.foreground, bg),
+                        pal.match_fg,
+                    );
+                }
+
+                // Row 2: rail + tree_cont + loop count + right-aligned runtime
+                if avail_h >= 2 {
+                    let y2 = render_y + 1;
+                    fill_row(buf, x0, y2, w, pal.foreground, bg);
+                    let mut rx = draw_str(buf, x0, y2, right_edge, rail, rail_st);
+                    if !tree_cont.is_empty() {
+                        rx = draw_str(buf, rx, y2, right_edge, tree_cont, muted_st);
+                    }
+                    let rt_name = runtime_display_name(&s.runtime);
+                    let rt_st = runtime_label_style(&s.runtime, pal.is_dark);
+                    let rt_w = (rt_name.len() + 1) as u16;
+                    let rt_x = right_edge.saturating_sub(rt_w);
+                    if let Some(lc) = s.loop_count {
+                        let loop_str = format_loop_count(lc);
+                        let avail_loop = rt_x.saturating_sub(rx + 2) as usize;
+                        if loop_str.width() <= avail_loop {
+                            let l_st = loop_count_style(lc as usize, &pal);
+                            let lst =
+                                CellStyle::new(l_st.fg.unwrap_or(pal.muted), bg, l_st.add_modifier);
+                            let lx = draw_str(buf, rx, y2, rt_x, " ", lst);
+                            draw_str(buf, lx, y2, rt_x, &loop_str, lst);
+                        }
+                    }
+                    draw_str(
+                        buf,
+                        rt_x,
+                        y2,
+                        right_edge,
+                        rt_name,
+                        CellStyle::new(rt_st.fg.unwrap_or(pal.foreground), bg, rt_st.add_modifier),
+                    );
+                }
+
+                // Row 3: rail + tree_cont + delegated badge + right-aligned relative time
+                if avail_h >= 3 {
+                    let y3 = render_y + 2;
+                    fill_row(buf, x0, y3, w, pal.foreground, bg);
+                    let mut rx = draw_str(buf, x0, y3, right_edge, rail, rail_st);
+                    if !tree_cont.is_empty() {
+                        rx = draw_str(buf, rx, y3, right_edge, tree_cont, muted_st);
+                    }
+                    let (t_str, tier, bold_t) = format_relative_time_lang(s.mtime, now, lang);
+                    let t_mod = if bold_t {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    };
+                    let tx = right_edge.saturating_sub(t_str.width() as u16 + 1);
+                    if let Some(ref run) = s.delegated_run {
+                        let badge = run.badge_label();
+                        let rem = tx.saturating_sub(rx + 2) as usize;
+                        if badge.len() < rem {
+                            let badge_fg = if run.has_questions || run.execution == "waiting_input"
+                            {
+                                pal.warning
+                            } else {
+                                pal.primary
+                            };
+                            let bst = CellStyle::bold(badge_fg, bg);
+                            let bx = draw_str(buf, rx, y3, tx, " ", bst);
+                            draw_str(buf, bx, y3, tx, badge, bst);
+                        }
+                    }
+                    draw_str(
+                        buf,
+                        tx,
+                        y3,
+                        right_edge,
+                        &t_str,
+                        CellStyle::new(pal.time_tiers[tier], bg, t_mod),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_scratch(
+    buf: &mut ratatui::buffer::Buffer,
+    scratch: &ratatui::buffer::Buffer,
+    x0: u16,
+    w: u16,
+    target_y: i32,
+    rows: u16,
+    clip_top: u16,
+    clip_bottom: u16,
+) {
+    if rows == 0 || w == 0 || target_y >= clip_bottom as i32 {
+        return;
+    }
+    let mut start_row = 0u16;
+    let mut y = target_y;
+    if y < clip_top as i32 {
+        let skip = (clip_top as i32 - y) as u16;
+        if skip >= rows {
+            return;
+        }
+        start_row = skip;
+        y += skip as i32;
+    }
+    if y < 0 {
+        return;
+    }
+    let max_rows = rows.saturating_sub(start_row);
+    let room = (clip_bottom as i32 - y).max(0) as u16;
+    let count = max_rows.min(room);
+    for r in 0..count {
+        let sy = start_row + r;
+        let dy = y as u16 + r;
+        for c in 0..w {
+            let src = &scratch[(c, sy)];
+            if let Some(dst) = buf.cell_mut((x0 + c, dy)) {
+                *dst = src.clone();
+            }
+        }
     }
 }
 

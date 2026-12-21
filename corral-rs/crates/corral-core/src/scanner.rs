@@ -472,6 +472,22 @@ fn build_hosted_identity_index(hosted: &[HostedTmuxSession]) -> HostedIdentityIn
                     }
                 }
             }
+            "antigravity" => {
+                if let Some(cid) =
+                    crate::model_switch::agy_state::conversation_uuid_for_hosted_ident(&h.ident)
+                {
+                    idx.by_session_id.insert(
+                        ("antigravity".to_string(), cid.clone()),
+                        h.tmux_name.clone(),
+                    );
+                    if cid != h.ident {
+                        idx.provisional_to_canonical.insert(
+                            format!("antigravity:{}", h.ident),
+                            format!("antigravity:{cid}"),
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -513,6 +529,15 @@ pub fn resolve_hosted_aliases_with(
             }
         }
     }
+    // Never emit an alias whose source key is still present as its own session in the snapshot
+    // (e.g. a separate live provisional pane in the same workspace).
+    let active_keys: std::collections::HashSet<String> = snapshot
+        .sessions
+        .values()
+        .flatten()
+        .map(|s| s.key())
+        .collect();
+    aliases.retain(|old, target| old == target || !active_keys.contains(old));
     aliases
 }
 
@@ -1314,6 +1339,17 @@ pub fn scan_sidebar_snapshot(cfg: &ScanConfig) -> SidebarSnapshot {
     scan_sidebar_snapshot_with_hosted(cfg).0
 }
 
+/// Filters hosted tmux sessions to match an optional runtime allowlist.
+pub fn filter_hosted_by_runtimes(
+    mut hosted: Vec<HostedTmuxSession>,
+    filter: Option<&[String]>,
+) -> Vec<HostedTmuxSession> {
+    if let Some(allow) = filter {
+        hosted.retain(|h| allow.iter().any(|r| r == &h.runtime));
+    }
+    hosted
+}
+
 /// Variant of `scan_sidebar_snapshot` that also returns the already-queried `HostedTmuxSession`
 /// list so callers like `corral-daemon` avoid forking `tmux list-sessions` a second time.
 pub fn scan_sidebar_snapshot_with_hosted(
@@ -1361,7 +1397,10 @@ pub fn scan_sidebar_snapshot_with_hosted(
             })
             .collect();
 
-        let hosted = hosted_h.join().unwrap_or_default();
+        let hosted = filter_hosted_by_runtimes(
+            hosted_h.join().unwrap_or_default(),
+            cfg.runtimes_filter.as_deref(),
+        );
         let viewed = viewed_h.join().unwrap_or_default();
         let titles = titles_h.join().unwrap_or_default();
         let mut raw_results = Vec::with_capacity(parser_handles.len());
@@ -2098,5 +2137,114 @@ mod tests {
             aliases.get("antigravity:5a586db7").map(String::as_str),
             Some("antigravity:5a586db7-616b-4c96-b51b-b6e8459e852f")
         );
+    }
+
+    #[test]
+    fn antigravity_hosted_log_binds_tier1_without_pid_match() {
+        let tmp = std::env::temp_dir().join(format!(
+            "corral-agy-tier1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let log_dir = tmp.join("cache").join("agy-logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let ident = "7770a59b";
+        let uuid = "4de6e32d-0414-422d-ba70-70d383282c01";
+        std::fs::write(
+            log_dir.join(format!("{ident}.log")),
+            format!("I1221 10:15:10.677 1 server.go:1579] Created conversation {uuid}\n"),
+        )
+        .unwrap();
+
+        let parsed =
+            crate::model_switch::agy_state::conversation_uuid_for_hosted_ident_in(&log_dir, ident);
+        assert_eq!(parsed.as_deref(), Some(uuid));
+
+        // Simulate Tier-1 index binding without any OS PID match.
+        let mut idx = HostedIdentityIndex::default();
+        let cid = parsed.unwrap();
+        let tmux_name = format!("corral-antigravity-{ident}");
+        idx.by_session_id
+            .insert(("antigravity".to_string(), cid.clone()), tmux_name.clone());
+        idx.provisional_to_canonical
+            .insert(format!("antigravity:{ident}"), format!("antigravity:{cid}"));
+
+        let hosted = vec![HostedTmuxSession {
+            tmux_name: tmux_name.clone(),
+            runtime: "antigravity".into(),
+            ident: ident.into(),
+            cwd: "/Users/me/Codes".into(),
+            created_ts: 1797819299.0,
+            activity_ts: 1797819320.0,
+            pane_pid: None,
+        }];
+        let mut sessions = vec![stub_snap_session("antigravity", uuid, None)];
+        annotate_keepalive_names(
+            &mut sessions,
+            &hosted,
+            &idx,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(
+            sessions[0].keepalive_name.as_deref(),
+            Some(tmux_name.as_str())
+        );
+        assert!(sessions[0].live);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn filter_hosted_by_runtimes_blocks_unmatched_adoption() {
+        let hosted = vec![
+            HostedTmuxSession {
+                tmux_name: "corral-pi-11111111".into(),
+                runtime: "pi".into(),
+                ident: "11111111".into(),
+                cwd: "/Users/me/Codes".into(),
+                created_ts: 1797819299.0,
+                activity_ts: 1797819320.0,
+                pane_pid: None,
+            },
+            HostedTmuxSession {
+                tmux_name: "corral-antigravity-22222222".into(),
+                runtime: "antigravity".into(),
+                ident: "22222222".into(),
+                cwd: "/Users/me/Codes".into(),
+                created_ts: 1797819299.0,
+                activity_ts: 1797819320.0,
+                pane_pid: None,
+            },
+            HostedTmuxSession {
+                tmux_name: "corral-cursor-33333333".into(),
+                runtime: "cursor".into(),
+                ident: "33333333".into(),
+                cwd: "/Users/me/Codes".into(),
+                created_ts: 1797819299.0,
+                activity_ts: 1797819320.0,
+                pane_pid: None,
+            },
+        ];
+
+        // Allowlist ["cursor"]: only cursor survives adoption.
+        let cursor_only = filter_hosted_by_runtimes(hosted.clone(), Some(&["cursor".to_string()]));
+        let mut sessions = Vec::new();
+        adopt_unmatched_hosted_sessions(&mut sessions, &cursor_only, 1797819400.0);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].source, "cursor");
+
+        // Empty allowlist (unknown/dormant runtime): zero hosted panes adopted.
+        let empty = filter_hosted_by_runtimes(hosted.clone(), Some(&[]));
+        let mut none_sessions = Vec::new();
+        adopt_unmatched_hosted_sessions(&mut none_sessions, &empty, 1797819400.0);
+        assert!(none_sessions.is_empty());
+
+        // No filter: all active hosted panes remain eligible.
+        let all = filter_hosted_by_runtimes(hosted, None);
+        let mut all_sessions = Vec::new();
+        adopt_unmatched_hosted_sessions(&mut all_sessions, &all, 1797819400.0);
+        assert_eq!(all_sessions.len(), 3);
     }
 }

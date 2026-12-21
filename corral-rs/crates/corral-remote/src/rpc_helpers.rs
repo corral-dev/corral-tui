@@ -22,22 +22,7 @@ pub fn is_active_runtime(rt: &str) -> bool {
     ACTIVE_RUNTIMES.contains(&rt)
 }
 
-/// Returns runtime-specific tmux interrupt key sequence from `seshctl-core`.
-/// - `opencode`: `["Escape", "Escape"]`
-/// - `cursor`: `["C-c"]`
-/// - `claude`, `codex`, `pi`, `antigravity`: `["Escape"]`
-pub fn interrupt_keys_for_runtime(runtime: &str) -> Vec<String> {
-    if let Ok(profile) = seshctl_core::runtime::default_registry().get(runtime) {
-        if !profile.interrupt_keys.is_empty() {
-            return profile.interrupt_keys.clone();
-        }
-    }
-    match runtime {
-        "opencode" => vec!["Escape".to_string(), "Escape".to_string()],
-        "cursor" => vec!["C-c".to_string()],
-        _ => vec!["Escape".to_string()],
-    }
-}
+pub use corral_core::control::steering::interrupt_keys_for_runtime;
 
 // ---------------------------------------------------------------------------
 // `~/.cache/corral/titles.json` mtime-cached loader
@@ -125,88 +110,8 @@ pub fn resolve_session_title(
 // Rich Message Projection (`seshkit.activity/v1` parity with legacy richmsg.py)
 // ---------------------------------------------------------------------------
 
+use corral_core::chat_projection;
 pub use corral_core::chat_projection::extract_question_meta;
-use corral_core::chat_projection::{self, ProjectedMessage, ProjectedTool};
-
-trait RichMessageWire {
-    fn to_wire(&self, include_bodies: bool) -> Value;
-}
-
-impl RichMessageWire for ProjectedTool {
-    fn to_wire(&self, include_bodies: bool) -> Value {
-        let has_detail = !self.detail.is_empty() || !self.output.is_empty();
-        let mut obj = json!({
-            "id": self.id,
-            "name": self.name,
-            "kind": self.kind,
-            "summary": self.summary,
-            "has_detail": has_detail,
-        });
-        if self.kind == "question" {
-            obj["status"] = json!(self.status);
-            if !self.options.is_empty() {
-                obj["options"] = json!(self.options);
-            }
-            if !self.questions.is_empty() {
-                obj["questions"] = json!(self.questions);
-            }
-            if !self.detail.is_empty() {
-                obj["detail"] = json!(self.detail);
-            }
-        }
-        if include_bodies {
-            if !self.detail.is_empty() {
-                obj["detail"] = json!(self.detail);
-            }
-            if !self.output.is_empty() {
-                obj["output"] = json!(self.output);
-            }
-            if !self.questions_meta.is_empty() {
-                obj["questions_meta"] = json!(self.questions_meta);
-            }
-        }
-        obj
-    }
-}
-
-impl RichMessageWire for ProjectedMessage {
-    fn to_wire(&self, include_bodies: bool) -> Value {
-        let mut obj = json!({
-            "seq": self.seq,
-            "role": self.role,
-        });
-        if !self.text.is_empty() {
-            obj["text"] = json!(self.text);
-        }
-        if let Some(ts) = self.ts {
-            obj["ts"] = json!(ts);
-        }
-        if !self.tools.is_empty() {
-            const MAX_WIRE_TOOLS: usize = 32;
-            if !include_bodies && self.tools.len() > MAX_WIRE_TOOLS {
-                let head = MAX_WIRE_TOOLS - 8;
-                let total = self.tools.len();
-                let mut tools: Vec<Value> = Vec::with_capacity(MAX_WIRE_TOOLS);
-                for t in &self.tools[..head] {
-                    tools.push(t.to_wire(false));
-                }
-                for t in &self.tools[total - 8..] {
-                    tools.push(t.to_wire(false));
-                }
-                obj["tools"] = json!(tools);
-                obj["tools_truncated"] = json!(total - MAX_WIRE_TOOLS);
-            } else {
-                let tools: Vec<Value> = self
-                    .tools
-                    .iter()
-                    .map(|t| t.to_wire(include_bodies))
-                    .collect();
-                obj["tools"] = json!(tools);
-            }
-        }
-        obj
-    }
-}
 
 /// Projects `seshkit.activity/v1` JSON events into Apple `RichMessage` wire objects
 /// with 1-to-1 parity to legacy `richmsg.py::_feed_typed_event`.
@@ -217,42 +122,26 @@ pub fn project_activity_events(
 ) -> Vec<Value> {
     chat_projection::project_activity(runtime, events, chat_projection::MAX_OUTPUT_CHARS)
         .into_iter()
-        .map(|m| m.to_wire(include_tool_bodies))
+        .map(|m| m.to_wire_value(include_tool_bodies))
         .collect()
 }
 
-/// Loads rich messages for a session via `seshkit_core::activity::read_activity`
-/// (with fallback to `seshkit_core::transcript::load_events`).
+/// Loads rich messages for a session via `corral_core::chat_projection`.
 /// Returns `(messages, revision)`.
 pub fn load_session_rich_messages(
     info: &seshkit_core::models::SessionInfo,
     include_tool_bodies: bool,
 ) -> Result<(Vec<Value>, String), String> {
-    if let Ok(snap) =
-        seshkit_core::activity::read_activity(&info.source, &info.id, Path::new(&info.path))
-    {
-        if let Ok(val) = serde_json::to_value(&snap) {
-            let revision = val
-                .get("revision")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let events = val
-                .get("events")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            return Ok((
-                project_activity_events(&info.source, events, include_tool_bodies),
-                revision,
-            ));
-        }
-    }
-    let events = seshkit_core::transcript::load_events(info).map_err(|e| e.message)?;
-    Ok((
-        assemble_rich_messages(&events, include_tool_bodies),
-        String::new(),
-    ))
+    let loaded = chat_projection::load_session_conversation_from_info(
+        info,
+        chat_projection::MAX_OUTPUT_CHARS,
+    )?;
+    let messages = loaded
+        .messages
+        .into_iter()
+        .map(|m| m.to_wire_value(include_tool_bodies))
+        .collect();
+    Ok((messages, loaded.revision))
 }
 
 /// Fallback converter from `seshkit_core::transcript::TranscriptEvent` to Apple `RichMessage`.
@@ -264,7 +153,7 @@ pub fn assemble_rich_messages(
 ) -> Vec<Value> {
     chat_projection::project_transcript(events)
         .into_iter()
-        .map(|m| m.to_wire(include_tool_bodies))
+        .map(|m| m.to_wire_value(include_tool_bodies))
         .collect()
 }
 
@@ -495,6 +384,7 @@ mod tests {
 
     #[test]
     fn wire_projection_caps_tools_and_emits_tools_truncated() {
+        use corral_core::chat_projection::{ProjectedMessage, ProjectedTool};
         let tools: Vec<ProjectedTool> = (0..40)
             .map(|i| ProjectedTool {
                 id: format!("t-{i}"),
@@ -516,7 +406,7 @@ mod tests {
             ts: Some(1.0),
             tools,
         };
-        let slim = msg.to_wire(false);
+        let slim = msg.to_wire_value(false);
         assert_eq!(slim["tools"].as_array().unwrap().len(), 32);
         assert_eq!(slim["tools_truncated"], 8);
         assert_eq!(slim["tools"][0]["id"], "t-0");
@@ -524,7 +414,7 @@ mod tests {
         assert_eq!(slim["tools"][24]["id"], "t-32");
         assert_eq!(slim["tools"][31]["id"], "t-39");
 
-        let full = msg.to_wire(true);
+        let full = msg.to_wire_value(true);
         assert_eq!(full["tools"].as_array().unwrap().len(), 40);
         assert!(full.get("tools_truncated").is_none());
     }

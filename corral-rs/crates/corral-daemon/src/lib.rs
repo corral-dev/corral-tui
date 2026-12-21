@@ -25,6 +25,7 @@ use corral_core::scanner::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod coco_proactive_tick;
 pub mod push;
 pub mod recall_indexer;
 pub mod reclaim;

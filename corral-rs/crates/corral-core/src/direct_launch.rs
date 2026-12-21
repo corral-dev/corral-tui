@@ -308,7 +308,11 @@ pub fn plan_direct_launch(
     };
 
     let ident = new_short_ident();
-    let (argv, tmux_env) = hosted_identity_bindings(runtime, &base_argv, &cwd_str, &ident);
+    let (argv, tmux_env) = if use_keepalive {
+        hosted_identity_bindings(runtime, &base_argv, &cwd_str, &ident)
+    } else {
+        (base_argv, Vec::new())
+    };
     let keepalive_name = format!("corral-{runtime}-{ident}");
 
     Ok((

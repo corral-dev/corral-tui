@@ -39,6 +39,10 @@ struct StagedMeta {
     target: String,
     archive: String,
     sha256: String,
+    #[serde(default)]
+    tui_sha256: String,
+    #[serde(default)]
+    cli_sha256: Option<String>,
 }
 
 pub fn update_state_path() -> PathBuf {
@@ -430,8 +434,16 @@ pub fn is_version_staged_in(root: &Path, version: &str, target: &str) -> bool {
     find_file_in_dir(&dir, expected_tui_binary_name(target)).is_some()
 }
 
-fn download_url_to_file(url: &str, dest: &Path, timeout_secs: u64) -> Result<(), String> {
-    let out = Command::new(curl_bin())
+fn download_url_to_file(
+    url: &str,
+    dest: &Path,
+    timeout_secs: u64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), String> {
+    if cancelled() {
+        return Err("cancelled".into());
+    }
+    let mut child = Command::new(curl_bin())
         .args([
             "-fsSL",
             "--max-time",
@@ -442,8 +454,28 @@ fn download_url_to_file(url: &str, dest: &Path, timeout_secs: u64) -> Result<(),
         ])
         .arg(dest)
         .arg(url)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("failed to run {}: {e}", curl_bin()))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs + 2);
+    let out = loop {
+        if cancelled() || std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if cancelled() {
+                "cancelled"
+            } else {
+                "update download timed out"
+            }
+            .into());
+        }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break child.wait_with_output().map_err(|e| e.to_string())?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
@@ -531,6 +563,17 @@ pub fn stage_update_into(
     target: &str,
     base_url: &str,
 ) -> Result<PathBuf, String> {
+    stage_update_inner(root, version, target, base_url, || false, || {})
+}
+
+fn stage_update_inner(
+    root: &Path,
+    version: &str,
+    target: &str,
+    base_url: &str,
+    cancelled: impl Fn() -> bool,
+    mut verifying: impl FnMut(),
+) -> Result<PathBuf, String> {
     let ver = normalize_version(version);
     if ver.is_empty() {
         return Err("empty target version".to_string());
@@ -560,13 +603,14 @@ pub fn stage_update_into(
         let archive_path = tmp_dir.join(&archive);
         let sums_path = tmp_dir.join("SHA256SUMS");
 
-        download_url_to_file(&sums_url, &sums_path, 30)?;
+        download_url_to_file(&sums_url, &sums_path, 30, &cancelled)?;
         let sums_text = std::fs::read_to_string(&sums_path)
             .map_err(|e| format!("failed to read SHA256SUMS: {e}"))?;
         let expected_sha = parse_sha256sums(&sums_text, &archive)
             .ok_or_else(|| format!("SHA256SUMS does not contain an entry for {archive}"))?;
 
-        download_url_to_file(&archive_url, &archive_path, 120)?;
+        download_url_to_file(&archive_url, &archive_path, 120, &cancelled)?;
+        verifying();
         let actual_sha = sha256_file(&archive_path)?;
         if actual_sha != expected_sha {
             return Err(format!(
@@ -574,19 +618,25 @@ pub fn stage_update_into(
             ));
         }
 
-        extract_archive(&archive_path, &extract_dir)?;
-        let expected_bin = expected_tui_binary_name(target);
-        if find_file_in_dir(&extract_dir, expected_bin).is_none() {
-            return Err(format!(
-                "archive {archive} is missing expected binary {expected_bin}"
-            ));
+        if cancelled() {
+            return Err("cancelled".into());
         }
-
+        extract_archive(&archive_path, &extract_dir)?;
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        let expected_bin = expected_tui_binary_name(target);
+        let tui = find_file_in_dir(&extract_dir, expected_bin).ok_or_else(|| {
+            format!("archive {archive} is missing expected binary {expected_bin}")
+        })?;
+        let cli = find_staged_cli(&extract_dir, target);
         let meta = StagedMeta {
             version: ver.clone(),
             target: target.to_string(),
             archive: archive.clone(),
             sha256: actual_sha,
+            tui_sha256: sha256_file(&tui)?,
+            cli_sha256: cli.as_deref().map(sha256_file).transpose()?,
         };
         let meta_json = serde_json::to_string_pretty(&meta)
             .map_err(|e| format!("failed to serialize staged metadata: {e}"))?;
@@ -611,7 +661,14 @@ pub fn stage_update_into(
                 if p == final_dir || p == tmp_dir {
                     continue;
                 }
-                if p.is_dir() {
+                // Never remove another updater's in-progress temporary directory.
+                if p.is_dir()
+                    && p.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy();
+                        !name.starts_with('.')
+                            && name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    })
+                {
                     let _ = std::fs::remove_dir_all(&p);
                 }
             }
@@ -629,6 +686,55 @@ pub fn stage_update_blocking(version: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| "automatic updates are not supported on this target".to_string())?;
     let base_url = release_download_base_url(version);
     stage_update_into(&staging_root_dir(), version, target, &base_url)
+}
+
+pub(super) fn find_staged_cli(dir: &Path, target: &str) -> Option<PathBuf> {
+    let cli_name = if target.ends_with("windows-msvc") {
+        "corral.exe"
+    } else {
+        "corral-rs"
+    };
+    find_file_in_dir(dir, cli_name)
+}
+
+pub(super) fn validate_staged_binaries(dir: &Path, target: &str) -> Result<(), String> {
+    let output = std::fs::read_to_string(dir.join(STAGED_META_FILE))
+        .map_err(|_| "Update cache is missing verification metadata".to_string())?;
+    let meta: StagedMeta = serde_json::from_str(&output)
+        .map_err(|_| "Update cache contains invalid verification metadata".to_string())?;
+    let tui = find_staged_tui(dir, target).ok_or("Update cache is missing its TUI binary")?;
+    if meta.target != target || sha256_file(&tui)? != meta.tui_sha256 {
+        return Err("Cached TUI SHA-256 mismatch".into());
+    }
+    let cli = find_staged_cli(dir, target)
+        .as_deref()
+        .map(sha256_file)
+        .transpose()?;
+    if cli != meta.cli_sha256 {
+        return Err("Cached CLI SHA-256 mismatch".into());
+    }
+    Ok(())
+}
+
+pub(super) fn find_staged_tui(dir: &Path, target: &str) -> Option<PathBuf> {
+    find_file_in_dir(dir, expected_tui_binary_name(target))
+}
+
+pub(super) fn stage_update_for_user(
+    version: &str,
+    cancelled: impl Fn() -> bool,
+    verifying: impl FnMut(),
+) -> Result<PathBuf, String> {
+    let target = current_release_target()
+        .ok_or_else(|| "automatic updates are not supported on this target".to_string())?;
+    stage_update_inner(
+        &staging_root_dir(),
+        version,
+        target,
+        &release_download_base_url(version),
+        cancelled,
+        verifying,
+    )
 }
 
 /// Remove leftover `*.old` / `*.old.<pid>` files left behind by prior Windows in-place upgrades.

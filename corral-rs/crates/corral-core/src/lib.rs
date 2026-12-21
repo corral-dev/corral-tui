@@ -12,6 +12,8 @@ pub mod a2a;
 pub mod attention;
 pub mod attention_signals;
 pub mod chat_projection;
+pub mod coco_memory;
+pub mod coco_timeline;
 #[cfg(unix)]
 pub mod codex_proxy;
 #[cfg(not(unix))]
@@ -37,6 +39,7 @@ pub mod layout;
 pub mod paths;
 pub mod plugins;
 pub mod prompts;
+pub mod questions;
 #[cfg(feature = "recall")]
 pub mod recall;
 pub mod scanner;
@@ -46,6 +49,7 @@ pub mod search_index;
 pub mod shell_env;
 pub mod skill_bundle;
 pub mod skill_sync;
+pub mod smartlist;
 pub mod snapshot;
 
 pub mod composer_completions;

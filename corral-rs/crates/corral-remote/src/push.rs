@@ -26,6 +26,9 @@ struct WatchedSessionCursor {
     live: bool,
     attention: String,
     marker: String,
+    model_initialized: bool,
+    model: Option<String>,
+    reasoning_level: Option<String>,
 }
 
 pub fn hash_last_message(page: &Value) -> u64 {
@@ -804,6 +807,9 @@ impl SubscriptionHub {
                         live,
                         attention,
                         marker,
+                        model_initialized: false,
+                        model: None,
+                        reasoning_level: None,
                     },
                 );
             }
@@ -986,6 +992,60 @@ impl SubscriptionHub {
         }
     }
 
+    pub fn seed_watched_session_model(
+        &self,
+        ch: &ChannelId,
+        key: &str,
+        model: Option<String>,
+        reasoning_level: Option<String>,
+    ) {
+        let ctrl = self.control_channel_for(ch);
+        if let Ok(mut guard) = self.channels.lock() {
+            if let Some(st) = guard.get_mut(&ctrl) {
+                if let Some(cur) = st.watched_sessions.get_mut(key) {
+                    cur.model_initialized = true;
+                    cur.model = model;
+                    cur.reasoning_level = reasoning_level;
+                }
+            }
+        }
+    }
+
+    pub fn push_session_model(
+        &self,
+        ch: &ChannelId,
+        key: &str,
+        model: Option<&str>,
+        reasoning_level: Option<&str>,
+        model_catalog: Option<&Value>,
+    ) {
+        let channel = format!("session:{key}");
+        let mut d = json!({
+            "kind": "model",
+            "session": key,
+            "model": model,
+            "reasoning_level": reasoning_level,
+        });
+        if let Some(cat) = model_catalog {
+            d["model_catalog"] = cat.clone();
+        }
+        let evt = json!({
+            "t": "evt",
+            "c": channel,
+            "d": d,
+        });
+        if let Ok(mut guard) = self.channels.lock() {
+            if let Some(st) = guard.get_mut(ch) {
+                if let Some(cur) = st.watched_sessions.get_mut(key) {
+                    cur.model_initialized = true;
+                    cur.model = model.map(str::to_string);
+                    cur.reasoning_level = reasoning_level.map(str::to_string);
+                    st.deliver_session_event(*ch, &channel, evt);
+                }
+            }
+        }
+    }
+
     /// Pushes incremental messages (or a full `history_reset` on generation change) for a watched session.
     #[allow(clippy::too_many_arguments)]
     pub fn push_session_update(
@@ -1049,7 +1109,7 @@ impl SubscriptionHub {
         });
         if let Ok(mut guard) = self.channels.lock() {
             if let Some(st) = guard.get_mut(ch) {
-                if st.watched_sessions.contains_key(key) {
+                if let Some(prev) = st.watched_sessions.get(key).cloned() {
                     st.watched_sessions.insert(
                         key.to_string(),
                         WatchedSessionCursor {
@@ -1059,6 +1119,9 @@ impl SubscriptionHub {
                             live,
                             attention: attention.to_string(),
                             marker: marker.to_string(),
+                            model_initialized: prev.model_initialized,
+                            model: prev.model,
+                            reasoning_level: prev.reasoning_level,
                         },
                     );
                     st.deliver_session_event(*ch, &channel, evt);
@@ -1366,6 +1429,29 @@ impl SubscriptionHub {
                 {
                     self.push_session_metadata(&ch, &key, summary);
                 }
+            }
+            let cur_model = page
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let cur_effort = page
+                .get("reasoning_level")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if !prev.model_initialized {
+                self.seed_watched_session_model(&ch, &key, cur_model, cur_effort);
+            } else if cur_model != prev.model || cur_effort != prev.reasoning_level {
+                self.push_session_model(
+                    &ch,
+                    &key,
+                    cur_model.as_deref(),
+                    cur_effort.as_deref(),
+                    page.get("model_catalog"),
+                );
             }
         }
     }

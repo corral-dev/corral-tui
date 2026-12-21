@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "planner",
+  "version": "0.1.0",
+  "description": "Upfront ATDD/TDD & critical-path DAG planner with context-isolated execution.",
+  "core_api": ">=1.0,<2.0",
+  "runtime": "executable",
+  "commands": ["planner"],
+  "entrypoint": "bin/corral-planner",
+  "describe_file": "describe.json",
+  "skills_dir": "skills",
+  "remote_namespaces": ["planner."],
+  "session_hide_prefixes": ["[corral-planner:"]
+}

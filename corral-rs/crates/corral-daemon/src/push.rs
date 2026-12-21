@@ -30,6 +30,7 @@ pub const KIND_ABORTED: &str = "aborted";
 pub const KIND_TRANSIENT: &str = "transient";
 pub const KIND_WAITING: &str = "waiting";
 pub const KIND_QUOTA_RECOVERED: &str = "quota_recovered";
+pub const KIND_COCO_PROACTIVE: &str = "coco_proactive";
 
 const STATUS_DONE: &str = "✅已完成";
 const STATUS_ABORTED: &str = "⚠️已中断";
@@ -76,6 +77,7 @@ impl PushDevice {
             KIND_ABORTED => self.notify_aborted,
             KIND_TRANSIENT => self.notify_transient,
             KIND_QUOTA_RECOVERED => self.notify_quota_recovered,
+            KIND_COCO_PROACTIVE => true,
             _ => true,
         }
     }
@@ -153,10 +155,11 @@ struct PendingAbortSettle {
     transient_emitted: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct QuotaUnavailableRecord {
     earliest_reset_unix: Option<f64>,
     blockers: std::collections::HashSet<String>,
+    sampled_at_unix: Option<f64>,
 }
 
 #[derive(Default)]
@@ -372,6 +375,11 @@ impl PushEngine {
     pub fn open(state_dir: PathBuf) -> Self {
         let sent = Self::load_sent(&state_dir);
         let pending = Self::load_pending(&state_dir);
+        let quota_unavailable: HashMap<String, QuotaUnavailableRecord> =
+            fs::read_to_string(state_dir.join("push-quota-unavailable.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
         Self {
             state_dir,
             inner: Mutex::new(PushState {
@@ -380,8 +388,8 @@ impl PushEngine {
                 last_completion_id: HashMap::new(),
                 last_waiting_token: HashMap::new(),
                 pending_aborts: HashMap::new(),
-                quota_initialized: false,
-                quota_unavailable: HashMap::new(),
+                quota_initialized: !quota_unavailable.is_empty(),
+                quota_unavailable,
                 throttle: HashMap::new(),
                 sent,
                 pending,
@@ -1123,22 +1131,9 @@ impl PushEngine {
         let mut recovered_events: Vec<LocalNotificationEvent> = Vec::new();
         {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.quota_initialized {
-                for acc in &parsed_accounts {
-                    if acc.authoritative_observation && acc.is_unavailable {
-                        state.quota_unavailable.insert(
-                            acc.composite_id.clone(),
-                            QuotaUnavailableRecord {
-                                earliest_reset_unix: acc.earliest_exhausted_reset,
-                                blockers: acc.blockers.clone(),
-                            },
-                        );
-                    }
-                }
-                state.quota_initialized = true;
-                return (0, Vec::new());
-            }
-
+            let prior_records = state.quota_unavailable.clone();
+            let initialized = state.quota_initialized;
+            state.quota_initialized = true;
             let present_ids: std::collections::HashSet<&str> = parsed_accounts
                 .iter()
                 .map(|a| a.composite_id.as_str())
@@ -1156,9 +1151,26 @@ impl PushEngine {
                 }
                 if acc.is_unavailable {
                     let record = state.quota_unavailable.entry(acc.composite_id).or_default();
+                    if record.sampled_at_unix.is_some_and(|prior| {
+                        acc.cached_at_unix.is_none_or(|current| current < prior)
+                    }) {
+                        continue;
+                    }
+                    record.sampled_at_unix = acc.cached_at_unix;
                     record.earliest_reset_unix = acc.earliest_exhausted_reset;
                     record.blockers.extend(acc.blockers);
-                } else if let Some(previous) = state.quota_unavailable.get(&acc.composite_id) {
+                } else if let Some(previous) = initialized
+                    .then(|| state.quota_unavailable.get(&acc.composite_id))
+                    .flatten()
+                {
+                    // A persisted blocker must be replaced by a newer genuine sample,
+                    // not by a stale or out-of-order response after restarting the host.
+                    if previous.sampled_at_unix.is_some_and(|prior| {
+                        !acc.fresh_for_recovery
+                            || acc.cached_at_unix.is_none_or(|current| current <= prior)
+                    }) {
+                        continue;
+                    }
                     // An omitted serial window cannot prove that its limit cleared.
                     if !previous.blockers.is_subset(&acc.observed) {
                         continue;
@@ -1183,6 +1195,21 @@ impl PushEngine {
                     });
                 }
             }
+            if state.quota_unavailable != prior_records {
+                // Unversioned snapshots can be used within a process but do not have
+                // enough evidence to infer a recovery across host lifetimes.
+                let observed: BTreeMap<_, _> = state
+                    .quota_unavailable
+                    .iter()
+                    .filter(|(_, record)| record.sampled_at_unix.is_some())
+                    .collect();
+                if let Ok(bytes) = serde_json::to_vec(&observed) {
+                    let _ = atomic_write_0600(
+                        &self.state_dir.join("push-quota-unavailable.json"),
+                        &bytes,
+                    );
+                }
+            }
         }
 
         let mut queued = 0usize;
@@ -1190,6 +1217,23 @@ impl PushEngine {
             queued += self.emit_custom_event(ev, devices, now, &mut seal_fn, &mut send_fn);
         }
         (queued, recovered_events)
+    }
+
+    /// Emits a proactive Coco notification (`KIND_COCO_PROACTIVE`) sealed E2E for
+    /// paired devices, deduplicated by `(key, completion_id, kind)`.
+    pub fn emit_coco_proactive<S, F>(
+        &self,
+        ev: &LocalNotificationEvent,
+        devices: &[PushDevice],
+        now: f64,
+        mut seal_fn: S,
+        mut send_fn: F,
+    ) -> usize
+    where
+        S: FnMut(&PushDevice, &[u8]) -> Result<Vec<u8>>,
+        F: FnMut(PushFramePayload) -> Result<()>,
+    {
+        self.emit_custom_event(ev, devices, now, &mut seal_fn, &mut send_fn)
     }
 
     fn emit_custom_event<S, F>(
@@ -1280,6 +1324,7 @@ struct EvaluatedQuotaAccount {
     display_label: String,
     cached_at_unix: Option<f64>,
     authoritative_observation: bool,
+    fresh_for_recovery: bool,
     is_unavailable: bool,
     has_unrefreshed_due_reset: bool,
     earliest_exhausted_reset: Option<f64>,
@@ -1562,6 +1607,7 @@ fn evaluate_quota_account(acc: &serde_json::Value, now: f64) -> Option<Evaluated
         display_label,
         cached_at_unix,
         authoritative_observation,
+        fresh_for_recovery: fetch_state == "ready",
         is_unavailable,
         has_unrefreshed_due_reset,
         earliest_exhausted_reset,
@@ -2244,6 +2290,133 @@ mod tests {
         assert_eq!(q_dup, 0);
         assert!(ev_dup.is_empty());
 
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn quota_recovery_survives_restart_with_auto_swap_off() {
+        let dir = temp_dir("quota-restart");
+        let mut dev = test_device("enabled", true, true);
+        dev.notify_quota_recovered = true;
+        let devices = [dev];
+        let snapshot = |sample: &str, fetch_state: &str, short: i64, week: i64| {
+            json!({
+                "available": true,
+                "snapshot": {
+                    "auto_swap": {"enabled":false},
+                    "accounts": [{
+                        "provider": "codex", "id": "synthetic",
+                        "fetch_state": fetch_state, "cached_at": sample,
+                        "quotas": [
+                            {"window":"five_hour","status":"ok","used":short,"limit":100},
+                            {"window":"seven_day","status":"ok","used":week,"limit":100}
+                        ]
+                    }]
+                }
+            })
+        };
+        let run = |engine: &PushEngine, snap| {
+            engine.on_quotas_snapshot(
+                &snap,
+                &devices,
+                1_797_087_600.0,
+                |_, p| Ok(p.to_vec()),
+                |_| Ok(()),
+            )
+        };
+        let engine = PushEngine::open(dir.clone());
+        assert_eq!(
+            run(&engine, snapshot("2026-12-12T13:00:00Z", "ready", 100, 100)).0,
+            0
+        );
+        drop(engine);
+        let engine = PushEngine::open(dir.clone());
+        // A single reset does not restore access when the weekly window is exhausted.
+        assert_eq!(
+            run(&engine, snapshot("2026-12-12T13:05:00Z", "ready", 0, 100)).0,
+            0
+        );
+        assert_eq!(
+            run(&engine, snapshot("2026-12-12T13:04:00Z", "ready", 0, 0)).0,
+            0
+        );
+        assert_eq!(
+            run(&engine, snapshot("2026-12-12T13:06:00Z", "stale", 0, 0)).0,
+            0
+        );
+        drop(engine);
+        let engine = PushEngine::open(dir.clone());
+        let restored = snapshot("2026-12-12T13:07:00Z", "ready", 0, 0);
+        let (sent, events) = run(&engine, restored.clone());
+        assert_eq!(sent, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, KIND_QUOTA_RECOVERED);
+        assert_eq!(events[0].key, "quotas:codex:synthetic");
+        assert_eq!(events[0].body, "5h 100% · 7d 100%");
+        eprintln!(
+            "synthetic event: {} | {} | {} | queued={sent}",
+            events[0].kind, events[0].title, events[0].body
+        );
+        drop(engine);
+        let engine = PushEngine::open(dir.clone());
+        assert!(
+            run(&engine, restored).1.is_empty(),
+            "restart must not replay recovery"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn emit_coco_proactive_seals_and_deduplicates() {
+        let dir = temp_dir("coco-proactive-push");
+        let engine = PushEngine::open(dir.clone());
+        let dev = PushDevice {
+            id: "iphone-coco".to_string(),
+            public_key: "pk".to_string(),
+            push_token: "tok-1".to_string(),
+            push_env: "production".to_string(),
+            push_gateway_url: String::new(),
+            push_grant: String::new(),
+            notify_completed: false,
+            notify_aborted: false,
+            notify_transient: false,
+            notify_quota_recovered: false,
+        };
+        let ev = LocalNotificationEvent {
+            key: "coco:main".to_string(),
+            title: "Coco".to_string(),
+            runtime: "coco".to_string(),
+            cwd: "codex:sess-1".to_string(),
+            body: "Your reminder is due".to_string(),
+            kind: KIND_COCO_PROACTIVE.to_string(),
+            completion_id: "matter_due:mtr_1:1000".to_string(),
+            ts: 1000.0,
+        };
+        let mut sent_frames = 0usize;
+        let q1 = engine.emit_coco_proactive(
+            &ev,
+            std::slice::from_ref(&dev),
+            1000.0,
+            |_, pt| Ok(pt.to_vec()),
+            |_| {
+                sent_frames += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(q1, 1);
+        assert_eq!(sent_frames, 1);
+
+        let q2 = engine.emit_coco_proactive(
+            &ev,
+            &[dev],
+            1005.0,
+            |_, pt| Ok(pt.to_vec()),
+            |_| {
+                sent_frames += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(q2, 0);
+        assert_eq!(sent_frames, 1);
         let _ = fs::remove_dir_all(dir);
     }
 }

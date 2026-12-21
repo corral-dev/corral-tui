@@ -410,6 +410,7 @@ pub struct OpenPane {
     pub chat_stream_anchor_prompt: Option<String>,
     pub chat_stream_base_assistant_count: usize,
     pub chat_working_status: Option<String>,
+    pub question_panel: crate::app::question::QuestionPanelState,
     pub vt: VtScreen,
     pub synced_size: Option<(u16, u16)>,
     pub size_heal: PaneSizeHeal,
@@ -451,6 +452,65 @@ pub struct SidebarSectionAnchor {
     pub first_row_idx: usize,
     pub status_dot: AttentionDot,
     pub collapsed: bool,
+}
+
+/// Brief row-level transition for session-list reorder/add/remove.
+pub const SIDEBAR_ANIM_DURATION: std::time::Duration = std::time::Duration::from_millis(180);
+/// Redraw cadence while a sidebar transition is actually playing.
+pub const SIDEBAR_ANIM_TICK: std::time::Duration = std::time::Duration::from_millis(16);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarRowMotionKind {
+    Stable,
+    Moved,
+    Entering,
+}
+
+#[derive(Clone, Debug)]
+pub struct SidebarRowMotion {
+    /// Visual top line relative to the list viewport when the transition started.
+    pub from_visual: f64,
+    pub to_visual: f64,
+    pub kind: SidebarRowMotionKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct SidebarExitMotion {
+    pub key: String,
+    pub row: SidebarRow,
+    /// Visual top line relative to the list viewport when the transition started.
+    pub from_visual: f64,
+    pub height: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct SidebarAnimation {
+    pub started_at: std::time::Instant,
+    pub duration: std::time::Duration,
+    /// Scroll offset after the rebuild; used to keep transitions content-anchored if the user scrolls.
+    pub base_scroll: usize,
+    pub rows: HashMap<String, SidebarRowMotion>,
+    pub exits: Vec<SidebarExitMotion>,
+}
+
+impl SidebarAnimation {
+    pub fn raw_progress_at(&self, now: std::time::Instant) -> f64 {
+        if self.duration.is_zero() {
+            return 1.0;
+        }
+        (now.saturating_duration_since(self.started_at).as_secs_f64() / self.duration.as_secs_f64())
+            .clamp(0.0, 1.0)
+    }
+
+    pub fn eased_progress_at(&self, now: std::time::Instant) -> f64 {
+        sidebar_ease_out_cubic(self.raw_progress_at(now))
+    }
+}
+
+pub fn sidebar_ease_out_cubic(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    1.0 - inv * inv * inv
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,6 +652,12 @@ pub struct HitRegions {
     pub chat_stop_rects: Vec<(Rect, usize)>,
     pub chat_latest_rects: Vec<(Rect, usize)>,
     pub chat_tool_capsule_rects: Vec<(Rect, usize, usize)>,
+    pub chat_question_card_rects: Vec<(Rect, usize)>,
+    pub chat_question_header_rects: Vec<(Rect, usize)>,
+    pub chat_question_step_rects: Vec<(Rect, usize, usize)>,
+    pub chat_question_option_rects: Vec<(Rect, usize, String)>,
+    pub chat_question_custom_rects: Vec<(Rect, usize)>,
+    pub chat_question_submit_rects: Vec<(Rect, usize)>,
     pub chat_scrollbar_hits: Vec<ChatScrollbarHit>,
     pub chat_completion_popup: Option<(Rect, usize)>,
     pub ns_columns: [Rect; 2],
@@ -613,6 +679,8 @@ pub struct HitRegions {
     pub ns_dir_tree_rects: Vec<(Rect, usize)>,
     pub update_toast_rect: Rect,
     pub update_toast_close_rect: Rect,
+    pub update_panel_primary_rect: Rect,
+    pub update_panel_secondary_rect: Rect,
     pub footer_item_rects: Vec<(Rect, FooterAction)>,
     pub footer_brand_rect: Rect,
 }
@@ -662,6 +730,8 @@ pub struct AppState {
     pub smart_group_order: Vec<(String, f64)>,
     /// First-seen `(session_key, initial_mtime)` order so live mtime ticks never jump members within a group.
     pub smart_member_order: Vec<(String, f64)>,
+    /// Recently created canonical/provisional session keys guaranteed visible & auto-expanded in Smart mode.
+    pub recent_created_keys: HashSet<String>,
     /// First-seen `(session_key, initial_mtime)` order for normal chronological mode (restores legacy Python stability).
     pub stable_session_order: Vec<(String, f64)>,
 
@@ -684,6 +754,11 @@ pub struct AppState {
     pub selected_row: usize,
     pub list_scroll_lines: usize,
     pub scroll_to_selected: bool,
+    pub sidebar_animation: Option<SidebarAnimation>,
+    /// Transitions start only after the first real sidebar frame has been presented.
+    pub sidebar_animations_primed: bool,
+    /// One-shot suppression for first load / mode switches.
+    pub suppress_sidebar_animation_next: bool,
     pub multi_selected: Vec<String>,
 
     // Right split panes & cell-accurate selection
@@ -718,6 +793,8 @@ pub struct AppState {
     pub lang: UiLang,
     pub update_offer: Option<UpdateOffer>,
     pub update_dismissed: bool,
+    pub update_panel: Option<super::updates::UpdatePanel>,
+    pub update_panel_visible: bool,
 
     // Cached conversations & derived render caches
     pub conversations: HashMap<String, Vec<ConversationMessage>>,
@@ -807,6 +884,7 @@ impl AppState {
             smart_expanded_full_groups: HashSet::new(),
             smart_group_order: Vec::new(),
             smart_member_order: Vec::new(),
+            recent_created_keys: HashSet::new(),
             stable_session_order: Vec::new(),
             quotas_available,
             quotas_snapshot: None,
@@ -821,6 +899,9 @@ impl AppState {
             selected_row: 0,
             list_scroll_lines: 0,
             scroll_to_selected: true,
+            sidebar_animation: None,
+            sidebar_animations_primed: false,
+            suppress_sidebar_animation_next: false,
             multi_selected: Vec::new(),
             panes: Vec::new(),
             active_pane_idx: 0,
@@ -852,6 +933,8 @@ impl AppState {
             lang,
             update_offer: None,
             update_dismissed: false,
+            update_panel: None,
+            update_panel_visible: false,
             conversations,
             conv_stamps,
             conv_file_fps: HashMap::new(),
@@ -928,7 +1011,7 @@ impl AppState {
         if self.smart_enabled && self.smart_snapshot.is_none() {
             if let Some(cached) = load_cached_snapshot() {
                 self.smart_snapshot = Some(cached);
-                self.rebuild_rows(None);
+                self.rebuild_rows_without_animation(None);
                 self.dirty = true;
             }
         }
@@ -961,7 +1044,7 @@ impl AppState {
         }
         self.list_scroll_lines = 0;
         self.scroll_to_selected = true;
-        self.rebuild_rows(None);
+        self.rebuild_rows_without_animation(None);
         self.dirty = true;
     }
 
@@ -980,19 +1063,35 @@ impl AppState {
 
     /// Migrates a provisional session key to its canonical key in place across all stable order tables.
     pub fn migrate_stable_order_key(&mut self, old_key: &str, new_key: &str) {
-        if old_key.is_empty() || new_key.is_empty() || old_key == new_key {
+        corral_core::smartlist::migrate_order_key(&mut self.stable_session_order, old_key, new_key);
+        corral_core::smartlist::migrate_order_key(&mut self.smart_member_order, old_key, new_key);
+    }
+
+    pub fn clear_recent_created_in_section(&mut self, section_id: &str) {
+        if self.recent_created_keys.is_empty() {
             return;
         }
-        let migrate_vec = |order: &mut Vec<(String, f64)>| {
-            let new_exists = order.iter().any(|(k, _)| k == new_key);
-            if new_exists {
-                order.retain(|(k, _)| k != old_key);
-            } else if let Some(entry) = order.iter_mut().find(|(k, _)| k == old_key) {
-                entry.0 = new_key.to_string();
+        if let Some(ref snap) = self.smart_snapshot {
+            let group_id = section_id.strip_prefix("smart.group.");
+            let members: Option<&[crate::infra::smartlist::SmartListMember]> =
+                if let Some(gid) = group_id {
+                    snap.groups
+                        .iter()
+                        .find(|g| g.id == gid)
+                        .map(|g| g.sessions.as_slice())
+                } else if section_id == "smart.fallback" {
+                    Some(snap.fallback_recent.as_slice())
+                } else if section_id == "smart.pinned_active" {
+                    Some(snap.pinned_active.as_slice())
+                } else {
+                    None
+                };
+            if let Some(list) = members {
+                for m in list {
+                    self.recent_created_keys.remove(&m.key);
+                }
             }
-        };
-        migrate_vec(&mut self.stable_session_order);
-        migrate_vec(&mut self.smart_member_order);
+        }
     }
 
     /// Preserves first-seen positions across background reloads in normal chronological mode,
@@ -1144,6 +1243,18 @@ impl AppState {
                             }
                         } else if let BaseFocus::Pane(idx) = self.base_focus {
                             let is_chat = self.panes.get(idx).is_some_and(OpenPane::is_chat_view);
+                            if is_chat
+                                && self.panes.get(idx).is_some_and(|p| {
+                                    p.question_panel.is_active()
+                                        && !p.question_panel.collapsed
+                                        && p.question_panel.editing_custom
+                                })
+                            {
+                                if let Some(p) = self.panes.get_mut(idx) {
+                                    p.question_panel.insert_custom_str(&text);
+                                }
+                                return effects;
+                            }
                             if is_chat && !self.is_pane_external_readonly(idx) {
                                 if let Some(p) = self.panes.get_mut(idx) {
                                     let sk = p.session_key.clone();
@@ -1340,6 +1451,57 @@ impl AppState {
                 self.dirty = true;
                 self.collect_missing_pane_effects(&mut effects);
             }
+            Action::SessionPromptsLoaded { key, prompts } => {
+                for p in &mut self.panes {
+                    if p.session_key == key {
+                        p.question_panel.sync_prompts(prompts.clone());
+                        if p.question_panel.blocks_input() {
+                            p.chat_working_status = None;
+                            p.chat_sending = false;
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::ChatQuestionAnswered {
+                key,
+                request_id,
+                status,
+                detail,
+            } => {
+                let sent_msg = self.lang.chat_question_sent().to_string();
+                let stale_msg = self.lang.chat_question_stale().to_string();
+                let mut toast_msg = None;
+                let mut should_reload = false;
+                for p in &mut self.panes {
+                    if p.session_key == key {
+                        let matches_req = p.question_panel.request_id().is_none()
+                            || p.question_panel.request_id() == Some(request_id.as_str());
+                        if !matches_req {
+                            p.question_panel.submitting = false;
+                            continue;
+                        }
+                        if let Some(msg) = p.question_panel.apply_answer_result(
+                            &status,
+                            detail.as_deref(),
+                            &sent_msg,
+                            &stale_msg,
+                        ) {
+                            toast_msg = Some(msg);
+                        }
+                        if status == "delivered" || status == "stale" {
+                            should_reload = true;
+                        }
+                    }
+                }
+                if let Some(msg) = toast_msg {
+                    self.status_toast = Some(msg);
+                }
+                if should_reload && !self.is_demo {
+                    effects.push(Effect::CheckConversationFreshness);
+                }
+                self.dirty = true;
+            }
             Action::LiveSnapshot {
                 tmux_name,
                 raw_ansi,
@@ -1396,56 +1558,41 @@ impl AppState {
                     for pi in matched_panes {
                         if self.panes[pi].is_chat_view() {
                             let sk = self.panes[pi].session_key.clone();
+                            let runtime = self
+                                .data
+                                .sessions
+                                .get(&sk)
+                                .map(|s| s.runtime.clone())
+                                .unwrap_or_default();
+                            let screen_lines = self.panes[pi].vt.plain_lines();
+                            let screen_text = screen_lines.join("\n");
+                            let picker_up = !runtime.is_empty()
+                                && corral_core::questions::picker_visible(&runtime, &screen_text);
+                            if picker_up {
+                                self.panes[pi].chat_working_status = None;
+                                self.panes[pi].chat_sending = false;
+                                if !self.is_demo && !self.panes[pi].question_panel.is_active() {
+                                    if let Some(s) = self.data.sessions.get(&sk).cloned() {
+                                        effects.push(Effect::LoadSessionPrompts(s));
+                                    }
+                                }
+                            }
                             let is_working = self
                                 .data
                                 .sessions
                                 .get(&sk)
                                 .is_some_and(|s| s.live && s.dot == AttentionDot::Working);
-                            let is_pi = self.lookup_session(&sk).is_some_and(|s| s.runtime == "pi");
 
-                            let active_stream = self.panes[pi].chat_sending
-                                || self.panes[pi].chat_stream_anchor_prompt.is_some()
-                                || is_working
-                                || !self.panes[pi].chat_streaming_text.is_empty()
-                                || self.panes[pi].chat_working_status.is_some();
+                            let active_stream = !picker_up
+                                && (self.panes[pi].chat_sending
+                                    || self.panes[pi].chat_stream_anchor_prompt.is_some()
+                                    || is_working
+                                    || !self.panes[pi].chat_streaming_text.is_empty()
+                                    || self.panes[pi].chat_working_status.is_some());
                             if active_stream {
-                                let screen_lines = self.panes[pi].vt.plain_lines();
-                                let last_persisted_asst =
-                                    if self.panes[pi].chat_optimistic_msgs.is_empty() {
-                                        self.conversations.get(&sk).and_then(|ms| {
-                                            crate::app::chat_stream::current_reply(ms)
-                                        })
-                                    } else {
-                                        None
-                                    };
-                                let fallback_user = self.conversations.get(&sk).and_then(|ms| {
-                                    ms.iter()
-                                        .rev()
-                                        .find(|m| m.role == "user" && !m.text.trim().is_empty())
-                                        .map(|m| m.text.as_str())
-                                });
-                                let anchor = self.panes[pi]
-                                    .chat_stream_anchor_prompt
-                                    .as_deref()
-                                    .or(fallback_user);
-                                let allow_unanchored = is_working
-                                    && self.panes[pi].chat_stream_anchor_prompt.is_none();
-                                let res = if is_pi {
-                                    crate::app::chat_stream::extract_pi_live_reply(
-                                        &screen_lines,
-                                        anchor,
-                                        &self.panes[pi].chat_streaming_text,
-                                        last_persisted_asst,
-                                    )
-                                } else {
-                                    crate::app::chat_stream::extract_live_chat_stream(
-                                        &screen_lines,
-                                        anchor,
-                                        &self.panes[pi].chat_streaming_text,
-                                        last_persisted_asst,
-                                        allow_unanchored,
-                                    )
-                                };
+                                let res = crate::app::chat_stream::extract_live_working_status(
+                                    &screen_lines,
+                                );
                                 let pane = &mut self.panes[pi];
                                 crate::app::chat_stream::reconcile_working_status(
                                     &mut pane.chat_working_status,
@@ -1453,15 +1600,8 @@ impl AppState {
                                     is_working,
                                     res.turn_completed,
                                 );
-                                if res.already_persisted {
-                                    pane.chat_streaming_text.clear();
-                                    pane.chat_stream_anchor_prompt = None;
-                                    pane.chat_sending = false;
-                                } else if !res.text.is_empty()
-                                    && res.text != pane.chat_streaming_text
-                                {
-                                    pane.chat_streaming_text = res.text;
-                                }
+                                // Never scrape raw terminal lines into `pane.chat_streaming_text`:
+                                // Chat mode body content comes strictly from SeshKit structured projection.
                                 if res.turn_completed {
                                     pane.chat_sending = false;
                                     if let Some(s) = self.data.sessions.get_mut(&sk) {
@@ -1469,9 +1609,9 @@ impl AppState {
                                             s.dot = AttentionDot::None;
                                         }
                                     }
-                                }
-                                if res.turn_completed && !self.is_demo {
-                                    effects.push(Effect::CheckConversationFreshness);
+                                    if !self.is_demo {
+                                        effects.push(Effect::CheckConversationFreshness);
+                                    }
                                 }
                             }
                         }
@@ -1525,7 +1665,7 @@ impl AppState {
                 }
             }
             Action::WorkspaceReloaded(mut new_data) => {
-                let keep = self.selected_session_key();
+                let mut keep = self.selected_session_key();
                 // 1. Provisional -> canonical migration: if a pane holds a tmux_name that now
                 //    belongs to a newly scanned canonical session key, migrate pane + split group.
                 let mut tmux_to_canonical: HashMap<String, String> = HashMap::new();
@@ -1570,12 +1710,32 @@ impl AppState {
                                 pane.chat_streaming_text.clear();
                                 pane.chat_stream_anchor_prompt = None;
                                 pane.chat_working_status = None;
+                                pane.question_panel.clear();
                             }
                         }
                     }
                 }
+                let migrated_any = !migrated_keys.is_empty();
                 for (old_k, new_k) in migrated_keys {
                     self.migrate_stable_order_key(&old_k, &new_k);
+                    if keep.as_deref() == Some(old_k.as_str()) {
+                        keep = Some(new_k.clone());
+                    }
+                    if self.recent_created_keys.remove(&old_k) {
+                        self.recent_created_keys.insert(new_k.clone());
+                        self.scroll_to_selected = true;
+                    }
+                    if let Some(ref mut snap) = self.smart_snapshot {
+                        corral_core::smartlist::migrate_snapshot_key(snap, &old_k, &new_k);
+                    }
+                }
+                if migrated_any
+                    && self.is_smart_mode_active()
+                    && !self.read_only
+                    && !self.is_demo
+                    && !self.smart_refreshing
+                {
+                    effects.push(Effect::RefreshSmartList { force: false });
                 }
                 for pi in dead_shells.into_iter().rev() {
                     self.close_pane(pi);
@@ -1587,8 +1747,16 @@ impl AppState {
                     .filter(|(_, s)| s.live && s.dot == AttentionDot::Working)
                     .map(|(k, _)| k.clone())
                     .collect();
+                let prev_waiting_keys: HashSet<String> = self
+                    .data
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| s.live && s.dot == AttentionDot::Waiting)
+                    .map(|(k, _)| k.clone())
+                    .collect();
                 self.data = new_data;
                 let mut need_freshness_check = false;
+                let mut prompt_reload_sessions = Vec::new();
                 for pane in &mut self.panes {
                     let s_opt = self.data.sessions.get(&pane.session_key);
                     let still_hosted = pane.tmux_name.is_some()
@@ -1609,9 +1777,20 @@ impl AppState {
                             need_freshness_check = true;
                         }
                     }
+                    if pane.is_chat_view() && !prev_waiting_keys.contains(&pane.session_key) {
+                        if let Some(s) = s_opt.filter(|s| s.live && s.dot == AttentionDot::Waiting)
+                        {
+                            prompt_reload_sessions.push(s.clone());
+                        }
+                    }
                 }
                 if need_freshness_check && !self.is_demo {
                     effects.push(Effect::CheckConversationFreshness);
+                }
+                if !self.is_demo {
+                    for s in prompt_reload_sessions {
+                        effects.push(Effect::LoadSessionPrompts(s));
+                    }
                 }
                 self.sync_stable_session_order();
                 self.refresh_cached_projects();
@@ -1706,6 +1885,17 @@ impl AppState {
                     }
                 }
                 if runtime != "shell" {
+                    if !is_existing {
+                        self.recent_created_keys.insert(key.clone());
+                        self.scroll_to_selected = true;
+                        if self.is_smart_mode_active()
+                            && !self.read_only
+                            && !self.is_demo
+                            && !self.smart_refreshing
+                        {
+                            effects.push(Effect::RefreshSmartList { force: false });
+                        }
+                    }
                     self.refresh_cached_projects();
                     self.rebuild_rows(Some(&key));
                 }
@@ -1951,11 +2141,11 @@ impl AppState {
                             self.smart_loading = false;
                             self.smart_refreshing = false;
                             effects.push(Effect::DeactivateSmartList);
-                            self.rebuild_rows(None);
+                            self.rebuild_rows_without_animation(None);
                         } else if self.smart_enabled {
                             self.smart_loading = self.smart_snapshot.is_none();
                             effects.push(Effect::ActivateSmartList);
-                            self.rebuild_rows(None);
+                            self.rebuild_rows_without_animation(None);
                         }
                     }
                     let next_quotas = rows.iter().any(|r| {
@@ -2019,12 +2209,48 @@ impl AppState {
                 if self.smart_cache_enabled && !self.is_demo {
                     save_cached_snapshot(&snapshot);
                 }
+                let prev_grouped_keys: HashSet<String> = self
+                    .smart_snapshot
+                    .as_ref()
+                    .map(|snap| {
+                        snap.groups
+                            .iter()
+                            .flat_map(|g| g.sessions.iter().map(|m| m.key.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let promoted_recent_key: Option<String> = self
+                    .recent_created_keys
+                    .iter()
+                    .find(|k| {
+                        !prev_grouped_keys.contains(*k)
+                            && snapshot
+                                .groups
+                                .iter()
+                                .any(|g| g.sessions.iter().any(|m| &m.key == *k))
+                    })
+                    .cloned();
                 self.smart_snapshot = Some(snapshot);
                 if needs_catchup {
                     effects.push(Effect::RefreshSmartList { force: false });
                 }
                 if self.is_smart_mode_active() {
-                    self.rebuild_rows(None);
+                    let active_key = self
+                        .panes
+                        .get(self.active_pane_idx)
+                        .map(|p| p.session_key.as_str());
+                    let cur_sel = self.selected_session_key();
+                    let keep_promoted = promoted_recent_key
+                        .as_deref()
+                        .filter(|pk| active_key == Some(*pk) || cur_sel.as_deref() == Some(*pk));
+                    if keep_promoted.is_some() {
+                        self.scroll_to_selected = true;
+                    }
+                    if was_none {
+                        self.rebuild_rows_without_animation(keep_promoted);
+                    } else {
+                        self.rebuild_rows(keep_promoted);
+                    }
                 }
                 self.dirty = true;
             }
@@ -2045,9 +2271,11 @@ impl AppState {
                     self.smart_loading = self.smart_snapshot.is_none();
                     effects.push(Effect::ActivateSmartList);
                 }
-                self.rebuild_rows(None);
+                self.rebuild_rows_without_animation(None);
                 self.dirty = true;
             }
+            Action::UpgradePhase { job, phase } => self.update_phase(&job, phase),
+            Action::UpgradeFinished { job, result } => self.update_finished(&job, result),
             Action::UpdateChecked(offer) => {
                 if let Some(ref next) = offer {
                     let prev_ver = self.update_offer.as_ref().map(|o| o.latest.as_str());
@@ -2097,6 +2325,9 @@ impl AppState {
                 let now = std::time::Instant::now();
 
                 let mut changed = false;
+                if self.advance_sidebar_animation_at(now) {
+                    changed = true;
+                }
                 for p in &mut self.panes {
                     if let Some((loc_idx, started_at)) = p.hud_locating {
                         if now.duration_since(started_at).as_secs_f64() >= 25.0 {
@@ -2133,6 +2364,10 @@ impl AppState {
                     s.hosted_tmux_name = Some(tmux_name.clone());
                     s.live = true;
                     s.mtime = now_epoch();
+                    if !self.is_demo {
+                        s.dot = AttentionDot::Working;
+                        s.needs_attention = true;
+                    }
                 }
                 for p in &mut self.panes {
                     if p.session_key == key {

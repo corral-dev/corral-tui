@@ -1173,15 +1173,16 @@ def phase_cli_install(ctx: Context) -> str:
             shutil.copy2(src, tmp)
             tmp.chmod(0o755)
             if sys.platform == "darwin" and shutil.which("codesign"):
-                already_signed = prebuilt_signed and subprocess.run(
+                if dst_name == "corral":
+                    existing = dst if dst.exists() else local_bin / "corral-rs"
+                    must(["bash", str(CLI / "corral-rs/scripts/sign-local-host.sh"), str(tmp), str(existing)],
+                         log, "macOS Corral host signing failed")
+                elif not (prebuilt_signed and subprocess.run(
                     ["codesign", "--verify", "--strict", str(tmp)],
                     capture_output=True,
-                ).returncode == 0
-                if not already_signed:
-                    ident = "com.caozc.corral.cli" if dst_name == "corral" else "com.caozc.corral.tui"
-                    must(["codesign", "--force", "--sign", "-", "--identifier", ident, str(tmp)], log, f"ad-hoc codesign failed for {dst_name}")
-            if dst.exists() or dst.is_symlink():
-                dst.unlink()
+                ).returncode == 0):
+                    must(["codesign", "--force", "--sign", "-", "--identifier", "com.caozc.corral.tui", str(tmp)],
+                         log, f"ad-hoc codesign failed for {dst_name}")
             tmp.replace(dst)
     link = local_bin / "corral-rs"
     if link.exists() or link.is_symlink():
@@ -1570,6 +1571,39 @@ def summary(state: dict) -> dict:
     return out
 
 
+
+SHIP_TIMEOUT_SECONDS = 1800.0
+
+
+def ship(args: argparse.Namespace) -> dict:
+    """Atomic single-command release: optional sync-deps -> start -> wait -> summary."""
+    sync_result = None
+    if getattr(args, "sync_deps", False):
+        sync_result = sync_deps(
+            commit=not args.rehearse,
+            use_tag=getattr(args, "tag", False),
+            no_fetch=getattr(args, "no_fetch", False),
+            dry_run=args.rehearse,
+        )
+    started = start(args, rehearse=args.rehearse)
+    release_id = started["release"]
+    deadline = time.monotonic() + float(args.timeout)
+    view = started
+    state = latest_state(release_id)
+    while state and view.get("status") == "running":
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        view = wait(state, remaining)
+        state = latest_state(release_id)
+    if state and view.get("status") == "succeeded":
+        out = {**summary(state), "phases": view.get("phases", {})}
+    else:
+        out = dict(view)
+    if sync_result is not None:
+        out["sync_deps"] = sync_result
+    return out
+
 # ---------- entry ----------
 
 def parser() -> argparse.ArgumentParser:
@@ -1596,6 +1630,19 @@ def parser() -> argparse.ArgumentParser:
         if name == "resume":
             s.add_argument("--refresh", choices=["cli", "apple"],
                            help="Fast-forward that pinned clone to its main checkout and rerun its lanes")
+    ship_p = sub.add_parser("ship", help="Atomic single-command release: optional sync-deps, start, wait, and summary")
+    ship_p.add_argument("--components", help="Comma-separated subset of cli,mac,ios (default: plan recommendation)")
+    ship_p.add_argument("--bump", choices=["patch", "minor", "major"])
+    ship_p.add_argument("--ios-upload-only", action="store_true",
+                        help="Use AppShelf without directly installing and launching on the iPhone")
+    ship_p.add_argument("--rehearse", action="store_true",
+                        help="Run non-publishing rehearsal atomically end-to-end")
+    ship_p.add_argument("--sync-deps", action="store_true",
+                        help="Sync seshkit-core / seshctl-core git revs before starting")
+    ship_p.add_argument("--tag", action="store_true", help="With --sync-deps, pin to latest v* tag instead of main HEAD")
+    ship_p.add_argument("--no-fetch", action="store_true", help="With --sync-deps, read local sibling repos offline")
+    ship_p.add_argument("--timeout", type=float, default=SHIP_TIMEOUT_SECONDS,
+                        help="Maximum total seconds to wait for all lanes (default: 1800)")
     drive_parser = sub.add_parser("_drive")
     drive_parser.add_argument("workspace", type=Path)
     drive_parser.add_argument("lane", choices=sorted(LANES))
@@ -1614,6 +1661,8 @@ def main(argv: list[str] | None = None) -> int:
             data = sync_deps(commit=args.commit, use_tag=args.tag, no_fetch=args.no_fetch, dry_run=args.dry_run)
         elif args.command in ("start", "rehearse"):
             data = start(args, rehearse=args.command == "rehearse")
+        elif args.command == "ship":
+            data = ship(args)
         else:
             state = latest_state(args.release)
             if not state:
@@ -1646,6 +1695,8 @@ def main(argv: list[str] | None = None) -> int:
                     **({"log": str(failure.log)} if failure.log else {})})
         return 1
     emit(data)
+    if args.command == "ship":
+        return 0 if data.get("status") == "succeeded" else 1
     return 0 if data.get("status") not in {"failed", "interrupted"} else 1
 
 

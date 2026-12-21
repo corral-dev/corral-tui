@@ -1053,473 +1053,8 @@ pub fn host_resume_session(
     Some((format!("{runtime}:{session_id}"), tmux_name))
 }
 
-fn opencode_supports_fork(exe: &str) -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        let Ok(out) = std::process::Command::new(exe).arg("--help").output() else {
-            return false;
-        };
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let head = combined.split("SUBCOMMANDS").next().unwrap_or(&combined);
-        head.contains("--fork")
-    })
-}
-
-fn normalize_fork_title(raw: &str) -> String {
-    let mut base = raw.trim().to_string();
-    for suffix in [" (fork)", " (copy)", "（分叉）", "（副本）"] {
-        if let Some(stripped) = base.strip_suffix(suffix) {
-            base = stripped.trim_end().to_string();
-        }
-    }
-    if base.is_empty() {
-        "Session (fork)".to_string()
-    } else {
-        format!("{base} (fork)")
-    }
-}
-
-fn gen_uuid_like() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(1);
-    let pid = std::process::id() as u128;
-    let mix = nanos ^ (pid << 64) ^ 0x9e37_79b9_7f4a_7c15_u128;
-    format!(
-        "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
-        (mix >> 96) as u32,
-        ((mix >> 80) & 0xffff) as u16,
-        ((mix >> 68) & 0x0fff) as u16,
-        ((mix >> 56) & 0x0fff) as u16,
-        (mix & 0x0000_ffff_ffff_ffff) as u64
-    )
-}
-
-fn copy_dir_files(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let dst_p = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_files(&entry.path(), &dst_p)?;
-        } else if ty.is_file() {
-            std::fs::copy(entry.path(), &dst_p)?;
-        }
-    }
-    Ok(())
-}
-
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    let bytes = s.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let hex_val = |b: u8| -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
-        let hi = hex_val(pair[0])?;
-        let lo = hex_val(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn copy_cursor_aux_files(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if matches!(
-            name_str.as_ref(),
-            "store.db" | "store.db-wal" | "store.db-shm"
-        ) {
-            continue;
-        }
-        let ty = entry.file_type()?;
-        let dst_p = dst.join(&name);
-        if ty.is_dir() {
-            copy_dir_files(&entry.path(), &dst_p)?;
-        } else if ty.is_file() {
-            std::fs::copy(entry.path(), &dst_p)?;
-        }
-    }
-    Ok(())
-}
-
-/// Clones a Cursor chat directory (`store.db` + `meta.json` + `prompt_history.json`)
-/// into a sibling UUID directory, cleanly snapshotting `store.db` via SQLite Backup API
-/// (safely folding any live WAL pages without mutating the source), rewriting `store.db`'s
-/// hex-encoded `meta` (`agentId`, `name`, `createdAt`), and atomically updating `meta.json`.
-pub fn clone_cursor_session(
-    source_path: &str,
-    source_title: &str,
-) -> Result<(String, std::path::PathBuf), String> {
-    let src_p = Path::new(source_path);
-    let src_dir = if src_p.is_dir() {
-        src_p.to_path_buf()
-    } else {
-        src_p
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| "cursor session path has no parent directory".to_string())?
-    };
-    if !src_dir.is_dir() {
-        return Err(format!(
-            "cursor chat directory not found: {}",
-            src_dir.display()
-        ));
-    }
-    let parent = src_dir
-        .parent()
-        .ok_or_else(|| "cursor chat dir has no parent".to_string())?;
-    let new_id = gen_uuid_like();
-    let dst_dir = parent.join(&new_id);
-    if let Err(e) = copy_cursor_aux_files(&src_dir, &dst_dir) {
-        let _ = std::fs::remove_dir_all(&dst_dir);
-        return Err(format!("failed copying cursor chat files: {e}"));
-    }
-
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let fork_title = normalize_fork_title(source_title);
-
-    // Snapshot `store.db` via SQLite Backup API (safely captures WAL) and rewrite `meta` row `0`
-    let src_db = src_dir.join("store.db");
-    let dst_db = dst_dir.join("store.db");
-    if src_db.is_file() {
-        let db_res = (|| -> Result<(), String> {
-            let src_conn = rusqlite::Connection::open_with_flags(
-                &src_db,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(|e| e.to_string())?;
-            let _ = src_conn.busy_timeout(Duration::from_secs(5));
-            src_conn
-                .execute(
-                    "VACUUM INTO ?1",
-                    rusqlite::params![dst_db.to_string_lossy().as_ref()],
-                )
-                .map_err(|e| e.to_string())?;
-            drop(src_conn);
-            let dst_conn = rusqlite::Connection::open(&dst_db).map_err(|e| e.to_string())?;
-            if let Ok(hex_val) =
-                dst_conn.query_row("SELECT value FROM meta WHERE key = '0'", [], |r| {
-                    r.get::<_, String>(0)
-                })
-            {
-                if let Some(decoded) = decode_hex(&hex_val) {
-                    if let Ok(mut meta_val) = serde_json::from_slice::<serde_json::Value>(&decoded)
-                    {
-                        if let Some(obj) = meta_val.as_object_mut() {
-                            obj.insert(
-                                "agentId".to_string(),
-                                serde_json::Value::String(new_id.clone()),
-                            );
-                            let base_name = obj
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or(source_title);
-                            obj.insert(
-                                "name".to_string(),
-                                serde_json::Value::String(normalize_fork_title(base_name)),
-                            );
-                            obj.insert("createdAt".to_string(), serde_json::json!(now_ms));
-                            let new_bytes =
-                                serde_json::to_vec(&meta_val).map_err(|e| e.to_string())?;
-                            let new_hex = encode_hex(&new_bytes);
-                            dst_conn
-                                .execute(
-                                    "UPDATE meta SET value = ?1 WHERE key = '0'",
-                                    rusqlite::params![new_hex],
-                                )
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })();
-        if let Err(e) = db_res {
-            let _ = std::fs::remove_dir_all(&dst_dir);
-            return Err(format!("failed cloning cursor store.db: {e}"));
-        }
-    }
-
-    let meta_path = dst_dir.join("meta.json");
-    if meta_path.is_file() {
-        let update_res = (|| -> Result<(), String> {
-            let raw = std::fs::read_to_string(&meta_path).map_err(|e| e.to_string())?;
-            let mut val: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            if let Some(obj) = val.as_object_mut() {
-                let cur_title = obj
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&fork_title);
-                obj.insert(
-                    "title".to_string(),
-                    serde_json::Value::String(normalize_fork_title(cur_title)),
-                );
-                obj.insert("createdAtMs".to_string(), serde_json::json!(now_ms));
-                obj.insert("updatedAtMs".to_string(), serde_json::json!(now_ms));
-            }
-            let tmp = dst_dir.join("meta.json.fork-tmp");
-            std::fs::write(
-                &tmp,
-                serde_json::to_vec_pretty(&val).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, &meta_path).map_err(|e| e.to_string())?;
-            Ok(())
-        })();
-        if let Err(e) = update_res {
-            let _ = std::fs::remove_dir_all(&dst_dir);
-            return Err(format!("failed updating cursor fork meta.json: {e}"));
-        }
-    }
-
-    let ret_path = if dst_db.is_file() { dst_db } else { dst_dir };
-    Ok((new_id, ret_path))
-}
-
-/// Clones an OpenCode session inside `opencode.db` (v1 `session`/`message`/`part` and/or
-/// v2 `session_v2`/`session_message`) with a fresh session ID, remapped message `parentID`
-/// references, and ` (fork)` title.
-pub fn clone_opencode_session(
-    db_path: &str,
-    source_id: &str,
-    source_title: &str,
-) -> Result<String, String> {
-    let p = Path::new(db_path);
-    if !p.is_file() {
-        return Err(format!("opencode.db not found: {db_path}"));
-    }
-    let mut conn = rusqlite::Connection::open(p).map_err(|e| e.to_string())?;
-    let _ = conn.busy_timeout(Duration::from_secs(5));
-
-    let tables: std::collections::HashSet<String> = {
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        rows.flatten().collect()
-    };
-
-    let new_id = format!("ses_{}", gen_uuid_like().replace('-', ""));
-    let fk_suffix: String = new_id.chars().skip(4).take(8).collect();
-    let fork_title = normalize_fork_title(source_title);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let mut cloned_any = false;
-
-    let table_cols = |tx: &rusqlite::Transaction<'_>, tbl: &str| -> Vec<String> {
-        let Ok(mut st) = tx.prepare(&format!("PRAGMA table_info({tbl})")) else {
-            return Vec::new();
-        };
-        let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1)) else {
-            return Vec::new();
-        };
-        rows.flatten().collect()
-    };
-
-    // Clone session / session_v2 row
-    for tbl in ["session", "session_v2"] {
-        if !tables.contains(tbl) {
-            continue;
-        }
-        let cols = table_cols(&tx, tbl);
-        if cols.is_empty() || !cols.iter().any(|c| c == "id") {
-            continue;
-        }
-        let exists: bool = tx
-            .query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {tbl} WHERE id = ?1)"),
-                rusqlite::params![source_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if !exists {
-            continue;
-        }
-        let col_list = cols.join(", ");
-        let select_exprs: Vec<String> = cols
-            .iter()
-            .map(|c| match c.as_str() {
-                "id" => "?2".to_string(),
-                "title" => "?3".to_string(),
-                "parent_id" => "NULL".to_string(),
-                "time_created" | "time_updated" | "created_at" | "updated_at" => "?4".to_string(),
-                other => other.to_string(),
-            })
-            .collect();
-        let sql = format!(
-            "INSERT INTO {tbl} ({col_list}) SELECT {} FROM {tbl} WHERE id = ?1",
-            select_exprs.join(", ")
-        );
-        if tx
-            .execute(
-                &sql,
-                rusqlite::params![source_id, &new_id, &fork_title, now_ms],
-            )
-            .is_ok()
-        {
-            cloned_any = true;
-        }
-    }
-
-    if !cloned_any {
-        return Err(format!(
-            "opencode session '{source_id}' not found in database"
-        ));
-    }
-
-    // Clone v2 `session_message` rows
-    if tables.contains("session_message") {
-        let cols = table_cols(&tx, "session_message");
-        if cols.iter().any(|c| c == "id") && cols.iter().any(|c| c == "session_id") {
-            let col_list = cols.join(", ");
-            let select_exprs: Vec<String> = cols
-                .iter()
-                .map(|c| match c.as_str() {
-                    "id" => "id || '_fk_' || ?3".to_string(),
-                    "session_id" => "?2".to_string(),
-                    other => other.to_string(),
-                })
-                .collect();
-            let sql = format!(
-                "INSERT INTO session_message ({col_list}) SELECT {} FROM session_message WHERE session_id = ?1",
-                select_exprs.join(", ")
-            );
-            let _ = tx.execute(&sql, rusqlite::params![source_id, &new_id, &fk_suffix]);
-        }
-    }
-
-    // Clone v1 `message` rows and remap `parentID` inside `message.data` JSON
-    if tables.contains("message") {
-        let mcols = table_cols(&tx, "message");
-        if mcols.iter().any(|c| c == "id") && mcols.iter().any(|c| c == "session_id") {
-            let orig_ids: std::collections::HashSet<String> = {
-                let mut st = tx
-                    .prepare("SELECT id FROM message WHERE session_id = ?1")
-                    .map_err(|e| e.to_string())?;
-                let rows = st
-                    .query_map(rusqlite::params![source_id], |r| r.get::<_, String>(0))
-                    .map_err(|e| e.to_string())?;
-                rows.flatten().collect()
-            };
-            let col_list = mcols.join(", ");
-            let select_exprs: Vec<String> = mcols
-                .iter()
-                .map(|c| match c.as_str() {
-                    "id" => "id || '_fk_' || ?3".to_string(),
-                    "session_id" => "?2".to_string(),
-                    other => other.to_string(),
-                })
-                .collect();
-            let sql = format!(
-                "INSERT INTO message ({col_list}) SELECT {} FROM message WHERE session_id = ?1",
-                select_exprs.join(", ")
-            );
-            let _ = tx.execute(&sql, rusqlite::params![source_id, &new_id, &fk_suffix]);
-
-            if mcols.iter().any(|c| c == "data") && !orig_ids.is_empty() {
-                let mut updates: Vec<(String, String)> = Vec::new();
-                {
-                    let mut st = tx
-                        .prepare("SELECT id, data FROM message WHERE session_id = ?1")
-                        .map_err(|e| e.to_string())?;
-                    let rows = st
-                        .query_map(rusqlite::params![&new_id], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })
-                        .map_err(|e| e.to_string())?;
-                    for (mid, raw_data) in rows.flatten() {
-                        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw_data) {
-                            if let Some(obj) = val.as_object_mut() {
-                                if let Some(pid) = obj.get("parentID").and_then(|v| v.as_str()) {
-                                    if orig_ids.contains(pid) {
-                                        let remapped = format!("{pid}_fk_{fk_suffix}");
-                                        obj.insert(
-                                            "parentID".to_string(),
-                                            serde_json::Value::String(remapped),
-                                        );
-                                        if let Ok(serialized) = serde_json::to_string(&val) {
-                                            updates.push((mid, serialized));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                for (mid, new_data) in updates {
-                    let _ = tx.execute(
-                        "UPDATE message SET data = ?1 WHERE id = ?2",
-                        rusqlite::params![new_data, mid],
-                    );
-                }
-            }
-        }
-    }
-    if tables.contains("part") {
-        let pcols = table_cols(&tx, "part");
-        if pcols.iter().any(|c| c == "id") && pcols.iter().any(|c| c == "session_id") {
-            let col_list = pcols.join(", ");
-            let select_exprs: Vec<String> = pcols
-                .iter()
-                .map(|c| match c.as_str() {
-                    "id" => "id || '_fk_' || ?3".to_string(),
-                    "session_id" => "?2".to_string(),
-                    "message_id" => "message_id || '_fk_' || ?3".to_string(),
-                    other => other.to_string(),
-                })
-                .collect();
-            let sql = format!(
-                "INSERT INTO part ({col_list}) SELECT {} FROM part WHERE session_id = ?1",
-                select_exprs.join(", ")
-            );
-            let _ = tx.execute(&sql, rusqlite::params![source_id, &new_id, &fk_suffix]);
-        }
-    }
-
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(new_id)
-}
+use corral_core::control::fork::opencode_supports_fork;
+pub use corral_core::control::fork::{clone_cursor_session, clone_opencode_session};
 
 /// Native fork / disk-clone copy of an existing session on the same runtime.
 #[allow(clippy::too_many_arguments)]
@@ -1800,12 +1335,26 @@ pub fn forward_key_event(tmux_name: &str, key: KeyEvent) {
 }
 
 /// Sends a chat message to an existing hosted tmux pane using Corral's shared
-/// `seshctl-core` verified submission path (matching `corral-remote`'s `input.text`).
-pub fn send_chat_message_to_pane(tmux_name: &str, runtime: &str, text: &str) -> Result<(), String> {
+/// `corral_core::control::steering::deliver_chat_text` policy (matching `corral-remote`'s
+/// `input.text` steering semantics across all 6 active runtimes).
+pub fn send_chat_message_to_pane(
+    tmux_name: &str,
+    runtime: &str,
+    session_id: &str,
+    text: &str,
+    attention: Option<&str>,
+) -> Result<(), String> {
     let backend = corral_core::control::bound_asc_backend(tmux_name);
-    backend
-        .submit_text_verified_with_key(tmux_name, text, runtime, true, "Enter")
-        .map_err(|e| e.message)
+    corral_core::control::steering::deliver_chat_text(
+        &backend,
+        tmux_name,
+        runtime,
+        session_id,
+        text,
+        true,
+        || attention.map(str::to_string),
+    )
+    .map_err(|e| e.message)
 }
 
 /// Resumes an ended session into a hosted tmux pane, waits briefly for its TUI
@@ -1835,25 +1384,14 @@ pub fn resume_and_send_chat_message(
         }
         thread::sleep(Duration::from_millis(120));
     }
-    send_chat_message_to_pane(&tmux_name, runtime, text)?;
+    send_chat_message_to_pane(&tmux_name, runtime, session_id, text, None)?;
     Ok((key, tmux_name))
 }
 
 /// Sends the runtime-appropriate interrupt sequence (`Escape` / `Escape Escape` / `C-c`)
 /// to a hosted tmux pane.
 pub fn interrupt_hosted_session(tmux_name: &str, runtime: &str) -> Result<(), String> {
-    let keys = seshctl_core::runtime::default_registry()
-        .get(runtime)
-        .ok()
-        .map(|p| p.interrupt_keys.clone())
-        .filter(|k| !k.is_empty())
-        .unwrap_or_else(|| match runtime {
-            "opencode" => vec!["Escape".to_string(), "Escape".to_string()],
-            "cursor" => vec!["C-c".to_string()],
-            _ => vec!["Escape".to_string()],
-        });
-    let backend = corral_core::control::bound_asc_backend(tmux_name);
-    backend.interrupt(tmux_name, &keys).map_err(|e| e.message)
+    corral_core::control::steering::interrupt_hosted_session(tmux_name, runtime)
 }
 
 #[cfg(test)]
@@ -1929,163 +1467,6 @@ mod tests {
         assert!(backend.binding.is_some());
         assert_eq!(backend.socket, KEEPALIVE_SOCKET);
         assert_eq!(backend.lock_path(pane), path);
-    }
-
-    #[test]
-    fn clone_cursor_session_snapshots_store_db_and_rewrites_hex_meta_and_meta_json() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("corral-cursor-clone-{nanos}"));
-        let src_dir = root.join("816f7a16-1f74-4973-9b3e-17d0259d846b");
-        std::fs::create_dir_all(&src_dir).unwrap();
-        let src_db = src_dir.join("store.db");
-        {
-            let conn = rusqlite::Connection::open(&src_db).unwrap();
-            conn.execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);
-                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);",
-            )
-            .unwrap();
-            let orig_meta = serde_json::json!({
-                "agentId": "816f7a16-1f74-4973-9b3e-17d0259d846b",
-                "name": "Fix login bug",
-                "createdAt": 1000
-            });
-            let hex = encode_hex(&serde_json::to_vec(&orig_meta).unwrap());
-            conn.execute(
-                "INSERT INTO meta (key, value) VALUES ('0', ?1)",
-                rusqlite::params![hex],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO blobs (id, data) VALUES ('b1', X'deadbeef')",
-                [],
-            )
-            .unwrap();
-        }
-        std::fs::write(
-            src_dir.join("meta.json"),
-            r#"{"schemaVersion":1,"title":"Fix login bug","cwd":"/tmp/demo"}"#,
-        )
-        .unwrap();
-
-        let (new_id, cloned_db) =
-            clone_cursor_session(src_db.to_str().unwrap(), "Fix login bug").unwrap();
-        assert_ne!(new_id, "816f7a16-1f74-4973-9b3e-17d0259d846b");
-        assert!(cloned_db.is_file());
-
-        // Verify cloned store.db hex meta has new agentId + (fork) name + blobs preserved
-        let cconn = rusqlite::Connection::open(&cloned_db).unwrap();
-        let new_hex: String = cconn
-            .query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0))
-            .unwrap();
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&decode_hex(&new_hex).unwrap()).unwrap();
-        assert_eq!(parsed["agentId"].as_str(), Some(new_id.as_str()));
-        assert_eq!(parsed["name"].as_str(), Some("Fix login bug (fork)"));
-        let blob_count: i64 = cconn
-            .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(blob_count, 1);
-
-        // Verify cloned meta.json title updated and source untouched
-        let meta_val: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(cloned_db.parent().unwrap().join("meta.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(meta_val["title"].as_str(), Some("Fix login bug (fork)"));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn clone_opencode_session_clones_rows_and_remaps_message_parent_id() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let db_path = std::env::temp_dir().join(format!("corral-opencode-clone-{nanos}.db"));
-        {
-            let conn = rusqlite::Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE session (
-                    id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT,
-                    slug TEXT, directory TEXT, title TEXT,
-                    time_created INTEGER, time_updated INTEGER
-                 );
-                 CREATE TABLE message (
-                    id TEXT PRIMARY KEY, session_id TEXT,
-                    time_created INTEGER, time_updated INTEGER, data TEXT
-                 );
-                 CREATE TABLE part (
-                    id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,
-                    time_created INTEGER, time_updated INTEGER, data TEXT
-                 );",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO session VALUES ('ses_orig', 'p1', NULL, 'lucky', '/tmp', 'Orig Title', 100, 200)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO message VALUES ('msg_1', 'ses_orig', 100, 100, '{\"role\":\"user\"}')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO message VALUES ('msg_2', 'ses_orig', 101, 101, '{\"role\":\"assistant\",\"parentID\":\"msg_1\"}')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO part VALUES ('prt_1', 'msg_2', 'ses_orig', 101, 101, '{\"type\":\"text\"}')",
-                [],
-            )
-            .unwrap();
-        }
-
-        let new_id =
-            clone_opencode_session(db_path.to_str().unwrap(), "ses_orig", "Orig Title").unwrap();
-        assert!(new_id.starts_with("ses_"));
-        assert_ne!(new_id, "ses_orig");
-
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let title: String = conn
-            .query_row(
-                "SELECT title FROM session WHERE id = ?1",
-                rusqlite::params![&new_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(title, "Orig Title (fork)");
-
-        let suffix: String = new_id.chars().skip(4).take(8).collect();
-        let expected_m1 = format!("msg_1_fk_{suffix}");
-        let expected_m2 = format!("msg_2_fk_{suffix}");
-        let m2_data: String = conn
-            .query_row(
-                "SELECT data FROM message WHERE id = ?1",
-                rusqlite::params![&expected_m2],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let m2_json: serde_json::Value = serde_json::from_str(&m2_data).unwrap();
-        assert_eq!(m2_json["parentID"].as_str(), Some(expected_m1.as_str()));
-
-        let part_mid: String = conn
-            .query_row(
-                "SELECT message_id FROM part WHERE session_id = ?1",
-                rusqlite::params![&new_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(part_mid, expected_m2);
-
-        let _ = std::fs::remove_file(&db_path);
     }
 
     #[test]
@@ -2453,5 +1834,142 @@ mod tests {
         assert_eq!(parse_mouse_flags_line("0\t0\t0\n", true), (false, false));
         assert_eq!(parse_mouse_flags_line("0\t0\t1\n", false), (false, false));
         assert_eq!(parse_mouse_flags_line("1\t1\t1\n", false), (true, true));
+    }
+
+    #[test]
+    fn deliver_chat_text_steers_busy_antigravity_and_uses_enter_when_waiting() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("corral_tui_agy_steer_{nanos}"));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let backend = seshctl_core::terminal::TmuxBackend::new(root.clone(), "tuiagysteer", None);
+        if !backend.available() {
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+        let mode = if seshctl_core::runtime::steering_submit_key("antigravity") == "M-m" {
+            "queue"
+        } else {
+            "send-immediately"
+        };
+        let script = r#"
+import sys, tty, termios, os
+out, mode = sys.argv[1], sys.argv[2]
+rule = "─" * 60
+def render(buf):
+    sys.stdout.write("\x1b[2J\x1b[H")
+    sys.stdout.write("Fake Antigravity\r\n⣾  Running command... 3s\r\n")
+    sys.stdout.write(f"{rule}\r\n> {buf}\r\n{rule}\r\nfake │ Gemini 4 Neon │ Medium\r\n")
+    sys.stdout.flush()
+def submit(buf, alternate):
+    steer = alternate if mode == "queue" else not alternate
+    kind = "STEERED" if steer else "ENTER"
+    with open(out, "a") as fh:
+        fh.write(f"{kind}:{buf}\n")
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+buf, pending = "", ""
+render(buf)
+try:
+    while True:
+        data = os.read(fd, 4096).decode("utf-8", "ignore")
+        if not data:
+            break
+        data = (pending + data).replace("\x1b[200~", "").replace("\x1b[201~", "")
+        pending = ""
+        i = 0
+        while i < len(data):
+            c = data[i]
+            if c == "\x1b":
+                if i + 1 >= len(data):
+                    pending = c
+                    break
+                if data[i + 1] == "m" and buf:
+                    submit(buf, True)
+                    buf = ""
+                i += 2
+                continue
+            if c in ("\r", "\n"):
+                if buf:
+                    submit(buf, False)
+                    buf = ""
+            else:
+                buf += c
+            i += 1
+        render(buf)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"#;
+        let out = root.join("agy-out.txt");
+        let (pane, _) = backend
+            .host(
+                "antigravity",
+                &[
+                    "python3".into(),
+                    "-u".into(),
+                    "-c".into(),
+                    script.into(),
+                    out.to_string_lossy().into_owned(),
+                    mode.into(),
+                ],
+                Some("/tmp"),
+                &std::collections::BTreeMap::new(),
+                Some("aaaa1111"),
+            )
+            .expect("host fake busy antigravity");
+
+        corral_core::control::steering::deliver_chat_text(
+            &backend,
+            &pane,
+            "antigravity",
+            "aaaa1111",
+            "steer-now",
+            true,
+            || Some("working".into()),
+        )
+        .expect("steer delivery");
+
+        let mut recorded = String::new();
+        for _ in 0..40 {
+            recorded = std::fs::read_to_string(&out).unwrap_or_default();
+            if !recorded.trim().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(recorded.trim(), "STEERED:steer-now");
+
+        // When waiting (answering a question), deliver_chat_text uses Enter.
+        std::fs::write(&out, "").unwrap();
+        corral_core::control::steering::deliver_chat_text(
+            &backend,
+            &pane,
+            "antigravity",
+            "aaaa1111",
+            "answer-q",
+            true,
+            || Some("waiting".into()),
+        )
+        .expect("waiting delivery");
+        recorded.clear();
+        for _ in 0..40 {
+            recorded = std::fs::read_to_string(&out).unwrap_or_default();
+            if !recorded.trim().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = backend.close(&pane);
+        backend.kill_server();
+        let _ = std::fs::remove_dir_all(root);
+        let expected_waiting = if mode == "queue" {
+            "ENTER:answer-q"
+        } else {
+            "STEERED:answer-q"
+        };
+        assert_eq!(recorded.trim(), expected_waiting);
     }
 }

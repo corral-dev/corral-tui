@@ -150,6 +150,9 @@ pub fn render(frame: &mut Frame, app: &mut AppState) -> Option<(u16, u16)> {
 
     // Hardware cursor & CJK IME anchor placement
     let mut hidden_ime_cursor = None;
+    if app.update_panel_visible {
+        return None;
+    }
     if app.top_modal().is_some() {
         if let Some((cx, cy)) = app.hits.modal_cursor {
             frame.set_cursor_position((cx, cy));

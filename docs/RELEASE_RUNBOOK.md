@@ -151,6 +151,16 @@ that repository's lanes rerun from the start. Refresh is refused once a lane has
 
 ### Hosted CLI release diagnostics
 
+The v1.1.1 public release and checksums were verified separately from the installed binary. Archived preparation runs
+flagged the real-PTY Chat → TUI / mock-agent stage: the harness assumed legacy footer labels and the default
+Actions-menu item. The local gate now clicks the visible Chat and Terminal tabs by rendered terminal columns,
+requires real inner-screen output across the round trip, then continues with typing, scroll, resize and keepalive.
+On macOS, the mock must redraw on a terminal resize signal even if consecutive size samples match. A quick
+round trip can clip the inner screen before it returns to the same dimensions. The test now returns to Terminal
+as soon as the Chat composer is visible, with no fixed sleep. Passing this synthetic PTY check still does not
+certify a real Pi provider, Windows, or a newly packaged release. Keep those gates distinct.
+
+
 The 1.0.1 GitHub release workflow ran the Node 20 declarations in checkout, setup-python, artifact upload/download, and the release action under Node 24. Their bundles emitted `punycode`, `url.parse()`, and `Buffer()` deprecations. The full release workflow passed; these are action-runtime dependencies, not modules shipped in Corral. Upgrade to releases whose action metadata declares a supported runtime and recheck every build and publication job before the legacy runner path is removed. See [GitHub's runtime notice](https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners).
 
 Root-pip notices came from Maturin's disposable Linux wheel build containers. They did not change the host or installation path, and all four Linux wheels were published with verified checksums. If the builder image starts enforcing a different interpreter policy, validate a supported image or isolated build environment rather than suppressing the warning on runners.

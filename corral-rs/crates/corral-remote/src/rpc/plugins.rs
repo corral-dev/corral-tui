@@ -67,6 +67,12 @@ const OFFICIAL_CATALOG: &[OfficialCatalogSpec] = &[
         description: "Peer session messaging and multi-agent A2A guardrails.",
         commands: &["peers", "send", "a2a"],
     },
+    OfficialCatalogSpec {
+        name: "planner",
+        latest_version: "0.1.0",
+        description: "Upfront DAG task planning, ATDD/E2E verification, and context-isolated long-running agent execution.",
+        commands: &["planner"],
+    },
 ];
 
 const RESERVED_PATH_COMMANDS: &[&str] = &["tcc", "remote", "daemon", "worker", "gateway"];

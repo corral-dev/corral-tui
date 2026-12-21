@@ -182,7 +182,15 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
         ("Enter", "Open", modal_key(KeyCode::Enter)),
         ("Esc", "Close", modal_key(KeyCode::Esc)),
     ];
-    let items: &[(&str, &str, FooterAction)] = if let Some(modal) = app.top_modal() {
+    let quit_item = [("^q", lang.footer_quit(), FooterAction::Quit)];
+    let items: &[(&str, &str, FooterAction)] = if app.update_panel_visible {
+        if matches!(&app.update_panel, Some(crate::app::updates::UpdatePanel::Running { gate, .. }) if gate.committing())
+        {
+            &[]
+        } else {
+            &quit_item
+        }
+    } else if let Some(modal) = app.top_modal() {
         match modal.name() {
             "Delete" => &delete_items,
             "Plugins" => &plugins_items,
@@ -197,7 +205,8 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
     const RIGHT_TXT: &str = concat!("x0c/corral v", env!("CARGO_PKG_VERSION"), " ");
     let right_w = RIGHT_TXT.len();
-    let show_quotas_btn = app.top_modal().is_none() && app.quotas_available;
+    let show_quotas_btn =
+        !app.update_panel_visible && app.top_modal().is_none() && app.quotas_available;
     let quotas_lbl = lang.footer_quotas();
     let quotas_btn_w = if show_quotas_btn {
         2 + quotas_lbl.width() // "◎ " + label

@@ -158,7 +158,12 @@ pub(crate) fn session_wire_payload(
         resolved.marker,
         resolved.needs_attention,
     );
-    let last_user: String = s.last_user_msg.chars().take(160).collect();
+    let raw_last_user = if corral_core::paths::is_coco_workspace_cwd(&s.cwd) {
+        corral_core::coco_timeline::strip_turn_sync_prefix(&s.last_user_msg)
+    } else {
+        s.last_user_msg.as_str()
+    };
+    let last_user: String = raw_last_user.chars().take(160).collect();
     let last_agent: String = s.last_agent_msg.chars().take(160).collect();
     let hosted = s.keepalive_name.is_some();
     let pinned = pinned_keys.contains_key(&key);
@@ -199,6 +204,9 @@ pub(crate) fn session_wire_payload(
         "rich": true,
         "pinned": pinned,
     });
+    if corral_core::paths::is_coco_workspace_cwd(&s.cwd) {
+        obj["scope"] = json!("coco");
+    }
     if let Some(run) = active_run.filter(|r| r.is_actively_executing()) {
         obj["delegated_run"] = json!(run);
     }
@@ -291,6 +299,23 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
         .unwrap_or(0);
     let cap = if req_limit > 0 { req_limit } else { 250 };
 
+    let scope_param = params
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let only_coco = scope_param.eq_ignore_ascii_case("coco");
+    let include_all_scopes = scope_param.eq_ignore_ascii_case("all");
+    let scope_matches = |cwd: &str| -> bool {
+        let is_coco = corral_core::paths::is_coco_workspace_cwd(cwd);
+        if only_coco {
+            is_coco
+        } else if include_all_scopes {
+            true
+        } else {
+            !is_coco
+        }
+    };
     let since_version_param = params
         .get("since_version")
         .and_then(Value::as_str)
@@ -299,7 +324,9 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
         && !live_only
         && req_limit == 0
         && params.get("retained_keys").is_none()
-        && since_version_param.is_empty();
+        && since_version_param.is_empty()
+        && !only_coco
+        && !include_all_scopes;
 
     let hosted = crate::rpc::cached_hosted_tmux_sessions(false);
     let default_sig = if is_default_poll {
@@ -341,7 +368,10 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
             }
             if let Some(s) = search_svc.find_existing_snapshot_session(pk) {
                 let short_key = format!("{}:{}", s.source, s.short_id);
-                if visible(&s.source) && !is_session_tombstoned(&s.key(), &short_key) {
+                if visible(&s.source)
+                    && scope_matches(&s.cwd)
+                    && !is_session_tombstoned(&s.key(), &short_key)
+                {
                     present.insert(s.key());
                     snap.sessions.entry(s.source.clone()).or_default().push(s);
                 }
@@ -371,7 +401,7 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
     let mut all_rows: Vec<&corral_core::snapshot::SnapshotSession> =
         if let Some(ref full) = catalog_owned {
             full.iter()
-                .filter(|s| visible(&s.source))
+                .filter(|s| visible(&s.source) && scope_matches(&s.cwd))
                 .filter(|s| {
                     let short_key = format!("{}:{}", s.source, s.short_id);
                     !is_session_tombstoned(&s.key(), &short_key)
@@ -382,7 +412,7 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
             snap.sessions
                 .values()
                 .flatten()
-                .filter(|s| visible(&s.source))
+                .filter(|s| visible(&s.source) && scope_matches(&s.cwd))
                 .filter(|s| {
                     let short_key = format!("{}:{}", s.source, s.short_id);
                     !is_session_tombstoned(&s.key(), &short_key)
@@ -536,7 +566,7 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
         );
         let found_payloads: Vec<Value> = found_sessions
             .iter()
-            .filter(|s| visible(&s.source))
+            .filter(|s| visible(&s.source) && scope_matches(&s.cwd))
             .map(|s| {
                 session_wire_payload(
                     s,

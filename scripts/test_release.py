@@ -138,5 +138,48 @@ class CoupledReleaseTests(unittest.TestCase):
                 self.assertTrue(report["components"][comp]["version_mismatch"])
 
 
+
+class ShipCommandTests(unittest.TestCase):
+    def test_ship_runs_sync_start_wait_and_summary(self) -> None:
+        fake_state = {"id": "20261219-001", "status": "succeeded", "workspace": "/tmp/fake"}
+        with patch.object(release, "sync_deps", return_value={"updated": []}) as mock_sync,                 patch.object(release, "start", return_value={"release": "20261219-001", "status": "running", "phases": {"cli.build": "running"}}) as mock_start,                 patch.object(release, "latest_state", return_value=fake_state),                 patch.object(release, "wait", return_value={"release": "20261219-001", "status": "succeeded", "phases": {"cli.build": "succeeded 10s"}}) as mock_wait,                 patch.object(release, "summary", return_value={"release": "20261219-001", "status": "succeeded", "versions": {"cli": "1.2.0"}, "links": {"cli": "https://example.com"}}),                 patch.object(release, "emit") as mock_emit:
+            code = release.main(["ship", "--sync-deps", "--timeout", "60"])
+
+        self.assertEqual(code, 0)
+        mock_sync.assert_called_once_with(commit=True, use_tag=False, no_fetch=False, dry_run=False)
+        mock_start.assert_called_once()
+        mock_wait.assert_called_once()
+        emitted = mock_emit.call_args.args[0]
+        self.assertEqual(emitted["status"], "succeeded")
+        self.assertEqual(emitted["versions"], {"cli": "1.2.0"})
+        self.assertEqual(emitted["sync_deps"], {"updated": []})
+
+    def test_ship_returns_nonzero_on_lane_failure(self) -> None:
+        fake_state = {"id": "20261219-002", "status": "failed", "workspace": "/tmp/fake"}
+        with patch.object(release, "start", return_value={"release": "20261219-002", "status": "running", "phases": {}}),                 patch.object(release, "latest_state", return_value=fake_state),                 patch.object(release, "wait", return_value={"release": "20261219-002", "status": "failed", "failed": [{"phase": "cli.gate"}]}),                 patch.object(release, "emit") as mock_emit:
+            code = release.main(["ship", "--timeout", "60"])
+
+        self.assertEqual(code, 1)
+        emitted = mock_emit.call_args.args[0]
+        self.assertEqual(emitted["status"], "failed")
+        self.assertEqual(emitted["failed"], [{"phase": "cli.gate"}])
+
+    def test_ship_rehearse_forwards_rehearse_and_dry_run_sync(self) -> None:
+        fake_state = {"id": "20261219-003", "status": "succeeded", "workspace": "/tmp/fake"}
+        with patch.object(release, "sync_deps", return_value={"updated": []}) as mock_sync,                 patch.object(release, "start", return_value={"release": "20261219-003", "status": "running", "phases": {}}) as mock_start,                 patch.object(release, "latest_state", return_value=fake_state),                 patch.object(release, "wait", return_value={"release": "20261219-003", "status": "succeeded", "phases": {}}),                 patch.object(release, "summary", return_value={"release": "20261219-003", "status": "succeeded", "versions": {}}),                 patch.object(release, "emit"):
+            code = release.main(["ship", "--rehearse", "--sync-deps", "--timeout", "60"])
+
+        self.assertEqual(code, 0)
+        mock_sync.assert_called_once_with(commit=False, use_tag=False, no_fetch=False, dry_run=True)
+        self.assertTrue(mock_start.call_args.kwargs["rehearse"])
+
+    def test_ship_timeout_exits_nonzero_while_running(self) -> None:
+        fake_state = {"id": "20261219-004", "status": "running", "workspace": "/tmp/fake"}
+        with patch.object(release, "start", return_value={"release": "20261219-004", "status": "running", "phases": {}}),                 patch.object(release, "latest_state", return_value=fake_state),                 patch.object(release, "emit") as mock_emit:
+            code = release.main(["ship", "--timeout", "0"])
+
+        self.assertEqual(code, 1)
+        self.assertEqual(mock_emit.call_args.args[0]["status"], "running")
+
 if __name__ == "__main__":
     unittest.main()

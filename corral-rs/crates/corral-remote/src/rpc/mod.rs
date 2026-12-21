@@ -1,6 +1,9 @@
 //! Modular RPC dispatcher and `hello` capability negotiation for `corral-remote`.
 
+pub mod coco_memory;
+pub mod coco_timeline;
 pub mod layout;
+pub mod planner;
 pub mod plugins;
 pub mod search;
 pub mod session_actions;
@@ -802,6 +805,18 @@ pub fn is_readonly_rpc_method(method: &str) -> bool {
             | "plugin.watch"
             | "plugin.unwatch"
             | "plugin.doctor"
+            | "coco.memory.list"
+            | "coco.memory.search"
+            | "coco.memory.audit"
+            | "coco.jobs.list"
+            | "coco.jobs.get"
+            | "coco.thread.status"
+            | "coco.thread.events"
+            | "coco.thread.recall"
+            | "coco.matters.list"
+            | "coco.mutes.list"
+            | "planner.list"
+            | "planner.get"
             | "host.diagnose"
             | "command.status"
     ) || crate::plugin_rpc::is_readonly_plugin_method(method)
@@ -1091,6 +1106,19 @@ fn dispatch_rpc_inner(
     }
     if layout::handles_layout_method(method) {
         return Some(layout::handle_layout_rpc(req_id, method, params, ctx));
+    }
+    if coco_memory::handles_coco_memory_method(method) {
+        return Some(coco_memory::handle_coco_memory_rpc(
+            req_id, method, params, ctx,
+        ));
+    }
+    if coco_timeline::handles_coco_timeline_method(method) {
+        return Some(coco_timeline::handle_coco_timeline_rpc(
+            req_id, method, params, ctx,
+        ));
+    }
+    if planner::handles_planner_method(method) {
+        return Some(planner::handle_planner_rpc(req_id, method, params, ctx));
     }
     if let Some(resp) = search::handle_search_rpc(req_id.clone(), method, params, ctx) {
         return Some(resp);

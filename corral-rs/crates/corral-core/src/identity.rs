@@ -1144,6 +1144,10 @@ pub fn hosted_identity_bindings(
     ident: &str,
 ) -> (Vec<String>, Vec<String>) {
     match runtime {
+        "antigravity" => (
+            crate::model_switch::agy_state::bind(argv.to_vec(), ident),
+            Vec::new(),
+        ),
         "claude" => (
             crate::model_switch::claude_hook::bind(bind_claude_hosted_ident(argv, ident), ident),
             Vec::new(),

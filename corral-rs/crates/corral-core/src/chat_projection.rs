@@ -2,7 +2,8 @@
 //! messages to their own wire format or renderer without parsing events again.
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 const MAX_TEXT_CHARS: usize = 40_000;
 const MAX_DETAIL_CHARS: usize = 4_000;
@@ -533,6 +534,262 @@ pub struct ProjectedMessage {
     pub tools: Vec<ProjectedTool>,
 }
 
+impl ProjectedTool {
+    /// Converts this projected tool call into the shared Apple/remote wire JSON shape.
+    pub fn to_wire_value(&self, include_bodies: bool) -> Value {
+        let has_detail = !self.detail.is_empty() || !self.output.is_empty();
+        let mut obj = json!({
+            "id": self.id,
+            "name": self.name,
+            "kind": self.kind,
+            "summary": self.summary,
+            "has_detail": has_detail,
+        });
+        if self.kind == "question" {
+            obj["status"] = json!(self.status);
+            if !self.options.is_empty() {
+                obj["options"] = json!(self.options);
+            }
+            if !self.questions.is_empty() {
+                obj["questions"] = json!(self.questions);
+            }
+            if !self.detail.is_empty() {
+                obj["detail"] = json!(self.detail);
+            }
+        }
+        if include_bodies {
+            if !self.detail.is_empty() {
+                obj["detail"] = json!(self.detail);
+            }
+            if !self.output.is_empty() {
+                obj["output"] = json!(self.output);
+            }
+            if !self.questions_meta.is_empty() {
+                obj["questions_meta"] = json!(self.questions_meta);
+            }
+        }
+        obj
+    }
+}
+
+impl ProjectedMessage {
+    /// Converts this projected message into the shared Apple/remote wire JSON shape.
+    pub fn to_wire_value(&self, include_bodies: bool) -> Value {
+        let mut obj = json!({
+            "seq": self.seq,
+            "role": self.role,
+        });
+        if !self.text.is_empty() {
+            obj["text"] = json!(self.text);
+        }
+        if let Some(ts) = self.ts {
+            obj["ts"] = json!(ts);
+        }
+        if !self.tools.is_empty() {
+            const MAX_WIRE_TOOLS: usize = 32;
+            if !include_bodies && self.tools.len() > MAX_WIRE_TOOLS {
+                let head = MAX_WIRE_TOOLS - 8;
+                let total = self.tools.len();
+                let mut tools: Vec<Value> = Vec::with_capacity(MAX_WIRE_TOOLS);
+                for t in &self.tools[..head] {
+                    tools.push(t.to_wire_value(false));
+                }
+                for t in &self.tools[total - 8..] {
+                    tools.push(t.to_wire_value(false));
+                }
+                obj["tools"] = json!(tools);
+                obj["tools_truncated"] = json!(total - MAX_WIRE_TOOLS);
+            } else {
+                let tools: Vec<Value> = self
+                    .tools
+                    .iter()
+                    .map(|t| t.to_wire_value(include_bodies))
+                    .collect();
+                obj["tools"] = json!(tools);
+            }
+        }
+        obj
+    }
+}
+
+/// Loaded conversation transcript and optional activity revision.
+pub struct LoadedConversation {
+    pub messages: Vec<ProjectedMessage>,
+    pub revision: String,
+}
+
+fn file_meta_sig(path: &Path) -> u64 {
+    let Ok(m) = std::fs::metadata(path) else {
+        return 0;
+    };
+    let nanos = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mix = nanos ^ m.len().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if mix == 0 {
+        1
+    } else {
+        mix
+    }
+}
+
+/// Resolves Antigravity's companion SQLite DB (`<root>/conversations/<cid>.db`)
+/// from a brain artifact path (`<root>/brain/<cid>/...`).
+pub fn antigravity_companion_db(path: &Path) -> Option<PathBuf> {
+    let item = path.parent()?.parent()?.parent()?;
+    let brain = item.parent()?;
+    if brain.file_name()? != "brain" {
+        return None;
+    }
+    let mut name = item.file_name()?.to_os_string();
+    name.push(".db");
+    Some(brain.parent()?.join("conversations").join(name))
+}
+
+/// Fast backing-file freshness fingerprint for an open conversation transcript.
+///
+/// Includes SQLite `-wal`/`-shm` sidecars (Cursor) and Antigravity's companion
+/// `conversations/<cid>.db` (+ `-wal`). Returns `0` for shared-DB runtimes (`opencode`)
+/// so writes from unrelated sessions never falsely invalidate an open OpenCode pane.
+pub fn conversation_file_fingerprint(runtime: &str, path_str: &str) -> u64 {
+    if runtime == "opencode" || path_str.is_empty() {
+        return 0;
+    }
+    let path = Path::new(path_str);
+    let main_sig = file_meta_sig(path);
+    let wal_sig = file_meta_sig(Path::new(&format!("{path_str}-wal")));
+    let shm_sig = file_meta_sig(Path::new(&format!("{path_str}-shm")));
+    let (comp_sig, comp_wal_sig) = if let Some(db) = antigravity_companion_db(path) {
+        let db_raw = db.to_string_lossy();
+        (
+            file_meta_sig(&db),
+            file_meta_sig(Path::new(&format!("{db_raw}-wal"))),
+        )
+    } else {
+        (0, 0)
+    };
+    if main_sig == 0 && wal_sig == 0 && comp_sig == 0 && comp_wal_sig == 0 {
+        return 0;
+    }
+    let combined = main_sig
+        ^ wal_sig.rotate_left(13)
+        ^ shm_sig.rotate_left(27)
+        ^ comp_sig.rotate_left(39)
+        ^ comp_wal_sig.rotate_left(51);
+    if combined == 0 {
+        1
+    } else {
+        combined
+    }
+}
+
+/// Loads conversation messages for a resolved `SessionInfo` via `seshkit_core::activity::read_activity`
+/// (falling back to `seshkit_core::transcript::load_events` only when `read_activity` fails).
+pub fn load_session_conversation_from_info(
+    info: &seshkit_core::models::SessionInfo,
+    output_limit: usize,
+) -> Result<LoadedConversation, String> {
+    if let Ok(snap) =
+        seshkit_core::activity::read_activity(&info.source, &info.id, Path::new(&info.path))
+    {
+        if let Ok(val) = serde_json::to_value(&snap) {
+            let revision = val
+                .get("revision")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let events = val
+                .get("events")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            return Ok(LoadedConversation {
+                messages: project_activity(&info.source, events, output_limit),
+                revision,
+            });
+        }
+    }
+    let events = seshkit_core::transcript::load_events(info).map_err(|e| e.message)?;
+    Ok(LoadedConversation {
+        messages: project_transcript(&events),
+        revision: String::new(),
+    })
+}
+
+/// Loads conversation messages in-process by `(runtime, session_id, path)`.
+///
+/// Primary path is `seshkit_core::activity::read_activity` so tool-call capsules and
+/// thinking filtering match Mac/iPhone exactly; whenever `read_activity` returns a
+/// non-empty `events` array it never falls through to `read_history`.
+pub fn load_session_conversation(
+    runtime: &str,
+    session_id: &str,
+    path: &str,
+    output_limit: usize,
+) -> Option<LoadedConversation> {
+    if !path.is_empty() {
+        if let Ok(snap) =
+            seshkit_core::activity::read_activity(runtime, session_id, Path::new(path))
+        {
+            if let Ok(val) = serde_json::to_value(&snap) {
+                let revision = val
+                    .get("revision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(events) = val.get("events").and_then(Value::as_array) {
+                    let projected = project_activity(runtime, events, output_limit);
+                    if !projected.is_empty() || !events.is_empty() {
+                        return Some(LoadedConversation {
+                            messages: projected,
+                            revision,
+                        });
+                    }
+                }
+            }
+        }
+        if let Ok(msgs) = seshkit_core::commands::read_history(runtime, session_id, path, false) {
+            let mut seq = 0usize;
+            let out: Vec<ProjectedMessage> = msgs
+                .into_iter()
+                .filter(|m| !m.text.trim().is_empty())
+                .map(|m| {
+                    seq += 1;
+                    let role = match m.role {
+                        "user" => "user",
+                        _ => "assistant",
+                    };
+                    ProjectedMessage {
+                        seq,
+                        role,
+                        text: m.text,
+                        ts: m.timestamp,
+                        tools: Vec::new(),
+                    }
+                })
+                .collect();
+            if !out.is_empty() {
+                return Some(LoadedConversation {
+                    messages: out,
+                    revision: String::new(),
+                });
+            }
+        }
+    }
+
+    let opts = seshkit_core::parsers::ScanOptions {
+        limit: 500,
+        include_missing_cwd: true,
+        home: crate::paths::home_dir(),
+    };
+    let sref = format!("{runtime}:{session_id}");
+    let info = seshkit_core::commands::resolve_ref(&sref, &opts).ok()?;
+    load_session_conversation_from_info(&info, output_limit).ok()
+}
+
 fn typed_group_key(ev: &Value, runtime: &str) -> String {
     if matches!(runtime, "pi" | "antigravity") {
         if let Some(mid) = ev
@@ -1025,4 +1282,119 @@ pub fn project_transcript(
     }
 
     messages
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn conversation_fingerprint_tracks_antigravity_companion_db_and_skips_opencode() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("corral-chat-fp-{nanos}"));
+        let cid = "4de6e32d-0414-422d-ba70-70d383282c01";
+        let artifact = root
+            .join("brain")
+            .join(cid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let conv_dir = root.join("conversations");
+        std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::write(&artifact, b"{}\n").unwrap();
+        let db = conv_dir.join(format!("{cid}.db"));
+        std::fs::write(&db, b"v1").unwrap();
+
+        assert_eq!(antigravity_companion_db(&artifact), Some(db.clone()));
+        let fp1 = conversation_file_fingerprint("antigravity", artifact.to_str().unwrap());
+        assert_ne!(fp1, 0);
+
+        std::fs::write(&db, b"version-2-longer").unwrap();
+        let fp2 = conversation_file_fingerprint("antigravity", artifact.to_str().unwrap());
+        assert_ne!(fp2, fp1);
+
+        let wal = conv_dir.join(format!("{cid}.db-wal"));
+        std::fs::write(&wal, b"wal-bytes").unwrap();
+        let fp3 = conversation_file_fingerprint("antigravity", artifact.to_str().unwrap());
+        assert_ne!(fp3, fp2);
+
+        assert_eq!(
+            conversation_file_fingerprint("opencode", db.to_str().unwrap()),
+            0
+        );
+        assert_eq!(conversation_file_fingerprint("claude", ""), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antigravity_thinking_only_events_do_not_leak_assistant_text() {
+        let events = [
+            json!({"type": "user_message", "message_id": "u1", "text": "status?"}),
+            json!({"type": "thinking", "message_id": "a1", "text": "Thought for 8s, 556 tokens"}),
+        ];
+        let msgs = project_activity("antigravity", &events, MAX_OUTPUT_CHARS);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].text, "status?");
+    }
+
+    #[test]
+    fn load_session_conversation_reads_synthetic_claude_jsonl_without_thinking_leak() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("corral-claude-load-{nanos}.jsonl"));
+        let lines = [
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "timestamp": "2026-12-21T02:00:00Z",
+                "message": {"role": "user", "content": "check version"}
+            })
+            .to_string(),
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "timestamp": "2026-12-21T02:00:05Z",
+                "message": {
+                    "role": "assistant",
+                    "model": "custom-proxy-model",
+                    "content": [
+                        {"type": "thinking", "thinking": "internal chain"},
+                        {"type": "text", "text": "Version is 1.1.2."}
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+        let loaded = load_session_conversation(
+            "claude",
+            "synth-claude-1",
+            path.to_str().unwrap(),
+            MAX_OUTPUT_CHARS,
+        )
+        .expect("expected loaded conversation");
+        assert!(loaded
+            .messages
+            .iter()
+            .any(|m| m.text.contains("check version")));
+        assert!(loaded
+            .messages
+            .iter()
+            .any(|m| m.text.contains("Version is 1.1.2.")));
+        assert!(loaded
+            .messages
+            .iter()
+            .all(|m| !m.text.contains("internal chain")));
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

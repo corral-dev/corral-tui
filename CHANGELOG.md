@@ -6,6 +6,22 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.1.3
+
+### English
+
+- Added native interactive question cards and a unified question engine in terminal Chat mode, moved the model chip to the top-right beside the working indicator, and unified chat steering without VT screen scraping.
+- Animated regular and Smart Session List row changes in the TUI while preserving scroll anchors and click targets, and kept newly created Smart Session List sessions visible with improved ordering and filtering.
+- Added Coco personal assistant timeline, shared memory, and proactive daemon tick support (`corral coco`, `corral memory`), plus `corral planner` real run orchestration and parallel worktree merge.
+- Improved live model tracking and push updates across runtimes (including Antigravity Orchestrator detection and stale-alias guards), and fixed hosted tmux runtime filtering, full-text search metadata fallback, and workspace file listing environment isolation.
+
+### 简体中文
+
+- 终端聊天模式新增原生交互式提问卡片与统一提问引擎，将模型按钮移至输入框右上角并与工作状态同行展示，同时统一聊天引导输入并移除 VT 屏幕抓取逻辑。
+- 为 TUI 普通会话列表与智能会话列表补充平滑增删重排动画（保持滚动锚点与点击目标稳定），并修复新建智能会话可见性、排序与筛选一致性问题。
+- 新增 Coco 个人助手时间线、共享记忆与守护进程主动巡检能力（`corral coco`、`corral memory`），并打通 `corral planner` 真实运行编排与并行 worktree 合并流程。
+- 强化跨运行时实时模型跟踪与推送更新（含 Antigravity Orchestrator 识别与过期别名防护），并修复托管 tmux 运行时筛选、全文搜索元数据回退及工作区文件列表环境变量隔离问题。
+
 ## 1.1.2
 
 ### English

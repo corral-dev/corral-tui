@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub(crate) mod agy_state;
 pub mod claude_hook;
 mod claude_tui;
 mod discovery;
@@ -548,6 +549,27 @@ pub fn resolve_session_model_with_overrides_path(
         return (None, None);
     }
     if let Some((m, e)) = session_store::selection(&rt, id, history_path) {
+        if e.is_none() && rt == "claude" {
+            let key = format!("{rt}:{id}");
+            let map = load_overrides_from(overrides_file);
+            let override_effort = map.get(&key).and_then(|entry| {
+                let model_matches = entry
+                    .model
+                    .as_deref()
+                    .is_none_or(|om| om.eq_ignore_ascii_case(&m));
+                model_matches.then(|| entry.effort.clone()).flatten()
+            });
+            let fallback_effort = override_effort.or_else(|| {
+                let (def_m, def_e) =
+                    resolve_runtime_default_model_from("claude", &crate::paths::home_dir());
+                def_m
+                    .as_deref()
+                    .is_none_or(|dm| dm.eq_ignore_ascii_case(&m))
+                    .then_some(def_e)
+                    .flatten()
+            });
+            return (Some(m), fallback_effort);
+        }
         return (Some(m), e);
     }
     let key = format!("{rt}:{}", id);
@@ -805,14 +827,26 @@ pub fn normalize_selection(
                 for entry in catalog {
                     if entry.id.eq_ignore_ascii_case(&low) || entry.label.eq_ignore_ascii_case(&low)
                     {
-                        return (Some(entry.id.clone()), clean_e);
+                        let sanitized_e = if entry.efforts.is_empty() {
+                            None
+                        } else {
+                            clean_e.filter(|e| {
+                                entry.efforts.iter().any(|lv| lv.eq_ignore_ascii_case(e))
+                            })
+                        };
+                        return (Some(entry.id.clone()), sanitized_e);
                     }
                     for (v_eff, v_slug) in &entry.variant_ids {
                         if v_slug.eq_ignore_ascii_case(&low) {
-                            return (
-                                Some(entry.id.clone()),
-                                clean_e.or_else(|| Some(v_eff.to_ascii_lowercase())),
-                            );
+                            let resolved_e = clean_e.or_else(|| Some(v_eff.to_ascii_lowercase()));
+                            let sanitized_e = if entry.efforts.is_empty() {
+                                None
+                            } else {
+                                resolved_e.filter(|e| {
+                                    entry.efforts.iter().any(|lv| lv.eq_ignore_ascii_case(e))
+                                })
+                            };
+                            return (Some(entry.id.clone()), sanitized_e);
                         }
                     }
                 }
@@ -845,23 +879,51 @@ pub fn normalize_selection(
             let low = cur_m.to_ascii_lowercase();
             for entry in catalog {
                 if entry.id.eq_ignore_ascii_case(&low) {
-                    return (Some(entry.id.clone()), clean_e);
+                    let sanitized_e = if entry.efforts.is_empty() {
+                        None
+                    } else {
+                        clean_e
+                            .filter(|e| entry.efforts.iter().any(|lv| lv.eq_ignore_ascii_case(e)))
+                    };
+                    return (Some(entry.id.clone()), sanitized_e);
                 }
             }
             if !cur_m.contains('/') {
                 let suffix = format!("/{low}");
-                let matches: Vec<&str> = catalog
+                let matches: Vec<&ModelOption> = catalog
                     .iter()
                     .filter(|e| e.id.to_ascii_lowercase().ends_with(&suffix))
-                    .map(|e| e.id.as_str())
                     .collect();
                 if matches.len() == 1 {
-                    return (Some(matches[0].to_string()), clean_e);
+                    let entry = matches[0];
+                    let sanitized_e = if entry.efforts.is_empty() {
+                        None
+                    } else {
+                        clean_e
+                            .filter(|e| entry.efforts.iter().any(|lv| lv.eq_ignore_ascii_case(e)))
+                    };
+                    return (Some(entry.id.clone()), sanitized_e);
                 }
             }
             (clean_m, clean_e)
         }
-        _ => (clean_m, clean_e),
+        _ => {
+            if let Some(ref cm) = clean_m {
+                if let Some(entry) = catalog
+                    .iter()
+                    .find(|e| e.id.eq_ignore_ascii_case(cm) || e.label.eq_ignore_ascii_case(cm))
+                {
+                    let sanitized_e = if entry.efforts.is_empty() {
+                        None
+                    } else {
+                        clean_e
+                            .filter(|e| entry.efforts.iter().any(|lv| lv.eq_ignore_ascii_case(e)))
+                    };
+                    return (Some(entry.id.clone()), sanitized_e);
+                }
+            }
+            (clean_m, clean_e)
+        }
     }
 }
 
@@ -1127,8 +1189,38 @@ pub fn set_session_model(
     let (req_model, req_effort) =
         normalize_selection(&rt, model.as_deref(), effort.as_deref(), &catalog);
 
+    let model_changed = match (req_model.as_deref(), cur_model.as_deref()) {
+        (Some(rm), Some(cm)) => !rm.eq_ignore_ascii_case(cm),
+        (Some(_), None) => true,
+        _ => false,
+    };
     let effective_model = req_model.clone().or(cur_model);
-    let effective_effort = req_effort.clone().or(cur_effort);
+    let target_entry = effective_model
+        .as_deref()
+        .and_then(|m| catalog.iter().find(|c| c.id.eq_ignore_ascii_case(m)));
+    let effective_effort = if let Some(e) = req_effort.clone() {
+        if target_entry.is_some_and(|entry| entry.efforts.is_empty()) {
+            None
+        } else {
+            Some(e)
+        }
+    } else if let Some(entry) = target_entry {
+        if entry.efforts.is_empty() {
+            None
+        } else if let Some(ce) =
+            cur_effort.filter(|e| entry.efforts.iter().any(|lv| lv.eq_ignore_ascii_case(e)))
+        {
+            Some(ce)
+        } else if model_changed {
+            entry.default_effort.clone()
+        } else {
+            None
+        }
+    } else if model_changed {
+        None
+    } else {
+        cur_effort
+    };
 
     // Reject Pi reasoning levels not advertised for the target model.
     if rt == "pi" {

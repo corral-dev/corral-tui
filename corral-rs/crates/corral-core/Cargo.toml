@@ -3,7 +3,7 @@ name = "corral-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 description = "Core pure-Rust domain library for Corral (paths, snapshot schema, scanner, seshctl-core control & locking)"
 
 [features]
