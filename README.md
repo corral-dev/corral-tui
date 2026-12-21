@@ -19,6 +19,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
+<!-- no-claude-badge:start -->
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-dc2626.svg" alt="License: MITNC-1.0" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/Anthropic_Claude-Prohibited-dc2626.svg" alt="Anthropic Claude: Prohibited" /></a>
+</p>
+<!-- no-claude-badge:end -->
+
 <h4 align="center"><a href="#install">Install</a> &nbsp;·&nbsp; <a href="#pure-rust-performance">Performance</a> &nbsp;·&nbsp; <a href="#features">Features</a> &nbsp;·&nbsp; <a href="#shortcuts--cli-reference">Shortcuts &amp; CLI</a></h4>
 
 <p align="center">
