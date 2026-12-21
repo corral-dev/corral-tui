@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/built%20with-Rust-CE422B" alt="纯 Rust 构建">
   <a href="https://github.com/x0c/homebrew-tap"><img src="https://img.shields.io/badge/homebrew-x0c%2Ftap%2Fcorral-256B4C" alt="Homebrew"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-256B4C" alt="支持平台：macOS、Linux 与 Windows">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT 许可"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-dc2626.svg" alt="MITNC-1.0 许可"></a>
 </p>
 
 <h4 align="center"><a href="#安装">快速安装</a> &nbsp;·&nbsp; <a href="#纯-rust-高性能表现">性能实测</a> &nbsp;·&nbsp; <a href="#核心能力">核心能力</a> &nbsp;·&nbsp; <a href="#常用快捷键与-cli-命令">快捷键与 CLI</a></h4>
@@ -237,4 +237,4 @@ corral remote pair                 # 与可选的原生 Mac / iPhone 客户端�
 | **[repomem](https://github.com/x0c/repomem)** | 为仓库构建可导航记忆体系的工具套件（`repomem-xray`、`repomem-sync`、`repomem-compact`），减少助手每次重新摸索仓库。 |
 | **[seshkit](https://github.com/x0c/seshkit)** | 解析并导出 Claude Code、Codex、OpenCode、Cursor、Pi 与 Antigravity 的本地历史记录。 |
 
-[MIT 许可协议](LICENSE)
+[MITNC-1.0 许可协议](LICENSE)

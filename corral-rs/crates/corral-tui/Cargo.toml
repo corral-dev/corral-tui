@@ -3,7 +3,7 @@ name = "corral-tui"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Modern event-driven Rust TUI for Corral (Ratatui + Tokio + VT100 + kqueue + embedded seshkit-core)"
 
 [[bin]]

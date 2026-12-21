@@ -3,7 +3,7 @@ name = "corral-remote"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Pure-Rust high-availability WebSocket/UDS remote gateway, E2E crypto, and worker for Corral (zero PyO3)"
 
 [dependencies]
