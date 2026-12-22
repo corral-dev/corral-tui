@@ -30,12 +30,11 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif">
-    <img src="docs/screenshots/demo-light.gif" alt="Filter sessions by “login”, select Claude and Codex, then press Enter to open them side by side in Corral." width="100%">
+    <img src="docs/screenshots/demo-light.gif" alt="Corral groups sessions by topic, searches conversations, jumps to a prompt, switches between Chat and TUI, prepares a handoff to Codex, and opens two sessions side by side." width="100%">
   </picture>
 </p>
 <p align="center">
-  <strong>One bug. Two agents. One terminal.</strong><br>
-  <sub>MP4 with sound (15s): <a href="https://raw.githubusercontent.com/corral-dev/corral-tui/main/docs/screenshots/demo-dark.mp4">Dark</a> · <a href="https://raw.githubusercontent.com/corral-dev/corral-tui/main/docs/screenshots/demo-light.mp4">Light</a></sub>
+  <a href="https://raw.githubusercontent.com/corral-dev/corral-tui/main/docs/screenshots/corral-tour.mp4"><strong>Watch the 30-second tour with sound</strong></a> · <sub>MP4 · 1080p · 60 fps</sub>
 </p>
 
 ---
