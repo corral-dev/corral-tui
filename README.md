@@ -30,11 +30,12 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif">
-    <img src="docs/screenshots/demo-light.gif" alt="Corral daily terminal workflow: click + New session to launch a live coding agent into the sidebar, then click + New pane to split side-by-side with a live terminal" width="100%">
+    <img src="docs/screenshots/demo-light.gif" alt="Filter sessions by “login”, select Claude and Codex, then press Enter to open them side by side in Corral." width="100%">
   </picture>
 </p>
 <p align="center">
-  <sub>Core daily journey: live terminal workspace → click <code>+ New session</code> to spawn a live agent into the sidebar → click <code>+ New pane → Terminal</code> for side-by-side split panes.</sub>
+  <strong>One bug. Two agents. One terminal.</strong><br>
+  <sub>MP4 with sound (15s): <a href="https://raw.githubusercontent.com/corral-dev/corral-tui/main/docs/screenshots/demo-dark.mp4">Dark</a> · <a href="https://raw.githubusercontent.com/corral-dev/corral-tui/main/docs/screenshots/demo-light.mp4">Light</a></sub>
 </p>
 
 ---

@@ -24,11 +24,12 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif">
-    <img src="docs/screenshots/demo-light.gif" alt="Corral 终端日常主力工作流：点击 + New session 在侧边栏拉起实时编程助手会话，再点击 + New pane 并排打开实时终端分屏" width="100%">
+    <img src="docs/screenshots/demo-light.gif" alt="输入 login 筛选会话，选中 Claude 和 Codex，按回车在 Corral 里并排打开两个会话。" width="100%">
   </picture>
 </p>
 <p align="center">
-  <sub>日常主力旅程：实时终端工作台 → 点击 <code>+ New session</code> 拉起新会话并加入侧边栏 → 点击 <code>+ New pane → Terminal</code> 并排实时分屏。</sub>
+  <strong>一个终端，两个助手，一起排查登录问题。</strong><br>
+  <sub>有声版 MP4（15 秒）：<a href="https://raw.githubusercontent.com/corral-dev/corral-tui/main/docs/screenshots/demo-dark.mp4">深色</a> · <a href="https://raw.githubusercontent.com/corral-dev/corral-tui/main/docs/screenshots/demo-light.mp4">浅色</a></sub>
 </p>
 
 ---
