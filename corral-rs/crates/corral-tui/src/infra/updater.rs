@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const DEFAULT_RELEASE_REPO: &str = "corral-dev/corral-tui";
+const DEFAULT_RELEASE_REPO: &str = crate::core::REPO_SLUG;
 const STAGING_DIR_NAME: &str = "update-staging";
 const STAGED_META_FILE: &str = "staged.json";
 

@@ -185,12 +185,12 @@ fn subswap_quotas_modal_entry_points_scrolling_refresh_and_swr_work() {
         app.top_modal(),
         Some(Modal::Settings { cursor: 0 })
     ));
-    for _ in 0..5 {
+    for _ in 0..6 {
         app.update(key(KeyCode::Down, KeyModifiers::NONE));
     }
     assert!(matches!(
         app.top_modal(),
-        Some(Modal::Settings { cursor: 5 })
+        Some(Modal::Settings { cursor: 6 })
     ));
     app.update(key(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(app.top_modal(), Some(Modal::Quotas { .. })));
@@ -290,6 +290,16 @@ fn chat_mode_renders_tool_capsule_and_opens_two_level_tool_activity_modal() {
     app.show_agent_activity = true;
     app.open_single_pane("claude:demo-auth", true);
     app.base_focus = crate::app::state::BaseFocus::Pane(0);
+    for tool in app
+        .conversations
+        .get_mut("claude:demo-login")
+        .unwrap()
+        .iter_mut()
+        .flat_map(|m| m.tools.iter_mut())
+    {
+        tool.status = "failed".into();
+        tool.output = "FAIL auth\n- old lock\n+ new lock".into();
+    }
 
     let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
     term.draw(|f| {
@@ -306,6 +316,19 @@ fn chat_mode_renders_tool_capsule_and_opens_two_level_tool_activity_modal() {
         !app.hits.chat_tool_capsule_rects.is_empty(),
         "visible tool capsule should register clickable hit rect"
     );
+    let buf = term.backend().buffer();
+    let (capsule_rect, _, _) = app.hits.chat_tool_capsule_rects[0];
+    let capsule_row: String = (capsule_rect.x..capsule_rect.right())
+        .map(|x| buf[(x, capsule_rect.y)].symbol())
+        .collect();
+    assert!(
+        capsule_row.contains("step") && capsule_row.contains('▸') && !capsule_row.contains('·'),
+        "tool capsule should show only minimal 'N steps ▸' without tool breakdown: {capsule_row:?}"
+    );
+    let glyph_x = (capsule_rect.x..capsule_rect.right())
+        .find(|&x| buf[(x, capsule_rect.y)].symbol() == "⚠")
+        .expect("warning glyph");
+    assert_eq!(buf[(glyph_x, capsule_rect.y)].fg, app.palette.muted);
 
     // Clicking a tool capsule opens Modal::ToolActivity at Level 1 (list)
     let (cap_rect, pane_idx, _group_idx) = app.hits.chat_tool_capsule_rects[0];
@@ -327,6 +350,15 @@ fn chat_mode_renders_tool_capsule_and_opens_two_level_tool_activity_modal() {
         ui::render(f, &mut app);
     })
     .unwrap();
+    let modal = app.hits.modal_rect;
+    let buf = term.backend().buffer();
+    let glyph_row = (modal.y..modal.bottom())
+        .find(|&y| (modal.x..modal.right()).any(|x| buf[(x, y)].symbol() == "⚠"))
+        .expect("warning glyph row");
+    let glyph_x = (modal.x..modal.right())
+        .find(|&x| buf[(x, glyph_row)].symbol() == "⚠")
+        .unwrap();
+    assert_eq!(buf[(glyph_x, glyph_row)].fg, app.palette.muted);
 
     // Enter drills into Level 2 (detail)
     app.update(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -341,6 +373,25 @@ fn chat_mode_renders_tool_capsule_and_opens_two_level_tool_activity_modal() {
         ui::render(f, &mut app);
     })
     .unwrap();
+    let modal = app.hits.modal_rect;
+    let buf = term.backend().buffer();
+    let find = |needle: &str| {
+        (modal.y..modal.bottom()).find_map(|y| {
+            let row: String = (modal.x..modal.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect();
+            let i = row.find(needle)?;
+            Some((modal.x + row[..i].chars().count() as u16, y))
+        })
+    };
+    let (x, y) = find("Output").expect("Output heading");
+    assert_eq!(buf[(x, y)].fg, app.palette.primary);
+    let (x, y) = find("FAIL auth").expect("normal output");
+    assert_eq!(buf[(x, y)].fg, app.palette.foreground);
+    let (x, y) = find("- old lock").expect("removed line");
+    assert_eq!(buf[(x, y)].fg, app.palette.error);
+    let (x, y) = find("+ new lock").expect("added line");
+    assert_eq!(buf[(x, y)].fg, app.palette.success);
 
     // Esc returns from Level 2 to Level 1; second Esc closes modal
     app.update(key(KeyCode::Esc, KeyModifiers::NONE));
@@ -402,6 +453,15 @@ fn chat_and_tui_toggle_via_footer_click_and_settings_persistence() {
     assert!(eff_act
         .iter()
         .any(|e| matches!(e, Effect::SetShowAgentActivity(true))));
+
+    // Row 4 toggles Auto-collapse completed steps (defaults to true)
+    assert!(app.auto_collapse_completed_turns);
+    app.update(key(KeyCode::Down, KeyModifiers::NONE));
+    let eff_fold = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.auto_collapse_completed_turns);
+    assert!(eff_fold
+        .iter()
+        .any(|e| matches!(e, Effect::SetAutoCollapseCompletedTurns(false))));
 }
 
 #[test]
@@ -979,17 +1039,21 @@ fn chat_bottom_row_displays_model_effort_and_model_picker_switches_it() {
         all_text.push('\n');
     }
     assert!(
-        all_text.contains("Model & Reasoning Effort") && all_text.contains("Reasoning:"),
-        "ModelPicker modal should render title and reasoning effort selector"
+        all_text.contains("Model & Reasoning Effort") && all_text.contains("Reasoning"),
+        "ModelPicker modal should render title and reasoning effort column"
     );
 
-    // Move down to next model, press Right to change effort, press Enter to apply
+    // Move down to next model, press Right to focus Reasoning column, Down to change effort, Enter to apply
     let _ = app.update(Action::Key(KeyEvent::new(
         KeyCode::Down,
         KeyModifiers::NONE,
     )));
     let _ = app.update(Action::Key(KeyEvent::new(
         KeyCode::Right,
+        KeyModifiers::NONE,
+    )));
+    let _ = app.update(Action::Key(KeyEvent::new(
+        KeyCode::Down,
         KeyModifiers::NONE,
     )));
     let _ = app.update(Action::Key(KeyEvent::new(
@@ -1003,4 +1067,476 @@ fn chat_bottom_row_displays_model_effort_and_model_picker_switches_it() {
             || updated.effort.as_deref() != Some("high"),
         "applying ModelPicker should update demo session model/effort"
     );
+}
+
+#[test]
+fn chat_turn_fold_collapses_completed_turn_and_toggles_inline_via_mouse_and_keyboard() {
+    let mut app = make_demo_app();
+    app.show_agent_activity = true;
+    app.auto_collapse_completed_turns = true;
+    app.open_single_pane("claude:demo-auth", true);
+    let key_id = app.panes[0].session_key.clone();
+
+    app.conversations.insert(
+        key_id.clone(),
+        vec![
+            data::ConversationMessage {
+                role: "user".into(),
+                text: "Check auth bug".into(),
+                ts_epoch: Some(1_760_000_000.0),
+                turn_id: Some(1),
+                ..Default::default()
+            },
+            data::ConversationMessage {
+                role: "assistant".into(),
+                text: "Reading auth module.".into(),
+                ts_epoch: Some(1_760_000_002.0),
+                tools: vec![data::ToolCallItem {
+                    id: "t1".into(),
+                    name: "Read".into(),
+                    kind: "read".into(),
+                    summary: "Read auth.rs".into(),
+                    detail: "auth.rs".into(),
+                    status: "ok".into(),
+                    output: "ok".into(),
+                }],
+                turn_id: Some(1),
+                phase: Some("commentary".into()),
+                ..Default::default()
+            },
+            data::ConversationMessage {
+                role: "assistant".into(),
+                text: "Root cause fixed.".into(),
+                ts_epoch: Some(1_760_000_018.0),
+                turn_id: Some(1),
+                phase: Some("final".into()),
+                turn_duration_s: Some(18.0),
+                ..Default::default()
+            },
+        ],
+    );
+    *app.conv_generations.entry(key_id).or_insert(0) += 1;
+
+    let render_text = |app: &mut AppState| -> String {
+        let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+        term.draw(|f| {
+            ui::render(f, app);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let mut s = String::new();
+        for y in 0..32 {
+            for x in 0..110 {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    };
+
+    // 1. Collapsed by default: centered duration-only hairline divider + final answer visible; commentary hidden.
+    let collapsed = render_text(&mut app);
+    assert!(collapsed.contains("Root cause fixed."), "{collapsed}");
+    assert!(collapsed.contains("Worked for 18s ▸"), "{collapsed}");
+    let fold_line = collapsed
+        .lines()
+        .find(|l| l.contains("Worked for 18s ▸"))
+        .expect("collapsed Worked for divider line");
+    let (fold_left, fold_right) = fold_line.split_once("Worked for 18s ▸").unwrap();
+    assert!(
+        fold_left.contains('─') && fold_right.contains('─'),
+        "Worked for divider must have flanking hairline rules: {fold_line:?}"
+    );
+    let left_rules = fold_left.chars().filter(|&c| c == '─').count();
+    let right_rules = fold_right.chars().filter(|&c| c == '─').count();
+    assert!(
+        left_rules.abs_diff(right_rules) <= 1,
+        "Worked for divider rules should be centered: {fold_line:?}"
+    );
+    assert!(!collapsed.contains("update"), "{collapsed}");
+    assert!(!collapsed.contains("step"), "{collapsed}");
+    assert!(!collapsed.contains("Reading auth module."), "{collapsed}");
+    assert_eq!(app.panes[0].chat_turn_folds.len(), 1);
+    assert!(!app.panes[0].chat_turn_folds[0].expanded);
+    assert!(!app.panes[0].chat_turn_folds[0].is_bottom);
+    assert!(!app.hits.chat_turn_fold_rects.is_empty());
+
+    // 2. Clicking fold header expands inline without any left rail, exposing minimal tool capsule and bottom collapse divider.
+    let (fold_rect, _, _) = app.hits.chat_turn_fold_rects[0];
+    app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: fold_rect.x + 1,
+        row: fold_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let expanded = render_text(&mut app);
+    assert!(expanded.contains("Reading auth module."), "{expanded}");
+    assert!(expanded.contains("Worked for 18s ▾"), "{expanded}");
+    let exp_fold_line = expanded
+        .lines()
+        .find(|l| l.contains("Worked for 18s ▾"))
+        .expect("expanded Worked for divider line");
+    let (el, er) = exp_fold_line.split_once("Worked for 18s ▾").unwrap();
+    assert!(
+        el.contains('─') && er.contains('─'),
+        "expanded Worked for divider must have flanking hairline rules: {exp_fold_line:?}"
+    );
+    let collapse_line = expanded
+        .lines()
+        .find(|l| l.contains("Collapse ▴"))
+        .expect("bottom Collapse divider line");
+    let (cl, cr) = collapse_line.split_once("Collapse ▴").unwrap();
+    assert!(
+        cl.contains('─') && cr.contains('─'),
+        "bottom Collapse divider must have flanking hairline rules: {collapse_line:?}"
+    );
+    let step_line = expanded
+        .lines()
+        .find(|l| l.contains("1 step ▸"))
+        .expect("minimal 1 step capsule line");
+    assert!(
+        !step_line.contains('·') && !step_line.contains("read"),
+        "tool capsule must show only '1 step ▸' without tool breakdown: {step_line:?}"
+    );
+    let pane_text: String = expanded
+        .lines()
+        .take(25)
+        .map(|l| l.chars().skip(40).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!pane_text.contains('│'), "{pane_text}");
+    assert_eq!(app.panes[0].chat_turn_folds.len(), 2);
+    assert!(app.panes[0].chat_turn_folds[0].expanded);
+    assert!(!app.panes[0].chat_turn_folds[0].is_bottom);
+    assert!(app.panes[0].chat_turn_folds[1].expanded);
+    assert!(app.panes[0].chat_turn_folds[1].is_bottom);
+    assert!(!app.panes[0].chat_tool_groups.is_empty());
+
+    // 3. Clicking the bottom collapse control collapses the turn back to the single header row.
+    let (bottom_rect, _, _) = app
+        .hits
+        .chat_turn_fold_rects
+        .iter()
+        .copied()
+        .find(|&(_, _, fi)| fi == 1)
+        .expect("bottom collapse hit rect");
+    app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: bottom_rect.x + 1,
+        row: bottom_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let recollapsed = render_text(&mut app);
+    assert!(
+        !recollapsed.contains("Reading auth module."),
+        "{recollapsed}"
+    );
+    assert_eq!(app.panes[0].chat_turn_folds.len(), 1);
+    assert!(!app.panes[0].chat_turn_folds[0].expanded);
+
+    // 4. Keyboard Tab/Enter reaches the bottom collapse control and collapses it cleanly.
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    let reexpanded = render_text(&mut app);
+    assert!(reexpanded.contains("Reading auth module."), "{reexpanded}");
+    // Tab advances past the header and tool capsule to reach the bottom collapse row.
+    let mut reached_bottom = false;
+    for _ in 0..4 {
+        app.update(key(KeyCode::Tab, KeyModifiers::NONE));
+        if let Some(fi) = app.panes[0].chat_selected_turn_fold {
+            if app.panes[0].chat_turn_folds[fi].is_bottom {
+                reached_bottom = true;
+                break;
+            }
+        }
+    }
+    assert!(reached_bottom, "Tab should focus bottom collapse button");
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    let kb_collapsed = render_text(&mut app);
+    assert!(
+        !kb_collapsed.contains("Reading auth module."),
+        "{kb_collapsed}"
+    );
+    assert_eq!(app.panes[0].chat_turn_folds.len(), 1);
+
+    // 5. Dual toggle: show_agent_activity = false still folds commentary with duration-only header.
+    app.show_agent_activity = false;
+    let no_tools = render_text(&mut app);
+    assert!(no_tools.contains("Worked for 18s"), "{no_tools}");
+    assert!(!no_tools.contains("1 update"), "{no_tools}");
+    assert!(!no_tools.contains("1 step"), "{no_tools}");
+    assert!(no_tools.contains("Root cause fixed."), "{no_tools}");
+
+    // 6. Dual toggle: auto_collapse = false expands commentary directly without fold header.
+    app.auto_collapse_completed_turns = false;
+    let always_open = render_text(&mut app);
+    assert!(
+        always_open.contains("Reading auth module."),
+        "{always_open}"
+    );
+    assert!(always_open.contains("Root cause fixed."), "{always_open}");
+    assert!(app.panes[0].chat_turn_folds.is_empty());
+}
+
+#[test]
+fn sidebar_layout_db_persists_auto_collapse_completed_turns() {
+    let dir = std::env::temp_dir().join(format!("corral-tui-autocollapse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = SidebarLayoutDb::new(dir.join("sidebar-layout.sqlite3"));
+
+    let mut ws = data::WorkspaceData::default();
+    db.load_into(&mut ws);
+    assert!(ws.auto_collapse_completed_turns);
+
+    db.set_auto_collapse_completed_turns(false);
+    db.load_into(&mut ws);
+    assert!(!ws.auto_collapse_completed_turns);
+
+    db.set_auto_collapse_completed_turns(true);
+    db.load_into(&mut ws);
+    assert!(ws.auto_collapse_completed_turns);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chat_composer_mouse_click_moves_cursor_across_layouts_and_preserves_priorities() {
+    use crate::app::state::{BaseFocus, ChatFocus, DraftImage};
+
+    let click_at = |app: &mut AppState, x: u16, y: u16| {
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }))
+    };
+
+    // 1. Single-line ASCII: start, middle, end, past-end, prompt, border, and insert-at-click
+    let mut app = make_demo_app();
+    app.lang = crate::core::i18n::UiLang::En;
+    let key = "pi:demo-bench";
+    app.open_single_pane(key, false);
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.panes[0].chat_focus = ChatFocus::Transcript;
+    app.base_focus = BaseFocus::Sidebar;
+    app.chat_drafts
+        .entry(key.into())
+        .or_default()
+        .set_text_end("hello".into());
+    let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let hit = app.hits.chat_composer_hits[0].clone();
+    // Clicking 'l' (index 2) from Sidebar/Transcript focuses composer AND moves cursor to byte 2.
+    click_at(&mut app, hit.text_x + 2, hit.inner.y);
+    assert_eq!(app.base_focus, BaseFocus::Pane(0));
+    assert_eq!(app.panes[0].chat_focus, ChatFocus::Composer);
+    assert_eq!(app.chat_drafts[key].cursor_byte, 2);
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    assert_eq!(
+        app.hits.chat_composer_cursor,
+        Some((hit.text_x + 2, hit.inner.y))
+    );
+    app.update(Action::Key(KeyEvent::new(
+        KeyCode::Char('X'),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.chat_drafts[key].text, "heXllo");
+    assert_eq!(app.chat_drafts[key].cursor_byte, 3);
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let hit = app.hits.chat_composer_hits[0].clone();
+    // Click on prompt "› " -> byte 0; past-end -> len; top/bottom border -> clamped row
+    click_at(&mut app, hit.field.x, hit.inner.y);
+    assert_eq!(app.chat_drafts[key].cursor_byte, 0);
+    click_at(&mut app, hit.field.right().saturating_sub(1), hit.field.y);
+    assert_eq!(app.chat_drafts[key].cursor_byte, "heXllo".len());
+    click_at(&mut app, hit.text_x + 1, hit.field.bottom() - 1);
+    assert_eq!(app.chat_drafts[key].cursor_byte, 1);
+
+    // 2. Wide CJK + combining marks
+    let cjk = "你好e\u{0301}a";
+    app.chat_drafts
+        .entry(key.into())
+        .or_default()
+        .set_text_end(cjk.into());
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let hit = app.hits.chat_composer_hits[0].clone();
+    click_at(&mut app, hit.text_x + 1, hit.inner.y); // right cell of "你"
+    assert_eq!(app.chat_drafts[key].cursor_byte, 0);
+    click_at(&mut app, hit.text_x + 3, hit.inner.y); // right cell of "好"
+    assert_eq!(app.chat_drafts[key].cursor_byte, 3);
+    click_at(&mut app, hit.text_x + 4, hit.inner.y); // "e\u{0301}"
+    assert_eq!(app.chat_drafts[key].cursor_byte, 6);
+    click_at(&mut app, hit.text_x + 5, hit.inner.y); // "a"
+    assert_eq!(app.chat_drafts[key].cursor_byte, 9);
+
+    // 3. Multi-line hard newlines including blank line
+    app.chat_drafts
+        .entry(key.into())
+        .or_default()
+        .set_text_end("ab\n\ncd".into());
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let hit = app.hits.chat_composer_hits[0].clone();
+    assert_eq!(hit.inner.height, 3);
+    click_at(&mut app, hit.text_x + 1, hit.inner.y);
+    assert_eq!(app.chat_drafts[key].cursor_byte, 1);
+    click_at(&mut app, hit.text_x, hit.inner.y + 1);
+    assert_eq!(app.chat_drafts[key].cursor_byte, 3);
+    click_at(&mut app, hit.text_x + 1, hit.inner.y + 2);
+    assert_eq!(app.chat_drafts[key].cursor_byte, 5);
+
+    // 4. Pasted image prefix clamps clicks on "[image #1] " to byte 0
+    {
+        let draft = app.chat_drafts.entry(key.into()).or_default();
+        draft.clear();
+        draft.images.push(DraftImage::Ready("/tmp/a.png".into()));
+        draft.text = "hello".into();
+        draft.cursor_byte = 5;
+    }
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let hit = app.hits.chat_composer_hits[0].clone();
+    let prefix_w = crate::app::state::image_labels(1).len() as u16;
+    click_at(&mut app, hit.text_x + 3, hit.inner.y);
+    assert_eq!(app.chat_drafts[key].cursor_byte, 0);
+    click_at(&mut app, hit.text_x + prefix_w + 2, hit.inner.y);
+    assert_eq!(app.chat_drafts[key].cursor_byte, 2);
+
+    // 5. Long scrolled draft (>5 visual lines, scroll_top > 0)
+    let long_draft = (0..8)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.chat_drafts
+        .entry(key.into())
+        .or_default()
+        .set_text_end(long_draft.clone());
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let hit = app.hits.chat_composer_hits[0].clone();
+    assert_eq!(hit.inner.height, 5);
+    // Visible rows should be line3..=line7; clicking col 2 of top visible row lands in "line3"
+    let expected_byte = long_draft.find("line3").unwrap() + 2;
+    click_at(&mut app, hit.text_x + 2, hit.inner.y);
+    assert_eq!(app.chat_drafts[key].cursor_byte, expected_byte);
+
+    // 6. Active [ Stop ] button keeps hit priority; clicking to its left moves cursor
+    app.panes[0].chat_sending = true;
+    app.chat_drafts
+        .entry(key.into())
+        .or_default()
+        .set_text_end("abc".into());
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let hit = app.hits.chat_composer_hits[0].clone();
+    let stop = app.hits.chat_stop_rects[0].0;
+    click_at(&mut app, hit.text_x + 1, hit.inner.y);
+    assert_eq!(app.chat_drafts[key].cursor_byte, 1);
+    assert!(app.panes[0].chat_sending);
+    click_at(&mut app, stop.x + 1, stop.y);
+    assert_eq!(app.chat_drafts[key].cursor_byte, 1);
+    app.panes[0].chat_sending = false;
+
+    // 7. Completion popup: clicking elsewhere in composer moves cursor and closes stale popup
+    app.chat_drafts
+        .entry(key.into())
+        .or_default()
+        .set_text_end("hello /ux".into());
+    app.refresh_composer_completion(0, &mut Vec::new());
+    assert!(app.composer_completion.is_some());
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let hit = app.hits.chat_composer_hits[0].clone();
+    click_at(&mut app, hit.text_x + 2, hit.inner.y);
+    assert_eq!(app.chat_drafts[key].cursor_byte, 2);
+    assert!(
+        app.composer_completion.is_none(),
+        "clicking away from completion token should dismiss stale popup"
+    );
+
+    // Clicking popup item still accepts it instead of moving cursor behind popup
+    app.chat_drafts
+        .entry(key.into())
+        .or_default()
+        .set_text_end("/ux".into());
+    app.refresh_composer_completion(0, &mut Vec::new());
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let popup_item = app.hits.chat_completion_rects[0].0;
+    click_at(&mut app, popup_item.x + 2, popup_item.y);
+    assert!(app.composer_completion.is_none());
+    assert!(app.chat_drafts[key].text.starts_with('/'));
+
+    // 8. Split panes: clicking pane 1 updates pane 1 cursor without mutating pane 0
+    let mut split_app = make_demo_app();
+    split_app.lang = crate::core::i18n::UiLang::En;
+    let key0 = split_app.panes[0].session_key.clone();
+    let key1 = split_app
+        .data
+        .order
+        .iter()
+        .find(|k| {
+            *k != &key0
+                && split_app
+                    .data
+                    .sessions
+                    .get(*k)
+                    .is_some_and(|s| !(s.live && s.hosted_tmux_name.is_none()))
+        })
+        .unwrap()
+        .clone();
+    split_app.open_group_panes(&[key0.clone(), key1.clone()]);
+    for p in &mut split_app.panes {
+        p.view_mode = data::PaneViewMode::Chat;
+    }
+    split_app
+        .chat_drafts
+        .entry(key0.clone())
+        .or_default()
+        .set_text_end("first".into());
+    split_app
+        .chat_drafts
+        .entry(key1.clone())
+        .or_default()
+        .set_text_end("second".into());
+    let mut term = Terminal::new(TestBackend::new(140, 24)).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut split_app);
+    })
+    .unwrap();
+    let hit1 = split_app
+        .hits
+        .chat_composer_hits
+        .iter()
+        .find(|h| h.pane_idx == 1)
+        .unwrap()
+        .clone();
+    click_at(&mut split_app, hit1.text_x + 3, hit1.inner.y);
+    assert_eq!(split_app.active_pane_idx, 1);
+    assert_eq!(split_app.chat_drafts[&key1].cursor_byte, 3);
+    assert_eq!(split_app.chat_drafts[&key0].cursor_byte, "first".len());
 }

@@ -150,7 +150,7 @@ pub fn render_update_toast(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
     let pal = app.palette;
     let buf = frame.buffer_mut();
-    fill_row(buf, toast_x, toast_y, toast_w, pal.foreground, pal.panel);
+    fill_row(buf, toast_x, toast_y, toast_w, pal.foreground, pal.surface);
     let body_budget = close_x.saturating_sub(toast_x + 1) as usize;
     let clipped = truncate_ellipsis(&label, body_budget);
     draw_str(
@@ -159,7 +159,7 @@ pub fn render_update_toast(frame: &mut Frame, area: Rect, app: &mut AppState) {
         toast_y,
         close_x,
         &clipped,
-        CellStyle::bold(pal.primary, pal.panel),
+        CellStyle::bold(pal.primary, pal.surface),
     );
     draw_str(
         buf,
@@ -167,8 +167,216 @@ pub fn render_update_toast(frame: &mut Frame, area: Rect, app: &mut AppState) {
         toast_y,
         toast_x + toast_w,
         close_txt,
-        CellStyle::plain(pal.muted, pal.panel),
+        CellStyle::plain(pal.muted, pal.surface),
     );
+}
+
+/// Renders top-right borderless elevated notification cards (stacked flush with zero
+/// blank rows between cards), smooth right-edge slide-in/shrink-out transitions,
+/// CJK split-cell cleanup, and subtle surface-ladder hover lift.
+pub fn render_notification_toasts(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    use crate::app::notifications::NotificationKind;
+    use crate::ui::CELL_WIDTH_1;
+
+    app.hits.notification_toast_rects.clear();
+    app.hits.notification_toast_close_rects.clear();
+    if app.notifications.toasts.is_empty() || area.width < 28 || area.height < 6 {
+        return;
+    }
+
+    let now = std::time::Instant::now();
+    let pal = app.palette;
+    let lang = app.lang;
+    let full_w = 40u16.min(area.width.saturating_sub(4)).max(26);
+    let card_h = 3u16;
+    let right_edge = area.x.saturating_add(area.width.saturating_sub(2));
+    let max_bottom = area.y.saturating_add(area.height.saturating_sub(2));
+    let mut cur_y = area.y.saturating_add(2);
+
+    let buf = frame.buffer_mut();
+    let ba = buf.area;
+    let bw = ba.width as usize;
+
+    let (primary_bg, alt_bg, hover_bg, title_fg, body_fg, close_muted_fg) = if pal.is_dark {
+        (
+            pal.panel,              // #262B33 lifted graphite base
+            Color::Rgb(42, 48, 56), // #2A3038 subtle adjacent step
+            Color::Rgb(49, 58, 67), // #313A43 soft hover lift
+            pal.foreground,         // #E4E7EB
+            pal.soft,               // #B4BCC7
+            pal.muted,              // #858D99
+        )
+    } else {
+        (
+            pal.surface,               // #EFF2F5 separates from #F8F9FA chat canvas
+            pal.panel,                 // #E6EAEF subtle adjacent step
+            Color::Rgb(249, 252, 251), // #F9FCFB soft hover lift
+            pal.foreground,
+            pal.soft,
+            pal.muted,
+        )
+    };
+
+    for (stack_idx, toast) in app.notifications.toasts.iter().enumerate() {
+        if cur_y.saturating_add(card_h) > max_bottom {
+            break;
+        }
+        let frac = toast.width_fraction(now);
+        if frac <= 0.0 {
+            continue;
+        }
+        let vis_w = ((full_w as f64) * frac).round().clamp(1.0, full_w as f64) as u16;
+        let toast_x = right_edge.saturating_sub(vis_w);
+        let rect = Rect::new(toast_x, cur_y, vis_w, card_h);
+
+        // Sanitize any split double-width CJK glyphs straddling either vertical edge.
+        for row_y in cur_y..cur_y.saturating_add(card_h) {
+            if row_y < ba.y || row_y >= ba.y.saturating_add(ba.height) {
+                continue;
+            }
+            let row_base = (row_y - ba.y) as usize * bw;
+            if toast_x > ba.x && toast_x < ba.x.saturating_add(ba.width) {
+                let x_off = (toast_x - ba.x) as usize;
+                if buf.content[row_base + x_off].symbol().is_empty() {
+                    let prev = &mut buf.content[row_base + x_off - 1];
+                    prev.set_symbol(" ");
+                    prev.diff_option = CELL_WIDTH_1;
+                }
+            }
+            let after_x = toast_x.saturating_add(vis_w);
+            if after_x >= ba.x && after_x < ba.x.saturating_add(ba.width) {
+                let x_off = (after_x - ba.x) as usize;
+                if buf.content[row_base + x_off].symbol().is_empty() {
+                    let next = &mut buf.content[row_base + x_off];
+                    next.set_symbol(" ");
+                    next.diff_option = CELL_WIDTH_1;
+                }
+            }
+        }
+
+        let accent = match toast.kind {
+            NotificationKind::Completed => pal.success,
+            NotificationKind::Waiting => pal.warning,
+            NotificationKind::Aborted => pal.error,
+        };
+        let hovered = toast.is_hovered();
+        let bg = if hovered {
+            hover_bg
+        } else if stack_idx.is_multiple_of(2) {
+            primary_bg
+        } else {
+            alt_bg
+        };
+        let rail_sym = if hovered { "▌" } else { "▎" };
+        let rail_st = CellStyle::plain(accent, bg);
+
+        fill_rect(buf, rect, title_fg, bg);
+
+        let max_x = toast_x.saturating_add(vis_w);
+        for row_y in cur_y..cur_y.saturating_add(card_h) {
+            draw_str(buf, toast_x, row_y, max_x, rail_sym, rail_st);
+        }
+
+        let mut close_hit: Option<Rect> = None;
+        if vis_w >= 10 {
+            let inner_x = toast_x.saturating_add(2);
+            let inner_max_x = max_x.saturating_sub(1);
+            let inner_w = inner_max_x.saturating_sub(inner_x) as usize;
+            let kind_lbl = lang.notification_kind_title(toast.kind);
+
+            // Row 0: Bold session title + right-aligned muted × close affordance.
+            let close_x = inner_max_x.saturating_sub(1);
+            let close_st = CellStyle::plain(close_muted_fg, bg);
+            draw_str(buf, close_x, cur_y, inner_max_x, "×", close_st);
+            let hit_x = close_x.saturating_sub(1);
+            close_hit = Some(Rect::new(
+                hit_x,
+                cur_y,
+                3.min(max_x.saturating_sub(hit_x)),
+                1,
+            ));
+
+            let title_max_x = close_x.saturating_sub(1);
+            let title_w = title_max_x.saturating_sub(inner_x) as usize;
+            let title_src = if toast.title.trim().is_empty() {
+                kind_lbl
+            } else {
+                toast.title.as_str()
+            };
+            let title_txt = truncate_ellipsis(title_src, title_w);
+            draw_str(
+                buf,
+                inner_x,
+                cur_y,
+                title_max_x,
+                &title_txt,
+                CellStyle::bold(title_fg, bg),
+            );
+
+            // Row 1: Single-line Markdown-stripped body preview.
+            let body_src = if toast.body.trim().is_empty() {
+                lang.notification_fallback_body(toast.kind)
+            } else {
+                toast.body.as_str()
+            };
+            let body_txt = truncate_ellipsis(body_src, inner_w);
+            draw_str(
+                buf,
+                inner_x,
+                cur_y + 1,
+                inner_max_x,
+                &body_txt,
+                CellStyle::plain(body_fg, bg),
+            );
+
+            // Row 2: Left-aligned compact `status · runtime` cluster. Keep the
+            // full status before runtime; omit separator/runtime together when
+            // they do not fit so nothing dangles or truncates.
+            let foot_y = cur_y + 2;
+            let status_lbl = kind_lbl;
+            let status_w = status_lbl.width();
+            let rt_lbl = runtime_display_name(&toast.runtime);
+            let rt_w = rt_lbl.width();
+            let sep = " · ";
+            let sep_w = sep.width();
+            let draw_rt = status_w.saturating_add(sep_w).saturating_add(rt_w) <= inner_w;
+            let status_txt = truncate_ellipsis(status_lbl, inner_w);
+            let status_end = draw_str(
+                buf,
+                inner_x,
+                foot_y,
+                inner_max_x,
+                &status_txt,
+                CellStyle::plain(accent, bg),
+            );
+            if draw_rt {
+                let sep_end = draw_str(
+                    buf,
+                    status_end,
+                    foot_y,
+                    inner_max_x,
+                    sep,
+                    CellStyle::plain(pal.muted, bg),
+                );
+                draw_str(
+                    buf,
+                    sep_end,
+                    foot_y,
+                    inner_max_x,
+                    rt_lbl,
+                    CellStyle::plain(pal.muted, bg),
+                );
+            }
+        }
+
+        if !toast.is_collapsing() {
+            app.hits.notification_toast_rects.push((rect, toast.id));
+            if let Some(cr) = close_hit {
+                app.hits.notification_toast_close_rects.push((cr, toast.id));
+            }
+        }
+        cur_y = cur_y.saturating_add(card_h);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -215,8 +423,8 @@ pub(super) fn render_hud(
             format!(" {} ", SPINNER_FRAMES[idx])
         });
         let header_lbl = match spinner_suffix {
-            Some(sp) => format!(" ▶ {}{}", lang.prompts_short(p_count), sp),
-            None => format!(" ▶ {} ", lang.prompts_short(p_count)),
+            Some(sp) => format!(" ▸ {}{}", lang.prompts_short(p_count), sp),
+            None => format!(" ▸ {} ", lang.prompts_short(p_count)),
         };
         if is_chat || pane_w < 68 {
             // Narrow / split pane: render a compact 1-row pill flush right so it never buries
@@ -295,7 +503,7 @@ pub(super) fn render_hud(
         hud_w = max_w as u16;
         hud_x = hud_right.saturating_sub(hud_w);
 
-        let header = format!(" ▼ {}", lang.your_prompts(p_count));
+        let header = format!(" ▾ {}", lang.your_prompts(p_count));
         lines.push(Line::from(Span::styled(
             fit_cell(&truncate_ellipsis(&header, max_w), max_w),
             Style::default()

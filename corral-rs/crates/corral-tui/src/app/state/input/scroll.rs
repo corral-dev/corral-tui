@@ -22,6 +22,33 @@ impl AppState {
                 } else if let Some(col) = self.hits.ns_columns.iter().position(|&r| hit(r, x, y)) {
                     ns.column = col as u8;
                 }
+            } else if let Modal::ModelPicker {
+                models,
+                model_filter,
+                model_cursor,
+                column,
+                ..
+            } = modal
+            {
+                if let Some(col) = self
+                    .hits
+                    .model_picker_columns
+                    .iter()
+                    .position(|&r| hit(r, x, y))
+                {
+                    if col == 0 {
+                        *column = 0;
+                    } else {
+                        let filtered = filtered_model_indices(models, model_filter);
+                        let has_efforts = filtered
+                            .get(*model_cursor)
+                            .and_then(|&mi| models.get(mi))
+                            .is_some_and(|m| !m.efforts.is_empty());
+                        if has_efforts {
+                            *column = 1;
+                        }
+                    }
+                }
             }
             let steps = match modal {
                 Modal::Quotas { .. }
@@ -63,6 +90,22 @@ impl AppState {
                 }
             }
         }
+        if self.coco.active && !hit(self.hits.sidebar_rect, x, y) {
+            if up {
+                self.coco.stick_bottom = false;
+                self.coco.scroll_offset = self.coco.scroll_offset.saturating_sub(3);
+            } else {
+                let next = self.coco.scroll_offset.saturating_add(3);
+                if next >= self.coco.max_scroll {
+                    self.coco.scroll_offset = self.coco.max_scroll;
+                    self.coco.stick_bottom = true;
+                } else {
+                    self.coco.scroll_offset = next;
+                }
+            }
+            self.dirty = true;
+            return true;
+        }
         if hit(self.hits.sidebar_rect, x, y) {
             self.list_scroll_lines = if up {
                 self.list_scroll_lines.saturating_sub(3)
@@ -70,6 +113,32 @@ impl AppState {
                 self.list_scroll_lines.saturating_add(3)
             };
             return true;
+        }
+        if let Some(sb_hit) = self
+            .hits
+            .chat_scrollbar_hits
+            .iter()
+            .copied()
+            .find(|h| hit(h.hot_lane, x, y))
+        {
+            if let Some(p) = self.panes.get_mut(sb_hit.pane_idx) {
+                if !p.is_terminal_view() {
+                    let max_scroll = sb_hit.max_scroll;
+                    if up {
+                        if max_scroll > 0 && p.detail_offset > 0 {
+                            p.detail_stick_bottom = false;
+                            p.detail_offset = p.detail_offset.saturating_sub(3);
+                        }
+                    } else {
+                        p.detail_offset = p.detail_offset.saturating_add(3);
+                        if p.detail_offset >= max_scroll {
+                            p.detail_offset = max_scroll;
+                            p.detail_stick_bottom = true;
+                        }
+                    }
+                    return true;
+                }
+            }
         }
         for (idx, &r) in self.hits.pane_rects.iter().enumerate() {
             if hit(r, x, y) {

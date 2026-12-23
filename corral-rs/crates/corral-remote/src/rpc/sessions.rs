@@ -35,6 +35,10 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    if corral_core::coco_frontoffice::is_coco_main_key(key) {
+        return build_coco_main_messages_page(limit, before_seq, after_seq, client_generation);
+    }
+
     let canonical = crate::rpc::resolve_canonical_session_key(key);
     let cache = global_message_cache();
     let info = cache.resolve_session_info(&canonical)?;
@@ -163,16 +167,7 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
         let viewed = views_map.get(&live_info.key()).copied();
         corral_core::snapshot::SnapshotSession::from_seshkit(live_info, pane.clone(), viewed)
     });
-    if let Some(p) = pane {
-        snap_sess.keepalive_name = Some(p);
-        snap_sess.live = true;
-    } else if snap_sess.keepalive_name.is_some() {
-        // Hosted tmux pane died since the snapshot was written: clear stale live/keepalive.
-        snap_sess.keepalive_name = None;
-        if snap_sess.pid.is_none() {
-            snap_sess.live = false;
-        }
-    }
+    reconcile_session_messages_liveness(&mut snap_sess, pane);
     if snap_sess.viewed_at.is_none() {
         snap_sess.viewed_at = views_map.get(&snap_sess.key()).copied();
     }
@@ -214,6 +209,174 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
         "model_catalog": model_catalog,
         "messages": page,
     }))
+}
+
+fn build_coco_main_messages_page(
+    limit: usize,
+    before_seq: Option<usize>,
+    after_seq: Option<usize>,
+    client_generation: Option<u64>,
+) -> Result<Value, (&'static str, String)> {
+    let coco_dir = corral_core::paths::coco_workspace_dir();
+    let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
+    let is_working = corral_core::coco_frontoffice::CocoTurnRegistry::global().is_working(tid);
+    let (items, _latest_seq, gen_i64) =
+        corral_core::coco_frontoffice::project_coco_conversation(&coco_dir, tid, 500)
+            .map_err(|e| ("unavailable", e.to_string()))?;
+    let generation = gen_i64.max(1) as u64;
+    let total = items.len();
+    let all_msgs: Vec<Value> = items
+        .into_iter()
+        .map(|ev| {
+            json!({
+                "seq": ev.seq.max(0) as u64,
+                "id": ev.event_id,
+                "role": ev.role,
+                "text": ev.text,
+                "ts": ev.ts_secs,
+                "kind": ev.kind,
+                "source_job_id": ev.source_job_id,
+            })
+        })
+        .collect();
+    let full_newest_seq = all_msgs
+        .last()
+        .and_then(|m| m.get("seq"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let (page, has_more, resume_mode, oldest_seq, newest_seq) =
+        if let (Some(after), Some(cgen)) = (after_seq, client_generation) {
+            if cgen == generation && (after as u64) <= full_newest_seq {
+                let newer: Vec<Value> = all_msgs
+                    .iter()
+                    .filter(|m| m.get("seq").and_then(Value::as_u64).unwrap_or(0) > after as u64)
+                    .cloned()
+                    .collect();
+                if newer.len() <= limit {
+                    let oldest = newer
+                        .first()
+                        .and_then(|m| m.get("seq"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(after as u64);
+                    let newest = newer
+                        .last()
+                        .and_then(|m| m.get("seq"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(after as u64);
+                    (newer, false, "replay", oldest, newest)
+                } else {
+                    let slice = all_msgs[all_msgs.len() - limit..].to_vec();
+                    let oldest = slice
+                        .first()
+                        .and_then(|m| m.get("seq"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let newest = slice
+                        .last()
+                        .and_then(|m| m.get("seq"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    (slice, all_msgs.len() > limit, "tail", oldest, newest)
+                }
+            } else {
+                let start = all_msgs.len().saturating_sub(limit);
+                let slice = all_msgs[start..].to_vec();
+                let oldest = slice
+                    .first()
+                    .and_then(|m| m.get("seq"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let newest = slice
+                    .last()
+                    .and_then(|m| m.get("seq"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                (slice, start > 0, "tail", oldest, newest)
+            }
+        } else if let Some(before) = before_seq {
+            let filtered: Vec<Value> = all_msgs
+                .iter()
+                .filter(|m| m.get("seq").and_then(Value::as_u64).unwrap_or(0) < before as u64)
+                .cloned()
+                .collect();
+            let has_more = filtered.len() > limit;
+            let start = filtered.len().saturating_sub(limit);
+            let slice = filtered[start..].to_vec();
+            let oldest = slice
+                .first()
+                .and_then(|m| m.get("seq"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let newest = slice
+                .last()
+                .and_then(|m| m.get("seq"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (slice, has_more, "page", oldest, newest)
+        } else {
+            let start = all_msgs.len().saturating_sub(limit);
+            let slice = all_msgs[start..].to_vec();
+            let oldest = slice
+                .first()
+                .and_then(|m| m.get("seq"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let newest = slice
+                .last()
+                .and_then(|m| m.get("seq"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (slice, start > 0, "tail", oldest, newest)
+        };
+    let snap = corral_core::coco_frontoffice::coco_summary_snapshot(&coco_dir, is_working);
+    let attention = if is_working {
+        "working"
+    } else if snap.unread {
+        "unread"
+    } else {
+        "none"
+    };
+    let marker = if is_working {
+        "working"
+    } else if snap.unread {
+        "unread"
+    } else {
+        ""
+    };
+    Ok(json!({
+        "version": 1,
+        "kind": "snapshot",
+        "resume": resume_mode,
+        "generation": generation,
+        "oldest_seq": oldest_seq,
+        "newest_seq": newest_seq,
+        "has_more": has_more,
+        "total": total,
+        "live": true,
+        "working": is_working,
+        "attention": attention,
+        "marker": marker,
+        "model": "",
+        "reasoning_level": "",
+        "model_catalog": [],
+        "messages": page,
+    }))
+}
+
+fn reconcile_session_messages_liveness(
+    snap_sess: &mut corral_core::snapshot::SnapshotSession,
+    pane: Option<String>,
+) {
+    if let Some(p) = pane {
+        snap_sess.keepalive_name = Some(p);
+        snap_sess.live = true;
+    } else if snap_sess.keepalive_name.is_some() {
+        // Hosted tmux pane died since the snapshot was written: clear stale live/pid/keepalive
+        // so clients never misread an exited hosted pane as running in another terminal.
+        snap_sess.keepalive_name = None;
+        snap_sess.live = false;
+        snap_sess.pid = None;
+    }
 }
 
 pub fn handles_sessions_method(method: &str) -> bool {
@@ -406,6 +569,16 @@ pub fn handle_sessions_rpc(
             let Some(raw_key) = params.get("key").and_then(Value::as_str) else {
                 return err_response(req_id, "usage_error", "missing required param: key");
             };
+            if corral_core::coco_frontoffice::is_coco_main_key(raw_key) {
+                if !corral_core::coco_frontoffice::frontoffice_available() {
+                    return err_response(
+                        req_id,
+                        "not_found",
+                        "coco front-office is not configured",
+                    );
+                }
+                return ok_response(req_id, crate::rpc::session_list::coco_main_wire_payload());
+            }
             let key = crate::rpc::resolve_canonical_session_key(raw_key);
             let resolved = corral_core::search_index::global_search_service()
                 .find_session_info(&key)
@@ -683,6 +856,29 @@ pub fn handle_sessions_rpc(
             let Some(raw_key) = params.get("key").and_then(Value::as_str) else {
                 return err_response(req_id, "usage_error", "missing required param: key");
             };
+            if corral_core::coco_frontoffice::is_coco_main_key(raw_key) {
+                let coco_dir = corral_core::paths::coco_workspace_dir();
+                let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
+                if let Ok(mut tl) =
+                    corral_core::coco_timeline::CocoTimelineStore::open_in_dir(&coco_dir)
+                {
+                    if let Ok(Some(thread)) = tl.get_thread(tid) {
+                        let _ = tl.mark_thread_read(tid, thread.latest_seq);
+                    }
+                }
+                let is_working =
+                    corral_core::coco_frontoffice::CocoTurnRegistry::global().is_working(tid);
+                let attention = if is_working { "working" } else { "none" };
+                return ok_response(
+                    req_id,
+                    json!({
+                        "ok": true,
+                        "key": corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                        "attention": attention,
+                        "marker": if is_working { "working" } else { "" },
+                    }),
+                );
+            }
             let key = crate::rpc::resolve_canonical_session_key(raw_key);
             let Some((rt, sid)) = key.split_once(':') else {
                 return err_response(req_id, "usage_error", "key must be <runtime>:<id>");
@@ -1352,5 +1548,49 @@ mod tests {
                 "tools must be omitted in text_only mode"
             );
         }
+    }
+
+    #[test]
+    fn reconcile_session_messages_liveness_clears_stale_hosted_live_and_pid() {
+        let mut s = corral_core::snapshot::SnapshotSession {
+            source: "pi".into(),
+            id: "sess-1".into(),
+            short_id: "sess-1".into(),
+            keepalive_name: Some("corral-pi-deadbeef".into()),
+            path: "/tmp/s.jsonl".into(),
+            cwd: "/tmp".into(),
+            cwd_display: "/tmp".into(),
+            mtime: 100.0,
+            display_time: "1m".into(),
+            time_source: "event".into(),
+            event_time: Some(100.0),
+            file_mtime: 100.0,
+            size_bytes: 10,
+            size_kb: 0.1,
+            native_title: None,
+            fallback_title: "t".into(),
+            status_tag: String::new(),
+            live: true,
+            pid: Some(42424),
+            pid_started_at: Some(100),
+            first_user_msg: String::new(),
+            last_user_msg: String::new(),
+            last_agent_msg: String::new(),
+            last_msg_role: None,
+            loop_count: None,
+            viewed_at: None,
+            completion_id: String::new(),
+            terminal_error_kind: None,
+            terminal_error_retryable: None,
+            superseded_by: None,
+        };
+        reconcile_session_messages_liveness(&mut s, None);
+        assert_eq!(s.keepalive_name, None);
+        assert!(!s.live);
+        assert_eq!(s.pid, None);
+
+        reconcile_session_messages_liveness(&mut s, Some("corral-pi-newpane1".into()));
+        assert_eq!(s.keepalive_name.as_deref(), Some("corral-pi-newpane1"));
+        assert!(s.live);
     }
 }

@@ -124,6 +124,9 @@ impl AppState {
 }
 
 fn chat_scrollbar_hover_pane(hits: &HitRegions, x: u16, y: u16) -> Option<usize> {
+    if hits.hud_rects.iter().any(|(r, _)| hit(*r, x, y)) {
+        return None;
+    }
     hits.chat_scrollbar_hits
         .iter()
         .find(|h| hit(h.hot_lane, x, y))

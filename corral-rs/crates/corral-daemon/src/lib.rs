@@ -26,6 +26,8 @@ use corral_core::scanner::{
 use serde::{Deserialize, Serialize};
 
 pub mod coco_proactive_tick;
+pub mod coco_sleep_consolidation;
+pub mod media_archiver;
 pub mod push;
 pub mod recall_indexer;
 pub mod reclaim;
@@ -43,10 +45,12 @@ pub struct DaemonConfig {
     pub reclaim_interval: Option<Duration>,
     pub titlegen_interval: Option<Duration>,
     pub recall_index_interval: Option<Duration>,
+    pub media_archive_interval: Option<Duration>,
     pub limit_per_runtime: usize,
     pub write_attention: bool,
     pub enable_titlegen: bool,
     pub enable_recall_index: bool,
+    pub enable_media_archive: bool,
     pub runtimes_filter: Option<Vec<String>>,
 }
 
@@ -64,10 +68,14 @@ impl Default for DaemonConfig {
             recall_index_interval: Some(Duration::from_secs(
                 recall_indexer::configured_recall_index_interval_secs(),
             )),
+            media_archive_interval: Some(Duration::from_secs(
+                media_archiver::DEFAULT_MEDIA_ARCHIVE_INTERVAL_SECS,
+            )),
             limit_per_runtime: 200,
             write_attention: true,
             enable_titlegen: true,
             enable_recall_index: true,
+            enable_media_archive: true,
             runtimes_filter: None,
         }
     }
@@ -394,9 +402,11 @@ where
     let mut last_reclaim: Option<Instant> = None;
     let mut last_titlegen: Option<Instant> = None;
     let mut last_recall_index: Option<Instant> = None;
+    let mut last_media_archive: Option<Instant> = None;
     let reclaim_running = Arc::new(AtomicBool::new(false));
     let titlegen_running = Arc::new(AtomicBool::new(false));
     let recall_index_running = Arc::new(AtomicBool::new(false));
+    let media_archive_running = Arc::new(AtomicBool::new(false));
     let mut idle_streak: u32 = 0;
     let stop_check_slice = Duration::from_millis(250);
     // Coalesce burst filesystem writes arriving mid-tick without starving turn-end latency.
@@ -553,6 +563,50 @@ where
                         }
                     }
                 }
+
+                // Proactively archive local images cited in recent/changed sessions so
+                // ephemeral `/tmp` screenshots survive host reboots across devices.
+                if cfg.enable_media_archive {
+                    if let Some(m_int) = cfg.media_archive_interval {
+                        let due = last_media_archive.is_none_or(|t| t.elapsed() >= m_int);
+                        if due
+                            && media_archive_running
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            last_media_archive = Some(Instant::now());
+                            let candidates =
+                                media_archiver::collect_candidates(&artifacts.snapshot);
+                            if candidates.is_empty() {
+                                media_archive_running.store(false, Ordering::Release);
+                            } else {
+                                let flag = Arc::clone(&media_archive_running);
+                                let _ = std::thread::Builder::new()
+                                    .name("corral-media-archiver".into())
+                                    .spawn(move || {
+                                        corral_core::schedprio::demote_background();
+                                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                            || {
+                                                media_archiver::run_archive_pass(
+                                                    &candidates,
+                                                    corral_core::media_archive::global_media_archive(),
+                                                )
+                                            },
+                                        )) {
+                                            Ok(_stats) => {}
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "[corral-daemon] media_archiver panicked: {}",
+                                                    panic_message(err)
+                                                );
+                                            }
+                                        }
+                                        flag.store(false, Ordering::Release);
+                                    });
+                            }
+                        }
+                    }
+                }
             }
             Ok(Err(err)) => {
                 eprintln!("[corral-daemon] tick error: {err:#}");
@@ -691,10 +745,12 @@ mod tests {
             reclaim_interval: Some(Duration::from_secs(60)),
             titlegen_interval: None,
             recall_index_interval: None,
+            media_archive_interval: None,
             limit_per_runtime: 5,
             write_attention: true,
             enable_titlegen: false,
             enable_recall_index: false,
+            enable_media_archive: false,
             runtimes_filter: Some(vec!["kimi".to_string()]),
         };
 
@@ -804,10 +860,12 @@ mod tests {
             reclaim_interval: None,
             titlegen_interval: None,
             recall_index_interval: None,
+            media_archive_interval: None,
             limit_per_runtime: 5,
             write_attention: true,
             enable_titlegen: false,
             enable_recall_index: false,
+            enable_media_archive: false,
             runtimes_filter: Some(vec!["kimi".to_string()]),
         };
 

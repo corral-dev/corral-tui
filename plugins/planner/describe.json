@@ -2,8 +2,8 @@
   "plugin": "planner",
   "commands": {
     "planner": {
-      "summary": "Manage upfront ATDD/TDD plans, dependency DAGs, E2E acceptance cases, and mechanical execution.",
-      "subcommands": ["init", "update", "list", "status", "run", "abort", "rerun", "case"]
+      "summary": "Manage upfront ATDD/TDD plans, dependency DAGs, session slots, HITL gates, model specialty profiles, and mechanical execution.",
+      "subcommands": ["init", "update", "list", "status", "run", "abort", "rerun", "gate", "models", "case"]
     }
   }
 }

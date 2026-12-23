@@ -817,6 +817,7 @@ pub fn is_readonly_rpc_method(method: &str) -> bool {
             | "coco.mutes.list"
             | "planner.list"
             | "planner.get"
+            | "planner.models"
             | "host.diagnose"
             | "command.status"
     ) || crate::plugin_rpc::is_readonly_plugin_method(method)

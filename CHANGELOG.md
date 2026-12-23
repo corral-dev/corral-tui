@@ -6,6 +6,26 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.1.4
+
+### English
+
+- Added Coco personal assistant upgrades: a pinned Coco entry and fast front-office loop in the TUI, Tier-2 read-only evidence verification with idle-time sleep consolidation, and native proactive chat bubbles driven by autonomous heartbeat triage. Coco workspace sessions are excluded from Smart Session List.
+- Expanded `corral planner` with Phase 2 session slots, human-in-the-loop gates, model profiles, and conflict fusion, including supporting RPCs and the planner web UI.
+- Reworked terminal Chat: completed turn steps auto-collapse into a duration-only fold with a bottom toggle and hairline divider, the model picker is now a two-column modal matching New Session, the composer supports mouse-click cursor positioning, and the prompt HUD anchors to the right pane edge over the scrollbar.
+- Applied Design A visual polish across the sidebar, workspace, and modals, added borderless flush-stacked top-right notification banners with a 12-second dwell time, rendered server-ordered Smart Session List sections with a single Other bucket while preserving selection across regrouping, and kept normal Chat colors for failed tool calls.
+- Added a durable host media archive and daemon archiver for ephemeral session images, normalized CR line endings from bracketed paste and unified optimistic user-echo reconciliation, prevented hosted sessions from being misclassified as external live, ranked skill name and segment matches above descriptions with initial matching support, fixed seamless block and box-drawing glyph rendering in SVG previews, and pointed the TUI footer link to `corral-dev/corral-tui`.
+- Fixed standalone macOS installs so the LaunchAgent association migrates without requiring the GUI, and aligned the source tree with MITNC-1.0 licensing and no-claude repository guards.
+
+### 简体中文
+
+- Coco 个人助手升级：终端新增固定 Coco 入口与快速前台循环，补齐 Tier-2 只读证据核验与空闲时段记忆整理，并上线由自主心跳分诊驱动的原生主动聊天气泡。Coco 工作区会话不再出现在智能会话列表中。
+- `corral planner` 扩展至 Phase 2：新增会话槽位、人工确认门禁（HITL）、模型配置档案与冲突融合，并同步完善规划器 RPC 与 Web 界面。
+- 终端 Chat 改版：已完成的回合步骤自动折叠为仅显示耗时的折叠条，支持底部展开收起与细分隔线；模型选择器改为与新建会话一致的双栏弹窗；输入框支持鼠标点击定位光标；提示词 HUD 固定到右栏边缘并覆盖滚动条。
+- 侧边栏、工作区与弹窗整体应用 Design A 视觉打磨；新增右上角无边框堆叠通知横幅，停留 12 秒；智能会话列表按服务端顺序渲染分组并合并为单一「其他」分组，分组重组时保持当前选中项；失败的工具调用保持正常 Chat 配色。
+- 新增宿主机持久媒体归档与守护进程归档器，用于保存易失的会话图片；规范化括号粘贴产生的 CR 换行并统一本地乐观用户回显对账；防止托管会话被误判为外部运行中；技能补全优先匹配技能名与分段并支持首字符匹配；修复 SVG 预览中块状与制表符字形不连续的问题；终端底部链接直接指向 `corral-dev/corral-tui`。
+- 修复 macOS 独立安装时 LaunchAgent 关联迁移依赖图形界面的问题，并将源码树对齐至 MITNC-1.0 许可证与 no-claude 仓库守卫。
+
 ## 1.1.3
 
 ### English

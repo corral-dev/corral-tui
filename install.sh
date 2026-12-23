@@ -56,6 +56,94 @@ sha256_file() {
   fi
 }
 
+resolve_binary_path() {
+  local path="$1"
+  while [ -L "$path" ]; do
+    local target dir
+    target="$(readlink "$path")"
+    case "$target" in
+      /*) path="$target" ;;
+      *) dir="$(cd "$(dirname "$path")" && pwd -P)"; path="${dir}/${target}" ;;
+    esac
+  done
+  [ -f "$path" ] && printf '%s\n' "$path"
+  return 0
+}
+
+codesign_metadata() {
+  /usr/bin/codesign -dv --verbose=4 "$1" 2>&1 || true
+}
+
+codesign_team() {
+  sed -n 's/^TeamIdentifier=//p' <<<"$1" | grep -v '^not set$' || true
+}
+
+codesign_identifier() {
+  sed -n 's/^Identifier=//p' <<<"$1" | head -n 1
+}
+
+codesign_developer_id() {
+  grep -q '^Authority=Developer ID Application:' <<<"$1"
+}
+
+verify_macos_signing_continuity() {
+  local candidate="$1" existing="$2"
+  [ "$(uname -s)" = "Darwin" ] || return 0
+  if ! command -v codesign >/dev/null 2>&1; then
+    echo "错误：macOS 安装需要 codesign 校验签名连续性" >&2
+    exit 1
+  fi
+  local new_meta new_team new_id
+  new_meta="$(codesign_metadata "$candidate")"
+  new_team="$(codesign_team "$new_meta")"
+  new_id="$(codesign_identifier "$new_meta")"
+  if codesign_developer_id "$new_meta" && [ "$new_id" = "com.caozc.corral.cli" ] && \
+     [ -n "$new_team" ] && \
+     /usr/bin/codesign --verify --strict \
+       -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' \
+       "$candidate" >/dev/null 2>&1; then
+    :
+  elif [ "${CORRAL_CLI_ALLOW_UNSIGNED:-0}" = "1" ]; then
+    echo "警告：CORRAL_CLI_ALLOW_UNSIGNED=1 允许安装未签名/ad-hoc 的 corral；升级后 macOS 可能再次询问本地网络权限" >&2
+    return 0
+  else
+    echo "错误：macOS 安装包必须由 Developer ID 签名且 identifier 为 com.caozc.corral.cli（当前：${new_id:-未签名}），拒绝替换；仅本地开发可设置 CORRAL_CLI_ALLOW_UNSIGNED=1" >&2
+    exit 1
+  fi
+  local old_path old_meta old_team old_req
+  old_path="$(resolve_binary_path "$existing")"
+  [ -n "$old_path" ] || return 0
+  old_meta="$(codesign_metadata "$old_path")"
+  old_team="$(codesign_team "$old_meta")"
+  if codesign_developer_id "$old_meta"; then
+    if [ -n "$old_team" ] && [ "$old_team" != "$new_team" ]; then
+      echo "错误：拒绝用签名团队 ${new_team} 的二进制替换已安装的 ${old_team} 签名 corral" >&2
+      exit 1
+    fi
+    old_req="$(/usr/bin/codesign -dr- "$old_path" 2>&1 | sed -n 's/^designated => //p')"
+    if [ -n "$old_req" ] && \
+       ! /usr/bin/codesign --verify --strict -R="$old_req" "$candidate" >/dev/null 2>&1; then
+      echo "错误：拒绝用不同 designated requirement 的二进制替换已安装的 corral" >&2
+      exit 1
+    fi
+  fi
+}
+
+reconcile_remote_autostart() {
+  [ "$(uname -s)" = "Darwin" ] || return 0
+  [ "${CORRAL_REMOTE_NO_SPAWN:-}" = "1" ] && return 0
+  local plist="${HOME}/Library/LaunchAgents/com.x0c.corral.remote.plist"
+  [ -f "$plist" ] || return 0
+  local status
+  status="$("${LOCAL_BIN}/corral" remote status --json --compact 2>/dev/null || true)"
+  [[ "$status" == *'"running":true'* ]] || return 0
+  case "$status" in
+    *'"wanted":true'*)
+      "${LOCAL_BIN}/corral" remote on --quiet >/dev/null 2>&1 || true
+      ;;
+  esac
+}
+
 install_macos_tmux() {
   local tmux_arch expected_sha url tmp
   case "$ARCH" in
@@ -146,6 +234,10 @@ if [ -z "$CORRAL_BIN_SRC" ] || [ -z "$CORRAL_TUI_SRC" ]; then
   exit 1
 fi
 
+if [ "$SYSTEM" = "Darwin" ]; then
+  verify_macos_signing_continuity "$CORRAL_BIN_SRC" "${LOCAL_BIN}/corral"
+fi
+
 rm -f "${LOCAL_BIN}/corral" "${LOCAL_BIN}/corral-rs"
 install -m 755 "$CORRAL_BIN_SRC" "${LOCAL_BIN}/corral"
 install -m 755 "$CORRAL_TUI_SRC" "${LOCAL_BIN}/corral-tui-rs"
@@ -161,6 +253,7 @@ if [ -n "$PLUGINS_SRC" ] && [ -d "$PLUGINS_SRC" ]; then
 fi
 
 "${LOCAL_BIN}/corral" --version
+reconcile_remote_autostart
 
 case ":${ORIG_PATH}:" in
   *":${LOCAL_BIN}:"*)

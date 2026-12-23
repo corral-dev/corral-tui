@@ -67,6 +67,7 @@ pub(crate) fn sidebar_row_anim_keys(rows: &[SidebarRow]) -> Vec<String> {
     let mut current_smart: Option<String> = None;
     for (i, row) in rows.iter().enumerate() {
         let base = match row {
+            SidebarRow::CocoPinned => "coco:pinned".to_string(),
             SidebarRow::GroupCard { group_id, .. } => format!("group:{group_id}"),
             SidebarRow::SessionCard { session_key, .. } => format!("session:{session_key}"),
             SidebarRow::Separator { label } => format!("separator:{label}"),
@@ -351,6 +352,40 @@ impl AppState {
             .or_else(|| self.selected_session_key())
     }
 
+    pub fn shows_coco_pinned(&self) -> bool {
+        let q = self.filter_query.trim().to_ascii_lowercase();
+        q.is_empty() || "coco".contains(&q)
+    }
+
+    pub fn open_coco(&mut self, effects: &mut Vec<Effect>) {
+        self.coco.active = true;
+        self.coco.chat_focus = ChatFocus::Composer;
+        self.coco.summary.unread = false;
+        self.coco.stick_bottom = true;
+        self.coco.scroll_offset = usize::MAX;
+        self.base_focus = BaseFocus::Coco;
+        if let Some(pos) = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, SidebarRow::CocoPinned))
+        {
+            self.selected_row = pos;
+        }
+        if !self.is_demo && !self.read_only {
+            effects.push(Effect::MarkCocoRead);
+        }
+        effects.push(Effect::LoadCocoState);
+        self.dirty = true;
+    }
+
+    pub fn close_coco_surface(&mut self) {
+        self.coco.active = false;
+        if self.base_focus == BaseFocus::Coco {
+            self.base_focus = BaseFocus::Sidebar;
+        }
+        self.dirty = true;
+    }
+
     pub fn selected_session_key(&self) -> Option<String> {
         match self.rows.get(self.selected_row) {
             Some(SidebarRow::SessionCard { session_key, .. }) => Some(session_key.clone()),
@@ -557,7 +592,10 @@ impl AppState {
             pb.total_cmp(&pa).then_with(|| ka.cmp(kb))
         });
 
-        let mut rows: Vec<SidebarRow> = Vec::with_capacity(visible.len() + 16);
+        let mut rows: Vec<SidebarRow> = Vec::with_capacity(visible.len() + 17);
+        if self.shows_coco_pinned() {
+            rows.push(SidebarRow::CocoPinned);
+        }
         let emit_blocks = |blocks: Vec<Block>,
                            match_map: &mut HashMap<String, Vec<usize>>,
                            rows: &mut Vec<SidebarRow>| {
@@ -839,7 +877,11 @@ impl AppState {
             })
             .collect();
 
-        let selected_row = if let Some(pk) = prev_key {
+        let selected_row = if self.coco.active {
+            rows.iter()
+                .position(|r| matches!(r, SidebarRow::CocoPinned))
+                .unwrap_or(0)
+        } else if let Some(pk) = prev_key {
             if let Some(pos) = rows.iter().position(|r| match r {
                 SidebarRow::SessionCard { session_key, .. } => session_key == &pk,
                 SidebarRow::GroupCard { member_keys, .. } => member_keys.contains(&pk),
@@ -847,10 +889,26 @@ impl AppState {
             }) {
                 pos
             } else {
-                rows.iter().position(|r| r.is_selectable()).unwrap_or(0)
+                rows.iter()
+                    .position(|r| {
+                        matches!(
+                            r,
+                            SidebarRow::SessionCard { .. } | SidebarRow::GroupCard { .. }
+                        )
+                    })
+                    .or_else(|| rows.iter().position(|r| r.is_selectable()))
+                    .unwrap_or(0)
             }
         } else {
-            rows.iter().position(|r| r.is_selectable()).unwrap_or(0)
+            rows.iter()
+                .position(|r| {
+                    matches!(
+                        r,
+                        SidebarRow::SessionCard { .. } | SidebarRow::GroupCard { .. }
+                    )
+                })
+                .or_else(|| rows.iter().position(|r| r.is_selectable()))
+                .unwrap_or(0)
         };
         self.commit_rows(rows, offsets, anchors, selected_row, suppress_anim);
     }
@@ -897,6 +955,13 @@ impl AppState {
         let installed_runtimes = &self.installed_runtimes;
         let runtime_filters = &self.runtime_filters;
         let project_filters = &self.project_filters;
+        let mut smart_excluded = self.tombstones.clone();
+        smart_excluded.extend(self.data.excluded_coco_keys.iter().cloned());
+        if !self.is_demo {
+            smart_excluded.extend(corral_core::coco_timeline::list_all_coco_loop_session_keys(
+                &corral_core::paths::coco_workspace_dir(),
+            ));
+        }
         let mut fallback_store: HashMap<String, SessionItem> = HashMap::new();
         let mut proj_state = SmartProjectionState {
             group_order: &mut self.smart_group_order,
@@ -907,19 +972,28 @@ impl AppState {
         let sections = project_smart_sections(
             self.smart_snapshot.as_ref(),
             &live_candidates,
-            &self.tombstones,
+            &smart_excluded,
             &open_pane_keys,
             &self.recent_created_keys,
             has_scope,
             now,
             SmartSectionLabels {
-                staging: self.lang.smart_staging_title(),
+                staging: self.lang.smart_fallback_title(),
                 pinned_active: self.lang.smart_pinned_active_title(),
                 fallback: self.lang.smart_fallback_title(),
             },
             &mut proj_state,
             |member| {
+                if member.key.starts_with("coco:")
+                    || smart_excluded.contains(&member.key)
+                    || smart_excluded.contains(&member.key.to_ascii_lowercase())
+                {
+                    return None;
+                }
                 let fb = crate::infra::smartlist::fallback_session_item(member);
+                if corral_core::paths::is_coco_workspace_cwd(&fb.cwd) {
+                    return None;
+                }
                 if installed_runtimes.get(&fb.runtime) != Some(&true) {
                     return None;
                 }
@@ -940,14 +1014,32 @@ impl AppState {
         );
         self.smart_fallback_sessions = fallback_store;
 
-        let mut rows: Vec<SidebarRow> = Vec::with_capacity(64);
+        let mut rows: Vec<SidebarRow> = Vec::with_capacity(65);
+        if self.shows_coco_pinned() {
+            rows.push(SidebarRow::CocoPinned);
+        }
         let mut raw_sections: Vec<(String, usize, usize, usize, AttentionDot, bool)> =
             Vec::with_capacity(sections.len());
         let mut total_visible = 0usize;
+        let flat_only_other = sections.len() == 1 && sections[0].id == "smart.fallback";
 
         for (sec_idx, sec) in sections.into_iter().enumerate() {
             let count = sec.keys.len();
             total_visible += count;
+
+            if flat_only_other {
+                for (idx, key) in sec.keys.iter().enumerate() {
+                    let stripe = (count - 1 - idx) % 2 == 1;
+                    rows.push(SidebarRow::SessionCard {
+                        session_key: key.clone(),
+                        in_group: None,
+                        is_last_member: false,
+                        stripe,
+                        title_match_indices: Vec::new(),
+                    });
+                }
+                continue;
+            }
 
             let rollup_dot =
                 sec.keys
@@ -1045,7 +1137,11 @@ impl AppState {
             )
             .collect();
 
-        let selected_row = if let Some(pk) = prev_key {
+        let selected_row = if self.coco.active {
+            rows.iter()
+                .position(|r| matches!(r, SidebarRow::CocoPinned))
+                .unwrap_or(0)
+        } else if let Some(pk) = prev_key {
             if let Some(pos) = rows.iter().position(|r| match r {
                 SidebarRow::SessionCard { session_key, .. } => session_key == &pk,
                 _ => false,

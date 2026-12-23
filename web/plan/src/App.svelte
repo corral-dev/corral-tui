@@ -7,6 +7,8 @@
   let snapshot = $state<PlanSnapshot>(DEMO_SNAPSHOT);
   let selectedNodeId = $state<string | null>(null);
   let isCompact = $state(false);
+  let gateFeedback = $state('');
+  let gateValidationError = $state<string | null>(null);
 
   const nodes = $derived(snapshot.graph.nodes);
   const edges = $derived(snapshot.graph.edges);
@@ -32,6 +34,17 @@
     snapshot.e2e_cases.filter((c) => c.passes).length,
   );
   const isRunning = $derived(snapshot.summary.status === 'running');
+  const isWaitingGate = $derived(
+    selectedNode?.kind === 'gate' && statusOf(selectedNode.id) === 'blocked',
+  );
+  const selectedSlotRecord = $derived(
+    selectedNode?.session_slot
+      ? snapshot.plan_sessions?.[selectedNode.session_slot] ?? null
+      : null,
+  );
+  const resolvedSessionRef = $derived(
+    selectedRun?.session_ref ?? selectedSlotRecord?.session_ref ?? null,
+  );
 
   function statusOf(nodeId: string): NodeStatus {
     return snapshot.node_runs[nodeId]?.status ?? 'pending';
@@ -57,8 +70,46 @@
     postBridgeAction({ action: 'abort', plan_id: snapshot.summary.plan_id });
   }
 
-  function triggerRerun(nodeId: string) {
-    postBridgeAction({ action: 'rerun', plan_id: snapshot.summary.plan_id, node_id: nodeId });
+  function triggerRerun(nodeId: string, resetSession = false) {
+    postBridgeAction({
+      action: 'rerun',
+      plan_id: snapshot.summary.plan_id,
+      node_id: nodeId,
+      ...(resetSession ? { reset_session: true } : {}),
+    });
+  }
+
+  function triggerGateApprove(nodeId: string) {
+    gateValidationError = null;
+    const note = gateFeedback.trim();
+    postBridgeAction({
+      action: 'gate_approve',
+      plan_id: snapshot.summary.plan_id,
+      node_id: nodeId,
+      ...(note ? { note } : {}),
+    });
+    gateFeedback = '';
+  }
+
+  function triggerGateReject(nodeId: string) {
+    const note = gateFeedback.trim();
+    if (!note) {
+      gateValidationError = 'Please add brief feedback before requesting changes.';
+      return;
+    }
+    gateValidationError = null;
+    postBridgeAction({
+      action: 'gate_reject',
+      plan_id: snapshot.summary.plan_id,
+      node_id: nodeId,
+      note,
+    });
+    gateFeedback = '';
+  }
+
+  function selectNode(id: string | null) {
+    selectedNodeId = id;
+    gateValidationError = null;
   }
 
   onMount(() => {
@@ -111,7 +162,7 @@
         rankGap={isCompact ? 64 : 84}
         nodeGap={28}
         graphKey={snapshot.summary.plan_id}
-        onSelectNode={(id) => (selectedNodeId = id)}
+        onSelectNode={selectNode}
       >
         {#snippet nodeCard(item: PositionedNode<PlanNode>, selected: boolean)}
           {@const node = item.node}
@@ -126,11 +177,17 @@
               {/if}
             </div>
             <div class="node-title">{node.title}</div>
-            {#if node.target?.runtime || node.target?.model}
-              <div class="node-target">
-                {[node.target?.runtime, node.target?.model].filter(Boolean).join(' · ')}
-              </div>
-            {/if}
+            <div class="node-foot">
+              {#if node.session_slot}
+                <span class="slot-pill">slot: {node.session_slot}</span>
+              {/if}
+              {#if node.target?.runtime || node.target?.model || node.target?.capability_hint}
+                <span class="node-target">
+                  {[node.target?.runtime, node.target?.model].filter(Boolean).join(' · ') ||
+                    node.target?.capability_hint}
+                </span>
+              {/if}
+            </div>
           </div>
         {/snippet}
       </DagCanvas>
@@ -150,16 +207,80 @@
           <button type="button" class="btn btn-secondary" onclick={() => triggerRerun(selectedNode.id)}>
             Re-run from node
           </button>
-          {#if selectedRun?.session_ref}
+          {#if selectedNode.session_slot && selectedNode.session_slot !== 'initiator'}
             <button
               type="button"
               class="btn btn-secondary"
-              onclick={() => postBridgeAction({ action: 'open_session', session_ref: selectedRun.session_ref! })}
+              onclick={() => triggerRerun(selectedNode.id, true)}
+            >
+              Reset session & re-run
+            </button>
+          {/if}
+          {#if resolvedSessionRef}
+            <button
+              type="button"
+              class="btn btn-secondary"
+              onclick={() => postBridgeAction({ action: 'open_session', session_ref: resolvedSessionRef })}
             >
               Open session
             </button>
           {/if}
         </div>
+
+        {#if isWaitingGate}
+          <div class="section gate-box">
+            <h3>Human Review Gate</h3>
+            <textarea
+              class="gate-input"
+              rows="3"
+              placeholder="Optional note when approving, or required feedback when requesting changes…"
+              bind:value={gateFeedback}
+            ></textarea>
+            {#if gateValidationError}
+              <div class="gate-error">{gateValidationError}</div>
+            {/if}
+            <div class="gate-actions">
+              <button
+                type="button"
+                class="btn btn-primary"
+                onclick={() => triggerGateApprove(selectedNode.id)}
+              >
+                Approve
+              </button>
+              <button
+                type="button"
+                class="btn btn-danger"
+                onclick={() => triggerGateReject(selectedNode.id)}
+              >
+                Request Changes
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        {#if selectedNode.session_slot || resolvedSessionRef || selectedRun?.run_id}
+          <div class="section">
+            <h3>Session</h3>
+            <div class="session-meta">
+              {#if selectedNode.session_slot}
+                <div><span class="meta-label">Slot:</span> <code>{selectedNode.session_slot}</code></div>
+              {/if}
+              {#if resolvedSessionRef}
+                <div><span class="meta-label">Session:</span> <code>{resolvedSessionRef}</code></div>
+              {/if}
+              {#if selectedRun?.run_id}
+                <div><span class="meta-label">Run:</span> <code>{selectedRun.run_id}</code></div>
+              {/if}
+            </div>
+          </div>
+        {/if}
+
+        {#if selectedRun?.gate_note}
+          <div class="section">
+            <h3>Gate Note</h3>
+            <p class="goal-text">{selectedRun.gate_note}</p>
+          </div>
+        {/if}
 
         <div class="section">
           <h3>Goal</h3>
@@ -441,13 +562,72 @@
     white-space: nowrap;
   }
 
+  .node-foot {
+    margin-top: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .slot-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: rgba(37, 99, 235, 0.1);
+    color: #2563eb;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
   .node-target {
     font-size: 11px;
     color: var(--muted);
-    margin-top: auto;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    min-width: 0;
+  }
+
+  .session-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .meta-label {
+    color: var(--muted);
+  }
+
+  .gate-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: 10px;
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+  }
+  .gate-input {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--fg);
+    padding: 8px;
+    font: inherit;
+    font-size: 12px;
+  }
+  .gate-error {
+    font-size: 11px;
+    color: #dc2626;
+  }
+  .gate-actions {
+    display: flex;
+    gap: 8px;
   }
 
   .inspector {

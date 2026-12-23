@@ -1,6 +1,7 @@
 //! Shared product projection of SeshKit activity. Clients adapt these typed
 //! messages to their own wire format or renderer without parsing events again.
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -8,6 +9,327 @@ use std::time::UNIX_EPOCH;
 const MAX_TEXT_CHARS: usize = 40_000;
 const MAX_DETAIL_CHARS: usize = 4_000;
 pub const MAX_OUTPUT_CHARS: usize = 2_000;
+
+/// Normalizes CR-LF (`\r\n`) and bare CR (`\r`, emitted by macOS terminal
+/// bracketed paste) into `\n` without allocating when already clean.
+pub fn normalize_chat_line_endings(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+const IMAGE_EXTS_LONGEST_FIRST: &[&str] = &[
+    "jpeg", "webp", "heic", "heif", "tiff", "png", "jpg", "gif", "bmp", "tif",
+];
+
+fn match_image_ext(tail: &str) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    for &ext in IMAGE_EXTS_LONGEST_FIRST {
+        if bytes.len() >= ext.len() && bytes[..ext.len()].eq_ignore_ascii_case(ext.as_bytes()) {
+            return Some(ext.len());
+        }
+    }
+    None
+}
+
+fn is_path_prefix_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'+' | b'_' | b'~' | b'/' | b'-')
+}
+
+fn is_remote_upload_token(token: &str) -> bool {
+    let body = token.strip_prefix('~').unwrap_or(token);
+    if !body.starts_with('/') {
+        return false;
+    }
+    let Some((_prefix, tail)) = body.rsplit_once("/corral/remote/uploads/") else {
+        return false;
+    };
+    if tail.contains('/') || tail.len() < 15 {
+        return false;
+    }
+    let bytes = tail.as_bytes();
+    bytes[..13].iter().all(u8::is_ascii_digit)
+        && bytes[13] == b'-'
+        && bytes[14..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn split_leading_remote_uploads(text: &str) -> (Vec<String>, &str) {
+    if !text.contains("/corral/remote/uploads/") {
+        return (Vec::new(), text);
+    }
+    let mut rest = text.trim_start();
+    let mut uploads = Vec::new();
+    while !rest.is_empty() {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        if !is_remote_upload_token(token) {
+            break;
+        }
+        uploads.push(token.to_string());
+        rest = rest[end..].trim_start();
+    }
+    (uploads, rest)
+}
+
+fn find_corral_paste_span_end(rest: &str, after_marker: usize) -> Option<usize> {
+    let tail = &rest[after_marker..];
+    let id_len = tail
+        .bytes()
+        .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        .count();
+    if id_len == 0 {
+        return None;
+    }
+    let after_id = &tail[id_len..];
+    if let Some(after_dot) = after_id.strip_prefix('.') {
+        let ext_len = match_image_ext(after_dot)?;
+        return Some(after_marker + id_len + 1 + ext_len);
+    }
+    if let Some(after_dash) = after_id.strip_prefix('-') {
+        let token_len = after_dash
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(after_dash.len());
+        let candidate = &after_dash[..token_len];
+        if candidate.is_empty() {
+            return None;
+        }
+        if let Some((stem, ext)) = candidate.rsplit_once('.') {
+            if !stem.is_empty()
+                && !ext.is_empty()
+                && ext.len() <= 12
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return Some(after_marker + id_len + 1 + candidate.len());
+            }
+        }
+        let ascii_len = candidate
+            .bytes()
+            .take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            .count();
+        if ascii_len > 0 {
+            return Some(after_marker + id_len + 1 + ascii_len);
+        }
+    }
+    None
+}
+
+fn find_user_uploaded_span_end(rest: &str, after_marker: usize) -> Option<usize> {
+    let tail = &rest[after_marker..];
+    let token_len = tail
+        .bytes()
+        .take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        .count();
+    if token_len == 0 {
+        return None;
+    }
+    let token = &tail[..token_len];
+    let (stem, ext) = token.rsplit_once('.')?;
+    if stem.is_empty() || match_image_ext(ext) != Some(ext.len()) {
+        return None;
+    }
+    Some(after_marker + token_len)
+}
+
+fn find_path_prefix_start(
+    rest: &str,
+    m_start: usize,
+    allow_dot_before_marker: bool,
+) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let dir_end = if allow_dot_before_marker && m_start >= 1 && bytes[m_start - 1] == b'.' {
+        m_start - 1
+    } else {
+        m_start
+    };
+    if dir_end == 0 || bytes[dir_end - 1] != b'/' {
+        return None;
+    }
+    let mut run_start = dir_end;
+    while run_start > 0 && is_path_prefix_byte(bytes[run_start - 1]) {
+        run_start -= 1;
+    }
+    let prefix = &rest[run_start..dir_end];
+    if prefix.starts_with('/') || prefix.starts_with("~/") || prefix.starts_with("./") {
+        Some(run_start)
+    } else {
+        None
+    }
+}
+
+/// Strips Corral host-pasted image/file paths (`/.corral-pastes/paste-…`,
+/// `/corral-pastes/paste-…`), Antigravity native uploads (`/.user_uploaded/…`),
+/// and leading remote upload tokens (`/corral/remote/uploads/…`), matching
+/// Apple's `HostPasteAttachment.body(_:)` contract.
+///
+/// Preserves `\n` line breaks in user prose and leaves unrelated paths untouched.
+pub fn strip_corral_attachment_paths(text: &str) -> (Vec<String>, String) {
+    let normalized = normalize_chat_line_endings(text);
+    let (mut attachments, rest) = split_leading_remote_uploads(&normalized);
+
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (marker, allow_dot) in [("corral-pastes/paste-", true), (".user_uploaded/", false)] {
+        let mut search_from = 0usize;
+        while let Some(rel) = rest[search_from..].find(marker) {
+            let m_start = search_from + rel;
+            let after_marker = m_start + marker.len();
+            if let Some(span_start) = find_path_prefix_start(rest, m_start, allow_dot) {
+                let span_end = if allow_dot {
+                    find_corral_paste_span_end(rest, after_marker)
+                } else {
+                    find_user_uploaded_span_end(rest, after_marker)
+                };
+                if let Some(span_end) = span_end {
+                    spans.push((span_start, span_end));
+                    search_from = span_end;
+                    continue;
+                }
+            }
+            search_from = after_marker;
+        }
+    }
+
+    if spans.is_empty() {
+        return (attachments, rest.trim().to_string());
+    }
+
+    spans.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        if merged.last().is_some_and(|&(_, prev_e)| s < prev_e) {
+            continue;
+        }
+        attachments.push(rest[s..e].to_string());
+        merged.push((s, e));
+    }
+
+    let mut raw_body = String::with_capacity(rest.len());
+    let mut cursor = 0usize;
+    for (s, e) in merged {
+        raw_body.push_str(&rest[cursor..s]);
+        cursor = e;
+    }
+    raw_body.push_str(&rest[cursor..]);
+
+    let mut tidied = String::with_capacity(raw_body.len());
+    let mut pending_space = false;
+    for ch in raw_body.chars() {
+        if ch.is_whitespace() {
+            if ch == '\n' {
+                tidied.push('\n');
+                pending_space = false;
+            } else {
+                pending_space = !tidied.is_empty() && !tidied.ends_with('\n');
+            }
+            continue;
+        }
+        if pending_space {
+            tidied.push(' ');
+            pending_space = false;
+        }
+        tidied.push(ch);
+    }
+    (attachments, tidied.trim().to_string())
+}
+
+fn collapsed_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Canonical whitespace-collapsed, attachment-stripped key for optimistic echo matching.
+pub fn echo_identity_key(text: &str) -> String {
+    let (_, body) = strip_corral_attachment_paths(text);
+    collapsed_whitespace(&body)
+}
+
+/// Returns `true` when an optimistic client user bubble represents the same user
+/// turn as a persisted transcript message.
+///
+/// Tolerates terminal/runtime transformations across all 6 active runtimes:
+/// - `\r` / `\r\n` vs `\n` line endings (bracketed paste)
+/// - tab → spaces and whitespace normalization
+/// - attachment path rewriting (`.corral-pastes/` ↔ `.user_uploaded/` ↔ native media block)
+/// - `MAX_TEXT_CHARS` (40,000) projection clipping (`…` suffix)
+pub fn user_echo_matches_persisted(optimistic_text: &str, persisted_text: &str) -> bool {
+    let opt_norm = normalize_chat_line_endings(optimistic_text);
+    let per_norm = normalize_chat_line_endings(persisted_text);
+    let (opt_att, opt_body) = strip_corral_attachment_paths(&opt_norm);
+    let (per_att, per_body) = strip_corral_attachment_paths(&per_norm);
+    let opt_key = collapsed_whitespace(&opt_body);
+    let per_key = collapsed_whitespace(&per_body);
+
+    if !opt_key.is_empty() || !per_key.is_empty() {
+        if opt_key == per_key {
+            return true;
+        }
+        if let Some(prefix) = per_norm.trim().strip_suffix('…') {
+            if prefix.chars().count() >= MAX_TEXT_CHARS.saturating_sub(256) {
+                let (_, per_prefix_body) = strip_corral_attachment_paths(prefix);
+                let per_prefix_key = collapsed_whitespace(&per_prefix_body);
+                if !per_prefix_key.is_empty() && opt_key.starts_with(&per_prefix_key) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    !opt_att.is_empty() && !per_att.is_empty()
+}
+
+/// Returns indices of optimistic user messages not yet confirmed by any persisted
+/// user message strictly after each optimistic message's `after_user_count` watermark.
+///
+/// Each persisted user message claims at most one optimistic bubble (1-to-1), so
+/// repeated identical prompts remain distinct while single sends never duplicate.
+pub fn unconfirmed_optimistic_indices<F, G>(
+    persisted_users: &[F],
+    optimistic: &[(usize, G)],
+) -> Vec<usize>
+where
+    F: AsRef<str>,
+    G: AsRef<str>,
+{
+    let mut claimed = vec![false; persisted_users.len()];
+    let mut remaining = Vec::new();
+    for (opt_idx, (after_users, opt_text)) in optimistic.iter().enumerate() {
+        let matched = persisted_users
+            .iter()
+            .enumerate()
+            .skip(*after_users)
+            .find(|&(u_idx, u_text)| {
+                !claimed[u_idx] && user_echo_matches_persisted(opt_text.as_ref(), u_text.as_ref())
+            })
+            .map(|(u_idx, _)| u_idx);
+        if let Some(u_idx) = matched {
+            claimed[u_idx] = true;
+        } else {
+            remaining.push(opt_idx);
+        }
+    }
+    remaining
+}
 
 const PHONE_INJECTED_USER_PREFIXES: &[&str] = &[
     "# AGENTS.md instructions",
@@ -35,7 +357,8 @@ const NOISE_COMMAND_PREFIXES: &[&str] =
     &["export ", "set -", "cd ", "#", "source ", "unset ", "PATH="];
 
 fn clip_chars(s: &str, limit: usize) -> String {
-    let trimmed = s.trim();
+    let normalized = normalize_chat_line_endings(s);
+    let trimmed = normalized.trim();
     if trimmed.chars().count() <= limit {
         return trimmed.to_string();
     }
@@ -532,6 +855,12 @@ pub struct ProjectedMessage {
     pub text: String,
     pub ts: Option<f64>,
     pub tools: Vec<ProjectedTool>,
+    /// 1-based turn ordinal derived from SeshKit `turns` (or user-delimited fallback).
+    pub turn_id: Option<usize>,
+    /// Optional turn-collapse phase: `"commentary"` | `"final"` | `"final_inferred"`.
+    pub phase: Option<&'static str>,
+    /// Elapsed seconds from turn start to final reply (only on final messages when >= 1.0s).
+    pub turn_duration_s: Option<f64>,
 }
 
 impl ProjectedTool {
@@ -584,6 +913,15 @@ impl ProjectedMessage {
         }
         if let Some(ts) = self.ts {
             obj["ts"] = json!(ts);
+        }
+        if let Some(turn_id) = self.turn_id {
+            obj["turn_id"] = json!(turn_id);
+        }
+        if let Some(phase) = self.phase {
+            obj["phase"] = json!(phase);
+        }
+        if let Some(dur) = self.turn_duration_s {
+            obj["turn_duration_s"] = json!(dur);
         }
         if !self.tools.is_empty() {
             const MAX_WIRE_TOOLS: usize = 32;
@@ -686,6 +1024,139 @@ pub fn conversation_file_fingerprint(runtime: &str, path_str: &str) -> u64 {
     }
 }
 
+fn mix_u64(hash: &mut u64, val: u64) {
+    *hash ^= val;
+    *hash = hash.wrapping_mul(0x0100_0000_01b3);
+}
+
+fn opencode_session_fingerprint(session_id: &str, path_str: &str) -> u64 {
+    if session_id.is_empty() || path_str.is_empty() {
+        return 0;
+    }
+    let path = Path::new(path_str);
+    if !path.is_file() {
+        return 0;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(path, flags) else {
+        return 0;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+    let has_table = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+            [name],
+            |_| Ok(()),
+        )
+        .is_ok()
+    };
+
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut found = false;
+
+    if has_table("session_v2") {
+        if let Ok(tu) = conn.query_row(
+            "SELECT COALESCE(time_updated, 0) FROM session_v2 WHERE id = ?1 LIMIT 1",
+            [session_id],
+            |r| r.get::<_, i64>(0),
+        ) {
+            found = true;
+            mix_u64(&mut h, 0x02);
+            mix_u64(&mut h, tu as u64);
+        }
+    }
+    if found {
+        if has_table("session_message") {
+            if let Ok((cnt, max_tu)) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(time_updated), 0) FROM session_message WHERE session_id = ?1",
+                [session_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            ) {
+                mix_u64(&mut h, 0x10);
+                mix_u64(&mut h, cnt as u64);
+                mix_u64(&mut h, max_tu as u64);
+            }
+        }
+        if has_table("session_part") {
+            if let Ok((cnt, max_tu)) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(time_updated), 0) FROM session_part WHERE session_id = ?1",
+                [session_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            ) {
+                mix_u64(&mut h, 0x20);
+                mix_u64(&mut h, cnt as u64);
+                mix_u64(&mut h, max_tu as u64);
+            }
+        }
+    } else {
+        // v1 fallback (`session` / `message` / `part`)
+        if has_table("session") {
+            if let Ok(tu) = conn.query_row(
+                "SELECT COALESCE(time_updated, 0) FROM session WHERE id = ?1 LIMIT 1",
+                [session_id],
+                |r| r.get::<_, i64>(0),
+            ) {
+                found = true;
+                mix_u64(&mut h, 0x01);
+                mix_u64(&mut h, tu as u64);
+            }
+        }
+        if has_table("message") {
+            if let Ok((cnt, max_tu)) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(time_updated), 0) FROM message WHERE session_id = ?1",
+                [session_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            ) {
+                if cnt > 0 {
+                    found = true;
+                }
+                mix_u64(&mut h, 0x11);
+                mix_u64(&mut h, cnt as u64);
+                mix_u64(&mut h, max_tu as u64);
+            }
+        }
+        if has_table("part") {
+            if let Ok((cnt, max_tu)) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(time_updated), 0) FROM part WHERE session_id = ?1",
+                [session_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            ) {
+                if cnt > 0 {
+                    found = true;
+                }
+                mix_u64(&mut h, 0x21);
+                mix_u64(&mut h, cnt as u64);
+                mix_u64(&mut h, max_tu as u64);
+            }
+        }
+    }
+
+    if !found {
+        return 0;
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Per-session freshness fingerprint for an open conversation transcript.
+///
+/// For shared-DB `opencode` sessions, executes an indexed read-only metadata query
+/// scoped to `session_id` (covering `session_v2`, `session_message`, and `session_part`
+/// or v1 equivalents) so writes to unrelated sessions never invalidate an open pane
+/// while writes to this session's messages or parts invalidate immediately.
+/// For all other runtimes, delegates to `conversation_file_fingerprint`.
+pub fn conversation_session_fingerprint(runtime: &str, session_id: &str, path_str: &str) -> u64 {
+    if runtime == "opencode" {
+        opencode_session_fingerprint(session_id, path_str)
+    } else {
+        conversation_file_fingerprint(runtime, path_str)
+    }
+}
+
 /// Loads conversation messages for a resolved `SessionInfo` via `seshkit_core::activity::read_activity`
 /// (falling back to `seshkit_core::transcript::load_events` only when `read_activity` fails).
 pub fn load_session_conversation_from_info(
@@ -706,8 +1177,13 @@ pub fn load_session_conversation_from_info(
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let turns = val
+                .get("turns")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             return Ok(LoadedConversation {
-                messages: project_activity(&info.source, events, output_limit),
+                messages: project_activity_with_turns(&info.source, events, turns, output_limit),
                 revision,
             });
         }
@@ -741,7 +1217,13 @@ pub fn load_session_conversation(
                     .unwrap_or("")
                     .to_string();
                 if let Some(events) = val.get("events").and_then(Value::as_array) {
-                    let projected = project_activity(runtime, events, output_limit);
+                    let turns = val
+                        .get("turns")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let projected =
+                        project_activity_with_turns(runtime, events, turns, output_limit);
                     if !projected.is_empty() || !events.is_empty() {
                         return Some(LoadedConversation {
                             messages: projected,
@@ -768,6 +1250,9 @@ pub fn load_session_conversation(
                         text: m.text,
                         ts: m.timestamp,
                         tools: Vec::new(),
+                        turn_id: None,
+                        phase: None,
+                        turn_duration_s: None,
                     }
                 })
                 .collect();
@@ -834,27 +1319,270 @@ fn chat_activity_keeps_tool_details_out_of_visible_assistant_text() {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct MessagePhaseMeta {
+    turn_id: Option<usize>,
+    saw_final_phase: bool,
+    saw_commentary_phase: bool,
+    saw_terminal_stop: bool,
+    saw_tool_stop: bool,
+    saw_error: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TurnInfo<'a> {
+    ordinal: usize,
+    start_seq: usize,
+    end_seq: usize,
+    status: &'a str,
+    origin: &'a str,
+}
+
+fn parse_turn_infos(turns: &[Value]) -> Vec<TurnInfo<'_>> {
+    turns
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, t)| {
+            let start_seq = t.get("start_seq").and_then(Value::as_u64)? as usize;
+            let end_seq = t.get("end_seq").and_then(Value::as_u64)? as usize;
+            if start_seq == 0 || end_seq < start_seq {
+                return None;
+            }
+            let outcome = t.get("outcome");
+            let status = outcome
+                .and_then(|o| o.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let origin = outcome
+                .and_then(|o| o.get("evidence"))
+                .and_then(|e| e.get("origin"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            Some(TurnInfo {
+                ordinal: idx + 1,
+                start_seq,
+                end_seq,
+                status,
+                origin,
+            })
+        })
+        .collect()
+}
+
+fn turn_for_event_seq<'a>(infos: &'a [TurnInfo<'a>], ev_seq: usize) -> Option<&'a TurnInfo<'a>> {
+    infos
+        .iter()
+        .find(|t| ev_seq >= t.start_seq && ev_seq <= t.end_seq)
+}
+
+fn is_terminal_stop_reason(sr: &str) -> bool {
+    matches!(sr, "end_turn" | "stop_sequence" | "stop" | "DONE")
+}
+
+fn is_tool_stop_reason(sr: &str) -> bool {
+    matches!(sr, "tool_use" | "toolUse" | "tool-calls" | "tool_calls")
+}
+
+fn classify_turn_phases(
+    runtime: &str,
+    messages: &mut [ProjectedMessage],
+    meta: &[MessagePhaseMeta],
+    turn_infos: &[TurnInfo<'_>],
+) {
+    if messages.is_empty() {
+        return;
+    }
+    let has_native_turns = !turn_infos.is_empty();
+    let mut assigned_turn: Vec<usize> = Vec::with_capacity(messages.len());
+    if has_native_turns {
+        let mut fallback = 0usize;
+        for (i, msg) in messages.iter().enumerate() {
+            let tid = meta[i].turn_id.unwrap_or_else(|| {
+                if msg.role == "user" || fallback == 0 {
+                    fallback = fallback.max(turn_infos.len()) + 1;
+                }
+                fallback
+            });
+            assigned_turn.push(tid);
+        }
+    } else {
+        let mut cur = 0usize;
+        for msg in messages.iter() {
+            if msg.role == "user" || cur == 0 {
+                cur += 1;
+            }
+            assigned_turn.push(cur);
+        }
+    }
+    for (i, msg) in messages.iter_mut().enumerate() {
+        msg.turn_id = Some(assigned_turn[i]);
+    }
+
+    // Collect contiguous ranges belonging to each turn ordinal.
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < messages.len() {
+        let tid = assigned_turn[start];
+        let mut end = start + 1;
+        while end < messages.len() && assigned_turn[end] == tid {
+            end += 1;
+        }
+        ranges.push((tid, start, end));
+        start = end;
+    }
+    let last_range_idx = ranges.len().saturating_sub(1);
+
+    for (r_idx, &(tid, r_start, r_end)) in ranges.iter().enumerate() {
+        let native_turn = turn_infos.iter().find(|t| t.ordinal == tid);
+        let (outcome_status, outcome_origin) = if let Some(t) = native_turn {
+            (t.status, t.origin)
+        } else if r_idx < last_range_idx {
+            let any_err = (r_start..r_end).any(|i| meta[i].saw_error);
+            if any_err {
+                ("failed", "inferred")
+            } else {
+                ("completed", "inferred")
+            }
+        } else {
+            ("in_progress", "inferred")
+        };
+
+        // Hard non-collapse guards.
+        if matches!(
+            outcome_status,
+            "failed" | "interrupted" | "rejected" | "awaiting_input"
+        ) {
+            continue;
+        }
+        let has_running_tool =
+            (r_start..r_end).any(|i| messages[i].tools.iter().any(|t| t.status == "running"));
+        if has_running_tool {
+            continue;
+        }
+
+        let asst_indices: Vec<usize> = (r_start..r_end)
+            .filter(|&i| messages[i].role == "assistant")
+            .collect();
+        if asst_indices.is_empty() {
+            continue;
+        }
+        let last_asst = *asst_indices.last().unwrap();
+
+        // Rule A: Explicit Codex `final_answer` phase.
+        let rule_a_idx = asst_indices
+            .iter()
+            .copied()
+            .rev()
+            .find(|&i| {
+                meta[i].saw_final_phase
+                    && !messages[i].text.trim().is_empty()
+                    && messages[i].tools.is_empty()
+                    && !meta[i].saw_error
+            })
+            .filter(|&candidate| {
+                !asst_indices
+                    .iter()
+                    .copied()
+                    .filter(|&j| j > candidate)
+                    .any(|j| !messages[j].tools.is_empty() || meta[j].saw_tool_stop)
+            });
+
+        let mut inferred_cursor_tail = false;
+        let final_idx = if let Some(idx) = rule_a_idx {
+            Some(idx)
+        } else if outcome_status == "completed" || meta[last_asst].saw_terminal_stop {
+            let lm = &messages[last_asst];
+            let lmeta = meta[last_asst];
+            if !lm.text.trim().is_empty()
+                && lm.tools.is_empty()
+                && !lmeta.saw_error
+                && !lmeta.saw_tool_stop
+                && !lmeta.saw_commentary_phase
+            {
+                if runtime == "cursor"
+                    && r_idx == last_range_idx
+                    && outcome_origin == "inferred"
+                    && !lmeta.saw_terminal_stop
+                {
+                    inferred_cursor_tail = true;
+                }
+                Some(last_asst)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(final_idx) = final_idx else {
+            continue;
+        };
+
+        for &i in &asst_indices {
+            if i < final_idx {
+                messages[i].phase = Some("commentary");
+            }
+        }
+        messages[final_idx].phase = Some(if inferred_cursor_tail {
+            "final_inferred"
+        } else {
+            "final"
+        });
+
+        let turn_first_ts = (r_start..r_end)
+            .find(|&i| messages[i].role == "user" && messages[i].ts.is_some_and(|t| t > 0.0))
+            .and_then(|i| messages[i].ts)
+            .or_else(|| {
+                (r_start..=final_idx)
+                    .filter_map(|i| messages[i].ts.filter(|&t| t > 0.0))
+                    .next()
+            });
+        if let (Some(t0), Some(t1)) = (turn_first_ts, messages[final_idx].ts) {
+            let delta = t1 - t0;
+            if delta.is_finite() && (1.0..86_400.0 * 7.0).contains(&delta) {
+                messages[final_idx].turn_duration_s = Some(delta);
+            }
+        }
+    }
+}
+
 pub fn project_activity(
     runtime: &str,
     events: &[Value],
     output_limit: usize,
 ) -> Vec<ProjectedMessage> {
+    project_activity_with_turns(runtime, events, &[], output_limit)
+}
+
+pub fn project_activity_with_turns(
+    runtime: &str,
+    events: &[Value],
+    turns: &[Value],
+    output_limit: usize,
+) -> Vec<ProjectedMessage> {
+    let turn_infos = parse_turn_infos(turns);
     let mut messages: Vec<ProjectedMessage> = Vec::new();
+    let mut meta: Vec<MessagePhaseMeta> = Vec::new();
     let mut groups: HashMap<String, usize> = HashMap::new();
     let mut call_index: HashMap<String, (usize, usize)> = HashMap::new();
     let mut async_remaining: HashMap<String, HashSet<usize>> = HashMap::new();
     let mut seq: usize = 0;
 
     let get_or_create_host = |messages: &mut Vec<ProjectedMessage>,
+                              meta: &mut Vec<MessagePhaseMeta>,
                               groups: &mut HashMap<String, usize>,
                               seq: &mut usize,
                               key: &str,
                               role: &'static str,
-                              ts: Option<f64>|
+                              ts: Option<f64>,
+                              turn_id: Option<usize>|
      -> usize {
         if !key.is_empty() {
             if let Some(&idx) = groups.get(key) {
                 if messages[idx].role == role {
+                    if meta[idx].turn_id.is_none() {
+                        meta[idx].turn_id = turn_id;
+                    }
                     return idx;
                 }
             }
@@ -867,6 +1595,13 @@ pub fn project_activity(
             text: String::new(),
             ts,
             tools: Vec::new(),
+            turn_id,
+            phase: None,
+            turn_duration_s: None,
+        });
+        meta.push(MessagePhaseMeta {
+            turn_id,
+            ..MessagePhaseMeta::default()
         });
         if !key.is_empty() {
             groups.insert(key.to_string(), idx);
@@ -875,7 +1610,14 @@ pub fn project_activity(
     };
 
     for (idx, ev) in events.iter().enumerate() {
+        let ev_seq = ev
+            .get("seq")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(idx + 1);
+        let ev_turn_id = turn_for_event_seq(&turn_infos, ev_seq).map(|t| t.ordinal);
         let mut etype = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        let mut is_official_thinking = false;
         if etype == "thinking" {
             if runtime == "claude" {
                 let model = ev
@@ -885,6 +1627,7 @@ pub fn project_activity(
                 if !is_official_claude_model(model) {
                     continue;
                 }
+                is_official_thinking = true;
                 etype = "assistant_message";
             } else {
                 // Non-Claude runtimes never expose thinking as reply text or fake tools.
@@ -907,7 +1650,12 @@ pub fn project_activity(
         }
 
         let ts = ev.get("ts").and_then(Value::as_f64);
-        let key = typed_group_key(ev, runtime);
+        let raw_key = typed_group_key(ev, runtime);
+        let key = if is_official_thinking && !raw_key.is_empty() {
+            format!("{raw_key}#thinking")
+        } else {
+            raw_key
+        };
 
         match etype {
             "user_message" => {
@@ -960,6 +1708,13 @@ pub fn project_activity(
                     text: clipped,
                     ts,
                     tools: Vec::new(),
+                    turn_id: ev_turn_id,
+                    phase: None,
+                    turn_duration_s: None,
+                });
+                meta.push(MessagePhaseMeta {
+                    turn_id: ev_turn_id,
+                    ..MessagePhaseMeta::default()
                 });
                 if !key.is_empty() {
                     groups.insert(key, msg_idx);
@@ -977,11 +1732,32 @@ pub fn project_activity(
                         && last.text == clipped
                         && (runtime == "codex" || ev.get("error").is_some_and(|e| !e.is_null()))
                     {
+                        if let Some(lm) = meta.last_mut() {
+                            if ev.get("phase").and_then(Value::as_str) == Some("final_answer") {
+                                lm.saw_final_phase = true;
+                            }
+                            if let Some(sr) = ev.get("stop_reason").and_then(Value::as_str) {
+                                if is_terminal_stop_reason(sr) {
+                                    lm.saw_terminal_stop = true;
+                                }
+                                if is_tool_stop_reason(sr) {
+                                    lm.saw_tool_stop = true;
+                                }
+                            }
+                        }
                         continue;
                     }
                 }
-                let host_idx =
-                    get_or_create_host(&mut messages, &mut groups, &mut seq, &key, "assistant", ts);
+                let host_idx = get_or_create_host(
+                    &mut messages,
+                    &mut meta,
+                    &mut groups,
+                    &mut seq,
+                    &key,
+                    "assistant",
+                    ts,
+                    ev_turn_id,
+                );
                 let host = &mut messages[host_idx];
                 if host.text.is_empty() {
                     host.text = clipped;
@@ -991,6 +1767,26 @@ pub fn project_activity(
                 }
                 if host.ts.is_none() {
                     host.ts = ts;
+                }
+                let hm = &mut meta[host_idx];
+                if is_official_thinking {
+                    hm.saw_commentary_phase = true;
+                }
+                match ev.get("phase").and_then(Value::as_str) {
+                    Some("final_answer") => hm.saw_final_phase = true,
+                    Some("commentary") => hm.saw_commentary_phase = true,
+                    _ => {}
+                }
+                if let Some(sr) = ev.get("stop_reason").and_then(Value::as_str) {
+                    if is_terminal_stop_reason(sr) {
+                        hm.saw_terminal_stop = true;
+                    }
+                    if is_tool_stop_reason(sr) {
+                        hm.saw_tool_stop = true;
+                    }
+                }
+                if ev.get("error").is_some_and(|e| !e.is_null()) {
+                    hm.saw_error = true;
                 }
             }
             "tool_call" => {
@@ -1039,11 +1835,26 @@ pub fn project_activity(
                 };
                 let host_idx = if runtime == "codex"
                     && messages.last().is_some_and(|m| m.role == "assistant")
+                    && !meta[messages.len() - 1].saw_final_phase
                 {
                     messages.len() - 1
                 } else {
-                    get_or_create_host(&mut messages, &mut groups, &mut seq, &key, "assistant", ts)
+                    get_or_create_host(
+                        &mut messages,
+                        &mut meta,
+                        &mut groups,
+                        &mut seq,
+                        &key,
+                        "assistant",
+                        ts,
+                        ev_turn_id,
+                    )
                 };
+                if let Some(sr) = ev.get("stop_reason").and_then(Value::as_str) {
+                    if is_tool_stop_reason(sr) {
+                        meta[host_idx].saw_tool_stop = true;
+                    }
+                }
                 let tool_idx = messages[host_idx].tools.len();
                 messages[host_idx].tools.push(tool);
                 call_index.insert(call_id, (host_idx, tool_idx));
@@ -1138,14 +1949,24 @@ pub fn project_activity(
                 if has_existing_content {
                     continue;
                 }
-                let host_idx =
-                    get_or_create_host(&mut messages, &mut groups, &mut seq, &key, "assistant", ts);
+                let host_idx = get_or_create_host(
+                    &mut messages,
+                    &mut meta,
+                    &mut groups,
+                    &mut seq,
+                    &key,
+                    "assistant",
+                    ts,
+                    ev_turn_id,
+                );
                 messages[host_idx].text = clip_chars(err_msg, MAX_TEXT_CHARS);
+                meta[host_idx].saw_error = true;
             }
             _ => {}
         }
     }
 
+    classify_turn_phases(runtime, &mut messages, &meta, &turn_infos);
     messages
 }
 
@@ -1171,6 +1992,9 @@ pub fn project_transcript(
                 text: String::new(),
                 ts,
                 tools: Vec::new(),
+                turn_id: None,
+                phase: None,
+                turn_duration_s: None,
             });
             messages.len() - 1
         };
@@ -1192,6 +2016,9 @@ pub fn project_transcript(
                     text: clipped,
                     ts: ev.ts,
                     tools: Vec::new(),
+                    turn_id: None,
+                    phase: None,
+                    turn_duration_s: None,
                 });
             }
             "assistant_message" => {
@@ -1209,6 +2036,9 @@ pub fn project_transcript(
                     text: clipped,
                     ts: ev.ts,
                     tools: Vec::new(),
+                    turn_id: None,
+                    phase: None,
+                    turn_duration_s: None,
                 });
             }
             "tool_call" => {
@@ -1332,6 +2162,67 @@ mod fingerprint_tests {
     }
 
     #[test]
+    fn opencode_session_fingerprint_is_scoped_and_tracks_session_part() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!("corral-oc-fp-{nanos}.db"));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, time_updated INTEGER);
+             CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, time_updated INTEGER, PRIMARY KEY(message_id, ordinal));
+             INSERT INTO session_v2 VALUES ('ses_a', 100), ('ses_b', 200);
+             INSERT INTO session_message VALUES ('ma1', 'ses_a', 100), ('mb1', 'ses_b', 200);
+             INSERT INTO session_part VALUES ('ma1', 'ses_a', 0, 101);",
+        )
+        .unwrap();
+
+        let p = db.to_str().unwrap();
+        let fp_a1 = conversation_session_fingerprint("opencode", "ses_a", p);
+        assert_ne!(fp_a1, 0);
+
+        // Mutating an unrelated session must NOT change ses_a's fingerprint.
+        conn.execute(
+            "UPDATE session_v2 SET time_updated = 999 WHERE id = 'ses_b'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part VALUES ('mb1', 'ses_b', 0, 999)",
+            [],
+        )
+        .unwrap();
+        let fp_a2 = conversation_session_fingerprint("opencode", "ses_a", p);
+        assert_eq!(fp_a1, fp_a2);
+
+        // Updating a session_part row for ses_a MUST invalidate ses_a's fingerprint.
+        conn.execute(
+            "UPDATE session_part SET time_updated = 105 WHERE message_id = 'ma1' AND ordinal = 0",
+            [],
+        )
+        .unwrap();
+        let fp_a3 = conversation_session_fingerprint("opencode", "ses_a", p);
+        assert_ne!(fp_a2, fp_a3);
+
+        // Inserting a new session_part row for ses_a MUST also invalidate.
+        conn.execute(
+            "INSERT INTO session_part VALUES ('ma1', 'ses_a', 1, 106)",
+            [],
+        )
+        .unwrap();
+        let fp_a4 = conversation_session_fingerprint("opencode", "ses_a", p);
+        assert_ne!(fp_a3, fp_a4);
+
+        drop(conn);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(format!("{p}-wal"));
+        let _ = std::fs::remove_file(format!("{p}-shm"));
+    }
+
+    #[test]
     fn antigravity_thinking_only_events_do_not_leak_assistant_text() {
         let events = [
             json!({"type": "user_message", "message_id": "u1", "text": "status?"}),
@@ -1396,5 +2287,268 @@ mod fingerprint_tests {
             .all(|m| !m.text.contains("internal chain")));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn normalize_chat_line_endings_handles_bare_cr_crlf_and_clean_lf() {
+        assert_eq!(normalize_chat_line_endings("a\rb\rc"), "a\nb\nc");
+        assert_eq!(normalize_chat_line_endings("a\r\nb\r\r\nc"), "a\nb\n\nc");
+        assert!(matches!(
+            normalize_chat_line_endings("already\nclean"),
+            Cow::Borrowed("already\nclean")
+        ));
+    }
+
+    #[test]
+    fn strip_corral_attachment_paths_covers_all_clients_and_preserves_plain_paths() {
+        let (att1, body1) =
+            strip_corral_attachment_paths("~/.corral-pastes/paste-moofu3ap.jpg这不对");
+        assert_eq!(att1, vec!["~/.corral-pastes/paste-moofu3ap.jpg"]);
+        assert_eq!(body1, "这不对");
+
+        let (att2, body2) = strip_corral_attachment_paths(
+            "没有看到图 给我修复\n/tmp/brain/abc/.user_uploaded/uploaded_media_1.jpg",
+        );
+        assert_eq!(
+            att2,
+            vec!["/tmp/brain/abc/.user_uploaded/uploaded_media_1.jpg"]
+        );
+        assert_eq!(body2, "没有看到图 给我修复");
+
+        let (att3, body3) = strip_corral_attachment_paths(
+            "看这个/var/folders/x/T/corral-pastes/paste-a1b2c3d4.png然后继续",
+        );
+        assert_eq!(
+            att3,
+            vec!["/var/folders/x/T/corral-pastes/paste-a1b2c3d4.png"]
+        );
+        assert_eq!(body3, "看这个然后继续");
+
+        let (att4, body4) = strip_corral_attachment_paths(
+            "/tmp/corral/remote/uploads/1797097464236-image.jpg 排查这里",
+        );
+        assert_eq!(
+            att4,
+            vec!["/tmp/corral/remote/uploads/1797097464236-image.jpg"]
+        );
+        assert_eq!(body4, "排查这里");
+
+        let (att5, body5) = strip_corral_attachment_paths("看 /tmp/notes.jpg 这个");
+        assert!(att5.is_empty());
+        assert_eq!(body5, "看 /tmp/notes.jpg 这个");
+    }
+
+    #[test]
+    fn user_echo_matches_across_cr_tabs_attachments_and_40k_clipping() {
+        // Screenshot scenario: macOS bracketed paste bare \r vs persisted \n.
+        let pasted_cr = "继续 把反对claude全部给我都安排上：仓库禁止 Claude 使用的许可证 https://github.com/the-shop/mitnc\rGitHub 仓库一键添加 Claude 禁用声明 https://github.com/no-claude/guard\r\rClaude ASN: AS4167";
+        let persisted_lf = "继续 把反对claude全部给我都安排上：仓库禁止 Claude 使用的许可证 https://github.com/the-shop/mitnc\nGitHub 仓库一键添加 Claude 禁用声明 https://github.com/no-claude/guard\n\nClaude ASN: AS4167";
+        assert!(user_echo_matches_persisted(pasted_cr, persisted_lf));
+
+        // Tab expanded to 4 spaces by tmux bracketed paste.
+        assert!(user_echo_matches_persisted(
+            "fn\tmain() {\n\tprintln!(\"hi\");\n}",
+            "fn    main() {\n    println!(\"hi\");\n}"
+        ));
+
+        // Pasted image rewritten by Antigravity (.corral-pastes -> .user_uploaded) or stripped by Claude/Pi.
+        assert!(user_echo_matches_persisted(
+            "/Users/me/proj/.corral-pastes/paste-abc123.jpg 看下报错",
+            "看下报错\n/Users/me/.gemini/antigravity-cli/brain/id/.user_uploaded/uploaded_media_1.jpg"
+        ));
+        assert!(user_echo_matches_persisted(
+            "/Users/me/proj/.corral-pastes/paste-abc123.jpg 看下报错",
+            "看下报错"
+        ));
+        assert!(user_echo_matches_persisted(
+            "/Users/me/proj/.corral-pastes/paste-abc123.jpg",
+            "/Users/me/.gemini/antigravity-cli/brain/id/.user_uploaded/uploaded_media_1.jpg"
+        ));
+
+        // Very large prompt clipped by `clip_chars(..., MAX_TEXT_CHARS)`.
+        let huge = "a ".repeat(25_000);
+        let clipped = clip_chars(&huge, MAX_TEXT_CHARS);
+        assert!(user_echo_matches_persisted(&huge, &clipped));
+
+        // Distinct prompts must never match.
+        assert!(!user_echo_matches_persisted("继续", "暂停"));
+        assert!(!user_echo_matches_persisted("继续…", "继续……其他"));
+    }
+
+    #[test]
+    fn unconfirmed_optimistic_indices_preserves_repeated_prompts_and_handles_out_of_order_reloads()
+    {
+        // User already sent "again" once (index 0); sends "again" a second time (after_users = 1).
+        let persisted_before = ["again"];
+        let opts = [(1usize, "again")];
+        assert_eq!(
+            unconfirmed_optimistic_indices(&persisted_before, &opts),
+            vec![0]
+        );
+
+        // Once the second "again" persists, it is consumed 1-to-1.
+        let persisted_after = ["again", "again"];
+        assert!(unconfirmed_optimistic_indices(&persisted_after, &opts).is_empty());
+
+        // Two back-to-back identical sends: first persisted consumes only the first optimistic.
+        let two_opts = [(1usize, "again"), (1usize, "again")];
+        assert_eq!(
+            unconfirmed_optimistic_indices(&persisted_after, &two_opts),
+            vec![1]
+        );
+
+        // Once both persist, both are consumed.
+        let persisted_three = ["again", "again", "again"];
+        assert!(unconfirmed_optimistic_indices(&persisted_three, &two_opts).is_empty());
+    }
+
+    #[test]
+    fn turn_phase_classification_covers_all_six_runtimes_and_error_guards() {
+        // 1. Codex phased (commentary + tool + final_answer) + duration
+        let cx_events = [
+            json!({"seq":1,"type":"user_message","ts":100.0,"text":"Check"}),
+            json!({"seq":2,"type":"assistant_message","ts":102.0,"message_id":"m1","phase":"commentary","text":"Reading."}),
+            json!({"seq":3,"type":"tool_call","ts":103.0,"call_id":"c1","name":"shell","input":"ls"}),
+            json!({"seq":4,"type":"tool_result","ts":104.0,"call_id":"c1","output":"ok"}),
+            json!({"seq":5,"type":"assistant_message","ts":142.0,"message_id":"m2","phase":"final_answer","text":"All good."}),
+        ];
+        let cx_turns = [
+            json!({"start_seq":1,"end_seq":5,"outcome":{"status":"completed","evidence":{"origin":"native"}}}),
+        ];
+        let cx = project_activity_with_turns("codex", &cx_events, &cx_turns, MAX_OUTPUT_CHARS);
+        assert_eq!(cx[0].turn_id, Some(1));
+        assert_eq!(cx[1].phase, Some("commentary"));
+        assert_eq!(cx[2].phase, Some("final"));
+        assert_eq!(cx[2].turn_duration_s, Some(42.0));
+        let wire = cx[2].to_wire_value(false);
+        assert_eq!(wire["turn_id"], 1);
+        assert_eq!(wire["phase"], "final");
+        assert_eq!(wire["turn_duration_s"], 42.0);
+
+        // Codex premature final_answer followed by more tool calls must NOT fold.
+        let cx_more = [
+            json!({"seq":1,"type":"user_message","ts":100.0,"text":"Check"}),
+            json!({"seq":2,"type":"assistant_message","ts":102.0,"message_id":"m1","phase":"final_answer","text":"Interim."}),
+            json!({"seq":3,"type":"tool_call","ts":103.0,"call_id":"c1","name":"shell","input":"ls"}),
+            json!({"seq":4,"type":"tool_result","ts":104.0,"call_id":"c1","output":"ok"}),
+        ];
+        let cx_more_turns = [
+            json!({"start_seq":1,"end_seq":4,"outcome":{"status":"in_progress","evidence":{"origin":"native"}}}),
+        ];
+        let cxm = project_activity_with_turns("codex", &cx_more, &cx_more_turns, MAX_OUTPUT_CHARS);
+        assert_eq!(cxm[1].phase, None);
+        assert_eq!(
+            cxm[2].tools.len(),
+            1,
+            "tool call must not attach onto final_answer host"
+        );
+
+        // Codex phaseless completed turn fallback + aborted guard
+        let cx_pl = [
+            json!({"seq":1,"type":"user_message","ts":100.0,"text":"Hi"}),
+            json!({"seq":2,"type":"assistant_message","ts":101.0,"message_id":"m1","text":"Step 1"}),
+            json!({"seq":3,"type":"assistant_message","ts":105.0,"message_id":"m2","text":"Final"}),
+        ];
+        let pl_done = [
+            json!({"start_seq":1,"end_seq":3,"outcome":{"status":"completed","evidence":{"origin":"native"}}}),
+        ];
+        let pl = project_activity_with_turns("codex", &cx_pl, &pl_done, MAX_OUTPUT_CHARS);
+        assert_eq!(pl[1].phase, Some("commentary"));
+        assert_eq!(pl[2].phase, Some("final"));
+        let pl_abort = [
+            json!({"start_seq":1,"end_seq":3,"outcome":{"status":"interrupted","evidence":{"origin":"native"}}}),
+        ];
+        let pla = project_activity_with_turns("codex", &cx_pl, &pl_abort, MAX_OUTPUT_CHARS);
+        assert!(pla.iter().all(|m| m.phase.is_none()));
+
+        // 2. Claude official thinking separated as commentary; final text clean
+        let cl_events = [
+            json!({"seq":1,"type":"user_message","ts":200.0,"text":"Why?"}),
+            json!({"seq":2,"type":"thinking","ts":201.0,"message_id":"a1","usage":{"model":"claude-sonnet-4-6"},"text":"Let me think."}),
+            json!({"seq":3,"type":"tool_call","ts":202.0,"message_id":"a1","call_id":"t1","name":"Read","input":{"file_path":"a.rs"}}),
+            json!({"seq":4,"type":"tool_result","ts":203.0,"call_id":"t1","output":"fn main(){}"}),
+            json!({"seq":5,"type":"assistant_message","ts":206.0,"message_id":"a2","stop_reason":"end_turn","text":"Because X."}),
+        ];
+        let cl_turns = [
+            json!({"start_seq":1,"end_seq":5,"outcome":{"status":"completed","evidence":{"origin":"native"}}}),
+        ];
+        let cl = project_activity_with_turns("claude", &cl_events, &cl_turns, MAX_OUTPUT_CHARS);
+        assert_eq!(cl.len(), 4);
+        assert_eq!(cl[1].text, "Let me think.");
+        assert_eq!(cl[1].phase, Some("commentary"));
+        assert_eq!(cl[2].tools.len(), 1);
+        assert_eq!(cl[2].phase, Some("commentary"));
+        assert_eq!(cl[3].text, "Because X.");
+        assert_eq!(cl[3].phase, Some("final"));
+        assert_eq!(cl[3].turn_duration_s, Some(6.0));
+
+        // 3. Pi (toolUse -> stop vs error)
+        let pi_events = [
+            json!({"seq":1,"type":"user_message","ts":300.0,"text":"Run"}),
+            json!({"seq":2,"type":"assistant_message","ts":301.0,"message_id":"p1","stop_reason":"toolUse","text":"Running."}),
+            json!({"seq":3,"type":"tool_call","ts":301.5,"message_id":"p1","call_id":"p1c","name":"bash","input":"true"}),
+            json!({"seq":4,"type":"tool_result","ts":302.0,"call_id":"p1c","output":"ok"}),
+            json!({"seq":5,"type":"assistant_message","ts":304.0,"message_id":"p2","stop_reason":"stop","text":"Done."}),
+        ];
+        let pi_done = [
+            json!({"start_seq":1,"end_seq":5,"outcome":{"status":"completed","evidence":{"origin":"native"}}}),
+        ];
+        let pi = project_activity_with_turns("pi", &pi_events, &pi_done, MAX_OUTPUT_CHARS);
+        assert_eq!(pi[1].phase, Some("commentary"));
+        assert_eq!(pi[2].phase, Some("final"));
+        let pi_err = [
+            json!({"start_seq":1,"end_seq":5,"outcome":{"status":"failed","evidence":{"origin":"native"}}}),
+        ];
+        let pie = project_activity_with_turns("pi", &pi_events, &pi_err, MAX_OUTPUT_CHARS);
+        assert!(pie.iter().all(|m| m.phase.is_none()));
+
+        // 4. OpenCode (tool-calls -> stop)
+        let oc_events = [
+            json!({"seq":1,"type":"user_message","ts":400.0,"text":"Fix"}),
+            json!({"seq":2,"type":"assistant_message","ts":401.0,"message_id":"o1","stop_reason":"tool-calls","text":"Inspecting."}),
+            json!({"seq":3,"type":"tool_call","ts":402.0,"message_id":"o1","call_id":"oc1","name":"read","input":{"path":"b.rs"}}),
+            json!({"seq":4,"type":"tool_result","ts":403.0,"call_id":"oc1","output":"ok"}),
+            json!({"seq":5,"type":"assistant_message","ts":405.0,"message_id":"o2","stop_reason":"stop","text":"Fixed."}),
+        ];
+        let oc_done = [
+            json!({"start_seq":1,"end_seq":5,"outcome":{"status":"completed","evidence":{"origin":"native"}}}),
+        ];
+        let oc = project_activity_with_turns("opencode", &oc_events, &oc_done, MAX_OUTPUT_CHARS);
+        assert_eq!(oc[1].phase, Some("commentary"));
+        assert_eq!(oc[2].phase, Some("final"));
+
+        // 5. Antigravity (tool_calls -> DONE vs in_progress async)
+        let ag_events = [
+            json!({"seq":1,"type":"user_message","ts":500.0,"text":"Build"}),
+            json!({"seq":2,"type":"assistant_message","ts":501.0,"message_id":"g1","text":"Starting."}),
+            json!({"seq":3,"type":"tool_call","ts":502.0,"message_id":"g1","call_id":"gc1","name":"run_command","input":"cargo test"}),
+            json!({"seq":4,"type":"tool_result","ts":503.0,"call_id":"gc1","output":"ok"}),
+            json!({"seq":5,"type":"assistant_message","ts":510.0,"message_id":"g2","stop_reason":"DONE","text":"Passed."}),
+        ];
+        let ag_done = [
+            json!({"start_seq":1,"end_seq":5,"outcome":{"status":"completed","evidence":{"origin":"native"}}}),
+        ];
+        let ag = project_activity_with_turns("antigravity", &ag_events, &ag_done, MAX_OUTPUT_CHARS);
+        assert_eq!(ag[1].phase, Some("commentary"));
+        assert_eq!(ag[2].phase, Some("final"));
+
+        // 6. Cursor (historical turn -> final, inferred tail -> final_inferred)
+        let cur_events = [
+            json!({"seq":1,"type":"user_message","text":"T1"}),
+            json!({"seq":2,"type":"assistant_message","text":"Note 1"}),
+            json!({"seq":3,"type":"assistant_message","text":"Ans 1"}),
+            json!({"seq":4,"type":"user_message","text":"T2"}),
+            json!({"seq":5,"type":"assistant_message","text":"Note 2"}),
+            json!({"seq":6,"type":"assistant_message","text":"Ans 2"}),
+        ];
+        let cur_turns = [
+            json!({"start_seq":1,"end_seq":3,"outcome":{"status":"completed","evidence":{"origin":"inferred"}}}),
+            json!({"start_seq":4,"end_seq":6,"outcome":{"status":"completed","evidence":{"origin":"inferred"}}}),
+        ];
+        let cur = project_activity_with_turns("cursor", &cur_events, &cur_turns, MAX_OUTPUT_CHARS);
+        assert_eq!(cur[1].phase, Some("commentary"));
+        assert_eq!(cur[2].phase, Some("final"));
+        assert_eq!(cur[4].phase, Some("commentary"));
+        assert_eq!(cur[5].phase, Some("final_inferred"));
     }
 }

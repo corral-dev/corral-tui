@@ -119,6 +119,10 @@ pub struct SessionItem {
     pub last_user_msg: String,
     pub last_agent_msg: String,
     pub status_tag: String,
+    pub completion_id: String,
+    pub terminal_error_retryable: Option<bool>,
+    pub event_time: Option<f64>,
+    pub question_token: Option<String>,
     pub dot: AttentionDot,
     pub needs_attention: bool,
     pub delegated_run: Option<crate::infra::control::DelegatedRunInfo>,
@@ -174,6 +178,9 @@ pub struct ConversationMessage {
     pub timestamp: Option<String>,
     pub ts_epoch: Option<f64>,
     pub tools: Vec<ToolCallItem>,
+    pub turn_id: Option<usize>,
+    pub phase: Option<String>,
+    pub turn_duration_s: Option<f64>,
 }
 
 impl ConversationMessage {
@@ -188,6 +195,9 @@ impl ConversationMessage {
             timestamp,
             ts_epoch: None,
             tools: Vec::new(),
+            turn_id: None,
+            phase: None,
+            turn_duration_s: None,
         }
     }
 }
@@ -205,11 +215,13 @@ pub struct WorkspaceData {
     pub order: Vec<String>,
     pub groups: Vec<SplitGroup>,
     pub pinned_sessions: HashMap<String, f64>,
+    pub excluded_coco_keys: HashSet<String>,
     pub sidebar_width: u16,
     pub sidebar_visible: bool,
     pub smart_list_enabled: bool,
     pub default_pane_mode: PaneViewMode,
     pub show_agent_activity: bool,
+    pub auto_collapse_completed_turns: bool,
     pub ui_lang_pref: crate::core::i18n::UiLangPref,
     pub layout_revision: i64,
     pub last_focus_key: String,
@@ -224,11 +236,13 @@ impl Default for WorkspaceData {
             order: Vec::new(),
             groups: Vec::new(),
             pinned_sessions: HashMap::new(),
+            excluded_coco_keys: HashSet::new(),
             sidebar_width: 0,
             sidebar_visible: false,
             smart_list_enabled: false,
             default_pane_mode: PaneViewMode::Chat,
             show_agent_activity: false,
+            auto_collapse_completed_turns: true,
             ui_lang_pref: crate::core::i18n::UiLangPref::Auto,
             layout_revision: 0,
             last_focus_key: String::new(),
@@ -284,6 +298,8 @@ struct RawSession {
     status_tag: String,
     #[serde(default, deserialize_with = "null_as_default")]
     completion_id: String,
+    #[serde(default)]
+    terminal_error_retryable: Option<bool>,
     #[serde(default, deserialize_with = "null_as_default")]
     live: bool,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -336,6 +352,18 @@ pub fn conversation_file_fingerprint(session: &SessionItem) -> u64 {
     corral_core::chat_projection::conversation_file_fingerprint(&session.runtime, &session.path)
 }
 
+/// Per-session freshness fingerprint for an open pane's conversation transcript.
+///
+/// Tracks scoped OpenCode SQLite metadata (`session_v2`, `session_message`, `session_part`)
+/// without falsely invalidating on writes from unrelated OpenCode sessions.
+pub fn conversation_session_fingerprint(session: &SessionItem) -> u64 {
+    corral_core::chat_projection::conversation_session_fingerprint(
+        &session.runtime,
+        &session.id,
+        &session.path,
+    )
+}
+
 pub fn quick_start_path() -> PathBuf {
     if let Ok(p) = std::env::var("CORRAL_QUICK_START_PATH") {
         if !p.is_empty() {
@@ -374,9 +402,9 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
     };
 
     // Execute all independent local I/O (tmux subprocess, SQLite stores, JSON caches) in parallel.
-    let (snap_opt, titles, (attention, views), active_runs, hosted, layout_loaded) =
+    let (snap_opt, titles, (attention, views), active_runs, hosted_res, layout_loaded) =
         std::thread::scope(|s| {
-            let h_hosted = s.spawn(tmux::list_hosted_sessions);
+            let h_hosted = s.spawn(corral_core::scanner::try_list_hosted_tmux_sessions);
             let h_att = s.spawn(|| load_attention_and_views(&dir));
             let h_titles = s.spawn(|| load_titles_cached(&dir));
             let h_runs = s.spawn(crate::infra::control::load_active_runs);
@@ -401,12 +429,31 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
                 h_titles.join().unwrap_or_default(),
                 h_att.join().unwrap_or_default(),
                 h_runs.join().unwrap_or_default(),
-                h_hosted.join().unwrap_or_default(),
+                h_hosted
+                    .join()
+                    .unwrap_or_else(|_| Err("hosted tmux query panicked".to_string())),
                 h_layout.join().unwrap_or_default(),
             )
         });
 
     let now = now_epoch();
+    let hosted_query_ok = hosted_res.is_ok();
+    let hosted_sessions = hosted_res.unwrap_or_default();
+    let claims = corral_core::scanner::build_hosted_identity_index(&hosted_sessions);
+    let mut hosted: HashMap<String, LiveHostEntry> = HashMap::with_capacity(hosted_sessions.len());
+    for h in hosted_sessions {
+        let key = format!("{}:{}", h.runtime, h.ident);
+        hosted.insert(
+            key,
+            LiveHostEntry {
+                tmux_name: h.tmux_name,
+                runtime: h.runtime,
+                ident: h.ident,
+                cwd: h.cwd,
+                activity_ts: h.activity_ts,
+            },
+        );
+    }
     let hosted_index = HostedIndex::build(&hosted);
     let mut matched_tmux_names: HashSet<String> = HashSet::with_capacity(hosted.len());
 
@@ -425,6 +472,15 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
                     raw.source.clone()
                 };
                 if !ACTIVE_RUNTIMES.contains(&runtime.as_str()) {
+                    continue;
+                }
+                if corral_core::paths::is_coco_workspace_cwd(&raw.cwd) {
+                    data.excluded_coco_keys
+                        .insert(format!("{runtime}:{}", raw.id));
+                    if !raw.short_id.is_empty() {
+                        data.excluded_coco_keys
+                            .insert(format!("{runtime}:{}", raw.short_id));
+                    }
                     continue;
                 }
                 let mut key = String::with_capacity(runtime.len() + 1 + raw.id.len());
@@ -489,10 +545,13 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
 
                 let hosted_match = hosted_index.find(
                     &hosted,
+                    &claims,
                     &runtime,
                     &key,
                     &short_key,
                     &raw.id,
+                    short_id_slice,
+                    &raw.path,
                     &raw.keepalive_name,
                 );
                 let mtime = if raw.mtime > 0.0 {
@@ -515,10 +574,15 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
                         .or_else(|| active_runs.get(&short_key))
                         .cloned()
                 };
-                let hosted_tmux_name = hosted_match.map(|h| {
-                    matched_tmux_names.insert(h.tmux_name.clone());
-                    h.tmux_name.clone()
-                });
+                let (hosted_tmux_name, live) = resolve_hosted_binding(
+                    hosted_match,
+                    hosted_query_ok,
+                    &raw.keepalive_name,
+                    raw.live,
+                );
+                if let Some(ref tname) = hosted_tmux_name {
+                    matched_tmux_names.insert(tname.clone());
+                }
                 let snap_for_att = corral_core::snapshot::SnapshotSession {
                     source: runtime.clone(),
                     id: raw.id.clone(),
@@ -539,9 +603,9 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
                     status_tag: raw.status_tag.clone(),
                     completion_id: raw.completion_id.clone(),
                     terminal_error_kind: None,
-                    terminal_error_retryable: None,
+                    terminal_error_retryable: raw.terminal_error_retryable,
                     superseded_by: None,
-                    live: raw.live || hosted_tmux_name.is_some(),
+                    live,
                     pid: None,
                     pid_started_at: None,
                     first_user_msg: raw.first_user_msg.clone(),
@@ -556,6 +620,12 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
                     resolve_tui_attention(&snap_for_att, att, raw_run.as_ref(), now);
                 let delegated_run = raw_run.filter(|r| r.is_actively_executing());
 
+                let question_token = att
+                    .filter(|r| r.phase == "waiting")
+                    .and_then(|r| r.question_token.as_ref())
+                    .map(|t| t.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(ToString::to_string);
                 let item = SessionItem {
                     key: key.clone(),
                     runtime,
@@ -565,13 +635,17 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
                     cwd: raw.cwd,
                     title,
                     mtime: effective_mtime,
-                    live: raw.live || hosted_tmux_name.is_some(),
+                    live,
                     hosted_tmux_name,
                     loop_count: raw.loop_count.filter(|&c| c > 0),
                     first_user_msg: raw.first_user_msg,
                     last_user_msg: raw.last_user_msg,
                     last_agent_msg: raw.last_agent_msg,
                     status_tag: raw.status_tag,
+                    completion_id: raw.completion_id,
+                    terminal_error_retryable: raw.terminal_error_retryable,
+                    event_time: (raw.event_time > 0.0).then_some(raw.event_time),
+                    question_token,
                     dot,
                     needs_attention,
                     delegated_run,
@@ -585,6 +659,9 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
     let mut unmatched_hosted: Vec<(&String, &LiveHostEntry)> = hosted
         .iter()
         .filter(|(hkey, entry)| {
+            if corral_core::paths::is_coco_workspace_cwd(&entry.cwd) {
+                return false;
+            }
             ACTIVE_RUNTIMES.contains(&entry.runtime.as_str())
                 && !tombstones.contains(*hkey)
                 && !matched_tmux_names.contains(&entry.tmux_name)
@@ -668,6 +745,15 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
             last_user_msg: String::new(),
             last_agent_msg: String::new(),
             status_tag: String::new(),
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: att
+                .filter(|r| r.phase == "waiting")
+                .and_then(|r| r.question_token.as_ref())
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+                .map(ToString::to_string),
             dot,
             needs_attention,
             delegated_run,
@@ -704,6 +790,10 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
                     last_user_msg: String::new(),
                     last_agent_msg: String::new(),
                     status_tag: "running".to_string(),
+                    completion_id: String::new(),
+                    terminal_error_retryable: None,
+                    event_time: None,
+                    question_token: None,
                     dot: AttentionDot::None,
                     needs_attention: false,
                     delegated_run: None,
@@ -740,6 +830,7 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
     data.smart_list_enabled = layout_loaded.smart_list_enabled;
     data.default_pane_mode = layout_loaded.default_pane_mode;
     data.show_agent_activity = layout_loaded.show_agent_activity;
+    data.auto_collapse_completed_turns = layout_loaded.auto_collapse_completed_turns;
     data.ui_lang_pref = layout_loaded.ui_lang_pref;
     data.last_focus_key = layout_loaded.last_focus_key;
     data.last_project = layout_loaded.last_project;
@@ -867,6 +958,7 @@ impl SidebarLayoutDb {
         data.smart_list_enabled = true;
         data.default_pane_mode = PaneViewMode::Chat;
         data.show_agent_activity = false;
+        data.auto_collapse_completed_turns = true;
         if !self.store.path().exists() {
             data.layout_revision = 0;
             data.pinned_sessions.clear();
@@ -882,6 +974,7 @@ impl SidebarLayoutDb {
             "smart_list_enabled",
             "default_pane_mode",
             "show_agent_activity",
+            "auto_collapse_completed_turns",
             "ui_lang",
             "last_focus_key",
             "last_project",
@@ -907,6 +1000,9 @@ impl SidebarLayoutDb {
         }
         if let Some(v) = meta.get("show_agent_activity") {
             data.show_agent_activity = v != "0";
+        }
+        if let Some(v) = meta.get("auto_collapse_completed_turns") {
+            data.auto_collapse_completed_turns = v != "0";
         }
         if let Some(v) = meta.get("ui_lang") {
             data.ui_lang_pref = crate::core::i18n::UiLangPref::from_storage_str(v);
@@ -995,6 +1091,13 @@ impl SidebarLayoutDb {
 
     pub fn set_show_agent_activity(&self, show: bool) {
         self.set_meta_key("show_agent_activity", if show { "1" } else { "0" });
+    }
+
+    pub fn set_auto_collapse_completed_turns(&self, collapse: bool) {
+        self.set_meta_key(
+            "auto_collapse_completed_turns",
+            if collapse { "1" } else { "0" },
+        );
     }
 
     pub fn set_ui_lang(&self, pref: crate::core::i18n::UiLangPref) {
@@ -1299,6 +1402,9 @@ fn adapt_chat_messages(
                     output: t.output,
                 })
                 .collect(),
+            turn_id: m.turn_id,
+            phase: m.phase.map(str::to_owned),
+            turn_duration_s: m.turn_duration_s,
         })
         .collect()
 }
@@ -1417,7 +1523,14 @@ fn extract_messages_from_json(val: &serde_json::Value) -> Option<Vec<Conversatio
             .or_else(|| m.get("time"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        out.push(ConversationMessage::text_only(role, text, timestamp));
+        let mut msg = ConversationMessage::text_only(role, text, timestamp);
+        msg.turn_id = m
+            .get("turn_id")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+        msg.phase = m.get("phase").and_then(|v| v.as_str()).map(str::to_owned);
+        msg.turn_duration_s = m.get("turn_duration_s").and_then(|v| v.as_f64());
+        out.push(msg);
     }
     Some(out)
 }
@@ -1509,6 +1622,31 @@ struct HostedIndex<'a> {
     by_runtime: HashMap<&'a str, Vec<&'a LiveHostEntry>>,
 }
 
+fn resolve_hosted_binding(
+    hosted_match: Option<&LiveHostEntry>,
+    hosted_query_ok: bool,
+    raw_keepalive_name: &str,
+    raw_live: bool,
+) -> (Option<String>, bool) {
+    let hosted_tmux_name = if let Some(h) = hosted_match {
+        Some(h.tmux_name.clone())
+    } else if !hosted_query_ok && !raw_keepalive_name.is_empty() {
+        // Transient tmux failure: never strip a known hosted binding into false External read-only.
+        Some(raw_keepalive_name.to_string())
+    } else {
+        None
+    };
+    let live = if hosted_tmux_name.is_some() {
+        true
+    } else if hosted_query_ok && !raw_keepalive_name.is_empty() {
+        // Snapshot's live=true came from a hosted pane that is confirmed gone now.
+        false
+    } else {
+        raw_live
+    };
+    (hosted_tmux_name, live)
+}
+
 impl<'a> HostedIndex<'a> {
     fn build(hosted: &'a HashMap<String, LiveHostEntry>) -> Self {
         let mut by_tmux = HashMap::with_capacity(hosted.len());
@@ -1526,13 +1664,17 @@ impl<'a> HostedIndex<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn find(
         &self,
         hosted: &'a HashMap<String, LiveHostEntry>,
+        claims: &corral_core::scanner::HostedIdentityIndex,
         runtime: &str,
         full_key: &str,
         short_key: &str,
         id: &str,
+        short_id: &str,
+        path: &str,
         keepalive_name: &str,
     ) -> Option<&'a LiveHostEntry> {
         if hosted.is_empty() {
@@ -1543,17 +1685,26 @@ impl<'a> HostedIndex<'a> {
                 return Some(entry);
             }
         }
+        if let Some(tmux_name) = claims.lookup(runtime, id, short_id, path) {
+            if let Some(&entry) = self.by_tmux.get(tmux_name) {
+                return Some(entry);
+            }
+        }
         let rt_entries = self.by_runtime.get(runtime)?;
         if let Some(e) = hosted.get(full_key) {
             return Some(e);
         }
         if let Some(e) = hosted.get(short_key) {
-            return Some(e);
+            if runtime != "opencode" || e.ident.starts_with("ses_") {
+                return Some(e);
+            }
         }
-        rt_entries
-            .iter()
-            .copied()
-            .find(|entry| id.starts_with(&entry.ident) || entry.ident.starts_with(id))
+        rt_entries.iter().copied().find(|entry| {
+            if runtime == "opencode" && !entry.ident.starts_with("ses_") {
+                return false;
+            }
+            id.starts_with(&entry.ident) || entry.ident.starts_with(id)
+        })
     }
 }
 
@@ -1565,6 +1716,7 @@ fn find_hosted_match(
     short_id: &str,
     keepalive_name: &str,
 ) -> Option<LiveHostEntry> {
+    let claims = corral_core::scanner::HostedIdentityIndex::default();
     let idx = HostedIndex::build(hosted);
     let full = format!("{runtime}:{id}");
     let short_slice = if !short_id.is_empty() {
@@ -1576,8 +1728,18 @@ fn find_hosted_match(
         }
     };
     let short = format!("{runtime}:{short_slice}");
-    idx.find(hosted, runtime, &full, &short, id, keepalive_name)
-        .cloned()
+    idx.find(
+        hosted,
+        &claims,
+        runtime,
+        &full,
+        &short,
+        id,
+        short_slice,
+        "",
+        keepalive_name,
+    )
+    .cloned()
 }
 
 type TitlesCacheEntry = (PathBuf, u64, u64, Arc<HashMap<String, String>>);
@@ -1874,6 +2036,10 @@ pub fn build_demo_workspace() -> (
             last_user_msg: "Run the full auth suite".into(),
             last_agent_msg: "All 24 auth tests pass after per-session lock fix.".into(),
             status_tag: "waiting".into(),
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             dot: AttentionDot::Waiting,
             needs_attention: true,
             delegated_run: None,
@@ -1894,6 +2060,10 @@ pub fn build_demo_workspace() -> (
             last_user_msg: "Verify Redis fallback behavior".into(),
             last_agent_msg: "Implemented sliding window middleware with local fallback.".into(),
             status_tag: "running".into(),
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             dot: AttentionDot::Working,
             needs_attention: true,
             delegated_run: None,
@@ -1914,6 +2084,10 @@ pub fn build_demo_workspace() -> (
             last_user_msg: "Escape quotes and BOM for Excel".into(),
             last_agent_msg: "Added RFC 4180 streaming exporter with UTF-8 BOM.".into(),
             status_tag: "done".into(),
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             dot: AttentionDot::Unread,
             needs_attention: true,
             delegated_run: None,
@@ -1934,6 +2108,10 @@ pub fn build_demo_workspace() -> (
             last_user_msg: "Check retry jitter bounds".into(),
             last_agent_msg: "No deadlock paths found; suggested capping jitter at 250ms.".into(),
             status_tag: "done".into(),
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             dot: AttentionDot::Unread,
             needs_attention: true,
             delegated_run: None,
@@ -1954,6 +2132,10 @@ pub fn build_demo_workspace() -> (
             last_user_msg: "Wire 60Hz capture channel".into(),
             last_agent_msg: "Frame render median 0.3ms with zero GIL contention.".into(),
             status_tag: "done".into(),
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             dot: AttentionDot::None,
             needs_attention: false,
             delegated_run: None,
@@ -1974,6 +2156,10 @@ pub fn build_demo_workspace() -> (
             last_user_msg: "Confirm steady RSS under 80 MiB".into(),
             last_agent_msg: "Steady phys_footprint dropped from 312 MiB to 72 MiB.".into(),
             status_tag: "done".into(),
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             dot: AttentionDot::None,
             needs_attention: false,
             delegated_run: None,
@@ -1998,6 +2184,7 @@ pub fn build_demo_workspace() -> (
                 timestamp: Some("09:42".into()),
                 ts_epoch: Some(now - 1200.0),
                 tools: Vec::new(),
+                ..Default::default()
             },
             ConversationMessage {
                 role: "assistant".into(),
@@ -2024,6 +2211,7 @@ pub fn build_demo_workspace() -> (
                         output: "src/auth/refresh-lock.ts:14: return rotate(session)\nsrc/auth/middleware.ts:42: await rotate(req.session)".into(),
                     },
                 ],
+                ..Default::default()
             },
             ConversationMessage {
                 role: "assistant".into(),
@@ -2031,6 +2219,7 @@ pub fn build_demo_workspace() -> (
                 timestamp: Some("09:43".into()),
                 ts_epoch: Some(now - 1140.0),
                 tools: Vec::new(),
+                ..Default::default()
             },
             ConversationMessage {
                 role: "user".into(),
@@ -2038,6 +2227,7 @@ pub fn build_demo_workspace() -> (
                 timestamp: Some("09:50".into()),
                 ts_epoch: Some(now - 720.0),
                 tools: Vec::new(),
+                ..Default::default()
             },
             ConversationMessage {
                 role: "user".into(),
@@ -2045,6 +2235,7 @@ pub fn build_demo_workspace() -> (
                 timestamp: Some("09:56".into()),
                 ts_epoch: Some(now - 360.0),
                 tools: Vec::new(),
+                ..Default::default()
             },
             ConversationMessage {
                 role: "user".into(),
@@ -2052,6 +2243,7 @@ pub fn build_demo_workspace() -> (
                 timestamp: Some("10:01".into()),
                 ts_epoch: Some(now - 120.0),
                 tools: Vec::new(),
+                ..Default::default()
             },
             ConversationMessage {
                 role: "assistant".into(),
@@ -2078,6 +2270,7 @@ pub fn build_demo_workspace() -> (
                         output: "PASS tests/auth/refresh.test.ts\n  ✓ concurrent refreshes keep session (12 ms)\n  ✓ mid-flight expiry retries cleanly (9 ms)\nTests: 24 passed, 24 total".into(),
                     },
                 ],
+                ..Default::default()
             },
             ConversationMessage {
                 role: "assistant".into(),
@@ -2085,6 +2278,7 @@ pub fn build_demo_workspace() -> (
                 timestamp: Some("10:02".into()),
                 ts_epoch: Some(now - 60.0),
                 tools: Vec::new(),
+                ..Default::default()
             },
         ],
     );
@@ -2105,6 +2299,7 @@ pub fn build_demo_workspace() -> (
                         timestamp: Some("09:15".into()),
                         ts_epoch: Some(now - 1800.0),
                         tools: Vec::new(),
+                        ..Default::default()
                     },
                     ConversationMessage {
                         role: "assistant".into(),
@@ -2123,6 +2318,7 @@ pub fn build_demo_workspace() -> (
                             status: "ok".into(),
                             output: "Loaded project overview (48 lines)".into(),
                         }],
+                        ..Default::default()
                     },
                     ConversationMessage {
                         role: "user".into(),
@@ -2130,6 +2326,7 @@ pub fn build_demo_workspace() -> (
                         timestamp: Some("09:30".into()),
                         ts_epoch: Some(now - 900.0),
                         tools: Vec::new(),
+                        ..Default::default()
                     },
                     ConversationMessage {
                         role: "assistant".into(),
@@ -2137,6 +2334,7 @@ pub fn build_demo_workspace() -> (
                         timestamp: Some("09:34".into()),
                         ts_epoch: Some(now - 660.0),
                         tools: Vec::new(),
+                        ..Default::default()
                     },
                 ],
             );
@@ -2425,5 +2623,94 @@ mod tests {
             AttentionDot::Unread.merge_rollup(AttentionDot::Working),
             AttentionDot::Unread
         );
+    }
+
+    #[test]
+    fn resolve_hosted_binding_clears_stale_live_and_survives_transient_tmux_error() {
+        let entry = LiveHostEntry {
+            tmux_name: "corral-pi-abcd1234".into(),
+            runtime: "pi".into(),
+            ident: "abcd1234".into(),
+            cwd: "/tmp".into(),
+            activity_ts: 100.0,
+        };
+        // Matched live pane stays hosted and live.
+        assert_eq!(
+            resolve_hosted_binding(Some(&entry), true, "corral-pi-abcd1234", true),
+            (Some("corral-pi-abcd1234".into()), true)
+        );
+        // Confirmed gone hosted pane clears BOTH hosted_tmux_name AND stale snapshot live=true.
+        assert_eq!(
+            resolve_hosted_binding(None, true, "corral-pi-abcd1234", true),
+            (None, false)
+        );
+        // Transient tmux error preserves known hosted binding instead of flipping to External RO.
+        assert_eq!(
+            resolve_hosted_binding(None, false, "corral-pi-abcd1234", true),
+            (Some("corral-pi-abcd1234".into()), true)
+        );
+        // Unhosted genuinely external live session stays live with hosted_tmux_name=None.
+        assert_eq!(resolve_hosted_binding(None, true, "", true), (None, true));
+    }
+
+    #[test]
+    fn hosted_index_find_uses_claims_and_skips_random_opencode_prefix() {
+        let mut hosted = HashMap::new();
+        hosted.insert(
+            "pi:abcd1234".into(),
+            LiveHostEntry {
+                tmux_name: "corral-pi-abcd1234".into(),
+                runtime: "pi".into(),
+                ident: "abcd1234".into(),
+                cwd: "/tmp".into(),
+                activity_ts: 100.0,
+            },
+        );
+        hosted.insert(
+            "opencode:deadbeef".into(),
+            LiveHostEntry {
+                tmux_name: "corral-opencode-deadbeef".into(),
+                runtime: "opencode".into(),
+                ident: "deadbeef".into(),
+                cwd: "/tmp".into(),
+                activity_ts: 100.0,
+            },
+        );
+        let idx = HostedIndex::build(&hosted);
+        let mut claims = corral_core::scanner::HostedIdentityIndex::default();
+        claims.by_session_id.insert(
+            ("pi".into(), "01a29999-1111-2222-3333-444444444444".into()),
+            "corral-pi-abcd1234".into(),
+        );
+        // Claim lookup binds even when raw.keepalive_name is empty and IDs differ.
+        assert_eq!(
+            idx.find(
+                &hosted,
+                &claims,
+                "pi",
+                "pi:01a29999-1111-2222-3333-444444444444",
+                "pi:01a29999",
+                "01a29999-1111-2222-3333-444444444444",
+                "01a29999",
+                "",
+                "",
+            )
+            .map(|e| e.tmux_name.as_str()),
+            Some("corral-pi-abcd1234")
+        );
+        // Random 8-hex OpenCode ident must not accidentally prefix-match without a claim.
+        assert!(idx
+            .find(
+                &hosted,
+                &claims,
+                "opencode",
+                "opencode:deadbeef9999",
+                "opencode:deadbeef",
+                "deadbeef9999",
+                "deadbeef",
+                "",
+                "",
+            )
+            .is_none());
     }
 }

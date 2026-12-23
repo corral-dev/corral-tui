@@ -31,6 +31,17 @@ pub struct NodeTarget {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    Fresh,
+    Slot,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlanNode {
     pub id: String,
     pub title: String,
@@ -49,6 +60,26 @@ pub struct PlanNode {
     pub skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<NodeTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_mode: Option<SessionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reset_session: bool,
+}
+
+impl PlanNode {
+    /// Returns the effective reusable session slot name, or `None` when the node
+    /// must run in a fresh isolated session.
+    pub fn effective_slot(&self) -> Option<&str> {
+        if self.session_mode == Some(SessionMode::Fresh) {
+            return None;
+        }
+        self.session_slot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,6 +145,17 @@ impl PlanGraph {
             }
             if !ids.insert(node.id.as_str()) {
                 bail!("duplicate node id '{}'", node.id);
+            }
+            if let Some(slot) = node.session_slot.as_deref() {
+                if slot.trim().is_empty() {
+                    bail!("node '{}' has an empty session_slot", node.id);
+                }
+            }
+            if node.session_mode == Some(SessionMode::Slot) && node.effective_slot().is_none() {
+                bail!(
+                    "node '{}' sets session_mode='slot' without a non-empty session_slot",
+                    node.id
+                );
             }
         }
 

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,103 @@ _HIDDEN_PROMPT_PREFIXES = ("[corral-smartlist:", "[corral-wf:")
 _PROBE_PROMPT_RE = re.compile(r"^(?:please\s+)?reply\s+(?:with\s+)?exact(?:ly)?\s*[:：]", re.IGNORECASE)
 _TEMP_PATH_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")
 _TEMP_TEST_DIR_MARKERS = ("corral-e2e-", "cr-steer-accept-", "corral-test-")
+_CORRAL_ENV_PREFIXES = ("CORRAL_", "PICKUP_", "SC_")
+
+
+def _corral_env(suffix: str) -> str | None:
+    for prefix in _CORRAL_ENV_PREFIXES:
+        value = os.environ.get(f"{prefix}{suffix}")
+        if value is not None and value.strip():
+            return value
+    return None
+
+
+def _home_dir() -> str:
+    home = os.environ.get("HOME")
+    if home:
+        return home
+    userprofile = os.environ.get("USERPROFILE")
+    if userprofile:
+        return userprofile
+    return tempfile.gettempdir()
+
+
+def _default_xdg_state_dir() -> str:
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg and xdg.strip():
+        return os.path.join(xdg, "corral")
+    return os.path.join(_home_dir(), ".local", "state", "corral")
+
+
+def _state_dir() -> str:
+    explicit = _corral_env("STATE_DIR")
+    if explicit is not None:
+        return explicit
+    return _default_xdg_state_dir()
+
+
+def _coco_workspace_roots() -> list[str]:
+    explicit = _corral_env("COCO_DIR")
+    if explicit is not None:
+        return [explicit]
+    roots = [
+        os.path.join(_state_dir(), "coco"),
+        os.path.join(_default_xdg_state_dir(), "coco"),
+    ]
+    deduped: list[str] = []
+    for root in roots:
+        if root not in deduped:
+            deduped.append(root)
+    return deduped
+
+
+def _coco_workspace_dir() -> str:
+    return _coco_workspace_roots()[0]
+
+
+def _path_matches_coco_root(norm: str, root: str) -> bool:
+    root_norm = root.rstrip("/\\")
+    if norm == root_norm:
+        return True
+    if norm.startswith(root_norm):
+        rest = norm[len(root_norm) :]
+        return rest.startswith("/") or rest.startswith("\\")
+    return False
+
+
+def is_coco_workspace_cwd(cwd: str) -> bool:
+    """Mirror Rust ``paths::is_coco_workspace_cwd`` path-boundary semantics."""
+    trimmed = str(cwd or "").strip()
+    if not trimmed:
+        return False
+    home = _home_dir()
+    if trimmed == "~":
+        expanded = home
+    elif trimmed.startswith("~/"):
+        expanded = f"{home}/{trimmed[2:]}"
+    else:
+        expanded = trimmed
+    norm = expanded.rstrip("/\\")
+    if not norm:
+        return False
+    for root in _coco_workspace_roots():
+        if _path_matches_coco_root(norm, root):
+            return True
+        try:
+            canonical_root = str(Path(root).resolve(strict=True))
+        except (OSError, RuntimeError):
+            continue
+        if _path_matches_coco_root(norm, canonical_root):
+            return True
+    return False
+
+
+def _is_coco_session(raw: dict[str, Any]) -> bool:
+    scope = str(raw.get("scope") or "").strip().lower()
+    if scope == "coco":
+        return True
+    cwd = str(raw.get("cwd") or raw.get("cwd_display") or "")
+    return is_coco_workspace_cwd(cwd)
 
 
 def probe_source_signature(cache_root: Path | None = None) -> str:
@@ -291,6 +389,8 @@ def normalize_and_filter_sessions(
 
     for raw in raw_sessions:
         if not isinstance(raw, dict):
+            continue
+        if _is_coco_session(raw):
             continue
         key = canonical_session_key(raw)
         if not key or key in seen_keys:

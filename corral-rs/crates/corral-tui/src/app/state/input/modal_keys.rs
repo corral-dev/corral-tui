@@ -22,6 +22,42 @@ impl AppState {
                     return;
                 }
             }
+            if let Some(Modal::ModelPicker {
+                models,
+                model_filter,
+                model_cursor,
+                effort_cursor,
+                current_effort,
+                ..
+            }) = self.modals.last_mut()
+            {
+                if !model_filter.is_empty() {
+                    let prev_filtered = filtered_model_indices(models, model_filter);
+                    let prev_model_idx = prev_filtered.get(*model_cursor).copied();
+                    let prev_eff = prev_model_idx
+                        .and_then(|mi| models.get(mi))
+                        .and_then(|m| m.efforts.get(*effort_cursor))
+                        .map(String::as_str);
+                    let prev_eff_owned = prev_eff.map(ToOwned::to_owned);
+                    model_filter.clear();
+                    let next_idx = prev_model_idx
+                        .unwrap_or(0)
+                        .min(models.len().saturating_sub(1));
+                    *model_cursor = next_idx;
+                    *effort_cursor = sync_effort_cursor(
+                        models,
+                        if models.is_empty() {
+                            None
+                        } else {
+                            Some(next_idx)
+                        },
+                        prev_eff_owned.as_deref(),
+                        current_effort.as_deref(),
+                        *effort_cursor,
+                    );
+                    return;
+                }
+            }
             if let Some(Modal::Plugins {
                 pending_remove,
                 status,
@@ -737,7 +773,7 @@ impl AppState {
                 }
             }
             Modal::Settings { ref mut cursor } => {
-                let settings_count = if self.quotas_available { 6 } else { 5 };
+                let settings_count = if self.quotas_available { 7 } else { 6 };
                 match key.code {
                     KeyCode::Up => *cursor = cursor.saturating_sub(1),
                     KeyCode::Down if *cursor + 1 < settings_count => {
@@ -757,6 +793,9 @@ impl AppState {
                     KeyCode::Left | KeyCode::Right if *cursor == 3 => {
                         self.toggle_show_agent_activity(effects);
                     }
+                    KeyCode::Left | KeyCode::Right if *cursor == 4 => {
+                        self.toggle_auto_collapse_completed_turns(effects);
+                    }
                     KeyCode::Enter | KeyCode::Char(' ') => match *cursor {
                         0 => self.toggle_theme(effects),
                         1 => {
@@ -766,11 +805,12 @@ impl AppState {
                         }
                         2 => self.toggle_default_pane_mode(effects),
                         3 => self.toggle_show_agent_activity(effects),
-                        4 => {
+                        4 => self.toggle_auto_collapse_completed_turns(effects),
+                        5 => {
                             keep_modal = false;
                             self.open_plugins_modal(effects);
                         }
-                        5 if self.quotas_available => {
+                        6 if self.quotas_available => {
                             keep_modal = false;
                             self.open_quotas_modal(effects);
                         }
@@ -868,78 +908,159 @@ Output:
                 ref session_key,
                 runtime: _,
                 ref models,
+                ref mut model_filter,
                 ref mut model_cursor,
                 ref mut effort_cursor,
+                ref mut column,
                 current_model: _,
-                current_effort: _,
+                ref current_effort,
             } => {
                 let mut chosen: Option<(String, Option<String>, Option<String>)> = None;
+                let filtered = filtered_model_indices(models, model_filter);
+                if *model_cursor >= filtered.len() {
+                    *model_cursor = filtered.len().saturating_sub(1);
+                }
+                let cur_model_idx = filtered.get(*model_cursor).copied();
+                let cur_efforts_len = cur_model_idx
+                    .and_then(|mi| models.get(mi))
+                    .map_or(0, |m| m.efforts.len());
+                let cur_has_efforts = cur_efforts_len > 0;
+                if *column == 1 && !cur_has_efforts {
+                    *column = 0;
+                }
+                let cur_eff_str = cur_model_idx
+                    .and_then(|mi| models.get(mi))
+                    .and_then(|m| m.efforts.get(*effort_cursor))
+                    .cloned();
+
                 match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        *model_cursor = model_cursor.saturating_sub(1);
-                        let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
-                        if eff_len == 0 {
-                            *effort_cursor = 0;
-                        } else if *effort_cursor >= eff_len {
-                            *effort_cursor = eff_len - 1;
+                    KeyCode::Left => {
+                        *column = 0;
+                    }
+                    KeyCode::Right => {
+                        if cur_has_efforts {
+                            *column = 1;
                         }
                     }
-                    KeyCode::Down | KeyCode::Char('j') if *model_cursor + 1 < models.len() => {
-                        *model_cursor += 1;
-                        let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
-                        if eff_len == 0 {
-                            *effort_cursor = 0;
-                        } else if *effort_cursor >= eff_len {
-                            *effort_cursor = eff_len - 1;
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        if *column == 0 {
+                            if cur_has_efforts {
+                                *column = 1;
+                            }
+                        } else {
+                            *column = 0;
                         }
                     }
-                    KeyCode::Left | KeyCode::Char('h') => {
+                    KeyCode::Char('h') if !ctrl && *column == 1 => {
+                        *column = 0;
+                    }
+                    KeyCode::Up => {
+                        if *column == 0 {
+                            *model_cursor = model_cursor.saturating_sub(1);
+                            let next_idx = filtered.get(*model_cursor).copied();
+                            *effort_cursor = sync_effort_cursor(
+                                models,
+                                next_idx,
+                                cur_eff_str.as_deref(),
+                                current_effort.as_deref(),
+                                *effort_cursor,
+                            );
+                        } else {
+                            *effort_cursor = effort_cursor.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Char('k') if !ctrl && *column == 1 => {
                         *effort_cursor = effort_cursor.saturating_sub(1);
                     }
-                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
-                        let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
-                        if eff_len > 0 {
-                            *effort_cursor = (*effort_cursor + 1) % eff_len;
+                    KeyCode::Down => {
+                        if *column == 0 {
+                            if *model_cursor + 1 < filtered.len() {
+                                *model_cursor += 1;
+                                let next_idx = filtered.get(*model_cursor).copied();
+                                *effort_cursor = sync_effort_cursor(
+                                    models,
+                                    next_idx,
+                                    cur_eff_str.as_deref(),
+                                    current_effort.as_deref(),
+                                    *effort_cursor,
+                                );
+                            }
+                        } else if *effort_cursor + 1 < cur_efforts_len {
+                            *effort_cursor += 1;
+                        }
+                    }
+                    KeyCode::Char('j') if !ctrl && *column == 1 => {
+                        if *effort_cursor + 1 < cur_efforts_len {
+                            *effort_cursor += 1;
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        if *column == 0 && !filtered.is_empty() {
+                            *model_cursor = model_cursor.saturating_sub(6);
+                            let next_idx = filtered.get(*model_cursor).copied();
+                            *effort_cursor = sync_effort_cursor(
+                                models,
+                                next_idx,
+                                cur_eff_str.as_deref(),
+                                current_effort.as_deref(),
+                                *effort_cursor,
+                            );
+                        }
+                    }
+                    KeyCode::PageDown => {
+                        if *column == 0 && !filtered.is_empty() {
+                            *model_cursor = (*model_cursor + 6).min(filtered.len() - 1);
+                            let next_idx = filtered.get(*model_cursor).copied();
+                            *effort_cursor = sync_effort_cursor(
+                                models,
+                                next_idx,
+                                cur_eff_str.as_deref(),
+                                current_effort.as_deref(),
+                                *effort_cursor,
+                            );
                         }
                     }
                     KeyCode::Enter => {
-                        if let Some(m) = models.get(*model_cursor) {
-                            let eff = m.efforts.get(*effort_cursor).cloned();
-                            chosen = Some((session_key.clone(), Some(m.id.clone()), eff));
+                        if let Some(m) = cur_model_idx.and_then(|mi| models.get(mi)) {
+                            if *column == 0 && !m.efforts.is_empty() {
+                                *column = 1;
+                            } else {
+                                let eff = m.efforts.get(*effort_cursor).cloned();
+                                chosen = Some((session_key.clone(), Some(m.id.clone()), eff));
+                            }
                         }
+                    }
+                    KeyCode::Backspace if *column == 0 => {
+                        model_filter.pop();
+                        let new_filtered = filtered_model_indices(models, model_filter);
+                        *model_cursor = 0;
+                        let next_idx = new_filtered.first().copied();
+                        *effort_cursor = sync_effort_cursor(
+                            models,
+                            next_idx,
+                            cur_eff_str.as_deref(),
+                            current_effort.as_deref(),
+                            0,
+                        );
+                    }
+                    KeyCode::Char(c) if !ctrl && *column == 0 => {
+                        model_filter.push(c);
+                        let new_filtered = filtered_model_indices(models, model_filter);
+                        *model_cursor = 0;
+                        let next_idx = new_filtered.first().copied();
+                        *effort_cursor = sync_effort_cursor(
+                            models,
+                            next_idx,
+                            cur_eff_str.as_deref(),
+                            current_effort.as_deref(),
+                            0,
+                        );
                     }
                     _ => {}
                 }
                 if let Some((sk, model_id, effort)) = chosen {
                     keep_modal = false;
-                    if self.is_demo {
-                        if let Some(info) = self.session_models.get_mut(&sk) {
-                            info.model = model_id;
-                            info.effort = effort;
-                            if let Some(lbl) = info.format_badge(false) {
-                                self.status_toast = Some(format!("Model: {lbl} (demo)"));
-                            }
-                        }
-                    } else if let Some(session) = self.lookup_session(&sk).cloned() {
-                        let tmux_name = self
-                            .panes
-                            .iter()
-                            .find(|p| p.session_key == sk)
-                            .and_then(|p| p.tmux_name.clone())
-                            .or_else(|| session.hosted_tmux_name.clone());
-                        if let Some(info) = self.session_models.get_mut(&sk) {
-                            info.switching = true;
-                        }
-                        let (width, height) = self.default_pane_size();
-                        effects.push(Effect::SwitchSessionModel {
-                            session,
-                            tmux_name,
-                            model: model_id,
-                            effort,
-                            width,
-                            height,
-                        });
-                    }
+                    self.apply_model_picker_choice(sk, model_id, effort, effects);
                 }
             }
             Modal::LanguagePicker { ref mut cursor } => {
@@ -988,6 +1109,87 @@ Output:
                 {
                     effects.push(Effect::CopyClipboard(SUBSWAP_INSTALL_CMD.to_string()));
                     self.status_toast = Some(self.lang.quotas_copied_install_toast().into());
+                }
+                _ => {}
+            },
+            Modal::CocoMemory {
+                ref records,
+                ref mut query,
+                ref mut cursor,
+                ref mut status,
+            } => {
+                let q_low = query.trim().to_ascii_lowercase();
+                let filtered: Vec<String> = records
+                    .iter()
+                    .filter(|r| {
+                        q_low.is_empty()
+                            || r.id.to_ascii_lowercase().contains(&q_low)
+                            || r.content.to_ascii_lowercase().contains(&q_low)
+                            || r.kind.as_str().to_ascii_lowercase().contains(&q_low)
+                    })
+                    .map(|r| r.id.clone())
+                    .collect();
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k')
+                        if key.code == KeyCode::Up || query.is_empty() =>
+                    {
+                        *cursor = cursor.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j')
+                        if key.code == KeyCode::Down || query.is_empty() =>
+                    {
+                        if !filtered.is_empty() {
+                            *cursor = (*cursor + 1).min(filtered.len() - 1);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        *cursor = 0;
+                    }
+                    KeyCode::Char('x') | KeyCode::Delete
+                        if (key.code == KeyCode::Delete || query.is_empty())
+                            && !self.is_demo
+                            && !self.read_only =>
+                    {
+                        if let Some(id) = filtered.get(*cursor).cloned() {
+                            *status = format!("Removing {id}…");
+                            effects.push(Effect::DeleteCocoMemory(id));
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                        query.push(c);
+                        *cursor = 0;
+                    }
+                    _ => {}
+                }
+            }
+            Modal::CocoJobs {
+                ref jobs,
+                ref mut cursor,
+                ref mut status,
+            } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *cursor = cursor.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !jobs.is_empty() {
+                        *cursor = (*cursor + 1).min(jobs.len() - 1);
+                    }
+                }
+                KeyCode::Char('x') | KeyCode::Delete if !self.is_demo && !self.read_only => {
+                    if let Some(job) = jobs.get(*cursor) {
+                        if job.is_active() {
+                            *status = format!("Canceling {}…", job.job_id);
+                            effects.push(Effect::CancelCocoJob(job.job_id.clone()));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Modal::ImageViewer { ref open_path, .. } => match key.code {
+                KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char(' ') => keep_modal = false,
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    if let Some(path) = open_path.clone() {
+                        effects.push(Effect::OpenExternalPath(path));
+                    }
                 }
                 _ => {}
             },

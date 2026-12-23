@@ -92,7 +92,16 @@ fn tmux_socket_exists(_socket: &str) -> bool {
     true
 }
 
-pub fn list_hosted_tmux_sessions() -> Vec<HostedTmuxSession> {
+fn is_benign_tmux_empty_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no server running")
+        || lower.contains("can't find")
+        || lower.contains("no sessions")
+        || lower.contains("failed to connect")
+        || lower.contains("no such file or directory")
+}
+
+pub fn try_list_hosted_tmux_sessions() -> Result<Vec<HostedTmuxSession>, String> {
     let sockets = match std::env::var("CORRAL_TMUX_SOCKET") {
         Ok(explicit) if !explicit.trim().is_empty() => vec![explicit.trim().to_string()],
         _ => vec![
@@ -103,11 +112,12 @@ pub fn list_hosted_tmux_sessions() -> Vec<HostedTmuxSession> {
 
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut first_error: Option<String> = None;
     for socket in sockets {
         if !tmux_socket_exists(&socket) {
             continue;
         }
-        let Ok(output) = Command::new(tmux_bin())
+        let output = match Command::new(tmux_bin())
             .args([
                 "-L",
                 &socket,
@@ -116,10 +126,23 @@ pub fn list_hosted_tmux_sessions() -> Vec<HostedTmuxSession> {
                 "#{session_name}\t#{session_created}\t#{session_activity}\t#{pane_current_path}\t#{pane_pid}",
             ])
             .output()
-        else {
-            continue;
+        {
+            Ok(o) => o,
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(format!("tmux spawn failed on socket {socket}: {err}"));
+                }
+                continue;
+            }
         };
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !is_benign_tmux_empty_error(&stderr) && first_error.is_none() {
+                first_error = Some(format!(
+                    "tmux list-sessions failed on socket {socket}: {}",
+                    stderr.trim()
+                ));
+            }
             continue;
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -159,7 +182,16 @@ pub fn list_hosted_tmux_sessions() -> Vec<HostedTmuxSession> {
             }
         }
     }
-    out
+    if out.is_empty() {
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+    }
+    Ok(out)
+}
+
+pub fn list_hosted_tmux_sessions() -> Vec<HostedTmuxSession> {
+    try_list_hosted_tmux_sessions().unwrap_or_default()
 }
 
 fn build_ppid_map() -> std::collections::HashMap<u32, u32> {
@@ -395,49 +427,207 @@ fn is_descendant_pid(
     false
 }
 
-#[derive(Default)]
-struct HostedIdentityIndex {
-    /// `(runtime, canonical_session_id) -> tmux_name`
-    by_session_id: std::collections::HashMap<(String, String), String>,
-    /// `(runtime, session_file_path) -> tmux_name`
-    by_session_file: std::collections::HashMap<(String, String), String>,
-    /// `provisional_key ("runtime:ident") -> canonical_session_id`
-    provisional_to_canonical: BTreeMap<String, String>,
+fn canonical_path_opt(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    let s = canon.to_string_lossy().into_owned();
+    (s != path).then_some(s)
 }
 
-fn build_hosted_identity_index(hosted: &[HostedTmuxSession]) -> HostedIdentityIndex {
+fn insert_session_file_claim(
+    map: &mut std::collections::HashMap<(String, String), String>,
+    runtime: &str,
+    path: &str,
+    tmux_name: &str,
+) {
+    if path.is_empty() {
+        return;
+    }
+    map.insert(
+        (runtime.to_string(), path.to_string()),
+        tmux_name.to_string(),
+    );
+    if let Some(canon) = canonical_path_opt(path) {
+        map.insert((runtime.to_string(), canon), tmux_name.to_string());
+    }
+}
+
+fn pi_claim_matches_pane(
+    claim: &crate::identity::PiClaim,
+    pane_pid: Option<u32>,
+    ppid_map: &std::collections::HashMap<u32, u32>,
+) -> bool {
+    let Some(pid) = claim.pid else {
+        return false;
+    };
+    if !crate::identity::process_alive(pid) {
+        return false;
+    }
+    pane_pid.is_some_and(|pp| pid == pp || is_descendant_pid(pid, pp, ppid_map))
+}
+
+fn pi_claim_mtime_fresh(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs_f64() <= crate::identity::PI_CLAIM_TTL_SECS)
+}
+
+fn load_all_non_shutdown_pi_claims(
+    root: Option<&Path>,
+) -> Vec<(PathBuf, crate::identity::PiClaim)> {
+    let dir = crate::identity::pi_claims_dir(root);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.ends_with(".json") || name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Some(claim) = crate::identity::read_pi_claim_from(&path, 0.0) else {
+            continue;
+        };
+        if claim.state.as_deref() == Some("shutdown") {
+            continue;
+        }
+        out.push((path, claim));
+    }
+    out
+}
+
+#[derive(Default)]
+pub struct HostedIdentityIndex {
+    /// `(runtime, canonical_session_id) -> tmux_name`
+    pub by_session_id: std::collections::HashMap<(String, String), String>,
+    /// `(runtime, session_file_path) -> tmux_name`
+    pub by_session_file: std::collections::HashMap<(String, String), String>,
+    /// `provisional_key ("runtime:ident") -> canonical_session_id`
+    pub provisional_to_canonical: BTreeMap<String, String>,
+    /// Hosted tmux pane names backed by an explicit authoritative identity claim.
+    pub claimed_panes: std::collections::HashSet<String>,
+}
+
+impl HostedIdentityIndex {
+    pub fn lookup(&self, runtime: &str, id: &str, short_id: &str, path: &str) -> Option<&str> {
+        if let Some(name) = self
+            .by_session_id
+            .get(&(runtime.to_string(), id.to_string()))
+        {
+            return Some(name.as_str());
+        }
+        if !short_id.is_empty() {
+            if let Some(name) = self
+                .by_session_id
+                .get(&(runtime.to_string(), short_id.to_string()))
+            {
+                return Some(name.as_str());
+            }
+        }
+        if !path.is_empty() {
+            if let Some(name) = self
+                .by_session_file
+                .get(&(runtime.to_string(), path.to_string()))
+            {
+                return Some(name.as_str());
+            }
+            if let Some(canon) = canonical_path_opt(path) {
+                if let Some(name) = self.by_session_file.get(&(runtime.to_string(), canon)) {
+                    return Some(name.as_str());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn record_pi_claim(
+    idx: &mut HostedIdentityIndex,
+    h: &HostedTmuxSession,
+    claim: &crate::identity::PiClaim,
+) {
+    let mut claimed = false;
+    if !claim.session_id.is_empty() {
+        idx.by_session_id.insert(
+            ("pi".to_string(), claim.session_id.clone()),
+            h.tmux_name.clone(),
+        );
+        if claim.session_id != h.ident {
+            idx.provisional_to_canonical.insert(
+                format!("pi:{}", h.ident),
+                format!("pi:{}", claim.session_id),
+            );
+        }
+        claimed = true;
+    }
+    if !claim.session_file.is_empty() {
+        insert_session_file_claim(
+            &mut idx.by_session_file,
+            "pi",
+            &claim.session_file,
+            &h.tmux_name,
+        );
+        claimed = true;
+    }
+    if claimed {
+        idx.claimed_panes.insert(h.tmux_name.clone());
+    }
+}
+
+pub fn build_hosted_identity_index(hosted: &[HostedTmuxSession]) -> HostedIdentityIndex {
+    let empty_ppid = std::collections::HashMap::new();
+    build_hosted_identity_index_with_ppid(hosted, &empty_ppid)
+}
+
+fn build_hosted_identity_index_with_ppid(
+    hosted: &[HostedTmuxSession],
+    ppid_map: &std::collections::HashMap<u32, u32>,
+) -> HostedIdentityIndex {
+    build_hosted_identity_index_with_ppid_in(hosted, ppid_map, None)
+}
+
+fn build_hosted_identity_index_with_ppid_in(
+    hosted: &[HostedTmuxSession],
+    ppid_map: &std::collections::HashMap<u32, u32>,
+    pi_root: Option<&Path>,
+) -> HostedIdentityIndex {
     let mut idx = HostedIdentityIndex::default();
-    let pi_claims = crate::identity::load_active_pi_claims(None);
+    let mut all_pi_claims: Option<Vec<(PathBuf, crate::identity::PiClaim)>> = None;
 
     for h in hosted {
         match h.runtime.as_str() {
             "pi" => {
-                if let Some(claim) = pi_claims
-                    .iter()
-                    .find(|c| !c.instance_id.is_empty() && c.instance_id == h.ident)
-                {
-                    if !claim.session_id.is_empty() {
-                        idx.by_session_id.insert(
-                            ("pi".to_string(), claim.session_id.clone()),
-                            h.tmux_name.clone(),
-                        );
-                        if claim.session_id != h.ident {
-                            idx.provisional_to_canonical.insert(
-                                format!("pi:{}", h.ident),
-                                format!("pi:{}", claim.session_id),
-                            );
+                let direct_path = crate::identity::pi_claim_path_for(&h.ident, pi_root);
+                let direct_claim = crate::identity::read_pi_claim_from(&direct_path, 0.0)
+                    .filter(|c| c.state.as_deref() != Some("shutdown"))
+                    .filter(|c| {
+                        pi_claim_mtime_fresh(&direct_path)
+                            || pi_claim_matches_pane(c, h.pane_pid, ppid_map)
+                    });
+                if let Some(claim) = direct_claim {
+                    record_pi_claim(&mut idx, h, &claim);
+                } else if h.pane_pid.is_some() {
+                    let scanned = all_pi_claims
+                        .get_or_insert_with(|| load_all_non_shutdown_pi_claims(pi_root));
+                    let mut matches = scanned
+                        .iter()
+                        .filter(|(_, c)| pi_claim_matches_pane(c, h.pane_pid, ppid_map));
+                    if let Some((_, first)) = matches.next() {
+                        if matches.next().is_none() {
+                            record_pi_claim(&mut idx, h, first);
                         }
-                    }
-                    if !claim.session_file.is_empty() {
-                        idx.by_session_file.insert(
-                            ("pi".to_string(), claim.session_file.clone()),
-                            h.tmux_name.clone(),
-                        );
                     }
                 }
             }
             "codex" => {
                 if let Some(claim) = crate::identity::read_codex_claim(&h.ident) {
+                    let mut claimed = false;
                     if !claim.thread_id.is_empty() {
                         idx.by_session_id.insert(
                             ("codex".to_string(), claim.thread_id.clone()),
@@ -449,12 +639,19 @@ fn build_hosted_identity_index(hosted: &[HostedTmuxSession]) -> HostedIdentityIn
                                 format!("codex:{}", claim.thread_id),
                             );
                         }
+                        claimed = true;
                     }
                     if !claim.rollout_path.is_empty() {
-                        idx.by_session_file.insert(
-                            ("codex".to_string(), claim.rollout_path),
-                            h.tmux_name.clone(),
+                        insert_session_file_claim(
+                            &mut idx.by_session_file,
+                            "codex",
+                            &claim.rollout_path,
+                            &h.tmux_name,
                         );
+                        claimed = true;
+                    }
+                    if claimed {
+                        idx.claimed_panes.insert(h.tmux_name.clone());
                     }
                 }
             }
@@ -470,6 +667,7 @@ fn build_hosted_identity_index(hosted: &[HostedTmuxSession]) -> HostedIdentityIn
                             format!("opencode:{ses_id}"),
                         );
                     }
+                    idx.claimed_panes.insert(h.tmux_name.clone());
                 }
             }
             "antigravity" => {
@@ -486,6 +684,7 @@ fn build_hosted_identity_index(hosted: &[HostedTmuxSession]) -> HostedIdentityIn
                             format!("antigravity:{cid}"),
                         );
                     }
+                    idx.claimed_panes.insert(h.tmux_name.clone());
                 }
             }
             _ => {}
@@ -613,46 +812,61 @@ fn annotate_keepalive_names(
     let mut assigned_panes: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut assigned_pids: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
-    // Tier 1: Explicit identity claims (session_id, short_id, or session_file).
+    // Pre-pass: validate already-annotated FORMAL sessions (e.g. overlay mode). Drop stale
+    // bindings whose pane died or switched via /new, /resume, or /fork to a different claimed
+    // session. Provisional cards are intentionally NOT added to `assigned_panes`/`assigned_pids`
+    // so newly arrived formal sessions can always take over the pane and retire them.
     for s in sessions.iter_mut() {
-        if s.keepalive_name.is_some() {
-            if let Some(h) = s
-                .keepalive_name
-                .as_deref()
-                .and_then(|n| hosted_by_name.get(n))
-            {
-                stamp_hosted_birth(s, h);
-            }
+        let Some(name) = s.keepalive_name.clone() else {
+            continue;
+        };
+        let is_provisional = s.time_source == "provisional" && s.path.is_empty();
+        let Some(h) = hosted_by_name.get(name.as_str()) else {
+            s.keepalive_name = None;
+            s.live = false;
+            s.pid = None;
+            s.pid_started_at = None;
+            continue;
+        };
+        if is_provisional {
+            stamp_hosted_birth(s, h);
             continue;
         }
-        let matched = claims
-            .by_session_id
-            .get(&(s.source.clone(), s.id.clone()))
-            .or_else(|| {
-                (!s.short_id.is_empty())
-                    .then(|| {
-                        claims
-                            .by_session_id
-                            .get(&(s.source.clone(), s.short_id.clone()))
-                    })
-                    .flatten()
-            })
-            .or_else(|| {
-                (!s.path.is_empty())
-                    .then(|| {
-                        claims
-                            .by_session_file
-                            .get(&(s.source.clone(), s.path.clone()))
-                    })
-                    .flatten()
-            });
-        if let Some(name) = matched {
+        if claims.claimed_panes.contains(&name)
+            && claims.lookup(&s.source, &s.id, &s.short_id, &s.path) != Some(name.as_str())
+        {
+            s.keepalive_name = None;
+            s.live = false;
+            s.pid = None;
+            s.pid_started_at = None;
+            continue;
+        }
+        stamp_hosted_birth(s, h);
+        assigned_panes.insert(name);
+        if let Some(pid) = s.pid {
+            assigned_pids.insert(pid);
+        }
+        if let Some(pane_pid) = h.pane_pid {
+            assigned_pids.insert(pane_pid);
+        }
+    }
+
+    // Tier 1: Explicit identity claims (session_id, short_id, or canonical session_file).
+    for s in sessions.iter_mut() {
+        if s.keepalive_name.is_some() {
+            continue;
+        }
+        if let Some(name) = claims.lookup(&s.source, &s.id, &s.short_id, &s.path) {
+            let name = name.to_string();
             if assigned_panes.insert(name.clone()) {
                 s.keepalive_name = Some(name.clone());
                 s.live = true;
                 if let Some(h) = hosted_by_name.get(name.as_str()) {
                     if s.pid.is_none() {
                         s.pid = h.pane_pid;
+                    }
+                    if let Some(pane_pid) = h.pane_pid {
+                        assigned_pids.insert(pane_pid);
                     }
                     stamp_hosted_birth(s, h);
                 }
@@ -666,6 +880,11 @@ fn annotate_keepalive_names(
     // Tier 2a: Exact PID == pane_pid match.
     for h in hosted {
         if assigned_panes.contains(&h.tmux_name) {
+            continue;
+        }
+        if matches!(h.runtime.as_str(), "pi" | "opencode")
+            && claims.claimed_panes.contains(&h.tmux_name)
+        {
             continue;
         }
         let Some(pane_pid) = h.pane_pid else {
@@ -685,7 +904,7 @@ fn annotate_keepalive_names(
         }
     }
 
-    // Tier 2b: Process-tree descendant match (skip OpenCode panes that have a pre-bound claim).
+    // Tier 2b: Process-tree descendant match.
     for h in hosted {
         if assigned_panes.contains(&h.tmux_name) {
             continue;
@@ -693,10 +912,8 @@ fn annotate_keepalive_names(
         let Some(pane_pid) = h.pane_pid else {
             continue;
         };
-        if h.runtime == "opencode"
-            && claims
-                .provisional_to_canonical
-                .contains_key(&format!("opencode:{}", h.ident))
+        if matches!(h.runtime.as_str(), "pi" | "opencode")
+            && claims.claimed_panes.contains(&h.tmux_name)
         {
             continue;
         }
@@ -752,24 +969,21 @@ fn annotate_keepalive_names(
         }
     }
 
-    // Reconcile PID exclusivity: once a hosted tmux pane is assigned to its owning session,
-    // no other unhosted session may retain that pane's PID (or a descendant PID) as a ghost
-    // `External live` row (e.g. if a heuristic CWD matcher previously bound the pane PID to
-    // a newer exited session in the same workspace).
-    let owned_pane_pids: Vec<u32> = sessions
+    // Reconcile PID exclusivity: no unhosted session may retain the PID (or a descendant PID)
+    // of ANY live Corral-hosted active-runtime tmux pane as a ghost `External live` row
+    // (including provisional/unmatched panes whose PID SeshKit heuristically matched elsewhere).
+    let hosted_agent_pane_pids: Vec<u32> = hosted
         .iter()
-        .filter_map(|s| {
-            let name = s.keepalive_name.as_deref()?;
-            hosted_by_name.get(name)?.pane_pid
-        })
+        .filter(|h| ACTIVE_RUNTIMES.contains(&h.runtime.as_str()))
+        .filter_map(|h| h.pane_pid)
         .collect();
-    if !owned_pane_pids.is_empty() {
+    if !hosted_agent_pane_pids.is_empty() {
         for s in sessions.iter_mut() {
             if s.keepalive_name.is_some() {
                 continue;
             }
             if let Some(pid) = s.pid {
-                if owned_pane_pids
+                if hosted_agent_pane_pids
                     .iter()
                     .any(|&pane_pid| pid == pane_pid || is_descendant_pid(pid, pane_pid, ppid_map))
                 {
@@ -1112,19 +1326,23 @@ fn reconcile_live_hosted_overlay_with_lookup<F>(
         }
     }
 
-    // Re-run claim/PID/name annotation; only build `ppid_map` when hosted panes still need
-    // descendant PID resolution after claim/exact-PID binding.
-    let claims = build_hosted_identity_index(hosted);
-    let needs_ppid = hosted.iter().any(|h| {
-        !flat
+    // Re-run claim/PID/name annotation; build `ppid_map` whenever any hosted pane is unmatched
+    // OR any unhosted session has a live PID (so descendant matching and ghost-PID exclusivity
+    // work accurately in overlay mode too).
+    let needs_ppid = !hosted.is_empty()
+        && (hosted.iter().any(|h| {
+            !flat
+                .iter()
+                .any(|s| s.keepalive_name.as_deref() == Some(h.tmux_name.as_str()))
+        }) || flat
             .iter()
-            .any(|s| s.keepalive_name.as_deref() == Some(h.tmux_name.as_str()))
-    });
+            .any(|s| s.keepalive_name.is_none() && s.live && s.pid.is_some()));
     let ppid_map = if needs_ppid {
         build_ppid_map()
     } else {
         std::collections::HashMap::new()
     };
+    let claims = build_hosted_identity_index_with_ppid(hosted, &ppid_map);
     annotate_keepalive_names(&mut flat, hosted, &claims, &ppid_map);
 
     // Hydrate any live hosted pane whose formal session ranked beyond the 200-session
@@ -1417,7 +1635,12 @@ pub fn scan_sidebar_snapshot_with_hosted(
         .filter(|(_, raw_count, _)| *raw_count >= cfg.limit_per_runtime)
         .map(|(rt_id, _, _)| *rt_id)
         .collect();
-    let claims = build_hosted_identity_index(&hosted);
+    let ppid_map = if hosted.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        build_ppid_map()
+    };
+    let claims = build_hosted_identity_index_with_ppid(&hosted, &ppid_map);
     let mut all_seshkit: Vec<seshkit_core::models::SessionInfo> = raw_results
         .into_iter()
         .flat_map(|(_rt_id, _raw_count, scanned)| scanned)
@@ -1436,11 +1659,6 @@ pub fn scan_sidebar_snapshot_with_hosted(
         flat_sessions.push(row);
     }
 
-    let ppid_map = if hosted.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        build_ppid_map()
-    };
     annotate_keepalive_names(&mut flat_sessions, &hosted, &claims, &ppid_map);
     merge_superseded_sessions(&mut flat_sessions);
 
@@ -2246,5 +2464,274 @@ mod tests {
         let mut all_sessions = Vec::new();
         adopt_unmatched_hosted_sessions(&mut all_sessions, &all, 1797819400.0);
         assert_eq!(all_sessions.len(), 3);
+    }
+
+    #[test]
+    fn ghost_pid_cleared_for_unmatched_provisional_and_subagent_descendant() {
+        let mut ghost_exact = stub_snap_session("pi", "older-exited", Some(42000));
+        ghost_exact.live = true;
+        ghost_exact.pid_started_at = Some(1797000000);
+        let mut ghost_subagent = stub_snap_session("pi", "subagent-ghost", Some(42005));
+        ghost_subagent.live = true;
+        ghost_subagent.pid_started_at = Some(1797000005);
+        let mut unrelated = stub_snap_session("pi", "genuinely-external", Some(99999));
+        unrelated.live = true;
+
+        // Hosted provisional Pi pane whose claim points to a not-yet-scanned session id.
+        let hosted = vec![HostedTmuxSession {
+            tmux_name: "corral-pi-abcd1234".into(),
+            runtime: "pi".into(),
+            ident: "abcd1234".into(),
+            cwd: "/Users/me/Codes".into(),
+            created_ts: 1797100000.0,
+            activity_ts: 1797100010.0,
+            pane_pid: Some(42000),
+        }];
+        let mut claims = HostedIdentityIndex::default();
+        claims.by_session_id.insert(
+            ("pi".into(), "unscanned-new-session".into()),
+            "corral-pi-abcd1234".into(),
+        );
+        claims.claimed_panes.insert("corral-pi-abcd1234".into());
+
+        let mut ppid_map = std::collections::HashMap::new();
+        ppid_map.insert(42001, 42000);
+        ppid_map.insert(42005, 42001);
+
+        let mut sessions = vec![ghost_exact, ghost_subagent, unrelated];
+        annotate_keepalive_names(&mut sessions, &hosted, &claims, &ppid_map);
+
+        // Claimed Pi pane must NOT hijack wrong session via Tier 2a/2b.
+        assert!(sessions.iter().all(|s| s.keepalive_name.is_none()));
+        // Both exact pane_pid and descendant subagent PID must have ghost live cleared.
+        assert!(!sessions[0].live && sessions[0].pid.is_none());
+        assert!(!sessions[1].live && sessions[1].pid.is_none());
+        // Truly external process PID remains untouched.
+        assert!(sessions[2].live && sessions[2].pid == Some(99999));
+    }
+
+    #[test]
+    fn stale_pi_claim_recovers_via_live_pane_pid_and_fallback_scan() {
+        let tmp = std::env::temp_dir().join(format!(
+            "corral-pi-stale-claim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let claims_dir = crate::identity::pi_claims_dir(Some(&tmp));
+        std::fs::create_dir_all(&claims_dir).unwrap();
+        let my_pid = std::process::id();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+
+        // Claim 1: direct ident file mtime is stale (>60s), e.g. right after system sleep.
+        let direct_path = claims_dir.join("abcd1111.json");
+        std::fs::write(
+            &direct_path,
+            format!(
+                r#"{{"instanceId":"abcd1111","sessionId":"sess-sleep-direct","sessionFile":"/tmp/direct.jsonl","cwd":"/tmp","state":"active","pid":{my_pid}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&direct_path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old_time))
+            .unwrap();
+
+        let hosted_direct = vec![HostedTmuxSession {
+            tmux_name: "corral-pi-abcd1111".into(),
+            runtime: "pi".into(),
+            ident: "abcd1111".into(),
+            cwd: "/tmp".into(),
+            created_ts: 1797100000.0,
+            activity_ts: 1797100010.0,
+            pane_pid: Some(my_pid),
+        }];
+        let idx = build_hosted_identity_index_with_ppid_in(
+            &hosted_direct,
+            &std::collections::HashMap::new(),
+            Some(&tmp),
+        );
+        assert_eq!(
+            idx.lookup("pi", "sess-sleep-direct", "", "/tmp/direct.jsonl"),
+            Some("corral-pi-abcd1111")
+        );
+        assert!(idx.claimed_panes.contains("corral-pi-abcd1111"));
+
+        // Claim 2: mismatched instance_id (e.g. restarted pane), recovered uniquely via live PID.
+        let hosted_mismatched = vec![HostedTmuxSession {
+            tmux_name: "corral-pi-zzzz9999".into(),
+            runtime: "pi".into(),
+            ident: "zzzz9999".into(),
+            cwd: "/tmp".into(),
+            created_ts: 1797100000.0,
+            activity_ts: 1797100010.0,
+            pane_pid: Some(my_pid),
+        }];
+        let idx2 = build_hosted_identity_index_with_ppid_in(
+            &hosted_mismatched,
+            &std::collections::HashMap::new(),
+            Some(&tmp),
+        );
+        assert_eq!(
+            idx2.lookup("pi", "sess-sleep-direct", "", "/tmp/direct.jsonl"),
+            Some("corral-pi-zzzz9999")
+        );
+        assert!(idx2.claimed_panes.contains("corral-pi-zzzz9999"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn annotate_rebinds_pane_when_claimed_session_switches_in_place() {
+        let mut old_sess = stub_snap_session("pi", "old-sess", Some(55000));
+        old_sess.keepalive_name = Some("corral-pi-55555555".into());
+        old_sess.live = true;
+        let new_sess = stub_snap_session("pi", "new-sess", None);
+        let hosted = vec![HostedTmuxSession {
+            tmux_name: "corral-pi-55555555".into(),
+            runtime: "pi".into(),
+            ident: "55555555".into(),
+            cwd: "/tmp".into(),
+            created_ts: 1797100000.0,
+            activity_ts: 1797100010.0,
+            pane_pid: Some(55000),
+        }];
+        let mut claims = HostedIdentityIndex::default();
+        claims.by_session_id.insert(
+            ("pi".into(), "new-sess".into()),
+            "corral-pi-55555555".into(),
+        );
+        claims.claimed_panes.insert("corral-pi-55555555".into());
+
+        let mut sessions = vec![old_sess, new_sess];
+        annotate_keepalive_names(
+            &mut sessions,
+            &hosted,
+            &claims,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(sessions[0].keepalive_name, None);
+        assert!(!sessions[0].live && sessions[0].pid.is_none());
+        assert_eq!(
+            sessions[1].keepalive_name.as_deref(),
+            Some("corral-pi-55555555")
+        );
+        assert!(sessions[1].live);
+    }
+
+    #[test]
+    fn all_six_active_runtimes_never_misclassify_hosted_pane_as_external_live() {
+        let hosted = vec![
+            HostedTmuxSession {
+                tmux_name: "corral-claude-11111111".into(),
+                runtime: "claude".into(),
+                ident: "11111111".into(),
+                cwd: "/tmp".into(),
+                created_ts: 100.0,
+                activity_ts: 100.0,
+                pane_pid: Some(1001),
+            },
+            HostedTmuxSession {
+                tmux_name: "corral-codex-22222222".into(),
+                runtime: "codex".into(),
+                ident: "22222222".into(),
+                cwd: "/tmp".into(),
+                created_ts: 100.0,
+                activity_ts: 100.0,
+                pane_pid: Some(1002),
+            },
+            HostedTmuxSession {
+                tmux_name: "corral-opencode-33333333".into(),
+                runtime: "opencode".into(),
+                ident: "33333333".into(),
+                cwd: "/tmp".into(),
+                created_ts: 100.0,
+                activity_ts: 100.0,
+                pane_pid: Some(1003),
+            },
+            HostedTmuxSession {
+                tmux_name: "corral-cursor-44444444".into(),
+                runtime: "cursor".into(),
+                ident: "44444444".into(),
+                cwd: "/tmp".into(),
+                created_ts: 100.0,
+                activity_ts: 100.0,
+                pane_pid: Some(1004),
+            },
+            HostedTmuxSession {
+                tmux_name: "corral-pi-55555555".into(),
+                runtime: "pi".into(),
+                ident: "55555555".into(),
+                cwd: "/tmp".into(),
+                created_ts: 100.0,
+                activity_ts: 100.0,
+                pane_pid: Some(1005),
+            },
+            HostedTmuxSession {
+                tmux_name: "corral-antigravity-66666666".into(),
+                runtime: "antigravity".into(),
+                ident: "66666666".into(),
+                cwd: "/tmp".into(),
+                created_ts: 100.0,
+                activity_ts: 100.0,
+                pane_pid: Some(1006),
+            },
+        ];
+        let mut sessions = vec![
+            stub_snap_session("claude", "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Some(1001)),
+            stub_snap_session("codex", "01a20000-0000-7000-8000-222222222222", Some(1002)),
+            stub_snap_session("opencode", "ses_33333333abcdef", Some(1003)),
+            stub_snap_session("cursor", "cur-44444444", Some(1004)),
+            stub_snap_session("pi", "pi-55555555", Some(1005)),
+            stub_snap_session(
+                "antigravity",
+                "66666666-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                Some(1006),
+            ),
+        ];
+        let mut claims = HostedIdentityIndex::default();
+        claims.by_session_id.insert(
+            ("opencode".into(), "ses_33333333abcdef".into()),
+            "corral-opencode-33333333".into(),
+        );
+        claims
+            .claimed_panes
+            .insert("corral-opencode-33333333".into());
+        claims.by_session_id.insert(
+            ("pi".into(), "pi-55555555".into()),
+            "corral-pi-55555555".into(),
+        );
+        claims.claimed_panes.insert("corral-pi-55555555".into());
+
+        annotate_keepalive_names(
+            &mut sessions,
+            &hosted,
+            &claims,
+            &std::collections::HashMap::new(),
+        );
+        for s in &sessions {
+            assert!(
+                s.live && s.keepalive_name.is_some(),
+                "runtime {} must stay hosted, not external live: {s:?}",
+                s.source
+            );
+        }
+    }
+
+    #[test]
+    fn benign_tmux_empty_errors_are_recognized() {
+        assert!(is_benign_tmux_empty_error(
+            "no server running on /tmp/tmux-501/corral-keepalive"
+        ));
+        assert!(is_benign_tmux_empty_error(
+            "error connecting to /tmp/sock (No such file or directory)"
+        ));
+        assert!(is_benign_tmux_empty_error("can't find session: foo"));
+        assert!(!is_benign_tmux_empty_error("server exited unexpectedly"));
+        assert!(!is_benign_tmux_empty_error("Permission denied"));
     }
 }

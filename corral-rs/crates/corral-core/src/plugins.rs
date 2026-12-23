@@ -902,6 +902,7 @@ pub fn dispatch_plugin_cli(entry: &PluginIndexEntry, args: &[String]) -> Result<
         cmd.env("CORRAL_BIN", exe);
     }
     cmd.env("CORRAL_STATE_DIR", crate::paths::config_state_dir());
+    cmd.env("CORRAL_COCO_DIR", crate::paths::coco_workspace_dir());
     let status = cmd
         .status()
         .with_context(|| format!("failed launching plugin entrypoint {}", ep.display()))?;
@@ -925,6 +926,7 @@ pub fn call_plugin_rpc(entry: &PluginIndexEntry, method: &str, params: Value) ->
         cmd.env("CORRAL_BIN", exe);
     }
     cmd.env("CORRAL_STATE_DIR", crate::paths::config_state_dir());
+    cmd.env("CORRAL_COCO_DIR", crate::paths::coco_workspace_dir());
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed spawning plugin rpc {}", ep.display()))?;
@@ -1662,6 +1664,97 @@ mod tests {
 
         assert!(ensure_default_plugins_installed_in(&plugins_root).is_empty());
         assert!(plugins_root.join("smartlist/CUSTOM_MARKER").exists());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_launchers_forward_coco_dir_alongside_config_state_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("coco-env");
+        std::fs::create_dir_all(&root).unwrap();
+        let ep = root.join("echo-env.sh");
+        let script = r#"#!/usr/bin/env bash
+python3 - <<'PY'
+import json, os, sys
+_ = sys.stdin.readline()
+print(json.dumps({
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+        "CORRAL_STATE_DIR": os.environ.get("CORRAL_STATE_DIR", ""),
+        "CORRAL_COCO_DIR": os.environ.get("CORRAL_COCO_DIR", ""),
+    },
+}))
+PY
+"#;
+        std::fs::write(&ep, script).unwrap();
+        let mut perms = std::fs::metadata(&ep).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ep, perms).unwrap();
+
+        let entry = PluginIndexEntry {
+            version: "0.1.0".to_string(),
+            description: String::new(),
+            core_api: String::new(),
+            runtime: "executable".to_string(),
+            commands: vec![],
+            entrypoint: ep.display().to_string(),
+            rpc_args: vec!["--rpc-stdio".to_string()],
+            describe_file: None,
+            skills_dir: None,
+            session_hide_prefixes: vec![],
+            remote_namespaces: vec![],
+            external_dependencies: vec![],
+            plugin_dir: root.display().to_string(),
+            enabled: true,
+            source: None,
+        };
+
+        let result = call_plugin_rpc(&entry, "echo.env", json!({})).unwrap();
+        assert_eq!(
+            result["CORRAL_STATE_DIR"].as_str(),
+            Some(crate::paths::config_state_dir().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            result["CORRAL_COCO_DIR"].as_str(),
+            Some(
+                crate::paths::coco_workspace_dir()
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+
+        let cli_out = root.join("cli-env.json");
+        let cli_ep = root.join("echo-cli-env.sh");
+        let cli_script = format!(
+            "#!/usr/bin/env bash\npython3 -c 'import json,os; open({:?},\"w\").write(json.dumps({{\"state\":os.environ.get(\"CORRAL_STATE_DIR\",\"\"),\"coco\":os.environ.get(\"CORRAL_COCO_DIR\",\"\")}}))'\n",
+            cli_out.display().to_string()
+        );
+        std::fs::write(&cli_ep, cli_script).unwrap();
+        let mut perms = std::fs::metadata(&cli_ep).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli_ep, perms).unwrap();
+
+        let mut cli_entry = entry;
+        cli_entry.entrypoint = cli_ep.display().to_string();
+        let code = dispatch_plugin_cli(&cli_entry, &[]).unwrap();
+        assert_eq!(code, 0);
+        let parsed: Value = serde_json::from_slice(&std::fs::read(&cli_out).unwrap()).unwrap();
+        assert_eq!(
+            parsed["state"].as_str(),
+            Some(crate::paths::config_state_dir().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            parsed["coco"].as_str(),
+            Some(
+                crate::paths::coco_workspace_dir()
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

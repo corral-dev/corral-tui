@@ -158,13 +158,46 @@ pub(crate) fn session_wire_payload(
         resolved.marker,
         resolved.needs_attention,
     );
-    let raw_last_user = if corral_core::paths::is_coco_workspace_cwd(&s.cwd) {
+    let is_coco = corral_core::paths::is_coco_workspace_cwd(&s.cwd);
+    let raw_last_user = if is_coco {
         corral_core::coco_timeline::strip_turn_sync_prefix(&s.last_user_msg)
     } else {
         s.last_user_msg.as_str()
     };
     let last_user: String = raw_last_user.chars().take(160).collect();
-    let last_agent: String = s.last_agent_msg.chars().take(160).collect();
+    let mut last_agent: String = s.last_agent_msg.chars().take(160).collect();
+    let mut last_msg_role = s.last_msg_role.clone();
+    let mut effective_mtime = s.effective_mtime();
+    if is_coco {
+        let cwd_path = std::path::Path::new(&s.cwd);
+        let tl_res = if cwd_path.join("coco-timeline.sqlite3").exists() {
+            corral_core::coco_timeline::CocoTimelineStore::open_in_dir(cwd_path)
+        } else {
+            corral_core::coco_timeline::CocoTimelineStore::open_default()
+        };
+        if let Ok(tl) = tl_res {
+            let active_key = tl
+                .active_loop(corral_core::coco_timeline::DEFAULT_THREAD_ID)
+                .ok()
+                .flatten()
+                .and_then(|l| l.session_key);
+            let is_active_coco_session = active_key
+                .as_deref()
+                .is_none_or(|ak| ak.eq_ignore_ascii_case(&key));
+            if is_active_coco_session {
+                if let Ok(Some(ev)) =
+                    tl.latest_proactive_event(corral_core::coco_timeline::DEFAULT_THREAD_ID)
+                {
+                    let ev_ts = ev.created_at_ms as f64 / 1000.0;
+                    if ev_ts > effective_mtime {
+                        last_agent = ev.text.chars().take(160).collect();
+                        last_msg_role = Some("assistant".to_string());
+                        effective_mtime = ev_ts;
+                    }
+                }
+            }
+        }
+    }
     let hosted = s.keepalive_name.is_some();
     let pinned = pinned_keys.contains_key(&key);
     let corral_id = if is_provisional {
@@ -181,7 +214,7 @@ pub(crate) fn session_wire_payload(
         "title": title,
         "cwd": s.cwd,
         "cwd_display": s.cwd_display,
-        "mtime": s.effective_mtime(),
+        "mtime": effective_mtime,
         "time": s.display_time,
         "size_kb": (s.size_kb * 10.0).round() / 10.0,
         "loop_count": s.loop_count,
@@ -195,7 +228,7 @@ pub(crate) fn session_wire_payload(
         "needs_attention": needs_attention,
         "last_user": last_user,
         "last_agent": last_agent,
-        "last_msg_role": s.last_msg_role,
+        "last_msg_role": last_msg_role,
         "completion_id": s.completion_id,
         "terminal_error_kind": s.terminal_error_kind,
         "terminal_error_retryable": s.terminal_error_retryable,
@@ -204,7 +237,7 @@ pub(crate) fn session_wire_payload(
         "rich": true,
         "pinned": pinned,
     });
-    if corral_core::paths::is_coco_workspace_cwd(&s.cwd) {
+    if is_coco {
         obj["scope"] = json!("coco");
     }
     if let Some(run) = active_run.filter(|r| r.is_actively_executing()) {
@@ -279,6 +312,75 @@ fn desktop_pinned_keys(layout: &corral_core::layout::LayoutSnapshot) -> HashSet<
         }
     }
     keys
+}
+
+/// Builds the synthetic `SessionSummary` wire payload for Coco's canonical
+/// front-office session (`coco:main`).
+pub fn coco_main_wire_payload() -> Value {
+    let coco_dir = corral_core::paths::coco_workspace_dir();
+    let is_working = corral_core::coco_frontoffice::CocoTurnRegistry::global()
+        .is_working(corral_core::coco_timeline::DEFAULT_THREAD_ID);
+    let snap = corral_core::coco_frontoffice::coco_summary_snapshot(&coco_dir, is_working);
+    let attention = if is_working {
+        "working"
+    } else if snap.unread {
+        "unread"
+    } else {
+        "none"
+    };
+    let marker = if is_working {
+        "working"
+    } else if snap.unread {
+        "unread"
+    } else {
+        ""
+    };
+    let last_user = if snap.last_role == "user" {
+        snap.last_text.clone()
+    } else {
+        String::new()
+    };
+    let last_agent = if snap.last_role != "user" {
+        snap.last_text.clone()
+    } else {
+        String::new()
+    };
+    let last_msg_role = if snap.last_role.is_empty() {
+        None
+    } else {
+        Some(snap.last_role.clone())
+    };
+    let cwd_str = coco_dir.display().to_string();
+    json!({
+        "key": corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+        "runtime": corral_core::coco_frontoffice::COCO_RUNTIME_ID,
+        "runtime_name": "Coco",
+        "id": "main",
+        "short_id": "main",
+        "corral_id": "coco:main",
+        "title": "Coco",
+        "cwd": cwd_str,
+        "cwd_display": "Coco",
+        "mtime": snap.mtime_secs,
+        "time": "",
+        "size_kb": 0.0,
+        "status": if is_working { "working" } else { "idle" },
+        "status_tag": if is_working { "working" } else { "idle" },
+        "live": true,
+        "hosted": true,
+        "resumable": true,
+        "attention": attention,
+        "marker": marker,
+        "needs_attention": snap.unread,
+        "last_user": last_user,
+        "last_agent": last_agent,
+        "last_msg_role": last_msg_role,
+        "completion_id": format!("coco-seq:{}", snap.latest_seq),
+        "rich": true,
+        "pinned": true,
+        "scope": "coco",
+        "coco_active_jobs": snap.active_jobs_count,
+    })
 }
 
 pub fn build_sessions_list_payload(params: &Value) -> Value {
@@ -502,7 +604,7 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
         selected.truncate(req_limit);
     }
 
-    let items: Vec<Value> = selected
+    let mut items: Vec<Value> = selected
         .iter()
         .map(|s| {
             session_wire_payload(
@@ -515,6 +617,13 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
             )
         })
         .collect();
+    if only_coco && corral_core::coco_frontoffice::frontoffice_available() {
+        items.retain(|v| {
+            v.get("key").and_then(Value::as_str)
+                != Some(corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY)
+        });
+        items.insert(0, coco_main_wire_payload());
+    }
     let aliases = corral_core::scanner::resolve_hosted_aliases_with(&snap, &hosted);
 
     // Optional retained_keys reconciliation (matching legacy remote/sessions.py::_retained_snapshot).

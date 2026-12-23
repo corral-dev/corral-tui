@@ -223,6 +223,32 @@ fn cursor_clone_session_dir_duplicates_and_updates_meta() {
 }
 
 #[test]
+fn coco_main_interrupt_and_mark_read_and_messages_work() {
+    let cancel = corral_core::coco_frontoffice::CocoTurnRegistry::global()
+        .begin(corral_core::coco_timeline::DEFAULT_THREAD_ID);
+    let resp = handle_session_action_rpc(
+        json!(10),
+        "session.interrupt",
+        &json!({ "key": "coco:main" }),
+        None,
+    );
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["d"]["status"], "interrupted");
+    assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
+    corral_core::coco_frontoffice::CocoTurnRegistry::global()
+        .finish(corral_core::coco_timeline::DEFAULT_THREAD_ID, &cancel);
+
+    let mr = crate::rpc::sessions::handle_sessions_rpc(
+        json!(11),
+        "session.markRead",
+        &json!({ "key": "coco:main" }),
+        None,
+    );
+    assert_eq!(mr["ok"], true);
+    assert_eq!(mr["d"]["key"], "coco:main");
+}
+
+#[test]
 fn session_stop_requires_confirm_true() {
     let resp = handle_session_action_rpc(
         json!(1),

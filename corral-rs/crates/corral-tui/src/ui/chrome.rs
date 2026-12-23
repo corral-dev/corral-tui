@@ -3,6 +3,7 @@
 
 use crate::app::state::{AppState, FooterAction};
 use crate::core::theme::runtime_display_name;
+use crate::core::REPO_SLUG;
 use crate::ui::{draw_str, fill_row, truncate_ellipsis, CellStyle};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -23,6 +24,11 @@ pub fn render_top_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
     let actually_shown = app.sidebar_visible && app.hits.sidebar_rect.width > 0;
     let toggle = if actually_shown { " ◀ " } else { " ▶ " };
+    let toggle_fg = if actually_shown {
+        pal.soft
+    } else {
+        pal.primary
+    };
     app.hits.sidebar_toggle_rect = Rect::new(area.x, y, 3, 1);
     let mut cx = draw_str(
         buf,
@@ -30,7 +36,7 @@ pub fn render_top_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
         y,
         right_edge,
         toggle,
-        CellStyle::plain(pal.foreground, pal.footer_bg),
+        CellStyle::plain(toggle_fg, pal.footer_bg),
     );
 
     // Stack array avoids heap Vec allocation on every frame
@@ -100,9 +106,9 @@ pub fn render_top_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
             y,
             right_edge,
             &new_pane_prefix,
-            CellStyle::plain(pal.muted, pal.footer_bg),
+            CellStyle::plain(pal.dim, pal.footer_bg),
         );
-        let chip_st = CellStyle::plain(pal.foreground, pal.panel);
+        let chip_st = CellStyle::plain(pal.soft, pal.surface);
         for &(rt_id, lbl) in chips_slice {
             let cw = (lbl.width() + 2) as u16;
             app.hits
@@ -125,7 +131,7 @@ pub fn render_top_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
             y,
             right_edge,
             &collapsed,
-            CellStyle::bold(pal.foreground, pal.footer_bg),
+            CellStyle::bold(pal.soft, pal.surface),
         );
     }
 }
@@ -177,6 +183,22 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
         ("r", "Refresh", modal_key(KeyCode::Char('r'))),
         ("Esc", "Close", modal_key(KeyCode::Esc)),
     ];
+    let model_picker_items = [
+        ("←/→", "Column", modal_key(KeyCode::Tab)),
+        ("↑/↓", "Select", modal_key(KeyCode::Down)),
+        ("Enter", "Apply", modal_key(KeyCode::Enter)),
+        ("Esc", "Cancel", modal_key(KeyCode::Esc)),
+    ];
+    let coco_memory_items = [
+        ("↑/↓", "Select", modal_key(KeyCode::Down)),
+        ("x", "Forget", modal_key(KeyCode::Char('x'))),
+        ("Esc", "Close", modal_key(KeyCode::Esc)),
+    ];
+    let coco_jobs_items = [
+        ("↑/↓", "Select", modal_key(KeyCode::Down)),
+        ("x", "Cancel", modal_key(KeyCode::Char('x'))),
+        ("Esc", "Close", modal_key(KeyCode::Esc)),
+    ];
     let default_modal_items = [
         ("↑/↓", "Select", modal_key(KeyCode::Down)),
         ("Enter", "Open", modal_key(KeyCode::Enter)),
@@ -195,6 +217,9 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
             "Delete" => &delete_items,
             "Plugins" => &plugins_items,
             "Quotas" => &quotas_items,
+            "ModelPicker" => &model_picker_items,
+            "CocoMemory" => &coco_memory_items,
+            "CocoJobs" => &coco_jobs_items,
             _ => &default_modal_items,
         }
     } else if app.is_smart_mode_active() {
@@ -203,8 +228,8 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
         &main_items
     };
 
-    const RIGHT_TXT: &str = concat!("x0c/corral v", env!("CARGO_PKG_VERSION"), " ");
-    let right_w = RIGHT_TXT.len();
+    const VERSION_SUFFIX: &str = concat!(" v", env!("CARGO_PKG_VERSION"), " ");
+    let right_w = REPO_SLUG.len() + VERSION_SUFFIX.len();
     let show_quotas_btn =
         !app.update_panel_visible && app.top_modal().is_none() && app.quotas_available;
     let quotas_lbl = lang.footer_quotas();
@@ -225,7 +250,7 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
         }
         let item_x0 = cx;
         let key_st = CellStyle::bold(pal.primary, pal.footer_bg);
-        let desc_st = CellStyle::plain(pal.foreground, pal.footer_bg);
+        let desc_st = CellStyle::plain(pal.muted, pal.footer_bg);
         cx = draw_str(buf, cx, y, right_edge, k, key_st);
         cx = draw_str(buf, cx, y, right_edge, " ", desc_st);
         cx = draw_str(buf, cx, y, right_edge, desc, desc_st);
@@ -238,7 +263,7 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
         left_w += piece_w;
     }
 
-    let brand_w = right_w as u16;
+    let brand_w = (right_w as u16).min(area.width);
     let brand_x = area.x.saturating_add(area.width.saturating_sub(brand_w));
     if show_quotas_btn && left_w + quotas_btn_w + 2 + right_w <= area.width as usize {
         let qx = brand_x.saturating_sub(quotas_btn_w as u16 + 2);
@@ -256,7 +281,7 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
             y,
             brand_x,
             quotas_lbl,
-            CellStyle::plain(pal.foreground, pal.footer_bg),
+            CellStyle::plain(pal.soft, pal.footer_bg),
         );
         if q_end > qx {
             app.hits
@@ -265,12 +290,7 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
         }
     }
     app.hits.footer_brand_rect = Rect::new(brand_x, y, brand_w, 1);
-    draw_str(
-        buf,
-        brand_x,
-        y,
-        right_edge,
-        RIGHT_TXT,
-        CellStyle::plain(pal.muted, pal.footer_bg),
-    );
+    let brand_style = CellStyle::plain(pal.dim, pal.footer_bg);
+    let after_slug = draw_str(buf, brand_x, y, right_edge, REPO_SLUG, brand_style);
+    draw_str(buf, after_slug, y, right_edge, VERSION_SUFFIX, brand_style);
 }

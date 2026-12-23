@@ -274,6 +274,11 @@ impl AppState {
             chat_focus: ChatFocus::Composer,
             chat_selected_tool_group: None,
             chat_tool_groups: Vec::new(),
+            chat_turn_folds: Vec::new(),
+            chat_image_blocks: Vec::new(),
+            chat_expanded_turns: HashSet::new(),
+            chat_selected_turn_fold: None,
+            chat_cache_image_gen: 0,
             chat_sending: false,
             chat_optimistic_msgs: Vec::new(),
             chat_streaming_text: String::new(),
@@ -298,7 +303,11 @@ impl AppState {
             preview_cache_dark: self.palette.is_dark,
             chat_cache_show_activity: self.show_agent_activity,
             chat_cache_selected_tool: None,
-            chat_cache_optimistic_count: 0,
+            chat_cache_auto_collapse: self.auto_collapse_completed_turns,
+            chat_cache_expanded_sig: 0,
+            chat_cache_selected_fold: None,
+            chat_cache_is_working: false,
+            chat_cache_optimistic_sig: 0,
             chat_cache_streaming_hash: 0,
             preview_cached_lines: Vec::new(),
             hud_expanded: view_mode != PaneViewMode::Chat,
@@ -325,6 +334,7 @@ impl AppState {
     }
 
     pub fn open_single_pane(&mut self, key: &str, focus_live: bool) {
+        self.coco.active = false;
         let Some(s) = self.lookup_session(key) else {
             return;
         };
@@ -362,6 +372,7 @@ impl AppState {
         focus_key: Option<&str>,
         focus_live: bool,
     ) {
+        self.coco.active = false;
         let target_keys: Vec<String> = member_keys
             .iter()
             .filter(|k| self.lookup_session(k).is_some())
@@ -632,7 +643,9 @@ impl AppState {
         let text = self
             .chat_drafts
             .get(&sk)
-            .map(|d| d.message())
+            .map(|d| {
+                corral_core::chat_projection::normalize_chat_line_endings(&d.message()).into_owned()
+            })
             .unwrap_or_default();
         if text.is_empty() {
             return;
@@ -651,6 +664,7 @@ impl AppState {
             timestamp: Some(hhmm.clone()),
             ts_epoch: Some(now_ts),
             tools: Vec::new(),
+            ..Default::default()
         };
         if self.is_demo {
             let entry = self.conversations.entry(sk.clone()).or_default();
@@ -670,6 +684,7 @@ Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
                 timestamp: Some(hhmm),
                 ts_epoch: Some(now_ts + 1.0),
                 tools: Vec::new(),
+                ..Default::default()
             });
             *self.conv_generations.entry(sk.clone()).or_insert(0) += 1;
             self.hud_prompt_cache.remove(&sk);
@@ -691,13 +706,24 @@ Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
         } else {
             None
         };
-        let base_asst = self.conversations.get(&sk).map_or(0, |ms| {
-            ms.iter()
-                .filter(|m| m.role != "user" && !m.text.trim().is_empty())
-                .count()
-        });
+        let baseline_known = self.conversations.contains_key(&sk);
+        let (after_msg_count, after_user_count, base_asst) =
+            self.conversations.get(&sk).map_or((0, 0, 0), |ms| {
+                let users = ms.iter().filter(|m| m.role == "user").count();
+                let assts = ms
+                    .iter()
+                    .filter(|m| m.role != "user" && !m.text.trim().is_empty())
+                    .count();
+                (ms.len(), users, assts)
+            });
+        let mut opt_id = 0u64;
         if let Some(p) = self.panes.get_mut(idx) {
-            p.chat_optimistic_msgs.push(optimistic);
+            opt_id = p.push_optimistic_message(
+                optimistic,
+                after_user_count,
+                after_msg_count,
+                baseline_known,
+            );
             p.chat_streaming_text.clear();
             p.chat_stream_anchor_prompt = Some(text.clone());
             p.chat_stream_base_assistant_count = base_asst;
@@ -711,6 +737,7 @@ Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
         effects.push(Effect::SendChatMessage {
             session,
             tmux_name,
+            opt_id,
             text,
             attention_hint,
             width,
@@ -829,6 +856,25 @@ Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
         ));
     }
 
+    pub fn toggle_auto_collapse_completed_turns(&mut self, effects: &mut Vec<Effect>) {
+        self.auto_collapse_completed_turns = !self.auto_collapse_completed_turns;
+        self.data.auto_collapse_completed_turns = self.auto_collapse_completed_turns;
+        if !self.read_only && !self.is_demo {
+            effects.push(Effect::SetAutoCollapseCompletedTurns(
+                self.auto_collapse_completed_turns,
+            ));
+        }
+        let lbl = if self.auto_collapse_completed_turns {
+            self.lang.toggle_collapse_on_label()
+        } else {
+            self.lang.toggle_collapse_off_label()
+        };
+        self.status_toast = Some(format!(
+            "{}: {lbl}",
+            self.lang.settings_auto_collapse_turns_label()
+        ));
+    }
+
     pub fn default_pane_size(&self) -> (u16, u16) {
         let width = self
             .hits
@@ -889,47 +935,81 @@ impl AppState {
         }
     }
 
+    fn visible_chat_model_keys(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.panes
+            .iter()
+            .filter(|p| p.is_chat_view() && !p.session_key.starts_with("shell:"))
+            .map(|p| p.session_key.clone())
+            .filter(|key| seen.insert(key.clone()))
+            .collect()
+    }
+
+    fn session_model_is_resolved(&self, key: &str) -> bool {
+        self.session_models
+            .get(key)
+            .and_then(|info| info.model.as_deref())
+            .is_some_and(|model| !model.trim().is_empty())
+    }
+
     pub fn refresh_open_chat_models(&mut self, effects: &mut Vec<Effect>) {
         if self.is_demo {
             return;
         }
-        let keys: Vec<String> = self
-            .panes
-            .iter()
-            .filter(|p| p.is_chat_view() && !p.session_key.starts_with("shell:"))
-            .map(|p| p.session_key.clone())
-            .collect();
-        for key in keys {
+        for key in self.visible_chat_model_keys() {
             self.queue_session_model_refresh(&key, false, effects);
         }
     }
 
+    /// Drain queued async Markdown image render requests after a draw pass.
+    pub fn collect_pending_chat_image_effects(&mut self) -> Vec<Effect> {
+        self.chat_images
+            .take_pending()
+            .into_iter()
+            .map(Effect::RenderChatImage)
+            .collect()
+    }
+
+    /// Initial post-draw fast path: fetch once for Chat panes with no cached
+    /// model row yet. Empty results stay cached so the draw path cannot loop.
     pub fn collect_missing_model_effects(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
         if self.is_demo {
             return effects;
         }
-        let keys: Vec<String> = self
-            .panes
-            .iter()
-            .filter(|p| p.is_chat_view() && !p.session_key.starts_with("shell:"))
-            .map(|p| p.session_key.clone())
-            .collect();
-        for key in keys {
+        for key in self.visible_chat_model_keys() {
             if self.session_models.contains_key(&key) || self.pending_session_models.contains(&key)
             {
                 continue;
             }
-            if let Some(session) = self.lookup_session(&key).cloned() {
-                self.pending_session_models.insert(key.clone());
-                effects.push(Effect::LoadSessionModel {
-                    key,
-                    runtime: session.runtime,
-                    id: session.id,
-                    path: session.path,
-                    allow_blocking: false,
-                });
+            self.queue_session_model_refresh(&key, false, &mut effects);
+        }
+        effects
+    }
+
+    /// Idle retry path: re-query visible Chat panes that still lack real
+    /// session model evidence (absent or blank cache, even with a catalog),
+    /// using the latest session snapshot and non-blocking resolution.
+    pub fn collect_unresolved_model_effects(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if self.is_demo {
+            return effects;
+        }
+        for key in self.visible_chat_model_keys() {
+            if self.pending_session_models.contains(&key) {
+                continue;
             }
+            if self
+                .session_models
+                .get(&key)
+                .is_some_and(|info| info.switching)
+            {
+                continue;
+            }
+            if self.session_model_is_resolved(&key) {
+                continue;
+            }
+            self.queue_session_model_refresh(&key, false, &mut effects);
         }
         effects
     }
@@ -990,8 +1070,10 @@ impl AppState {
             session_key: sk,
             runtime: session.runtime,
             models,
+            model_filter: String::new(),
             model_cursor,
             effort_cursor,
+            column: 0,
             current_model: cur_model,
             current_effort: cur_effort,
         });
@@ -1121,6 +1203,10 @@ mod tests {
                 last_user_msg: "hi".into(),
                 last_agent_msg: "done".into(),
                 status_tag: "✅已完成".into(),
+                completion_id: String::new(),
+                terminal_error_retryable: None,
+                event_time: None,
+                question_token: None,
                 dot: AttentionDot::Unread,
                 needs_attention: true,
                 delegated_run: None,
@@ -1188,6 +1274,10 @@ mod tests {
                     last_user_msg: String::new(),
                     last_agent_msg: String::new(),
                     status_tag: String::new(),
+                    completion_id: String::new(),
+                    terminal_error_retryable: None,
+                    event_time: None,
+                    question_token: None,
                     dot: AttentionDot::Unread,
                     needs_attention: true,
                     delegated_run: None,

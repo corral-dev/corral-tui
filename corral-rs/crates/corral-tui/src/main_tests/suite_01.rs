@@ -18,7 +18,8 @@ fn renders_clean_demo_frame_with_modern_elements() {
         full.push('\n');
     }
     assert!(full.contains("New session"));
-    assert!(full.contains("Agent: All"));
+    assert!(full.contains("Agent ▾"));
+    assert!(full.contains("Project ▾"));
     assert!(full.contains("Pinned↑"));
     assert!(full.contains("Today↑"));
     assert!(full.contains("Older ·"));
@@ -144,11 +145,11 @@ fn python_global_keys_intercept_in_live_pane_and_terminal_keys_pass_through() {
     assert!(matches!(app.top_modal(), Some(Modal::NewSession(_))));
     app.update(key(KeyCode::Esc, KeyModifiers::NONE));
 
-    // Ctrl+S opens Settings modal globally inside a live pane; Plugins is row 4 inside Settings
+    // Ctrl+S opens Settings modal globally inside a live pane; Plugins is row 5 inside Settings
     let eff_s = app.update(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
     assert!(!eff_s.iter().any(|e| matches!(e, Effect::ForwardKey { .. })));
     assert!(matches!(app.top_modal(), Some(Modal::Settings { .. })));
-    for _ in 0..4 {
+    for _ in 0..5 {
         app.update(key(KeyCode::Down, KeyModifiers::NONE));
     }
     let eff_plugins = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -477,6 +478,80 @@ fn new_session_click_hits_full_two_row_header() {
         modifiers: KeyModifiers::NONE,
     }));
     assert!(matches!(app.top_modal(), Some(Modal::NewSession(_))));
+}
+
+#[test]
+fn footer_brand_renders_canonical_repo_keeps_version_and_opens_url_on_click() {
+    use crate::core::{repo_url, REPO_SLUG};
+    use terminal::proto::PointerShape;
+
+    let expected_label = format!("{REPO_SLUG} v{} ", env!("CARGO_PKG_VERSION"));
+    let expected_url = "https://github.com/corral-dev/corral-tui";
+    assert_eq!(repo_url(), expected_url);
+
+    for width in [120u16, 80u16] {
+        let mut app = make_demo_app();
+        let backend = TestBackend::new(width, 30);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        let brand = app.hits.footer_brand_rect;
+        assert_eq!(brand.y, 29, "brand must sit on the footer row");
+        assert_eq!(brand.height, 1);
+        assert_eq!(brand.width as usize, expected_label.len());
+        assert_eq!(
+            brand.x + brand.width,
+            width,
+            "brand must align to right edge"
+        );
+        assert_eq!(
+            test_rect_text(term.backend().buffer(), brand),
+            format!("{expected_label}\n"),
+            "rendered footer brand mismatch at width {width}"
+        );
+        let full = test_screen_text(term.backend().buffer(), width, 30);
+        assert!(!full.contains("x0c/corral"));
+
+        assert_eq!(
+            resolve_pointer_shape(&app, brand.x, brand.y),
+            PointerShape::Pointer
+        );
+        assert_eq!(
+            resolve_pointer_shape(&app, brand.x + brand.width - 1, brand.y),
+            PointerShape::Pointer
+        );
+
+        let click = |app: &mut AppState, column: u16| {
+            app.update(Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row: brand.y,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        for column in [brand.x, brand.x + brand.width - 1] {
+            let effects = click(&mut app, column);
+            let urls: Vec<String> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::OpenUrl(url) => Some(url.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(urls, vec![expected_url.to_string()]);
+        }
+
+        let outside = click(&mut app, brand.x - 1);
+        assert!(
+            !outside
+                .iter()
+                .any(|effect| matches!(effect, Effect::OpenUrl(_))),
+            "click just left of the brand hit rect must not open the repo URL"
+        );
+    }
 }
 
 #[test]
@@ -850,6 +925,10 @@ fn resuming_stale_pi_session_never_shows_green_dot_or_clobbers_mtime() {
             status_tag: "✅已完成".into(),
             dot: data::AttentionDot::None,
             needs_attention: false,
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             delegated_run: None,
         },
     );

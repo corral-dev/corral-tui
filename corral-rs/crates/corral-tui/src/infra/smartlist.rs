@@ -7,7 +7,7 @@ use crate::app::action::Action;
 use crate::infra::data::{AttentionDot, SessionItem};
 pub use corral_core::smartlist::{
     is_smartlist_available, load_cached_snapshot, save_cached_snapshot, SmartListFailureState,
-    SmartListGroup, SmartListMember, SmartListSnapshot,
+    SmartListGroup, SmartListMember, SmartListSection, SmartListSnapshot,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -65,6 +65,10 @@ pub fn fallback_session_item(member: &SmartListMember) -> SessionItem {
         last_user_msg: String::new(),
         last_agent_msg: String::new(),
         status_tag: String::new(),
+        completion_id: String::new(),
+        terminal_error_retryable: None,
+        event_time: None,
+        question_token: None,
         dot,
         needs_attention: matches!(
             dot,
@@ -462,6 +466,83 @@ mod tests {
         match parse_rpc_frame(&err_resp) {
             Some(Action::SmartListError(msg)) => assert_eq!(msg, "gateway offline"),
             other => panic!("unexpected error parse: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_ordered_sections_and_refresh_completion_snapshot() {
+        let ev = serde_json::json!({
+            "event": true,
+            "channel": "smartlist",
+            "data": {
+                "schema_version": 1,
+                "revision": 9,
+                "refreshing": false,
+                "sections": [
+                    {
+                        "id": "grp_1",
+                        "name": "Corral",
+                        "kind": "topic",
+                        "last_active_at": 100.0,
+                        "sessions": [
+                            {"key": "codex:b", "ref": "codex:b", "mtime": 100.0},
+                            {"key": "codex:a", "ref": "codex:a", "mtime": 90.0}
+                        ]
+                    },
+                    {
+                        "id": "other",
+                        "name": "Other",
+                        "kind": "other",
+                        "last_active_at": 80.0,
+                        "sessions": [{"key": "codex:o", "ref": "codex:o", "mtime": 80.0}]
+                    }
+                ]
+            }
+        })
+        .to_string();
+        match parse_rpc_frame(&ev) {
+            Some(Action::SmartListSnapshot {
+                snapshot,
+                refreshing,
+            }) => {
+                assert!(!refreshing);
+                let sections = snapshot.sections.as_ref().expect("sections parsed");
+                assert_eq!(sections.len(), 2);
+                assert_eq!(sections[0].normalized_id(), "smart.group.grp_1");
+                assert_eq!(
+                    sections[0]
+                        .sessions
+                        .iter()
+                        .map(|m| m.key.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["codex:b", "codex:a"]
+                );
+                assert_eq!(sections[1].normalized_id(), "smart.fallback");
+                assert!(sections[1].is_other());
+            }
+            other => panic!("unexpected sections event parse: {other:?}"),
+        }
+
+        let completion = serde_json::json!({
+            "event": true,
+            "channel": "smartlist",
+            "data": {
+                "schema_version": 1,
+                "revision": 9,
+                "refreshing": false,
+                "sections": []
+            }
+        })
+        .to_string();
+        match parse_rpc_frame(&completion) {
+            Some(Action::SmartListSnapshot {
+                snapshot,
+                refreshing,
+            }) => {
+                assert!(!refreshing);
+                assert_eq!(snapshot.sections.as_deref().map(|s| s.len()), Some(0));
+            }
+            other => panic!("unexpected completion parse: {other:?}"),
         }
     }
 }

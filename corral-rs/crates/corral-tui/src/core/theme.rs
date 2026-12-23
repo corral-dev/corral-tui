@@ -16,8 +16,14 @@ pub struct Palette {
     pub panel: Color,
     pub footer_bg: Color,
     pub foreground: Color,
+    pub soft: Color,
     pub muted: Color,
+    pub dim: Color,
+    pub rule: Color,
+    pub line: Color,
+    pub divider: Color,
     pub primary: Color,
+    pub accent_dim: Color,
     pub primary_muted: Color,
     pub match_fg: Color,
     pub success: Color,
@@ -51,84 +57,99 @@ impl Palette {
     }
 
     pub fn dark() -> Self {
+        // Minimalist Slate & Soft Mint surface ladder (Design A):
+        // chrome (#131518) < code (#14171B) < canvas (#191B1F) < surface (#1F2329) < panel (#262B33)
         Self {
             is_dark: true,
-            background: Color::Rgb(23, 26, 27),    // #171A1B
-            surface: Color::Rgb(32, 36, 38),       // #202426
-            panel: Color::Rgb(41, 46, 48),         // #292E30
-            footer_bg: Color::Rgb(23, 26, 27),     // #171A1B
-            foreground: Color::Rgb(215, 220, 219), // #D7DCDB
-            muted: Color::Rgb(152, 164, 160),      // #98A4A0
-            primary: Color::Rgb(150, 213, 179),    // #96D5B3
-            primary_muted: Color::Rgb(45, 58, 52), // #2D3A34
-            match_fg: Color::Rgb(255, 199, 119),   // #FFC777
-            success: Color::Rgb(63, 154, 106),     // #3F9A6A
-            warning: Color::Rgb(212, 160, 23),     // #D4A017
-            error: Color::Rgb(229, 83, 75),        // #E5534B
-            stripe_bg: Color::Rgb(38, 43, 45),     // #262B2D
+            background: Color::Rgb(25, 27, 31), // #191B1F unified canvas
+            surface: Color::Rgb(31, 35, 41),    // #1F2329 elevated cards & modals
+            panel: Color::Rgb(38, 43, 51),      // #262B33 secondary elevated chrome
+            footer_bg: Color::Rgb(19, 21, 24),  // #131518 top bar, footer, sticky chrome
+            foreground: Color::Rgb(228, 231, 235), // #E4E7EB crisp primary text
+            soft: Color::Rgb(180, 188, 199),    // #B4BCC7 secondary readable text
+            muted: Color::Rgb(133, 141, 153),   // #858D99 metadata & hints (>=5.1:1 on canvas)
+            dim: Color::Rgb(90, 98, 110),       // #5A626E quiet structural punctuation
+            rule: Color::Rgb(45, 50, 58),       // #2D323A hairlines & rounded modal borders
+            line: Color::Rgb(61, 69, 80),       // #3D4550 tree connectors & code rails
+            divider: Color::Rgb(38, 42, 49),    // #262A31 quiet pane/sidebar vertical divider
+            primary: Color::Rgb(134, 217, 176), // #86D9B0 soft mint accent
+            accent_dim: Color::Rgb(92, 158, 132), // #5C9E84 muted mint accent
+            primary_muted: Color::Rgb(30, 49, 45), // #1E312D active filter/chip tint
+            match_fg: Color::Rgb(242, 197, 124), // #F2C57C warm amber fuzzy highlight
+            success: Color::Rgb(120, 202, 160), // #78CAA0 working status dot
+            warning: Color::Rgb(232, 183, 101), // #E8B765 waiting status dot
+            error: Color::Rgb(239, 133, 133),   // #EF8585 unread dot & stop danger
+            stripe_bg: Color::Rgb(25, 27, 31),  // #191B1F uniform calm canvas (no zebra noise)
             // Exact Corral 4-level monotonic split ladder (block_cursor == split_cursor)
-            block_cursor: Color::Rgb(53, 62, 57), // #353E39
-            split_bg: Color::Rgb(43, 48, 46),     // #2B302E
-            split_cursor: Color::Rgb(53, 62, 57), // #353E39
-            split_active: Color::Rgb(62, 73, 67), // #3E4943
-            split_active_cursor: Color::Rgb(72, 84, 76), // #48544C
-            pane_active: Color::Rgb(52, 59, 56),  // #343B38
-            hud_bg: Color::Rgb(32, 36, 38),       // #202426
-            hud_active_bg: Color::Rgb(41, 46, 48), // #292E30
-            hud_stripe: Color::Rgb(48, 54, 56),   // #303638
-            selection_bg: Color::Rgb(62, 84, 74), // #3E544A
-            // Mac-aligned Pine Slate / Cool Charcoal chat tokens (zero muddy olive cast)
-            chat_user_bg: Color::Rgb(28, 56, 46),    // #1C382E
-            chat_user_fg: Color::Rgb(235, 243, 239), // #EBF3EF
-            chat_code_bg: Color::Rgb(30, 34, 37),    // #1E2225
-            chat_capsule_bg: Color::Rgb(35, 40, 43), // #23282B
-            chat_capsule_active_bg: Color::Rgb(48, 56, 60), // #30383C
+            block_cursor: Color::Rgb(36, 59, 54), // #243B36 calm mint selection
+            split_bg: Color::Rgb(32, 41, 40),     // #202928 subtle split group member
+            split_cursor: Color::Rgb(36, 59, 54), // #243B36
+            split_active: Color::Rgb(42, 70, 64), // #2A4640 active split pane
+            split_active_cursor: Color::Rgb(49, 82, 75), // #31524B active + cursor (>=6.7:1 fg)
+            pane_active: Color::Rgb(31, 35, 41),  // #1F2329 elevated active pane bar
+            hud_bg: Color::Rgb(31, 35, 41),       // #1F2329
+            hud_active_bg: Color::Rgb(38, 43, 51), // #262B33
+            hud_stripe: Color::Rgb(35, 40, 48),   // #232830
+            selection_bg: Color::Rgb(36, 59, 54), // #243B36 reserved strictly for selection/focus
+            // Neutral elevated slate user card & recessed dark code surface
+            chat_user_bg: Color::Rgb(34, 41, 49),    // #222931
+            chat_user_fg: Color::Rgb(236, 240, 245), // #ECF0F5
+            chat_code_bg: Color::Rgb(20, 23, 27),    // #14171B
+            chat_capsule_bg: Color::Rgb(20, 23, 27), // #14171B
+            chat_capsule_active_bg: Color::Rgb(36, 59, 54), // #243B36
             time_tiers: [
-                Color::Rgb(180, 190, 188), // fresh (80% fg)
-                Color::Rgb(142, 150, 148), // recent (58% fg)
-                Color::Rgb(112, 118, 117), // today (42% fg)
-                Color::Rgb(86, 91, 90),    // old (30% fg)
+                Color::Rgb(180, 188, 199), // fresh (#B4BCC7)
+                Color::Rgb(154, 163, 175), // recent (#9AA3AF)
+                Color::Rgb(122, 130, 142), // today (#7A828E)
+                Color::Rgb(90, 98, 110),   // old (#5A626E)
             ],
         }
     }
 
     pub fn light() -> Self {
+        // Harmonized Alabaster Slate & Forest Mint light palette
         Self {
             is_dark: false,
-            background: Color::Rgb(247, 248, 248),    // #F7F8F8
-            surface: Color::Rgb(239, 241, 241),       // #EFF1F1
-            panel: Color::Rgb(229, 232, 232),         // #E5E8E8
-            footer_bg: Color::Rgb(239, 241, 241),     // #EFF1F1
-            foreground: Color::Rgb(37, 42, 43),       // #252A2B
-            muted: Color::Rgb(100, 115, 107),         // #64736B
-            primary: Color::Rgb(46, 125, 91),         // #2E7D5B
-            primary_muted: Color::Rgb(216, 229, 222), // #D8E5DE
-            match_fg: Color::Rgb(196, 81, 0),         // #C45100
-            success: Color::Rgb(26, 127, 75),         // #1A7F4B
-            warning: Color::Rgb(184, 134, 11),        // #B8860B
-            error: Color::Rgb(207, 34, 46),           // #CF222E
-            stripe_bg: Color::Rgb(232, 235, 235),     // #E8EBEB
+            background: Color::Rgb(248, 249, 250), // #F8F9FA unified canvas
+            surface: Color::Rgb(239, 242, 245),    // #EFF2F5 elevated cards & modals
+            panel: Color::Rgb(230, 234, 239),      // #E6EAEF secondary elevated chrome
+            footer_bg: Color::Rgb(236, 239, 242),  // #ECEFF2 top bar, footer, sticky chrome
+            foreground: Color::Rgb(30, 35, 42),    // #1E232A crisp primary text
+            soft: Color::Rgb(71, 80, 92),          // #47505C secondary readable text
+            muted: Color::Rgb(91, 100, 112),       // #5B6470 metadata & hints (>=5.7:1 on canvas)
+            dim: Color::Rgb(140, 149, 162),        // #8C95A2 quiet structural punctuation
+            rule: Color::Rgb(212, 218, 226),       // #D4DAE2 hairlines & rounded modal borders
+            line: Color::Rgb(191, 199, 209),       // #BFC7D1 tree connectors & code rails
+            divider: Color::Rgb(220, 225, 231),    // #DCE1E7 quiet pane/sidebar vertical divider
+            primary: Color::Rgb(34, 122, 88),      // #227A58 forest mint (>=4.9:1 on canvas)
+            accent_dim: Color::Rgb(59, 138, 107),  // #3B8A6B muted forest mint
+            primary_muted: Color::Rgb(216, 236, 227), // #D8ECE3 active filter/chip tint
+            match_fg: Color::Rgb(184, 90, 0),      // #B85A00 warm amber fuzzy highlight
+            success: Color::Rgb(30, 130, 76),      // #1E824C working status dot
+            warning: Color::Rgb(184, 125, 11),     // #B87D0B waiting status dot
+            error: Color::Rgb(201, 54, 54),        // #C93636 unread dot & stop danger
+            stripe_bg: Color::Rgb(248, 249, 250),  // #F8F9FA uniform calm canvas
             // Exact Corral 4-level monotonic split ladder (block_cursor == split_cursor)
-            block_cursor: Color::Rgb(222, 229, 224), // #DEE5E0
-            split_bg: Color::Rgb(237, 240, 238),     // #EDF0EE
-            split_cursor: Color::Rgb(222, 229, 224), // #DEE5E0
-            split_active: Color::Rgb(208, 219, 211), // #D0DBD3
-            split_active_cursor: Color::Rgb(195, 208, 199), // #C3D0C7
-            pane_active: Color::Rgb(231, 236, 232),  // #E7ECE8
-            hud_bg: Color::Rgb(239, 241, 241),       // #EFF1F1
-            hud_active_bg: Color::Rgb(231, 236, 232), // #E7ECE8
-            hud_stripe: Color::Rgb(224, 230, 226),   // #E0E6E2
-            selection_bg: Color::Rgb(195, 218, 205), // #C3DACD
-            chat_user_bg: Color::Rgb(215, 234, 222), // #D7EADE
-            chat_user_fg: Color::Rgb(27, 38, 33),    // #1B2621
-            chat_code_bg: Color::Rgb(238, 241, 240), // #EEF1F0
-            chat_capsule_bg: Color::Rgb(233, 237, 236), // #E9EDEC
-            chat_capsule_active_bg: Color::Rgb(218, 226, 223), // #DAE2DF
+            block_cursor: Color::Rgb(207, 231, 220), // #CFE7DC calm mint selection
+            split_bg: Color::Rgb(234, 241, 238),     // #EAF1EE subtle split group member
+            split_cursor: Color::Rgb(207, 231, 220), // #CFE7DC
+            split_active: Color::Rgb(190, 222, 206), // #BEDECE active split pane
+            split_active_cursor: Color::Rgb(171, 211, 191), // #ABD3BF active + cursor (>=9.9:1 fg)
+            pane_active: Color::Rgb(239, 242, 245),  // #EFF2F5 elevated active pane bar
+            hud_bg: Color::Rgb(239, 242, 245),       // #EFF2F5
+            hud_active_bg: Color::Rgb(230, 234, 239), // #E6EAEF
+            hud_stripe: Color::Rgb(234, 238, 242),   // #EAEEF2
+            selection_bg: Color::Rgb(207, 231, 220), // #CFE7DC
+            chat_user_bg: Color::Rgb(229, 236, 241), // #E5ECF1 neutral elevated user card
+            chat_user_fg: Color::Rgb(26, 33, 41),    // #1A2129
+            chat_code_bg: Color::Rgb(240, 242, 245), // #F0F2F5
+            chat_capsule_bg: Color::Rgb(240, 242, 245), // #F0F2F5
+            chat_capsule_active_bg: Color::Rgb(207, 231, 220), // #CFE7DC
             time_tiers: [
-                Color::Rgb(55, 62, 63),    // fresh (80% fg)
-                Color::Rgb(105, 112, 113), // recent (58% fg)
-                Color::Rgb(138, 145, 146), // today (42% fg)
-                Color::Rgb(166, 172, 173), // old (30% fg)
+                Color::Rgb(55, 63, 74),    // fresh
+                Color::Rgb(91, 100, 112),  // recent
+                Color::Rgb(124, 133, 146), // today
+                Color::Rgb(156, 164, 176), // old
             ],
         }
     }
@@ -170,15 +191,4 @@ pub fn runtime_label_style(runtime: &str, is_dark: bool) -> Style {
     Style::default()
         .fg(runtime_color(runtime, is_dark))
         .add_modifier(Modifier::BOLD)
-}
-
-pub fn loop_count_style(loops: usize, pal: &Palette) -> Style {
-    let fg = if loops >= 15 {
-        pal.warning
-    } else if loops >= 6 {
-        pal.primary
-    } else {
-        pal.muted
-    };
-    Style::default().fg(fg)
 }

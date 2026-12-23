@@ -16,6 +16,10 @@ SPLIT_PERSIST_SECONDS = 30 * 60.0
 SPLIT_COOLDOWN_BYPASS_DELTA = 4
 COLLAPSE_TRIGGER_COUNT = 4
 FALLBACK_ORDER_BUCKET = "__fallback__"
+OTHER_SECTION_ID = "__other__"
+PINNED_ACTIVE_SECTION_ID = "__pinned_active__"
+OTHER_SECTION_NAME = "Other"
+PINNED_ACTIVE_SECTION_NAME = "Pinned Active"
 _GENERIC_PATH_NAMES = frozenset({"", "/", "~", "codes", "code", "projects", "work", "workspace", "desktop", "documents", "downloads", "tmp"})
 
 
@@ -545,6 +549,8 @@ def sync_stable_order(
     *,
     rebase: bool = False,
     now: float | None = None,
+    pinned_active: list[dict[str, Any]] | None = None,
+    session_ttl: float = DEFAULT_SESSION_TTL_SECONDS,
 ) -> None:
     """Persist host-authoritative spatial-constancy ordering in ``group_order`` & ``member_order``.
 
@@ -553,7 +559,9 @@ def sync_stable_order(
     Pass ``rebase=True`` (explicit manual refresh or cold-start bootstrap) to re-sort by recency.
     """
     groups_map = state.get("groups") or {}
-    if not active_sessions and not groups_map:
+    pinned = list(pinned_active or [])
+    if not active_sessions and not groups_map and not pinned:
+        state["section_order"] = []
         return
     redirects = state.get("group_redirects") or {}
     assignments = state.get("assignments") or {}
@@ -624,6 +632,14 @@ def sync_stable_order(
     state["member_order"] = next_member_order
     if rebase and now is not None:
         state["order_rebased_at"] = float(now)
+    sync_section_order(
+        state,
+        active_sessions,
+        pinned,
+        now=now,
+        session_ttl=session_ttl,
+        rebase=rebase,
+    )
 
 
 def find_unambiguous_path_group(
@@ -643,7 +659,26 @@ def find_unambiguous_path_group(
     return matched_gid
 
 
-def project_snapshot(
+def _session_effective_at(item: dict[str, Any]) -> float:
+    value = item.get("effective_active_at")
+    if value is None:
+        value = item.get("mtime", 0.0)
+    return float(value or 0.0)
+
+
+def _dedup_compact_members(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for item in items:
+        key = str(item.get("key") or "")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+def _project_buckets(
     state: dict[str, Any],
     active_sessions: list[dict[str, Any]],
     pinned_active: list[dict[str, Any]],
@@ -651,10 +686,6 @@ def project_snapshot(
     now: float | None = None,
     session_ttl: float = DEFAULT_SESSION_TTL_SECONDS,
 ) -> dict[str, Any]:
-    """Pure read-time projection applying 36h recency decay, redirect resolution, and stable ordering.
-
-    Never mutates ``state`` and never calls an LLM.
-    """
     ts = float(time.time() if now is None else now)
     groups_map = state.get("groups") or {}
     redirects = state.get("group_redirects") or {}
@@ -766,9 +797,182 @@ def project_snapshot(
     else:
         projected_groups.sort(key=lambda item: (-item["last_active_at"], item["id"]))
 
-    staging_sorted = sorted(staging_new, key=lambda item: (-item["effective_active_at"], item["key"]))
+    staging_sorted = sorted(
+        staging_new,
+        key=lambda item: (-float(item.get("effective_active_at", item.get("mtime", 0.0)) or 0.0), item["key"]),
+    )
     fallback_sorted = _sort_bucket_members(FALLBACK_ORDER_BUCKET, fallback_recent)
-    pinned_sorted = sorted(pinned_active, key=lambda item: (-item["effective_active_at"], item["key"]))
+    pinned_sorted = sorted(
+        pinned_active,
+        key=lambda item: (-float(item.get("effective_active_at", item.get("mtime", 0.0)) or 0.0), item["key"]),
+    )
+    return {
+        "ts": ts,
+        "projected_groups": projected_groups,
+        "staging_sorted": staging_sorted,
+        "fallback_sorted": fallback_sorted,
+        "pinned_sorted": pinned_sorted,
+    }
+
+
+def _order_topic_and_other_sections(
+    state: dict[str, Any],
+    topics: list[dict[str, Any]],
+    other_section: dict[str, Any] | None,
+    *,
+    rebase: bool,
+) -> list[dict[str, Any]]:
+    if other_section is None:
+        return list(topics)
+
+    prev = state.get("section_order")
+    if not rebase and isinstance(prev, list) and prev:
+        prev_ids = [str(item) for item in prev if isinstance(item, str)]
+        if OTHER_SECTION_ID in prev_ids:
+            other_idx = prev_ids.index(OTHER_SECTION_ID)
+            before_ids = prev_ids[:other_idx]
+            after_ids = prev_ids[other_idx + 1 :]
+            current_idx = {str(topic["id"]): idx for idx, topic in enumerate(topics)}
+            insert_at: int | None = None
+            for anchor in reversed(before_ids):
+                if anchor in current_idx:
+                    insert_at = current_idx[anchor] + 1
+                    break
+            if insert_at is None:
+                for anchor in after_ids:
+                    if anchor in current_idx:
+                        insert_at = current_idx[anchor]
+                        break
+            if insert_at is not None:
+                return topics[:insert_at] + [other_section] + topics[insert_at:]
+
+    other_last_active = float(other_section.get("last_active_at") or 0.0)
+    insert_at = len(topics)
+    for idx, topic in enumerate(topics):
+        if float(topic.get("last_active_at") or 0.0) < other_last_active:
+            insert_at = idx
+            break
+    return topics[:insert_at] + [other_section] + topics[insert_at:]
+
+
+def _build_sections(
+    state: dict[str, Any],
+    buckets: dict[str, Any],
+    *,
+    rebase: bool = False,
+) -> list[dict[str, Any]]:
+    claimed: set[str] = set()
+
+    pinned_sessions = _dedup_compact_members(
+        [compact_member_summary(item) for item in buckets["pinned_sorted"]]
+    )
+    pinned_section: dict[str, Any] | None = None
+    if pinned_sessions:
+        claimed.update(str(item["key"]) for item in pinned_sessions)
+        pinned_section = {
+            "id": PINNED_ACTIVE_SECTION_ID,
+            "name": PINNED_ACTIVE_SECTION_NAME,
+            "sessions": pinned_sessions,
+            "last_active_at": max(_session_effective_at(item) for item in pinned_sessions),
+            "kind": "pinned_active",
+        }
+
+    topic_sections: list[dict[str, Any]] = []
+    for grp in buckets["projected_groups"]:
+        sessions: list[dict[str, Any]] = []
+        local_seen: set[str] = set()
+        for member in grp.get("sessions") or []:
+            key = str(member.get("key") or "")
+            if not key or key in claimed or key in local_seen:
+                continue
+            local_seen.add(key)
+            sessions.append(member)
+        if not sessions:
+            continue
+        claimed.update(local_seen)
+        topic_sections.append(
+            {
+                "id": str(grp["id"]),
+                "name": str(grp.get("name") or grp["id"]),
+                "sessions": sessions,
+                "last_active_at": max(_session_effective_at(item) for item in sessions),
+                "kind": "topic",
+            }
+        )
+
+    merged_other = [
+        compact_member_summary(item) for item in buckets["staging_sorted"]
+    ] + [
+        compact_member_summary(item) for item in buckets["fallback_sorted"]
+    ]
+    merged_other = [item for item in merged_other if str(item.get("key") or "") not in claimed]
+    merged_other.sort(key=lambda item: (-_session_effective_at(item), str(item.get("key") or "")))
+    other_sessions = _dedup_compact_members(merged_other)
+    other_section: dict[str, Any] | None = None
+    if other_sessions:
+        other_section = {
+            "id": OTHER_SECTION_ID,
+            "name": OTHER_SECTION_NAME,
+            "sessions": other_sessions,
+            "last_active_at": max(_session_effective_at(item) for item in other_sessions),
+            "kind": "other",
+        }
+
+    ordered = _order_topic_and_other_sections(state, topic_sections, other_section, rebase=rebase)
+    sections: list[dict[str, Any]] = []
+    if pinned_section is not None:
+        sections.append(pinned_section)
+    sections.extend(ordered)
+    return sections
+
+
+def sync_section_order(
+    state: dict[str, Any],
+    active_sessions: list[dict[str, Any]],
+    pinned_active: list[dict[str, Any]],
+    *,
+    now: float | None = None,
+    session_ttl: float = DEFAULT_SESSION_TTL_SECONDS,
+    rebase: bool = False,
+) -> list[dict[str, Any]]:
+    """Persist the host-authoritative section order while leaving projection pure."""
+    buckets = _project_buckets(
+        state,
+        active_sessions,
+        pinned_active,
+        now=now,
+        session_ttl=session_ttl,
+    )
+    sections = _build_sections(state, buckets, rebase=rebase)
+    state["section_order"] = [str(section["id"]) for section in sections]
+    return sections
+
+
+def project_snapshot(
+    state: dict[str, Any],
+    active_sessions: list[dict[str, Any]],
+    pinned_active: list[dict[str, Any]],
+    *,
+    now: float | None = None,
+    session_ttl: float = DEFAULT_SESSION_TTL_SECONDS,
+) -> dict[str, Any]:
+    """Pure read-time projection applying 36h recency decay, redirect resolution, and stable ordering.
+
+    Never mutates ``state`` and never calls an LLM.
+    """
+    buckets = _project_buckets(
+        state,
+        active_sessions,
+        pinned_active,
+        now=now,
+        session_ttl=session_ttl,
+    )
+    ts = buckets["ts"]
+    projected_groups = buckets["projected_groups"]
+    staging_sorted = buckets["staging_sorted"]
+    fallback_sorted = buckets["fallback_sorted"]
+    pinned_sorted = buckets["pinned_sorted"]
+    sections = _build_sections(state, buckets, rebase=False)
 
     return {
         "schema_version": int(state.get("schema_version") or 1),
@@ -779,5 +983,6 @@ def project_snapshot(
         "groups": projected_groups,
         "fallback_recent": [compact_member_summary(item) for item in fallback_sorted],
         "pinned_active": [compact_member_summary(item) for item in pinned_sorted],
+        "sections": sections,
         "failure_state": dict(state.get("failure_state") or {}),
     }

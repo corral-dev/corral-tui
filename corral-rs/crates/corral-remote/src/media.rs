@@ -869,7 +869,10 @@ fn text_contains_any_candidate(text: &str, ref_str: &str) -> bool {
     !candidates.is_empty() && candidates.iter().any(|cand| text.contains(cand.as_str()))
 }
 
-pub fn handle_media_image(params: &Value) -> Result<Value, MediaError> {
+fn handle_media_image_inner(
+    params: &Value,
+    archive: &corral_core::media_archive::MediaArchive,
+) -> Result<Value, MediaError> {
     let key = params
         .get("key")
         .and_then(Value::as_str)
@@ -894,6 +897,7 @@ pub fn handle_media_image(params: &Value) -> Result<Value, MediaError> {
     if !text_contains_any_candidate(&msg_text, &reference) {
         return Err(MediaError::not_found("image reference not in message"));
     }
+    let canonical_key = crate::rpc::resolve_canonical_session_key(key);
 
     let max_px = params
         .get("max_px")
@@ -906,38 +910,101 @@ pub fn handle_media_image(params: &Value) -> Result<Value, MediaError> {
         .map(|v| (v as u32).clamp(MIN_QUALITY, MAX_QUALITY))
         .unwrap_or(DEFAULT_QUALITY);
 
-    let (cache_key, raw) = if is_http_url(&reference) {
+    handle_media_image_resolved(
+        &canonical_key,
+        &reference,
+        cwd.as_deref(),
+        max_px,
+        quality,
+        archive,
+    )
+}
+
+fn load_archive_with_cwd_fallback(
+    archive: &corral_core::media_archive::MediaArchive,
+    canonical_key: &str,
+    reference: &str,
+    cwd: Option<&str>,
+) -> Option<corral_core::media_archive::ArchivedMedia> {
+    if let Some(hit) = archive.load(canonical_key, reference) {
+        return Some(hit);
+    }
+    let normalized = corral_core::media_archive::normalize_local_ref(reference);
+    if !Path::new(&normalized).is_absolute() {
+        if let Some(base) = cwd.filter(|c| !c.trim().is_empty()) {
+            let joined = expand_tilde(base).join(&normalized);
+            return archive.load(canonical_key, &joined.to_string_lossy());
+        }
+    }
+    None
+}
+
+/// Resolves, archives (write-through), falls back to archive on `not_found`, and encodes.
+/// Callers MUST verify message containment before invoking this function.
+fn handle_media_image_resolved(
+    canonical_key: &str,
+    reference: &str,
+    cwd: Option<&str>,
+    max_px: u32,
+    quality: u32,
+    archive: &corral_core::media_archive::MediaArchive,
+) -> Result<Value, MediaError> {
+    let (cache_key, raw) = if is_http_url(reference) {
         let ck = format!("url|{reference}|{max_px}|{quality}");
         if let Ok(mut guard) = preview_cache().lock() {
             if let Some(hit) = guard.get(&ck) {
                 return Ok(hit.to_wire());
             }
         }
-        (ck, fetch_http_image(&reference)?)
+        (ck, fetch_http_image(reference)?)
     } else {
-        let resolved = resolve_local_image(&reference, cwd.as_deref())?;
-        let meta = fs::metadata(&resolved).map_err(|_| MediaError::not_found("image not found"))?;
-        if meta.len() > MAX_SOURCE_IMAGE_BYTES {
-            return Err(MediaError::unavailable("image too large"));
-        }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let ck = format!(
-            "file|{}|{mtime}|{}|{max_px}|{quality}",
-            resolved.display(),
-            meta.len()
-        );
-        if let Ok(mut guard) = preview_cache().lock() {
-            if let Some(hit) = guard.get(&ck) {
-                return Ok(hit.to_wire());
+        match resolve_local_image(reference, cwd) {
+            Ok(resolved) => {
+                let meta = fs::metadata(&resolved)
+                    .map_err(|_| MediaError::not_found("image not found"))?;
+                if meta.len() > MAX_SOURCE_IMAGE_BYTES {
+                    return Err(MediaError::unavailable("image too large"));
+                }
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let ck = format!(
+                    "file|{}|{mtime}|{}|{max_px}|{quality}",
+                    resolved.display(),
+                    meta.len()
+                );
+                if let Ok(mut guard) = preview_cache().lock() {
+                    if let Some(hit) = guard.get(&ck) {
+                        return Ok(hit.to_wire());
+                    }
+                }
+                let bytes =
+                    fs::read(&resolved).map_err(|_| MediaError::not_found("image not found"))?;
+                let _ = archive.store(canonical_key, reference, &resolved, &bytes);
+                (ck, bytes)
             }
+            Err(err) if err.code == "not_found" => {
+                let Some(archived) =
+                    load_archive_with_cwd_fallback(archive, canonical_key, reference, cwd)
+                else {
+                    return Err(err);
+                };
+                let ck = format!(
+                    "archive|{canonical_key}|{}|{max_px}|{quality}",
+                    archived.sha256
+                );
+                if let Ok(mut guard) = preview_cache().lock() {
+                    if let Some(hit) = guard.get(&ck) {
+                        return Ok(hit.to_wire());
+                    }
+                }
+                (ck, archived.bytes)
+            }
+            Err(err) => return Err(err),
         }
-        let bytes = fs::read(&resolved).map_err(|_| MediaError::not_found("image not found"))?;
-        (ck, bytes)
     };
 
     let encoded = encode_image_preview(&raw, max_px, quality)?;
@@ -946,6 +1013,10 @@ pub fn handle_media_image(params: &Value) -> Result<Value, MediaError> {
         guard.insert(cache_key, encoded);
     }
     Ok(wire)
+}
+
+pub fn handle_media_image(params: &Value) -> Result<Value, MediaError> {
+    handle_media_image_inner(params, corral_core::media_archive::global_media_archive())
 }
 
 fn read_chain_document_text(path: &Path) -> Result<String, MediaError> {
@@ -1159,7 +1230,52 @@ pub fn handle_media_file(params: &Value) -> Result<Value, MediaError> {
         .get("max_bytes")
         .and_then(Value::as_u64)
         .map(|n| n as usize);
-    read_file_slice(&reference, base_cwd.as_deref(), offset, max_bytes)
+    match read_file_slice(&reference, base_cwd.as_deref(), offset, max_bytes) {
+        Ok(slice) => Ok(slice),
+        Err(err) if err.code == "not_found" && chain.is_empty() => {
+            let canonical_key = crate::rpc::resolve_canonical_session_key(key);
+            if let Some(archived) = load_archive_with_cwd_fallback(
+                corral_core::media_archive::global_media_archive(),
+                &canonical_key,
+                &reference,
+                base_cwd.as_deref(),
+            ) {
+                return Ok(slice_archived_media(&archived, offset, max_bytes));
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn slice_archived_media(
+    archived: &corral_core::media_archive::ArchivedMedia,
+    offset: usize,
+    max_bytes: Option<usize>,
+) -> Value {
+    let size = archived.bytes.len();
+    let start = offset.min(size);
+    let limit = max_bytes
+        .unwrap_or(DEFAULT_FILE_SLICE_BYTES)
+        .clamp(1, MAX_FILE_SLICE_BYTES);
+    let end = start.saturating_add(limit).min(size);
+    let source_path = Path::new(&archived.source_path);
+    let name = source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .to_string();
+    json!({
+        "name": name,
+        "display_path": display_host_path(source_path),
+        "mime": archived.mime,
+        "size": size,
+        "offset": start,
+        "next_offset": end,
+        "eof": end >= size,
+        "sha256": archived.sha256,
+        "data": BASE64_STD.encode(&archived.bytes[start..end]),
+    })
 }
 
 #[cfg(test)]
@@ -1359,5 +1475,67 @@ mod tests {
             preview.data.len(),
             png.len()
         );
+    }
+
+    #[test]
+    fn media_image_falls_back_to_archive_after_ephemeral_file_deleted_and_memory_lru_cleared() {
+        let work = TempDirGuard::new("corral-media-archive-e2e").unwrap();
+        let archive_dir = work.path().join("archive");
+        let archive = corral_core::media_archive::MediaArchive::with_root_and_limit(
+            archive_dir,
+            10 * 1024 * 1024,
+        );
+        let src = work.path().join("ephemeral-coco.png");
+        let raw = tiny_png_1x1();
+        fs::write(&src, &raw).unwrap();
+        let src_str = src.display().to_string();
+
+        // First call reads live file and writes through to durable archive.
+        let first = handle_media_image_resolved("pi:coco-e2e", &src_str, None, 1080, 70, &archive)
+            .expect("live image must succeed");
+        assert_eq!(first["mime"], "image/png");
+
+        // Wipe both ephemeral source file AND volatile in-memory LRU.
+        fs::remove_file(&src).unwrap();
+        if let Ok(mut guard) = preview_cache().lock() {
+            guard.entries.clear();
+        }
+
+        // Second call must transparently fall back to the durable archive.
+        let second = handle_media_image_resolved("pi:coco-e2e", &src_str, None, 1080, 70, &archive)
+            .expect("archived image must survive source deletion and LRU clear");
+        assert_eq!(second["mime"], "image/png");
+        assert_eq!(second["data"], first["data"]);
+
+        // Containment / session isolation: a different session must get not_found.
+        let other = handle_media_image_resolved("pi:other", &src_str, None, 1080, 70, &archive)
+            .expect_err("archive must stay scoped per session");
+        assert_eq!(other.code, "not_found");
+    }
+
+    #[test]
+    fn media_file_slice_falls_back_to_archive_after_source_deleted() {
+        let work = TempDirGuard::new("corral-media-file-archive").unwrap();
+        let archive = corral_core::media_archive::MediaArchive::with_root_and_limit(
+            work.path().join("archive"),
+            10 * 1024 * 1024,
+        );
+        let gif = make_test_gif(32, 32, 2, 128);
+        let src = work.path().join("anim.gif");
+        fs::write(&src, &gif).unwrap();
+        let src_str = src.display().to_string();
+        assert!(archive.store("pi:anim", &src_str, &src, &gif));
+        fs::remove_file(&src).unwrap();
+
+        let archived = archive.load("pi:anim", &src_str).expect("archived gif");
+        let slice = slice_archived_media(&archived, 0, Some(64));
+        assert_eq!(slice["name"], "anim.gif");
+        assert_eq!(slice["mime"], "image/gif");
+        assert_eq!(slice["size"], gif.len());
+        assert_eq!(slice["offset"], 0);
+        assert_eq!(slice["next_offset"], 64);
+        assert_eq!(slice["eof"], false);
+        let chunk = BASE64_STD.decode(slice["data"].as_str().unwrap()).unwrap();
+        assert_eq!(chunk, &gif[..64]);
     }
 }

@@ -6,7 +6,7 @@ mod panes;
 pub mod sidebar;
 
 pub use input::{extract_token_at_col, hit};
-pub use modals::filtered_projects;
+pub use modals::{filtered_model_indices, filtered_projects, sync_effort_cursor};
 
 use crate::app::action::{Action, Effect, SessionConvStamp};
 use crate::app::modal::{ActionChoice, Modal, NewSessionModalState, SearchHit, SearchMatchLine};
@@ -44,10 +44,92 @@ pub enum BaseFocus {
     Sidebar,
     FilterInput,
     Pane(usize),
+    Coco,
+}
+
+#[derive(Clone, Debug)]
+pub struct CocoUiState {
+    pub active: bool,
+    pub summary: corral_core::coco_frontoffice::CocoSummarySnapshot,
+    pub messages: Vec<ConversationMessage>,
+    pub scroll_offset: usize,
+    pub max_scroll: usize,
+    pub stick_bottom: bool,
+    pub draft: ChatDraft,
+    pub chat_focus: ChatFocus,
+    pub pending_user_text: Option<String>,
+    pub error: Option<String>,
+    pub last_notified_seq: i64,
+    pub baseline_seeded: bool,
+    pub loaded: bool,
+}
+
+impl Default for CocoUiState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            summary: corral_core::coco_frontoffice::CocoSummarySnapshot::default(),
+            messages: Vec::new(),
+            scroll_offset: 0,
+            max_scroll: 0,
+            stick_bottom: true,
+            draft: ChatDraft::default(),
+            chat_focus: ChatFocus::Composer,
+            pending_user_text: None,
+            error: None,
+            last_notified_seq: 0,
+            baseline_seeded: false,
+            loaded: false,
+        }
+    }
+}
+
+impl CocoUiState {
+    pub fn demo() -> Self {
+        let now = now_epoch();
+        Self {
+            active: false,
+            summary: corral_core::coco_frontoffice::CocoSummarySnapshot {
+                latest_seq: 2,
+                read_seq: 1,
+                generation: 1,
+                unread: true,
+                working: false,
+                active_jobs_count: 1,
+                last_text: "I started a background check on the two quota-limited Pi sessions.".into(),
+                last_role: "assistant".into(),
+                last_event_kind: "assistant_message".into(),
+                mtime_secs: now - 120.0,
+            },
+            messages: vec![
+                ConversationMessage::text_only(
+                    "user",
+                    "Check the two Pi sessions that hit quota and send continue once they recover.",
+                    None,
+                ),
+                ConversationMessage::text_only(
+                    "assistant",
+                    "Got it — I've dispatched a background watcher so this chat stays responsive. I'll report back here once both sessions resume.",
+                    None,
+                ),
+            ],
+            scroll_offset: 0,
+            max_scroll: 0,
+            stick_bottom: true,
+            draft: ChatDraft::default(),
+            chat_focus: ChatFocus::Composer,
+            pending_user_text: None,
+            error: None,
+            last_notified_seq: 2,
+            baseline_seeded: true,
+            loaded: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum SidebarRow {
+    CocoPinned,
     GroupCard {
         group_id: String,
         project_label: String,
@@ -97,7 +179,10 @@ impl SidebarRow {
             | Self::SmartShowMore { .. }
             | Self::Divider
             | Self::Spacer => 1,
-            Self::GroupCard { .. } | Self::SessionCard { .. } | Self::OlderStack { .. } => 3,
+            Self::CocoPinned
+            | Self::GroupCard { .. }
+            | Self::SessionCard { .. }
+            | Self::OlderStack { .. } => 3,
         }
     }
 
@@ -144,14 +229,25 @@ pub struct ChatDraft {
 }
 
 impl ChatDraft {
-    pub fn display(&self) -> (std::borrow::Cow<'_, str>, usize) {
+    pub fn display_with_prefix_len(&self) -> (std::borrow::Cow<'_, str>, usize, usize) {
         if self.images.is_empty() {
-            return (self.text.as_str().into(), self.cursor_byte);
+            return (self.text.as_str().into(), self.cursor_byte, 0);
         }
         let mut display = image_labels(self.images.len());
-        let cursor = display.len() + self.cursor_byte;
+        let prefix_len = display.len();
+        let cursor = prefix_len + self.cursor_byte;
         display.push_str(&self.text);
-        (display.into(), cursor)
+        (display.into(), cursor, prefix_len)
+    }
+
+    pub fn display(&self) -> (std::borrow::Cow<'_, str>, usize) {
+        let (display, cursor, _) = self.display_with_prefix_len();
+        (display, cursor)
+    }
+
+    pub fn set_cursor_byte(&mut self, byte: usize) {
+        self.cursor_byte = byte;
+        self.clamp_cursor();
     }
 
     fn message(&self) -> String {
@@ -186,9 +282,10 @@ impl ChatDraft {
         if s.is_empty() {
             return;
         }
+        let normalized = corral_core::chat_projection::normalize_chat_line_endings(s);
         self.clamp_cursor();
-        self.text.insert_str(self.cursor_byte, s);
-        self.cursor_byte += s.len();
+        self.text.insert_str(self.cursor_byte, normalized.as_ref());
+        self.cursor_byte += normalized.len();
         self.history_idx = None;
     }
 
@@ -313,7 +410,8 @@ impl ChatDraft {
     }
 
     pub fn set_text_end(&mut self, text: String) {
-        let (images, body) = split_pasted_images(&text);
+        let normalized = corral_core::chat_projection::normalize_chat_line_endings(&text);
+        let (images, body) = split_pasted_images(normalized.as_ref());
         self.images = images
             .into_iter()
             .map(|p| DraftImage::Ready(p.into()))
@@ -336,6 +434,105 @@ pub struct ChatToolGroup {
     pub tools: Vec<ToolCallItem>,
     pub line_start: usize,
     pub line_end: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatTurnFold {
+    pub turn_key: usize,
+    pub line_start: usize,
+    pub expanded: bool,
+    pub is_bottom: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatImageBlock {
+    pub line_start: usize,
+    pub line_end: usize,
+    pub caption_line: usize,
+    pub target: crate::ui::pane::chat_image::ChatImageViewerTarget,
+}
+
+pub fn expanded_turns_signature(set: &HashSet<usize>) -> u64 {
+    if set.is_empty() {
+        return 0;
+    }
+    let mut keys: Vec<usize> = set.iter().copied().collect();
+    keys.sort_unstable();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for k in keys {
+        for b in k.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Locally staged user bubble awaiting persistence in SeshKit history.
+///
+/// Anchored to the persisted user/message counts observed at send time (mirroring
+/// Apple's `localAfterSeq`), so out-of-order reloads never strand a duplicate bubble
+/// while identical consecutive prompts remain distinct turns.
+#[derive(Clone, Debug)]
+pub struct OptimisticChatMessage {
+    pub id: u64,
+    pub message: ConversationMessage,
+    pub after_user_count: usize,
+    pub after_msg_count: usize,
+    pub baseline_known: bool,
+}
+
+pub fn optimistic_msgs_signature(opts: &[OptimisticChatMessage]) -> u64 {
+    if opts.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for opt in opts {
+        mix(&mut h, &opt.id.to_le_bytes());
+        mix(&mut h, &opt.after_msg_count.to_le_bytes());
+        mix(&mut h, opt.message.text.as_bytes());
+        mix(&mut h, &[0xff]);
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+fn next_optimistic_msg_id() -> u64 {
+    use std::sync::atomic::AtomicU64;
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn collapse_paste_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if ch.is_control() {
+            continue;
+        } else {
+            out.push(ch);
+            prev_space = ch == ' ';
+        }
+    }
+    out.trim().to_string()
 }
 
 pub const HOST_SIZE_HEAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -404,8 +601,13 @@ pub struct OpenPane {
     pub chat_focus: ChatFocus,
     pub chat_selected_tool_group: Option<usize>,
     pub chat_tool_groups: Vec<ChatToolGroup>,
+    pub chat_turn_folds: Vec<ChatTurnFold>,
+    pub chat_image_blocks: Vec<ChatImageBlock>,
+    pub chat_expanded_turns: HashSet<usize>,
+    pub chat_selected_turn_fold: Option<usize>,
+    pub chat_cache_image_gen: u64,
     pub chat_sending: bool,
-    pub chat_optimistic_msgs: Vec<ConversationMessage>,
+    pub chat_optimistic_msgs: Vec<OptimisticChatMessage>,
     pub chat_streaming_text: String,
     pub chat_stream_anchor_prompt: Option<String>,
     pub chat_stream_base_assistant_count: usize,
@@ -428,7 +630,11 @@ pub struct OpenPane {
     pub preview_cache_dark: bool,
     pub chat_cache_show_activity: bool,
     pub chat_cache_selected_tool: Option<usize>,
-    pub chat_cache_optimistic_count: usize,
+    pub chat_cache_auto_collapse: bool,
+    pub chat_cache_expanded_sig: u64,
+    pub chat_cache_selected_fold: Option<usize>,
+    pub chat_cache_is_working: bool,
+    pub chat_cache_optimistic_sig: u64,
     pub chat_cache_streaming_hash: u64,
     pub preview_cached_lines: Vec<ratatui::text::Line<'static>>,
     pub hud_expanded: bool,
@@ -441,6 +647,101 @@ pub struct OpenPane {
     pub pending_runtime: Option<String>,
     pub startup_failure: Option<(Option<i32>, Vec<String>)>,
     pub restarting: bool,
+}
+
+impl OpenPane {
+    pub fn push_optimistic_message(
+        &mut self,
+        mut message: ConversationMessage,
+        after_user_count: usize,
+        after_msg_count: usize,
+        baseline_known: bool,
+    ) -> u64 {
+        let normalized = corral_core::chat_projection::normalize_chat_line_endings(&message.text);
+        if let std::borrow::Cow::Owned(clean) = normalized {
+            message.text = clean;
+        }
+        let id = next_optimistic_msg_id();
+        self.chat_optimistic_msgs.push(OptimisticChatMessage {
+            id,
+            message,
+            after_user_count,
+            after_msg_count,
+            baseline_known,
+        });
+        id
+    }
+
+    pub fn reconcile_optimistic_messages(&mut self, messages: &[ConversationMessage]) {
+        if self.chat_optimistic_msgs.is_empty() {
+            return;
+        }
+        let persisted_users: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.text.as_str())
+            .collect();
+        let mut claimed = vec![false; persisted_users.len()];
+        let mut keep = Vec::with_capacity(self.chat_optimistic_msgs.len());
+
+        // 1. Reconcile baseline-known bubbles strictly after their own send-time watermark.
+        let mut anchored_pairs: Vec<(usize, usize, &str)> = Vec::new();
+        for (idx, opt) in self.chat_optimistic_msgs.iter().enumerate() {
+            if opt.baseline_known {
+                anchored_pairs.push((idx, opt.after_user_count, opt.message.text.as_str()));
+            }
+        }
+        let mut consumed = vec![false; self.chat_optimistic_msgs.len()];
+        for (opt_idx, after_users, opt_text) in anchored_pairs {
+            if let Some((u_idx, _)) =
+                persisted_users
+                    .iter()
+                    .enumerate()
+                    .skip(after_users)
+                    .find(|&(u_idx, u_text)| {
+                        !claimed[u_idx]
+                            && corral_core::chat_projection::user_echo_matches_persisted(
+                                opt_text, u_text,
+                            )
+                    })
+            {
+                claimed[u_idx] = true;
+                consumed[opt_idx] = true;
+            }
+        }
+
+        // 2. For bubbles sent before the first history snapshot arrived, match only
+        //    against the latest unclaimed persisted user turn; otherwise anchor them
+        //    to the freshly loaded baseline so future reloads reconcile deterministically.
+        for (idx, mut opt) in self.chat_optimistic_msgs.drain(..).enumerate() {
+            if consumed[idx] {
+                continue;
+            }
+            if !opt.baseline_known {
+                let matched_tail = persisted_users
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|&(u_idx, _)| !claimed[u_idx])
+                    .filter(|&(_, u_text)| {
+                        corral_core::chat_projection::user_echo_matches_persisted(
+                            &opt.message.text,
+                            u_text,
+                        )
+                    })
+                    .map(|(u_idx, _)| u_idx);
+                if let Some(u_idx) = matched_tail {
+                    claimed[u_idx] = true;
+                    continue;
+                }
+                opt.after_user_count = persisted_users.len();
+                opt.after_msg_count = messages.len();
+                opt.baseline_known = true;
+            }
+            keep.push(opt);
+        }
+        self.chat_optimistic_msgs = keep;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -526,8 +827,10 @@ pub enum FooterAction {
 }
 
 /// Shared geometry for a rendered Chat scrollbar. `lane` is the one-column
-/// track at the right edge of the centered chat text column; `hot_lane` also
-/// includes the second outward column when at least two free columns exist.
+/// track either at the right edge of the centered chat text column or reused
+/// on the pane's right split divider in compact splits (`free_cols <= 1`).
+/// `hot_lane` widens to two columns when space permits: outward in standalone
+/// mode, or inward over the freed right margin when merged onto the divider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChatScrollbarHit {
     pub pane_idx: usize,
@@ -627,6 +930,42 @@ pub fn chat_scrollbar_offset_for_thumb_top(
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatComposerRowHit {
+    /// `(col_end_exclusive, draft_byte)` for each positive-width char rendered on this visual row.
+    pub cells: Vec<(u16, usize)>,
+    /// Draft byte offset when clicking at or past the end of this visual row.
+    pub end_byte: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatComposerHit {
+    pub pane_idx: usize,
+    pub field: Rect,
+    pub inner: Rect,
+    pub text_x: u16,
+    pub rows: Vec<ChatComposerRowHit>,
+}
+
+impl ChatComposerHit {
+    pub fn byte_offset_at(&self, x: u16, y: u16) -> Option<usize> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let row_idx = y
+            .saturating_sub(self.inner.y)
+            .min((self.rows.len() - 1) as u16) as usize;
+        let row = &self.rows[row_idx];
+        let rel_col = x.saturating_sub(self.text_x);
+        for &(col_end, draft_byte) in &row.cells {
+            if rel_col < col_end {
+                return Some(draft_byte);
+            }
+        }
+        Some(row.end_byte)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HitRegions {
     pub sidebar_rect: Rect,
@@ -649,9 +988,15 @@ pub struct HitRegions {
     pub pane_mode_toggle_rects: Vec<(Rect, usize, PaneViewMode)>,
     pub preview_resume_rects: Vec<(Rect, usize)>,
     pub chat_composer_rects: Vec<(Rect, usize)>,
+    pub chat_composer_hits: Vec<ChatComposerHit>,
     pub chat_stop_rects: Vec<(Rect, usize)>,
     pub chat_latest_rects: Vec<(Rect, usize)>,
     pub chat_tool_capsule_rects: Vec<(Rect, usize, usize)>,
+    pub chat_turn_fold_rects: Vec<(Rect, usize, usize)>,
+    pub chat_image_rects: Vec<(Rect, crate::ui::pane::chat_image::ChatImageViewerTarget)>,
+    pub image_viewer_close_rect: Rect,
+    pub image_viewer_content_rect: Rect,
+    pub image_viewer_open_rect: Rect,
     pub chat_question_card_rects: Vec<(Rect, usize)>,
     pub chat_question_header_rects: Vec<(Rect, usize)>,
     pub chat_question_step_rects: Vec<(Rect, usize, usize)>,
@@ -671,6 +1016,8 @@ pub struct HitRegions {
     pub modal_rect: Rect,
     pub modal_cursor: Option<(u16, u16)>,
     pub modal_item_rects: Vec<(Rect, usize)>,
+    pub model_picker_columns: [Rect; 2],
+    pub model_picker_model_rects: Vec<(Rect, usize)>,
     pub model_effort_rects: Vec<(Rect, usize)>,
     pub ns_qs_rects: Vec<(Rect, usize)>,
     pub ns_proj_rects: Vec<(Rect, usize)>,
@@ -679,10 +1026,18 @@ pub struct HitRegions {
     pub ns_dir_tree_rects: Vec<(Rect, usize)>,
     pub update_toast_rect: Rect,
     pub update_toast_close_rect: Rect,
+    pub notification_toast_rects: Vec<(Rect, u64)>,
+    pub notification_toast_close_rects: Vec<(Rect, u64)>,
     pub update_panel_primary_rect: Rect,
     pub update_panel_secondary_rect: Rect,
     pub footer_item_rects: Vec<(Rect, FooterAction)>,
     pub footer_brand_rect: Rect,
+    pub coco_memory_btn_rect: Rect,
+    pub coco_jobs_btn_rect: Rect,
+    pub coco_composer_rect: Rect,
+    pub coco_stop_rect: Rect,
+    pub coco_composer_hits: Vec<ChatComposerHit>,
+    pub coco_composer_cursor: Option<(u16, u16)>,
 }
 
 pub struct AppState {
@@ -771,6 +1126,7 @@ pub struct AppState {
     pub last_pane_activate: Option<std::time::Instant>,
     pub default_pane_mode: PaneViewMode,
     pub show_agent_activity: bool,
+    pub auto_collapse_completed_turns: bool,
     pub session_view_modes: HashMap<String, PaneViewMode>,
     pub chat_drafts: HashMap<String, ChatDraft>,
     pub chat_fast_poll_until: Option<std::time::Instant>,
@@ -814,8 +1170,26 @@ pub struct AppState {
     pub last_frame_us: u128,
     pub startup_ms: f64,
     pub status_toast: Option<String>,
+    pub notifications: crate::app::notifications::NotificationCenter,
+    pub coco: CocoUiState,
+    pub chat_images: crate::ui::pane::chat_image::ChatImageCache,
     pub hits: HitRegions,
     pub demo_ansi: Option<String>,
+}
+
+fn snapshot_topic_keys(snapshot: &crate::infra::smartlist::SmartListSnapshot) -> HashSet<String> {
+    if let Some(sections) = snapshot.sections.as_ref() {
+        return sections
+            .iter()
+            .filter(|section| section.is_topic())
+            .flat_map(|section| section.sessions.iter().map(|m| m.key.clone()))
+            .collect();
+    }
+    snapshot
+        .groups
+        .iter()
+        .flat_map(|g| g.sessions.iter().map(|m| m.key.clone()))
+        .collect()
 }
 
 impl AppState {
@@ -836,6 +1210,7 @@ impl AppState {
         let lang = UiLang::resolve_startup(lang_pref);
         let default_pane_mode = data.default_pane_mode;
         let show_agent_activity = data.show_agent_activity;
+        let auto_collapse_completed_turns = data.auto_collapse_completed_turns;
         let smart_available = !is_demo && is_smartlist_available();
         let smart_enabled = smart_available && data.smart_list_enabled;
         let quotas_available = !is_demo && is_quotas_available();
@@ -911,6 +1286,7 @@ impl AppState {
             last_pane_activate: None,
             default_pane_mode,
             show_agent_activity,
+            auto_collapse_completed_turns,
             session_view_modes: HashMap::new(),
             chat_drafts: HashMap::new(),
             chat_fast_poll_until: None,
@@ -945,6 +1321,13 @@ impl AppState {
             last_frame_us: 0,
             startup_ms,
             status_toast: None,
+            notifications: crate::app::notifications::NotificationCenter::new(),
+            coco: if is_demo {
+                CocoUiState::demo()
+            } else {
+                CocoUiState::default()
+            },
+            chat_images: crate::ui::pane::chat_image::ChatImageCache::new_from_env(),
             hits: HitRegions::default(),
             demo_ansi,
         };
@@ -963,6 +1346,9 @@ impl AppState {
         app.sync_stable_session_order();
         app.refresh_cached_projects();
         app.rebuild_rows(None);
+        if !app.is_demo && !app.data.sessions.is_empty() {
+            app.notifications.seed_baseline(&app.data.sessions);
+        }
         if !app.try_restore_startup_layout() {
             if let Some(first_key) = app.selected_session_key() {
                 app.open_single_pane(&first_key, false);
@@ -1071,26 +1457,18 @@ impl AppState {
         if self.recent_created_keys.is_empty() {
             return;
         }
-        if let Some(ref snap) = self.smart_snapshot {
-            let group_id = section_id.strip_prefix("smart.group.");
-            let members: Option<&[crate::infra::smartlist::SmartListMember]> =
-                if let Some(gid) = group_id {
-                    snap.groups
-                        .iter()
-                        .find(|g| g.id == gid)
-                        .map(|g| g.sessions.as_slice())
-                } else if section_id == "smart.fallback" {
-                    Some(snap.fallback_recent.as_slice())
-                } else if section_id == "smart.pinned_active" {
-                    Some(snap.pinned_active.as_slice())
-                } else {
-                    None
-                };
-            if let Some(list) = members {
-                for m in list {
-                    self.recent_created_keys.remove(&m.key);
-                }
-            }
+        let keys: Vec<String> = self
+            .smart_snapshot
+            .as_ref()
+            .map(|snap| {
+                snap.section_members_for_id(section_id)
+                    .into_iter()
+                    .map(|m| m.key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for key in keys {
+            self.recent_created_keys.remove(&key);
         }
     }
 
@@ -1164,6 +1542,10 @@ impl AppState {
                     self.collect_missing_pane_effects(&mut effects);
                 }
             }
+            Action::ChatImageRendered { key, result } => {
+                self.chat_images.complete(key, result);
+                self.dirty = true;
+            }
             Action::ChatImageSaved { key, id, result } => {
                 if let Some(draft) = self.chat_drafts.get_mut(&key) {
                     if let Some(index) = draft
@@ -1231,16 +1613,22 @@ impl AppState {
                     }
                     PastedImageSentinel::NotImage => {
                         if let Some(Modal::Search { query, .. }) = self.modals.last_mut() {
-                            query.push_str(&text);
+                            let clean = collapse_paste_single_line(&text);
+                            query.push_str(&clean);
                             self.refresh_search_modal(&mut effects);
                         } else if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
+                            let clean = collapse_paste_single_line(&text);
                             if ns.custom_dir_mode {
-                                ns.custom_dir_input.push_str(text.trim());
+                                ns.custom_dir_input.push_str(&clean);
                                 ns.custom_dir_error = None;
                             } else {
-                                ns.project_filter.push_str(text.trim());
+                                ns.project_filter.push_str(&clean);
                                 ns.project_cursor = 0;
                             }
+                        } else if self.base_focus == BaseFocus::Coco
+                            && self.coco.chat_focus == ChatFocus::Composer
+                        {
+                            self.coco.draft.insert_str(&text);
                         } else if let BaseFocus::Pane(idx) = self.base_focus {
                             let is_chat = self.panes.get(idx).is_some_and(OpenPane::is_chat_view);
                             if is_chat
@@ -1259,8 +1647,12 @@ impl AppState {
                                 if let Some(p) = self.panes.get_mut(idx) {
                                     let sk = p.session_key.clone();
                                     p.chat_focus = ChatFocus::Composer;
+                                    let normalized =
+                                        corral_core::chat_projection::normalize_chat_line_endings(
+                                            &text,
+                                        );
                                     let draft = self.chat_drafts.entry(sk).or_default();
-                                    let (images, body) = split_pasted_images(&text);
+                                    let (images, body) = split_pasted_images(normalized.as_ref());
                                     draft.history_idx = None;
                                     draft.images.extend(
                                         images.into_iter().map(|p| DraftImage::Ready(p.into())),
@@ -1282,7 +1674,8 @@ impl AppState {
                                 }
                             }
                         } else if self.base_focus == BaseFocus::FilterInput {
-                            self.filter_query.push_str(&text);
+                            let clean = collapse_paste_single_line(&text);
+                            self.filter_query.push_str(&clean);
                             self.refresh_cached_projects();
                             self.rebuild_rows(None);
                             self.queue_sidebar_catalog_search(&mut effects);
@@ -1327,10 +1720,6 @@ impl AppState {
                             .filter(|m| m.role != "user" && !m.text.trim().is_empty())
                             .count()
                     });
-                    let previous_users = self
-                        .conversations
-                        .get(&key)
-                        .map_or(0, |ms| ms.iter().filter(|m| m.role == "user").count());
                     let asst_count = messages
                         .iter()
                         .filter(|m| m.role != "user" && !m.text.trim().is_empty())
@@ -1342,22 +1731,7 @@ impl AppState {
                     let mut turn_reconciled = false;
                     for p in &mut self.panes {
                         if p.session_key == key {
-                            if !p.chat_optimistic_msgs.is_empty() {
-                                // Consume each new echo exactly once, even for repeated prompts.
-                                for user in messages
-                                    .iter()
-                                    .filter(|m| m.role == "user")
-                                    .skip(previous_users)
-                                {
-                                    if let Some(i) = p
-                                        .chat_optimistic_msgs
-                                        .iter()
-                                        .position(|opt| opt.text.trim() == user.text.trim())
-                                    {
-                                        p.chat_optimistic_msgs.remove(i);
-                                    }
-                                }
-                            }
+                            p.reconcile_optimistic_messages(&messages);
                             let text_matched = p.chat_optimistic_msgs.is_empty()
                                 && !p.chat_streaming_text.is_empty()
                                 && last_asst.is_some_and(|la| {
@@ -1450,6 +1824,109 @@ impl AppState {
                 }
                 self.dirty = true;
                 self.collect_missing_pane_effects(&mut effects);
+            }
+            Action::LiveStreamEvent { key, payload } => {
+                let op = payload.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                let complete = payload
+                    .get("complete")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let persisted_reply = self
+                    .conversations
+                    .get(&key)
+                    .and_then(|ms| crate::app::chat_stream::current_reply(ms));
+                let mut touched = false;
+                let mut need_reload = false;
+                for p in &mut self.panes {
+                    if p.session_key != key || !p.is_chat_view() {
+                        continue;
+                    }
+                    match op {
+                        "replace" => {
+                            let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            if !text.is_empty()
+                                && persisted_reply.is_some_and(|la| {
+                                    crate::app::chat_stream::is_already_persisted(text, la)
+                                })
+                            {
+                                if !p.chat_streaming_text.is_empty() {
+                                    p.chat_streaming_text.clear();
+                                    touched = true;
+                                }
+                                if complete {
+                                    need_reload = true;
+                                }
+                                continue;
+                            }
+                            if p.chat_streaming_text != text {
+                                p.chat_streaming_text.clear();
+                                p.chat_streaming_text.push_str(text);
+                                touched = true;
+                            }
+                            if complete {
+                                need_reload = true;
+                            }
+                        }
+                        "delta" => {
+                            let delta = payload.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                            if !delta.is_empty() {
+                                let candidate_already_persisted =
+                                    persisted_reply.is_some_and(|la| {
+                                        let mut merged = String::with_capacity(
+                                            p.chat_streaming_text.len() + delta.len(),
+                                        );
+                                        merged.push_str(&p.chat_streaming_text);
+                                        merged.push_str(delta);
+                                        crate::app::chat_stream::is_already_persisted(&merged, la)
+                                    });
+                                if candidate_already_persisted {
+                                    if !p.chat_streaming_text.is_empty() {
+                                        p.chat_streaming_text.clear();
+                                        touched = true;
+                                    }
+                                } else {
+                                    p.chat_streaming_text.push_str(delta);
+                                    touched = true;
+                                }
+                            }
+                            if complete {
+                                need_reload = true;
+                            }
+                        }
+                        "clear" if !p.chat_streaming_text.is_empty() => {
+                            p.chat_streaming_text.clear();
+                            touched = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if touched {
+                    self.dirty = true;
+                }
+                if need_reload && !self.pending_convs.contains(&key) {
+                    if let Some(session) = self.data.sessions.get(&key).cloned() {
+                        self.chat_fast_poll_until =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                        self.pending_convs.insert(key);
+                        effects.push(Effect::LoadConversation(session));
+                    }
+                }
+            }
+            Action::LiveStreamTurnActivity { key } => {
+                let has_open_chat = self
+                    .panes
+                    .iter()
+                    .any(|p| p.session_key == key && p.is_chat_view());
+                if has_open_chat {
+                    self.chat_fast_poll_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                    if !self.pending_convs.contains(&key) {
+                        if let Some(session) = self.data.sessions.get(&key).cloned() {
+                            self.pending_convs.insert(key);
+                            effects.push(Effect::LoadConversation(session));
+                        }
+                    }
+                }
             }
             Action::SessionPromptsLoaded { key, prompts } => {
                 for p in &mut self.panes {
@@ -1697,7 +2174,16 @@ impl AppState {
                                 }
                             }
                         } else if !pane.restarting {
-                            if pane.session_key.starts_with("shell:") {
+                            if let Some(new_tn) = new_data
+                                .sessions
+                                .get(&pane.session_key)
+                                .and_then(|s| s.hosted_tmux_name.clone())
+                            {
+                                // Pane restarted under a new tmux session name: adopt it instead of clearing.
+                                pane.tmux_name = Some(new_tn);
+                                pane.synced_size = None;
+                                pane.live_content_ready = false;
+                            } else if pane.session_key.starts_with("shell:") {
                                 // Free shell exited: remove its pane instead of showing a dead preview
                                 dead_shells.push(pi);
                             } else {
@@ -1713,11 +2199,23 @@ impl AppState {
                                 pane.question_panel.clear();
                             }
                         }
+                    } else if !pane.restarting {
+                        if let Some(new_tn) = new_data
+                            .sessions
+                            .get(&pane.session_key)
+                            .and_then(|s| s.hosted_tmux_name.clone())
+                        {
+                            // Re-hydrate open pane as soon as its hosted tmux binding appears/recovers.
+                            pane.tmux_name = Some(new_tn);
+                            pane.synced_size = None;
+                            pane.live_content_ready = false;
+                        }
                     }
                 }
                 let migrated_any = !migrated_keys.is_empty();
                 for (old_k, new_k) in migrated_keys {
                     self.migrate_stable_order_key(&old_k, &new_k);
+                    self.notifications.migrate_key(&old_k, &new_k);
                     if keep.as_deref() == Some(old_k.as_str()) {
                         keep = Some(new_k.clone());
                     }
@@ -1755,6 +2253,13 @@ impl AppState {
                     .map(|(k, _)| k.clone())
                     .collect();
                 self.data = new_data;
+                if !self.is_demo {
+                    self.notifications.observe_workspace(
+                        &self.data.sessions,
+                        now_epoch(),
+                        std::time::Instant::now(),
+                    );
+                }
                 let mut need_freshness_check = false;
                 let mut prompt_reload_sessions = Vec::new();
                 for pane in &mut self.panes {
@@ -1766,6 +2271,9 @@ impl AppState {
                         pane.chat_streaming_text.clear();
                         pane.chat_stream_anchor_prompt = None;
                         pane.chat_working_status = None;
+                        if !pane.chat_optimistic_msgs.is_empty() {
+                            need_freshness_check = true;
+                        }
                     } else if prev_working_keys.contains(&pane.session_key)
                         && s_opt.is_some_and(|s| s.dot != AttentionDot::Working)
                     {
@@ -1773,6 +2281,7 @@ impl AppState {
                         pane.chat_working_status = None;
                         if !pane.chat_streaming_text.is_empty()
                             || pane.chat_stream_anchor_prompt.is_some()
+                            || !pane.chat_optimistic_msgs.is_empty()
                         {
                             need_freshness_check = true;
                         }
@@ -1871,6 +2380,10 @@ impl AppState {
                         last_user_msg: String::new(),
                         last_agent_msg: String::new(),
                         status_tag: String::new(),
+                        completion_id: String::new(),
+                        terminal_error_retryable: None,
+                        event_time: None,
+                        question_token: None,
                         dot: AttentionDot::None,
                         needs_attention: !is_shell,
                         delegated_run: None,
@@ -2193,42 +2706,129 @@ impl AppState {
                 }
                 self.dirty = true;
             }
+            Action::CocoSnapshotLoaded {
+                summary,
+                messages,
+                latest_proactive_seq,
+                latest_proactive_text,
+            } => {
+                let prev_seq = self.coco.summary.latest_seq;
+                let was_working = self.coco.summary.working;
+                let was_loaded = self.coco.loaded;
+                self.coco.summary = summary;
+                self.coco.loaded = true;
+                if !messages.is_empty() || !was_loaded {
+                    self.coco.messages = messages;
+                    if self.coco.stick_bottom {
+                        self.coco.scroll_offset = usize::MAX;
+                    }
+                }
+                if self.coco.pending_user_text.is_some()
+                    && (self.coco.summary.latest_seq > prev_seq
+                        || (was_working && !self.coco.summary.working))
+                {
+                    self.coco.pending_user_text = None;
+                }
+                if !self.coco.baseline_seeded {
+                    self.coco.last_notified_seq = latest_proactive_seq.unwrap_or(0);
+                    self.coco.baseline_seeded = true;
+                } else if let Some(pseq) = latest_proactive_seq {
+                    if pseq > self.coco.last_notified_seq {
+                        self.coco.last_notified_seq = pseq;
+                        if !self.coco.active {
+                            if let Some(ptext) = latest_proactive_text {
+                                self.notifications
+                                    .push_coco_proactive(ptext, self.lang.is_zh());
+                            }
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::CocoTurnFinished { ok, error } => {
+                self.coco.summary.working = false;
+                if !ok {
+                    self.coco.error = error;
+                } else {
+                    self.coco.error = None;
+                    self.coco.pending_user_text = None;
+                }
+                effects.push(Effect::LoadCocoState);
+                self.dirty = true;
+            }
+            Action::CocoMemoryLoaded { records, status } => {
+                if let Some(Modal::CocoMemory {
+                    records: ref mut cur_recs,
+                    cursor,
+                    status: ref mut cur_status,
+                    ..
+                }) = self.modals.last_mut()
+                {
+                    *cur_recs = records;
+                    if *cursor >= cur_recs.len() {
+                        *cursor = cur_recs.len().saturating_sub(1);
+                    }
+                    *cur_status = status;
+                }
+                self.dirty = true;
+            }
+            Action::CocoJobsLoaded { jobs, status } => {
+                if let Some(Modal::CocoJobs {
+                    jobs: ref mut cur_jobs,
+                    cursor,
+                    status: ref mut cur_status,
+                }) = self.modals.last_mut()
+                {
+                    *cur_jobs = jobs;
+                    if *cursor >= cur_jobs.len() {
+                        *cursor = cur_jobs.len().saturating_sub(1);
+                    }
+                    *cur_status = status;
+                }
+                self.dirty = true;
+            }
             Action::SmartListSnapshot {
                 snapshot,
                 refreshing,
             } => {
                 let was_none = self.smart_snapshot.is_none();
+                let has_topic =
+                    snapshot
+                        .sections
+                        .as_ref()
+                        .map_or(!snapshot.groups.is_empty(), |sections| {
+                            sections
+                                .iter()
+                                .any(|section| section.is_topic() && !section.sessions.is_empty())
+                        });
+                let has_ungrouped = !snapshot.fallback_recent.is_empty()
+                    || !snapshot.staging_new.is_empty()
+                    || snapshot.sections.as_ref().is_some_and(|sections| {
+                        sections
+                            .iter()
+                            .any(|section| section.is_other() && !section.sessions.is_empty())
+                    });
                 let needs_catchup = was_none
                     && !self.read_only
                     && !self.is_demo
                     && self.smart_enabled
-                    && snapshot.groups.is_empty()
-                    && (!snapshot.fallback_recent.is_empty() || !snapshot.staging_new.is_empty());
+                    && !has_topic
+                    && has_ungrouped;
                 self.smart_loading = false;
                 self.smart_refreshing = refreshing || needs_catchup;
                 if self.smart_cache_enabled && !self.is_demo {
                     save_cached_snapshot(&snapshot);
                 }
-                let prev_grouped_keys: HashSet<String> = self
+                let prev_grouped_keys = self
                     .smart_snapshot
                     .as_ref()
-                    .map(|snap| {
-                        snap.groups
-                            .iter()
-                            .flat_map(|g| g.sessions.iter().map(|m| m.key.clone()))
-                            .collect()
-                    })
+                    .map(snapshot_topic_keys)
                     .unwrap_or_default();
+                let new_grouped_keys = snapshot_topic_keys(&snapshot);
                 let promoted_recent_key: Option<String> = self
                     .recent_created_keys
                     .iter()
-                    .find(|k| {
-                        !prev_grouped_keys.contains(*k)
-                            && snapshot
-                                .groups
-                                .iter()
-                                .any(|g| g.sessions.iter().any(|m| &m.key == *k))
-                    })
+                    .find(|k| !prev_grouped_keys.contains(*k) && new_grouped_keys.contains(*k))
                     .cloned();
                 self.smart_snapshot = Some(snapshot);
                 if needs_catchup {
@@ -2238,18 +2838,41 @@ impl AppState {
                     let active_key = self
                         .panes
                         .get(self.active_pane_idx)
-                        .map(|p| p.session_key.as_str());
+                        .map(|p| p.session_key.clone());
                     let cur_sel = self.selected_session_key();
-                    let keep_promoted = promoted_recent_key
+                    let mut keep_promoted = promoted_recent_key
                         .as_deref()
-                        .filter(|pk| active_key == Some(*pk) || cur_sel.as_deref() == Some(*pk));
-                    if keep_promoted.is_some() {
+                        .filter(|pk| {
+                            active_key.as_deref() == Some(*pk) || cur_sel.as_deref() == Some(*pk)
+                        })
+                        .map(str::to_string);
+                    if keep_promoted.is_none() {
+                        keep_promoted = cur_sel.clone().filter(|k| {
+                            new_grouped_keys.contains(k) && !prev_grouped_keys.contains(k)
+                        });
+                    }
+                    if let Some(pk) = keep_promoted.as_deref() {
                         self.scroll_to_selected = true;
+                        if let Some(snap) = self.smart_snapshot.as_ref() {
+                            if let Some(section_id) = snap.section_id_for_key(pk) {
+                                self.smart_section_collapsed
+                                    .insert(section_id.clone(), false);
+                                let position = snap
+                                    .section_members_for_id(&section_id)
+                                    .iter()
+                                    .position(|m| m.key == pk);
+                                if position.is_some_and(|pos| {
+                                    pos >= corral_core::smartlist::SMART_GROUP_PREVIEW_LIMIT
+                                }) {
+                                    self.smart_expanded_full_groups.insert(section_id);
+                                }
+                            }
+                        }
                     }
                     if was_none {
-                        self.rebuild_rows_without_animation(keep_promoted);
+                        self.rebuild_rows_without_animation(keep_promoted.as_deref());
                     } else {
-                        self.rebuild_rows(keep_promoted);
+                        self.rebuild_rows(keep_promoted.as_deref());
                     }
                 }
                 self.dirty = true;
@@ -2328,6 +2951,16 @@ impl AppState {
                 if self.advance_sidebar_animation_at(now) {
                     changed = true;
                 }
+                if self.notifications.advance(now) {
+                    changed = true;
+                }
+                if !self.is_demo
+                    && self
+                        .notifications
+                        .poll_settled_aborts(&self.data.sessions, now_epoch(), now)
+                {
+                    changed = true;
+                }
                 for p in &mut self.panes {
                     if let Some((loc_idx, started_at)) = p.hud_locating {
                         if now.duration_since(started_at).as_secs_f64() >= 25.0 {
@@ -2390,18 +3023,32 @@ impl AppState {
                 effects.push(Effect::CheckConversationFreshness);
                 self.dirty = true;
             }
-            Action::ChatSendFailed { key, text, error } => {
+            Action::ChatSendFailed {
+                key,
+                opt_id,
+                text,
+                error,
+            } => {
                 for p in &mut self.panes {
                     if p.session_key == key {
                         p.chat_sending = false;
                         p.chat_streaming_text.clear();
                         p.chat_stream_anchor_prompt = None;
                         p.chat_working_status = None;
-                        if let Some(pos) = p
-                            .chat_optimistic_msgs
-                            .iter()
-                            .rposition(|m| m.text.trim() == text.trim())
-                        {
+                        let pos = if opt_id != 0 {
+                            p.chat_optimistic_msgs.iter().rposition(|m| m.id == opt_id)
+                        } else {
+                            None
+                        }
+                        .or_else(|| {
+                            p.chat_optimistic_msgs.iter().rposition(|m| {
+                                corral_core::chat_projection::user_echo_matches_persisted(
+                                    &m.message.text,
+                                    &text,
+                                )
+                            })
+                        });
+                        if let Some(pos) = pos {
                             p.chat_optimistic_msgs.remove(pos);
                         }
                     }
@@ -2447,50 +3094,59 @@ impl AppState {
                 if let Some(Modal::ModelPicker {
                     session_key,
                     models,
+                    model_filter,
                     model_cursor,
                     effort_cursor,
+                    column,
                     current_model,
                     current_effort,
                     ..
                 }) = self.modals.last_mut()
                 {
                     if session_key == &key {
-                        let prev_selected_id = models.get(*model_cursor).map(|m| m.id.clone());
-                        let prev_selected_eff = models
-                            .get(*model_cursor)
+                        let prev_filtered = filtered_model_indices(models, model_filter);
+                        let prev_model_idx = prev_filtered.get(*model_cursor).copied();
+                        let prev_selected_id = prev_model_idx
+                            .and_then(|mi| models.get(mi))
+                            .map(|m| m.id.clone());
+                        let prev_selected_eff = prev_model_idx
+                            .and_then(|mi| models.get(mi))
                             .and_then(|m| m.efforts.get(*effort_cursor).cloned());
                         if !fresh_models.is_empty() {
                             *models = fresh_models;
                         }
                         *current_model = fresh_model.clone();
                         *current_effort = fresh_effort.clone();
+                        let new_filtered = filtered_model_indices(models, model_filter);
                         let anchor_model = prev_selected_id.or(fresh_model);
                         *model_cursor = anchor_model
                             .as_deref()
                             .and_then(|am| {
-                                models.iter().position(|m| {
-                                    crate::app::chat_features::SessionModelInfo::matches_option(
-                                        m, am,
-                                    )
-                                })
-                            })
-                            .unwrap_or_else(|| (*model_cursor).min(models.len().saturating_sub(1)));
-                        let anchor_eff = prev_selected_eff.or(fresh_effort);
-                        let eff_len = models.get(*model_cursor).map_or(0, |m| m.efforts.len());
-                        *effort_cursor = anchor_eff
-                            .as_deref()
-                            .and_then(|ae| {
-                                models.get(*model_cursor).and_then(|m| {
-                                    m.efforts.iter().position(|e| e.eq_ignore_ascii_case(ae))
+                                new_filtered.iter().position(|&mi| {
+                                    models.get(mi).is_some_and(|m| {
+                                        crate::app::chat_features::SessionModelInfo::matches_option(
+                                            m, am,
+                                        )
+                                    })
                                 })
                             })
                             .unwrap_or_else(|| {
-                                if eff_len > 0 {
-                                    (*effort_cursor).min(eff_len - 1)
-                                } else {
-                                    0
-                                }
+                                (*model_cursor).min(new_filtered.len().saturating_sub(1))
                             });
+                        let new_model_idx = new_filtered.get(*model_cursor).copied();
+                        *effort_cursor = sync_effort_cursor(
+                            models,
+                            new_model_idx,
+                            prev_selected_eff.as_deref(),
+                            current_effort.as_deref(),
+                            *effort_cursor,
+                        );
+                        if new_model_idx
+                            .and_then(|mi| models.get(mi))
+                            .is_none_or(|m| m.efforts.is_empty())
+                        {
+                            *column = 0;
+                        }
                     }
                 }
                 self.dirty = true;
@@ -2552,6 +3208,77 @@ impl AppState {
             _ => {}
         }
         effects
+    }
+
+    /// Navigates from a clicked notification banner to the target session, clearing
+    /// conflicting filters and expanding any collapsed Smart section, Older bucket,
+    /// or split group so the target row is visible, selected, opened, and focused.
+    pub fn jump_to_notification_session(&mut self, session_key: &str, effects: &mut Vec<Effect>) {
+        let Some(session) = self.lookup_session(session_key).cloned() else {
+            self.status_toast = Some(self.lang.notification_session_missing().into());
+            self.dirty = true;
+            return;
+        };
+        if self.tombstones.contains(session_key) {
+            self.status_toast = Some(self.lang.notification_session_missing().into());
+            self.dirty = true;
+            return;
+        }
+        let visible: HashSet<String> = self
+            .visible_session_entries()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        if !visible.contains(session_key) {
+            if !self.filter_query.is_empty() {
+                self.filter_query.clear();
+            }
+            if !self.runtime_filters.is_empty() && !self.runtime_filters.contains(&session.runtime)
+            {
+                self.runtime_filters.clear();
+            }
+            if !self.project_filters.is_empty() && !self.session_matches_project_filter(&session) {
+                self.project_filters.clear();
+            }
+            if self.quick_filter != QuickFilterMode::Off {
+                self.quick_filter = QuickFilterMode::Off;
+            }
+        }
+        if self.is_smart_mode_active() {
+            if let Some(section_id) = self
+                .smart_snapshot
+                .as_ref()
+                .and_then(|snap| snap.section_id_for_key(session_key))
+            {
+                self.smart_section_collapsed
+                    .insert(section_id.clone(), false);
+                self.smart_expanded_full_groups.insert(section_id);
+            }
+        }
+        if let Some(g) = self
+            .data
+            .groups
+            .iter_mut()
+            .find(|g| g.members.iter().any(|m| m == session_key))
+        {
+            if g.collapsed {
+                g.collapsed = false;
+                if !self.read_only {
+                    effects.push(Effect::SetGroupCollapsed {
+                        group_id: g.group_id.clone(),
+                        collapsed: false,
+                    });
+                }
+            }
+        }
+        self.older_expanded = true;
+        self.scroll_to_selected = true;
+        self.rebuild_rows(Some(session_key));
+        self.open_session_or_group(session_key, true);
+        self.base_focus = BaseFocus::Pane(self.active_pane_idx);
+        self.flush_visible_read_acks();
+        self.collect_missing_pane_effects(effects);
+        self.dirty = true;
     }
 }
 
@@ -2712,4 +3439,72 @@ pub fn derive_corral_id(runtime: &str, session_id: &str) -> String {
         suffix.push(CROCKFORD[((value >> shift) & 0x1F) as usize] as char);
     }
     format!("{rt}:{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_reloaded_rehydrates_missing_tmux_name_and_adopts_new_name() {
+        let (ws, convs, ansi) = crate::infra::data::build_demo_workspace();
+        let mut installed = HashMap::new();
+        installed.insert("pi".to_string(), true);
+        let mut app = AppState::new(
+            ws,
+            Palette::dark(),
+            convs,
+            Some(ansi),
+            1.0,
+            installed,
+            true,
+            true,
+        );
+        let key = "pi:rehydrate-test".to_string();
+        let mut item = crate::infra::data::SessionItem {
+            key: key.clone(),
+            runtime: "pi".into(),
+            id: "rehydrate-test".into(),
+            path: "/tmp/rehydrate.jsonl".into(),
+            project_label: "proj".into(),
+            cwd: "/tmp/proj".into(),
+            title: "Rehydrate".into(),
+            mtime: 100.0,
+            live: true,
+            hosted_tmux_name: None,
+            loop_count: None,
+            first_user_msg: String::new(),
+            last_user_msg: String::new(),
+            last_agent_msg: String::new(),
+            status_tag: String::new(),
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
+            dot: AttentionDot::None,
+            needs_attention: false,
+            delegated_run: None,
+        };
+        app.data.sessions.insert(key.clone(), item.clone());
+        app.data.order.insert(0, key.clone());
+        app.open_single_pane(&key, false);
+        assert_eq!(app.panes[0].tmux_name, None);
+        assert!(app.is_pane_external_readonly(0));
+
+        // 1. Hosted binding appears in reloaded workspace -> open pane re-hydrates automatically.
+        let mut reload1 = app.data.clone();
+        item.hosted_tmux_name = Some("corral-pi-pane1".into());
+        reload1.sessions.insert(key.clone(), item.clone());
+        app.update(Action::WorkspaceReloaded(reload1));
+        assert_eq!(app.panes[0].tmux_name.as_deref(), Some("corral-pi-pane1"));
+        assert!(!app.is_pane_external_readonly(0));
+
+        // 2. Hosted pane restarts under a new tmux name -> open pane adopts it instead of clearing.
+        let mut reload2 = app.data.clone();
+        item.hosted_tmux_name = Some("corral-pi-pane2".into());
+        reload2.sessions.insert(key.clone(), item);
+        app.update(Action::WorkspaceReloaded(reload2));
+        assert_eq!(app.panes[0].tmux_name.as_deref(), Some("corral-pi-pane2"));
+        assert!(!app.is_pane_external_readonly(0));
+    }
 }

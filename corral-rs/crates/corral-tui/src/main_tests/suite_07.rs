@@ -566,9 +566,12 @@ fn chat_empty_art_disappears_for_optimistic_streaming_and_history() {
 
     draw_art_present(&mut app, &mut term, true);
 
-    app.panes[0]
-        .chat_optimistic_msgs
-        .push(data::ConversationMessage::text_only("user", "hello", None));
+    app.panes[0].push_optimistic_message(
+        data::ConversationMessage::text_only("user", "hello", None),
+        0,
+        0,
+        true,
+    );
     draw_art_present(&mut app, &mut term, false);
     app.panes[0].chat_optimistic_msgs.clear();
     draw_art_present(&mut app, &mut term, true);
@@ -1190,6 +1193,10 @@ fn chat_question_panel_multi_question_flow_and_submit() {
             status_tag: String::new(),
             dot: data::AttentionDot::Waiting,
             needs_attention: true,
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             delegated_run: None,
         },
     );
@@ -1513,6 +1520,10 @@ fn chat_question_non_answerable_runtime_shows_tui_hint() {
             status_tag: String::new(),
             dot: data::AttentionDot::Waiting,
             needs_attention: true,
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             delegated_run: None,
         },
     );
@@ -1562,4 +1573,86 @@ fn chat_question_non_answerable_runtime_shows_tui_hint() {
     assert!(effects
         .iter()
         .all(|e| !matches!(e, Effect::AnswerChatQuestion { .. })));
+}
+
+#[test]
+fn live_stream_events_update_chat_draft_reload_on_complete_and_clear() {
+    let mut app = make_demo_app();
+    let key = test_insert_empty_session(&mut app, "opencode", "ses_stream_test");
+    app.open_single_pane(&key, false);
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.pending_convs.clear();
+
+    // 1. replace sets draft text and marks dirty
+    let eff1 = app.update(Action::LiveStreamEvent {
+        key: key.clone(),
+        payload: serde_json::json!({
+            "op": "replace",
+            "stream_id": "s1",
+            "rev": 1,
+            "text": "Hello ",
+            "complete": false
+        }),
+    });
+    assert_eq!(app.panes[0].chat_streaming_text, "Hello ");
+    assert!(app.dirty);
+    assert!(eff1.is_empty());
+
+    // 2. delta appends text; complete=true triggers LoadConversation
+    let eff2 = app.update(Action::LiveStreamEvent {
+        key: key.clone(),
+        payload: serde_json::json!({
+            "op": "delta",
+            "stream_id": "s1",
+            "rev": 2,
+            "delta": "OpenCode!",
+            "complete": true
+        }),
+    });
+    assert_eq!(app.panes[0].chat_streaming_text, "Hello OpenCode!");
+    assert!(
+        eff2.iter()
+            .any(|e| matches!(e, Effect::LoadConversation(s) if s.key == key)),
+        "expected LoadConversation on complete=true, got {eff2:?}"
+    );
+
+    // 3. clear removes transient draft
+    app.update(Action::LiveStreamEvent {
+        key: key.clone(),
+        payload: serde_json::json!({
+            "op": "clear",
+            "stream_id": "s1"
+        }),
+    });
+    assert!(app.panes[0].chat_streaming_text.is_empty());
+
+    // 4. Persisted reply suppresses duplicate streaming replace
+    app.conversations.insert(
+        key.clone(),
+        vec![
+            data::ConversationMessage::text_only("user", "hi", None),
+            data::ConversationMessage::text_only("assistant", "Hello OpenCode!", None),
+        ],
+    );
+    app.pending_convs.clear();
+    let eff4 = app.update(Action::LiveStreamEvent {
+        key: key.clone(),
+        payload: serde_json::json!({
+            "op": "replace",
+            "stream_id": "s1",
+            "rev": 3,
+            "text": "Hello OpenCode!",
+            "complete": false
+        }),
+    });
+    assert!(app.panes[0].chat_streaming_text.is_empty());
+    assert!(eff4.is_empty());
+
+    // 5. Turn activity triggers LoadConversation for open chat pane
+    let eff5 = app.update(Action::LiveStreamTurnActivity { key: key.clone() });
+    assert!(
+        eff5.iter()
+            .any(|e| matches!(e, Effect::LoadConversation(s) if s.key == key)),
+        "expected LoadConversation on LiveStreamTurnActivity, got {eff5:?}"
+    );
 }

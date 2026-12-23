@@ -70,6 +70,7 @@ def empty_state(now: float | None = None) -> dict[str, Any]:
         "groups": {},
         "group_redirects": {},
         "group_order": [],
+        "section_order": [],
         "member_order": {},
         "order_rebased_at": 0.0,
         "assignments": {},
@@ -122,6 +123,14 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
             if clean_items:
                 norm_members[bucket] = clean_items
         out["member_order"] = norm_members
+    raw_section_order = raw.get("section_order")
+    if isinstance(raw_section_order, list):
+        seen_s: set[str] = set()
+        out["section_order"] = [
+            sid
+            for item in raw_section_order
+            if isinstance(item, str) and (sid := item.strip()) and not (sid in seen_s or seen_s.add(sid))
+        ]
     out["order_rebased_at"] = float(raw.get("order_rebased_at") or 0.0)
     out["assignments"] = dict(raw.get("assignments") or {}) if isinstance(raw.get("assignments"), dict) else {}
     out["unassigned_since"] = (

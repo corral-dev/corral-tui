@@ -4,7 +4,7 @@ use crate::app::modal::{
     ActionChoice, Modal, NewSessionModalState, PluginRow, PluginRowKind, SearchHit,
 };
 use crate::app::state::sidebar::head_truncate_path;
-use crate::app::state::{filtered_projects, AppState};
+use crate::app::state::{filtered_model_indices, filtered_projects, AppState};
 use crate::core::theme::{runtime_color, runtime_display_name, runtime_label_style};
 use crate::infra::data::{format_relative_time_lang, now_epoch, PaneViewMode, ToolCallItem};
 use crate::ui::{fill_rect, fit_cell, highlighted_spans, truncate_ellipsis};
@@ -24,6 +24,7 @@ fn visible_items(count: usize, cursor: usize, capacity: usize) -> std::ops::Rang
 fn modal_block(border_fg: Color, bg: Color) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_fg).bg(bg))
         .style(Style::default().bg(bg))
 }
@@ -104,8 +105,10 @@ pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState, modal: &M
         Modal::ModelPicker {
             runtime,
             models,
+            model_filter,
             model_cursor,
             effort_cursor,
+            column,
             current_model,
             current_effort,
             ..
@@ -115,10 +118,39 @@ pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState, modal: &M
             app,
             runtime,
             models,
+            model_filter,
             *model_cursor,
             *effort_cursor,
+            *column,
             current_model.as_deref(),
             current_effort.as_deref(),
+        ),
+        Modal::CocoMemory {
+            records,
+            query,
+            cursor,
+            status,
+        } => render_coco_memory_modal(frame, area, app, records, query, *cursor, status),
+        Modal::CocoJobs {
+            jobs,
+            cursor,
+            status,
+        } => render_coco_jobs_modal(frame, area, app, jobs, *cursor, status),
+        Modal::ImageViewer {
+            session_key,
+            session_cwd,
+            raw_ref,
+            display_name,
+            open_path,
+        } => render_image_viewer_modal(
+            frame,
+            area,
+            app,
+            session_key,
+            session_cwd,
+            raw_ref,
+            display_name,
+            open_path.as_deref(),
         ),
     }
 }
@@ -175,7 +207,7 @@ fn render_search_modal(
     let rect = Rect::new(x, y, w, h);
     app.hits.modal_rect = rect;
 
-    let block = modal_block(pal.muted, pal.panel);
+    let block = modal_block(pal.rule, pal.surface);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
 
@@ -247,7 +279,7 @@ fn render_search_modal(
         format!(" {count_info} {match_noun} matched{pos_info}{prog_info} · Enter open · Esc close");
     lines.push(Line::from(Span::styled(
         fit_cell(&truncate_ellipsis(&sub, iw), iw),
-        Style::default().fg(pal.muted).bg(pal.surface),
+        Style::default().fg(pal.muted).bg(pal.footer_bg),
     )));
 
     let now = now_epoch();
@@ -270,7 +302,11 @@ fn render_search_modal(
             continue;
         };
         let focused = i == cursor;
-        let bg = if focused { pal.selection_bg } else { pal.panel };
+        let bg = if focused {
+            pal.selection_bg
+        } else {
+            pal.surface
+        };
         let rail = if focused { "▎" } else { " " };
         let rt_lbl = runtime_display_name(&s.runtime);
         let prefix = format!("{rt_lbl} · {}: ", truncate_ellipsis(&s.project_label, 16));
@@ -362,7 +398,7 @@ fn render_search_modal(
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .style(Style::default().bg(pal.panel)),
+            .style(Style::default().bg(pal.surface)),
         rect,
     );
 }
@@ -385,11 +421,11 @@ fn render_new_session_modal(
     let rect = Rect::new(x, y, w, h);
     app.hits.modal_rect = rect;
 
-    let block = modal_block(pal.muted, pal.panel);
+    let block = modal_block(pal.rule, pal.surface);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
 
-    fill_rect(frame.buffer_mut(), rect, pal.foreground, pal.panel);
+    fill_rect(frame.buffer_mut(), rect, pal.foreground, pal.surface);
     frame.render_widget(block, rect);
 
     if ns.custom_dir_mode {
@@ -413,7 +449,7 @@ fn render_new_session_modal(
                 fit_cell(&format!(" {}", app.lang.open_directory_title()), iw),
                 Style::default()
                     .fg(pal.foreground)
-                    .bg(pal.pane_active)
+                    .bg(pal.footer_bg)
                     .add_modifier(Modifier::BOLD),
             ))),
             vchunks[0],
@@ -429,14 +465,14 @@ fn render_new_session_modal(
             app.hits.modal_cursor = None;
         }
         let path_bg = if focus_in_tree {
-            pal.surface
+            pal.panel
         } else {
             pal.primary_muted
         };
         let mut body = vec![
             Line::from(Span::styled(
                 " Enter folder path (supports ~) or browse below:",
-                Style::default().fg(pal.muted).bg(pal.panel),
+                Style::default().fg(pal.muted).bg(pal.surface),
             )),
             Line::from(vec![
                 Span::styled(
@@ -458,7 +494,7 @@ fn render_new_session_modal(
         if let Some(ref err) = ns.custom_dir_error {
             body.push(Line::from(Span::styled(
                 fit_cell(&format!(" ⚠ {err}"), iw),
-                Style::default().fg(pal.error).bg(pal.panel),
+                Style::default().fg(pal.error).bg(pal.surface),
             )));
         }
         let tree_start_row = body.len() as u16;
@@ -489,11 +525,11 @@ fn render_new_session_modal(
                     } else if is_cur {
                         pal.split_active
                     } else {
-                        pal.panel
+                        pal.surface
                     };
                     let rail = if is_cur && focus_in_tree { "▎" } else { " " };
                     let indent = "  ".repeat(entry.depth.min(6));
-                    let arrow = if entry.expanded { "▼ " } else { "▶ " };
+                    let arrow = if entry.expanded { "▾ " } else { "▸ " };
                     let row_txt = format!("{indent}{arrow}{}", entry.name);
                     body.push(Line::from(vec![
                         Span::styled(rail, Style::default().fg(pal.primary).bg(bg)),
@@ -516,7 +552,7 @@ fn render_new_session_modal(
             }
         }
         frame.render_widget(
-            Paragraph::new(body).style(Style::default().bg(pal.panel)),
+            Paragraph::new(body).style(Style::default().bg(pal.surface)),
             vchunks[1],
         );
         frame.render_widget(
@@ -528,7 +564,7 @@ fn render_new_session_modal(
                     ),
                     iw,
                 ),
-                Style::default().fg(pal.muted).bg(pal.surface),
+                Style::default().fg(pal.muted).bg(pal.footer_bg),
             ))),
             vchunks[2],
         );
@@ -601,7 +637,7 @@ fn render_new_session_modal(
             fit_cell(&format!(" {}", app.lang.new_session()), iw),
             Style::default()
                 .fg(pal.foreground)
-                .bg(pal.pane_active)
+                .bg(pal.footer_bg)
                 .add_modifier(Modifier::BOLD),
         ))),
         r_title,
@@ -613,10 +649,10 @@ fn render_new_session_modal(
                 " Quick Start (Click or Tab · Right-click/Del to remove)",
                 iw,
             ),
-            Style::default().fg(pal.muted).bg(pal.panel),
+            Style::default().fg(pal.muted).bg(pal.surface),
         ))];
         for (row_idx, row_items) in qs_rows.iter().enumerate() {
-            let mut spans = vec![Span::styled(" ", Style::default().bg(pal.panel))];
+            let mut spans = vec![Span::styled(" ", Style::default().bg(pal.surface))];
             let mut used = 1usize;
             let row_y = r_qs.y + 1 + row_idx as u16;
             for (col_idx, &(i, combo)) in row_items.iter().enumerate() {
@@ -629,7 +665,7 @@ fn render_new_session_modal(
                 let bg = if ns.quick_cursor == Some(i) {
                     pal.selection_bg
                 } else {
-                    pal.surface
+                    pal.panel
                 };
                 let prefix = format!(" {rt_lbl}");
                 let sep = " · ";
@@ -642,7 +678,7 @@ fn render_new_session_modal(
                     prefix,
                     runtime_label_style(&combo.runtime_id, pal.is_dark).bg(bg),
                 ));
-                spans.push(Span::styled(sep, Style::default().fg(pal.muted).bg(bg)));
+                spans.push(Span::styled(sep, Style::default().fg(pal.dim).bg(bg)));
                 spans.push(Span::styled(
                     format!("{proj_txt} "),
                     Style::default()
@@ -651,7 +687,7 @@ fn render_new_session_modal(
                         .add_modifier(Modifier::BOLD),
                 ));
                 if col_idx + 1 < row_items.len() {
-                    spans.push(Span::styled("  ", Style::default().bg(pal.panel)));
+                    spans.push(Span::styled("  ", Style::default().bg(pal.surface)));
                 }
                 used += col_w + QS_COL_GAP;
             }
@@ -659,7 +695,7 @@ fn render_new_session_modal(
         }
         qs_lines.push(Line::from(Span::styled(
             format!(" {}", "─".repeat(iw.saturating_sub(2))),
-            Style::default().fg(pal.muted).bg(pal.panel),
+            Style::default().fg(pal.rule).bg(pal.surface),
         )));
         frame.render_widget(Paragraph::new(qs_lines), r_qs);
     }
@@ -681,7 +717,7 @@ fn render_new_session_modal(
     let filter_bg = if left_active {
         pal.primary_muted
     } else {
-        pal.surface
+        pal.panel
     };
     let filter_label_fg = if left_active { pal.primary } else { pal.muted };
     if left_active {
@@ -740,7 +776,7 @@ fn render_new_session_modal(
         } else if is_selected {
             pal.split_active
         } else {
-            pal.panel
+            pal.surface
         };
         let marker = if is_focused {
             "▎ "
@@ -779,11 +815,7 @@ fn render_new_session_modal(
             Span::styled(
                 cwd_txt,
                 Style::default()
-                    .fg(if is_focused {
-                        pal.foreground
-                    } else {
-                        pal.muted
-                    })
+                    .fg(if is_focused { pal.soft } else { pal.muted })
                     .bg(bg),
             ),
         ]));
@@ -798,7 +830,7 @@ fn render_new_session_modal(
         } else if open_selected {
             pal.split_active
         } else {
-            pal.surface
+            pal.panel
         };
         let marker = if open_focused {
             "▎"
@@ -830,11 +862,11 @@ fn render_new_session_modal(
     let right_hdr_bg = if right_active {
         pal.primary_muted
     } else {
-        pal.surface
+        pal.panel
     };
     let right_hdr_fg = if right_active { pal.primary } else { pal.muted };
     let mut right_lines = vec![Line::from(vec![
-        Span::styled("│", Style::default().fg(pal.muted).bg(right_hdr_bg)),
+        Span::styled("│", Style::default().fg(pal.rule).bg(right_hdr_bg)),
         Span::styled(
             fit_cell(" Assistant", right_w.saturating_sub(1)),
             Style::default()
@@ -863,7 +895,7 @@ fn render_new_session_modal(
         } else if is_selected {
             pal.split_active
         } else {
-            pal.panel
+            pal.surface
         };
         let marker = if is_focused {
             "▎ "
@@ -879,7 +911,7 @@ fn render_new_session_modal(
         let name = runtime_display_name(rt);
         let tail_avail = right_w.saturating_sub(1 + 2 + name.width());
         right_lines.push(Line::from(vec![
-            Span::styled("│", Style::default().fg(pal.muted).bg(pal.panel)),
+            Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
             Span::styled(
                 marker,
                 Style::default()
@@ -893,10 +925,10 @@ fn render_new_session_modal(
     }
     while right_lines.len() < cols[1].height as usize {
         right_lines.push(Line::from(vec![
-            Span::styled("│", Style::default().fg(pal.muted).bg(pal.panel)),
+            Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
             Span::styled(
                 fit_cell("", right_w.saturating_sub(1)),
-                Style::default().bg(pal.panel),
+                Style::default().bg(pal.surface),
             ),
         ]));
     }
@@ -908,7 +940,7 @@ fn render_new_session_modal(
                 fit_cell(&format!(" ⚠ {err}"), iw),
                 Style::default()
                     .fg(pal.error)
-                    .bg(pal.panel)
+                    .bg(pal.surface)
                     .add_modifier(Modifier::BOLD),
             ))),
             r_err,
@@ -923,7 +955,7 @@ fn render_new_session_modal(
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             fit_cell(&truncate_ellipsis(footer_hint, iw), iw),
-            Style::default().fg(pal.muted).bg(pal.surface),
+            Style::default().fg(pal.muted).bg(pal.footer_bg),
         ))),
         r_foot,
     );
@@ -944,7 +976,7 @@ fn render_actions_modal(
     let rect = Rect::new(x, y, w, h);
     app.hits.modal_rect = rect;
 
-    let block = modal_block(pal.muted, pal.panel);
+    let block = modal_block(pal.rule, pal.surface);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
 
@@ -952,7 +984,7 @@ fn render_actions_modal(
         fit_cell(&format!(" {}", app.lang.session_actions_title()), iw),
         Style::default()
             .fg(pal.foreground)
-            .bg(pal.pane_active)
+            .bg(pal.footer_bg)
             .add_modifier(Modifier::BOLD),
     ))];
 
@@ -966,7 +998,11 @@ fn render_actions_modal(
             ));
         }
         let focused = i == cursor;
-        let bg = if focused { pal.selection_bg } else { pal.panel };
+        let bg = if focused {
+            pal.selection_bg
+        } else {
+            pal.surface
+        };
         let rail = if focused { "▎" } else { " " };
         let inner_w = iw.saturating_sub(1);
         match ch {
@@ -975,7 +1011,7 @@ fn render_actions_modal(
                     fit_cell(&format!(" {title}"), iw),
                     Style::default()
                         .fg(pal.muted)
-                        .bg(pal.surface)
+                        .bg(pal.panel)
                         .add_modifier(Modifier::BOLD),
                 )));
             }
@@ -1131,7 +1167,7 @@ fn render_actions_modal(
 
     lines.push(Line::from(Span::styled(
         fit_cell(" ↑/↓ Select · Enter Confirm · Esc Cancel", iw),
-        Style::default().fg(pal.muted).bg(pal.surface),
+        Style::default().fg(pal.muted).bg(pal.footer_bg),
     )));
 
     frame.render_widget(Clear, rect);
@@ -1153,7 +1189,7 @@ fn render_delete_modal(
     let rect = Rect::new(x, y, w, h);
     app.hits.modal_rect = rect;
 
-    let block = modal_block(pal.error, pal.panel);
+    let block = modal_block(pal.error, pal.surface);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
 
@@ -1194,25 +1230,25 @@ fn render_delete_modal(
         )),
         Line::from(Span::styled(
             fit_cell("", iw),
-            Style::default().bg(pal.panel),
+            Style::default().bg(pal.surface),
         )),
         Line::from(Span::styled(
             fit_cell(&truncate_ellipsis(&prompt, iw), iw),
-            Style::default().fg(pal.foreground).bg(pal.panel),
+            Style::default().fg(pal.foreground).bg(pal.surface),
         )),
         Line::from(Span::styled(
             fit_cell(" Hosted processes will be stopped. Cannot be undone.", iw),
-            Style::default().fg(pal.muted).bg(pal.panel),
+            Style::default().fg(pal.muted).bg(pal.surface),
         )),
         Line::from(Span::styled(
             fit_cell("", iw),
-            Style::default().bg(pal.panel),
+            Style::default().bg(pal.surface),
         )),
         Line::from(Span::styled(
             fit_cell(" Press 'x' to confirm · Esc or click outside to cancel", iw),
             Style::default()
                 .fg(pal.warning)
-                .bg(pal.surface)
+                .bg(pal.footer_bg)
                 .add_modifier(Modifier::BOLD),
         )),
     ];
@@ -1242,7 +1278,7 @@ fn render_plugins_modal(
     let rect = Rect::new(x, y, w, h);
     app.hits.modal_rect = rect;
 
-    let block = modal_block(pal.muted, pal.panel);
+    let block = modal_block(pal.rule, pal.surface);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
 
@@ -1250,7 +1286,7 @@ fn render_plugins_modal(
         fit_cell(&format!(" {}", app.lang.plugins_title()), iw),
         Style::default()
             .fg(pal.foreground)
-            .bg(pal.pane_active)
+            .bg(pal.footer_bg)
             .add_modifier(Modifier::BOLD),
     ))];
 
@@ -1258,7 +1294,7 @@ fn render_plugins_modal(
     if rows.is_empty() {
         lines.push(Line::from(Span::styled(
             fit_cell("  No plugins found", iw),
-            Style::default().fg(pal.muted).bg(pal.panel),
+            Style::default().fg(pal.muted).bg(pal.surface),
         )));
     } else {
         for (offset, i) in visible_items(rows.len(), cursor, max_items).enumerate() {
@@ -1268,7 +1304,11 @@ fn render_plugins_modal(
                 i,
             ));
             let focused = i == cursor;
-            let bg = if focused { pal.selection_bg } else { pal.panel };
+            let bg = if focused {
+                pal.selection_bg
+            } else {
+                pal.surface
+            };
             let rail = if focused { "▎" } else { " " };
             let (state_mark, state_fg, kind_badge) = match row.kind {
                 PluginRowKind::Installed => (
@@ -1319,7 +1359,7 @@ fn render_plugins_modal(
     while lines.len() + 2 < inner.height as usize {
         lines.push(Line::from(Span::styled(
             fit_cell("", iw),
-            Style::default().bg(pal.panel),
+            Style::default().bg(pal.surface),
         )));
     }
 
@@ -1330,7 +1370,7 @@ fn render_plugins_modal(
     };
     lines.push(Line::from(Span::styled(
         fit_cell(&format!(" {status}"), iw),
-        Style::default().fg(status_fg).bg(pal.surface),
+        Style::default().fg(status_fg).bg(pal.panel),
     )));
     let can_open_quotas = rows.get(cursor).is_some_and(|row| {
         row.kind == PluginRowKind::Installed
@@ -1344,14 +1384,14 @@ fn render_plugins_modal(
     };
     lines.push(Line::from(Span::styled(
         fit_cell(&truncate_ellipsis(hints_str, iw), iw),
-        Style::default().fg(pal.muted).bg(pal.surface),
+        Style::default().fg(pal.muted).bg(pal.footer_bg),
     )));
 
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .style(Style::default().bg(pal.panel)),
+            .style(Style::default().bg(pal.surface)),
         rect,
     );
 }
@@ -1366,7 +1406,7 @@ fn render_agent_picker(frame: &mut Frame, area: Rect, app: &mut AppState, cursor
     let rect = Rect::new(rx, anchor.y + 1, w, h);
     app.hits.modal_rect = rect;
 
-    let block = modal_block(pal.muted, pal.panel);
+    let block = modal_block(pal.rule, pal.surface);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
 
@@ -1379,7 +1419,11 @@ fn render_agent_picker(frame: &mut Frame, area: Rect, app: &mut AppState, cursor
     if visible.contains(&0) {
         let selected = app.runtime_filters.is_empty();
         let focused = cursor == 0;
-        let bg = if focused { pal.selection_bg } else { pal.panel };
+        let bg = if focused {
+            pal.selection_bg
+        } else {
+            pal.surface
+        };
         let mark = if selected { "✓ " } else { "  " };
         app.hits
             .modal_item_rects
@@ -1399,7 +1443,11 @@ fn render_agent_picker(frame: &mut Frame, area: Rect, app: &mut AppState, cursor
         let rt = &runtimes[item_idx - 1];
         let selected = app.runtime_filters.contains(*rt);
         let focused = item_idx == cursor;
-        let bg = if focused { pal.selection_bg } else { pal.panel };
+        let bg = if focused {
+            pal.selection_bg
+        } else {
+            pal.surface
+        };
         let mark = if selected { "✓ " } else { "  " };
         app.hits.modal_item_rects.push((
             Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
@@ -1415,14 +1463,14 @@ fn render_agent_picker(frame: &mut Frame, area: Rect, app: &mut AppState, cursor
     }
     lines.push(Line::from(Span::styled(
         fit_cell(" Click/Space · Esc close", iw),
-        Style::default().fg(pal.muted).bg(pal.surface),
+        Style::default().fg(pal.muted).bg(pal.footer_bg),
     )));
 
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .style(Style::default().bg(pal.panel)),
+            .style(Style::default().bg(pal.surface)),
         rect,
     );
 }
@@ -1449,7 +1497,7 @@ fn render_project_picker(
     let rect = Rect::new(rx, anchor.y + 1, w, h);
     app.hits.modal_rect = rect;
 
-    let block = modal_block(pal.muted, pal.panel);
+    let block = modal_block(pal.rule, pal.surface);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
 
@@ -1477,7 +1525,11 @@ fn render_project_picker(
     ]));
     for (row_i, item_idx) in visible.enumerate() {
         let focused = item_idx == clamped_cursor;
-        let bg = if focused { pal.selection_bg } else { pal.panel };
+        let bg = if focused {
+            pal.selection_bg
+        } else {
+            pal.surface
+        };
         app.hits.modal_item_rects.push((
             Rect::new(inner.x, inner.y + 1 + row_i as u16, inner.width, 1),
             item_idx,
@@ -1522,14 +1574,14 @@ fn render_project_picker(
     };
     lines.push(Line::from(Span::styled(
         fit_cell(&truncate_ellipsis(&footer, iw), iw),
-        Style::default().fg(pal.muted).bg(pal.surface),
+        Style::default().fg(pal.muted).bg(pal.footer_bg),
     )));
 
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .style(Style::default().bg(pal.panel)),
+            .style(Style::default().bg(pal.surface)),
         rect,
     );
 }
@@ -1544,7 +1596,7 @@ fn render_new_pane_menu(frame: &mut Frame, area: Rect, app: &mut AppState, curso
     let rect = Rect::new(rx, ry, w, h);
     app.hits.modal_rect = rect;
 
-    let block = modal_block(pal.muted, pal.panel);
+    let block = modal_block(pal.rule, pal.surface);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
 
@@ -1552,7 +1604,11 @@ fn render_new_pane_menu(frame: &mut Frame, area: Rect, app: &mut AppState, curso
     for i in visible_items(items.len(), cursor, inner.height.saturating_sub(1) as usize) {
         let (rt_id, lbl) = items[i];
         let focused = i == cursor;
-        let bg = if focused { pal.selection_bg } else { pal.panel };
+        let bg = if focused {
+            pal.selection_bg
+        } else {
+            pal.surface
+        };
         let rail = if focused { "▎" } else { " " };
         app.hits.modal_item_rects.push((
             Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
@@ -1573,14 +1629,14 @@ fn render_new_pane_menu(frame: &mut Frame, area: Rect, app: &mut AppState, curso
     }
     lines.push(Line::from(Span::styled(
         fit_cell(" Enter open · Esc close", iw),
-        Style::default().fg(pal.muted).bg(pal.surface),
+        Style::default().fg(pal.muted).bg(pal.footer_bg),
     )));
 
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .style(Style::default().bg(pal.panel)),
+            .style(Style::default().bg(pal.surface)),
         rect,
     );
 }
@@ -1599,12 +1655,18 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &mut AppState, curs
     } else {
         lang.toggle_off_label()
     };
+    let collapse_val = if app.auto_collapse_completed_turns {
+        lang.toggle_collapse_on_label()
+    } else {
+        lang.toggle_collapse_off_label()
+    };
     let plugins_val = lang.settings_plugins_value();
     let mut rows: Vec<(&str, &str)> = vec![
         (lang.settings_theme_label(), theme_val),
         (lang.settings_language_label(), lang_val.as_str()),
         (lang.settings_default_view_label(), view_val),
         (lang.settings_show_activity_label(), act_val),
+        (lang.settings_auto_collapse_turns_label(), collapse_val),
         (lang.settings_plugins_label(), plugins_val),
     ];
     if app.quotas_available {
@@ -1620,7 +1682,7 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &mut AppState, curs
     );
     app.hits.modal_rect = rect;
 
-    let block = modal_block(pal.muted, pal.panel);
+    let block = modal_block(pal.rule, pal.surface);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
 
@@ -1629,18 +1691,22 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &mut AppState, curs
         fit_cell(&format!(" {}", lang.settings_title()), iw),
         Style::default()
             .fg(pal.foreground)
-            .bg(pal.surface)
+            .bg(pal.footer_bg)
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(Span::styled(
         "─".repeat(iw),
-        Style::default().fg(pal.muted).bg(pal.panel),
+        Style::default().fg(pal.rule).bg(pal.surface),
     )));
 
     for i in visible_items(rows.len(), cursor, inner.height.saturating_sub(3) as usize) {
         let (label, desc) = rows[i];
         let focused = i == cursor;
-        let bg = if focused { pal.selection_bg } else { pal.panel };
+        let bg = if focused {
+            pal.selection_bg
+        } else {
+            pal.surface
+        };
         let rail = if focused { "▎" } else { " " };
         let row_y = inner.y + lines.len() as u16;
         app.hits
@@ -1662,21 +1728,26 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &mut AppState, curs
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" ".repeat(gap), Style::default().bg(bg)),
-            Span::styled(right, Style::default().fg(pal.muted).bg(bg)),
+            Span::styled(
+                right,
+                Style::default()
+                    .fg(if focused { pal.soft } else { pal.muted })
+                    .bg(bg),
+            ),
         ]));
     }
 
     let hint = lang.settings_hint();
     lines.push(Line::from(Span::styled(
         fit_cell(hint, iw),
-        Style::default().fg(pal.muted).bg(pal.surface),
+        Style::default().fg(pal.muted).bg(pal.footer_bg),
     )));
 
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .style(Style::default().bg(pal.panel)),
+            .style(Style::default().bg(pal.surface)),
         rect,
     );
 }
@@ -1694,7 +1765,7 @@ fn render_language_picker_modal(frame: &mut Frame, area: Rect, app: &mut AppStat
     );
     app.hits.modal_rect = rect;
 
-    let block = modal_block(pal.muted, pal.panel);
+    let block = modal_block(pal.rule, pal.surface);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
 
@@ -1703,12 +1774,12 @@ fn render_language_picker_modal(frame: &mut Frame, area: Rect, app: &mut AppStat
         fit_cell(&format!(" {}", lang.settings_language_label()), iw),
         Style::default()
             .fg(pal.foreground)
-            .bg(pal.surface)
+            .bg(pal.footer_bg)
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(Span::styled(
         "─".repeat(iw),
-        Style::default().fg(pal.muted).bg(pal.panel),
+        Style::default().fg(pal.rule).bg(pal.surface),
     )));
 
     let prefs = crate::core::i18n::UiLangPref::ALL;
@@ -1716,7 +1787,11 @@ fn render_language_picker_modal(frame: &mut Frame, area: Rect, app: &mut AppStat
         let pref = prefs[i];
         let focused = i == cursor;
         let selected = pref == app.lang_pref;
-        let bg = if focused { pal.selection_bg } else { pal.panel };
+        let bg = if focused {
+            pal.selection_bg
+        } else {
+            pal.surface
+        };
         let rail = if focused { "▎" } else { " " };
         let check = if selected { "✓ " } else { "  " };
         let label = lang.settings_language_value(pref);
@@ -1753,14 +1828,14 @@ fn render_language_picker_modal(frame: &mut Frame, area: Rect, app: &mut AppStat
 
     lines.push(Line::from(Span::styled(
         fit_cell(lang.settings_language_picker_hint(), iw),
-        Style::default().fg(pal.muted).bg(pal.surface),
+        Style::default().fg(pal.muted).bg(pal.footer_bg),
     )));
 
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .style(Style::default().bg(pal.panel)),
+            .style(Style::default().bg(pal.surface)),
         rect,
     );
 }
@@ -1793,7 +1868,7 @@ fn render_tool_activity_modal(
     );
     app.hits.modal_rect = rect;
 
-    let block = modal_block(pal.primary, pal.panel);
+    let block = modal_block(pal.rule, pal.surface);
     let inner = block.inner(rect);
     let iw = inner.width as usize;
     let ih = inner.height as usize;
@@ -1807,12 +1882,12 @@ fn render_tool_activity_modal(
         fit_cell(&title_str, iw),
         Style::default()
             .fg(pal.foreground)
-            .bg(pal.surface)
+            .bg(pal.footer_bg)
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(Span::styled(
         "─".repeat(iw),
-        Style::default().fg(pal.muted).bg(pal.panel),
+        Style::default().fg(pal.rule).bg(pal.surface),
     )));
 
     let body_h = ih.saturating_sub(3);
@@ -1831,14 +1906,14 @@ fn render_tool_activity_modal(
                     back_lbl,
                     Style::default()
                         .fg(pal.primary)
-                        .bg(pal.chat_capsule_bg)
+                        .bg(pal.selection_bg)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     truncate_ellipsis(&hdr_rest, rest_w),
                     Style::default()
                         .fg(pal.foreground)
-                        .bg(pal.panel)
+                        .bg(pal.surface)
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
@@ -1850,7 +1925,7 @@ fn render_tool_activity_modal(
                     " Input",
                     Style::default()
                         .fg(pal.primary)
-                        .bg(pal.panel)
+                        .bg(pal.surface)
                         .add_modifier(Modifier::BOLD),
                 )));
                 for raw in tool.detail.lines() {
@@ -1865,20 +1940,12 @@ fn render_tool_activity_modal(
                 detail_lines.push(Line::from(Span::styled(
                     " Output",
                     Style::default()
-                        .fg(if tool.status == "error" || tool.status == "failed" {
-                            pal.error
-                        } else {
-                            pal.primary
-                        })
-                        .bg(pal.panel)
+                        .fg(pal.primary)
+                        .bg(pal.surface)
                         .add_modifier(Modifier::BOLD),
                 )));
                 for raw in tool.output.lines() {
-                    let st = if tool.status == "error" || tool.status == "failed" {
-                        Style::default().fg(pal.error).bg(pal.panel)
-                    } else {
-                        diff_line_style(raw, &pal)
-                    };
+                    let st = diff_line_style(raw, &pal);
                     for wl in crate::ui::wrap_text(raw, content_w) {
                         detail_lines.push(Line::from(Span::styled(format!("  {wl}"), st)));
                     }
@@ -1887,7 +1954,7 @@ fn render_tool_activity_modal(
             if detail_lines.is_empty() {
                 detail_lines.push(Line::from(Span::styled(
                     " (no captured input/output)",
-                    Style::default().fg(pal.muted).bg(pal.panel),
+                    Style::default().fg(pal.muted).bg(pal.surface),
                 )));
             }
 
@@ -1909,7 +1976,7 @@ fn render_tool_activity_modal(
         }
         lines.push(Line::from(Span::styled(
             fit_cell(lang.chat_tool_detail_hint(), iw),
-            Style::default().fg(pal.muted).bg(pal.surface),
+            Style::default().fg(pal.muted).bg(pal.footer_bg),
         )));
     } else {
         let scroll_top = if cursor >= body_h && body_h > 0 {
@@ -1925,7 +1992,11 @@ fn render_tool_activity_modal(
             .enumerate()
         {
             let focused = i == cursor;
-            let bg = if focused { pal.selection_bg } else { pal.panel };
+            let bg = if focused {
+                pal.selection_bg
+            } else {
+                pal.surface
+            };
             let rail = if focused { "▎" } else { " " };
             let row_y = inner.y + 2 + vi as u16;
             app.hits
@@ -1933,7 +2004,7 @@ fn render_tool_activity_modal(
                 .push((Rect::new(inner.x, row_y, inner.width, 1), i));
 
             let (icon, icon_fg) = if tool.status == "error" || tool.status == "failed" {
-                ("⚠ ", pal.error)
+                ("⚠ ", pal.muted)
             } else if tool.status == "running" {
                 ("⠋ ", pal.primary)
             } else {
@@ -1970,7 +2041,7 @@ fn render_tool_activity_modal(
         }
         lines.push(Line::from(Span::styled(
             fit_cell(lang.chat_tool_list_hint(), iw),
-            Style::default().fg(pal.muted).bg(pal.surface),
+            Style::default().fg(pal.muted).bg(pal.footer_bg),
         )));
     }
 
@@ -1978,20 +2049,20 @@ fn render_tool_activity_modal(
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .style(Style::default().bg(pal.panel)),
+            .style(Style::default().bg(pal.surface)),
         rect,
     );
 }
 
 fn diff_line_style(line: &str, pal: &crate::core::theme::Palette) -> Style {
     if line.starts_with('+') && !line.starts_with("+++") {
-        Style::default().fg(pal.success).bg(pal.panel)
+        Style::default().fg(pal.success).bg(pal.surface)
     } else if line.starts_with('-') && !line.starts_with("---") {
-        Style::default().fg(pal.error).bg(pal.panel)
+        Style::default().fg(pal.error).bg(pal.surface)
     } else if line.starts_with("@@") {
-        Style::default().fg(pal.primary).bg(pal.panel)
+        Style::default().fg(pal.primary).bg(pal.surface)
     } else {
-        Style::default().fg(pal.foreground).bg(pal.panel)
+        Style::default().fg(pal.foreground).bg(pal.surface)
     }
 }
 
@@ -2002,45 +2073,84 @@ fn render_model_picker_modal(
     app: &mut AppState,
     runtime: &str,
     models: &[corral_core::model_switch::ModelOption],
+    model_filter: &str,
     model_cursor: usize,
     effort_cursor: usize,
+    column: u8,
     current_model: Option<&str>,
     current_effort: Option<&str>,
 ) {
     let pal = app.palette;
-    let w = area.width.saturating_sub(4).clamp(44, 76);
-    let list_rows = models.len().clamp(1, 10) as u16;
-    let h = (list_rows + 6).min(area.height.saturating_sub(4)).max(8);
-    let modal = Rect::new(
-        area.x + area.width.saturating_sub(w) / 2,
-        area.y + area.height.saturating_sub(h) / 2,
-        w.min(area.width),
-        h.min(area.height),
-    );
+    let max_efforts = models.iter().map(|m| m.efforts.len()).max().unwrap_or(0);
+    let content_rows = models.len().max(max_efforts).clamp(5, 10) as u16;
+    let w = (area.width * 7 / 10)
+        .clamp(56, 86)
+        .min(area.width.saturating_sub(2));
+    let h = (content_rows + 5).min(area.height.saturating_sub(2)).max(8);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let modal = Rect::new(x, y, w.min(area.width), h.min(area.height));
     app.hits.modal_rect = modal;
 
-    let inner_h_est = h.min(area.height).saturating_sub(2);
-    let list_h_est = inner_h_est.saturating_sub(3) as usize;
-    let scroll_badge = if models.len() > list_h_est && list_h_est > 0 {
-        let up_arrow = if model_cursor >= list_h_est {
-            "▲"
-        } else {
-            ""
-        };
-        let scroll_top_est = if model_cursor >= list_h_est {
-            model_cursor + 1 - list_h_est
-        } else {
-            0
-        };
-        let dn_arrow = if scroll_top_est + list_h_est < models.len() {
+    let block = modal_block(pal.rule, pal.surface);
+    let inner = block.inner(modal);
+    fill_rect(frame.buffer_mut(), modal, pal.foreground, pal.surface);
+    frame.render_widget(block, modal);
+    if inner.height < 4 || inner.width < 24 {
+        return;
+    }
+
+    let iw = inner.width as usize;
+    let r_title = Rect::new(inner.x, inner.y, inner.width, 1);
+    let r_body = Rect::new(
+        inner.x,
+        inner.y + 1,
+        inner.width,
+        inner.height.saturating_sub(2),
+    );
+    let r_foot = Rect::new(
+        inner.x,
+        inner.y + inner.height.saturating_sub(1),
+        inner.width,
+        1,
+    );
+
+    let filtered = filtered_model_indices(models, model_filter);
+    let clamped_mc = if filtered.is_empty() {
+        0
+    } else {
+        model_cursor.min(filtered.len() - 1)
+    };
+    let selected_model_idx = filtered.get(clamped_mc).copied();
+    let selected_model = selected_model_idx.and_then(|mi| models.get(mi));
+    let selected_has_efforts = selected_model.is_some_and(|m| !m.efforts.is_empty());
+    let left_active = column == 0 || !selected_has_efforts;
+    let right_active = column == 1 && selected_has_efforts;
+
+    let right_col_w = (((r_body.width as u32 * 34) / 100) as u16)
+        .clamp(18, 24)
+        .min(r_body.width.saturating_sub(20).max(12));
+    let left_col_w = r_body.width.saturating_sub(right_col_w);
+    let cols = [
+        Rect::new(r_body.x, r_body.y, left_col_w, r_body.height),
+        Rect::new(r_body.x + left_col_w, r_body.y, right_col_w, r_body.height),
+    ];
+    app.hits.model_picker_columns = cols;
+
+    let list_cap = r_body.height.saturating_sub(1) as usize;
+    let vis_models = visible_items(filtered.len(), clamped_mc, list_cap);
+
+    let scroll_badge = if filtered.len() > list_cap && list_cap > 0 {
+        let up_arrow = if vis_models.start > 0 { "▲" } else { "" };
+        let dn_arrow = if vis_models.end < filtered.len() {
             "▼"
         } else {
             ""
         };
         format!(
-            " ({}/{}{}{})",
-            model_cursor + 1,
-            models.len(),
+            " ({}/{}{}{}) ",
+            clamped_mc + 1,
+            filtered.len(),
             up_arrow,
             dn_arrow
         )
@@ -2048,157 +2158,796 @@ fn render_model_picker_modal(
         String::new()
     };
 
-    frame.render_widget(Clear, modal);
+    // Title bar inside the modal border (mirrors NewSession)
+    let title_prefix = " ◇ Model & Reasoning Effort · ";
+    let rt_name = runtime_display_name(runtime);
+    let badge_w = scroll_badge.width();
+    let title_left_budget = iw.saturating_sub(badge_w);
+    let prefix_txt = truncate_ellipsis(title_prefix, title_left_budget);
+    let rt_budget = title_left_budget.saturating_sub(prefix_txt.width());
+    let rt_txt = truncate_ellipsis(rt_name, rt_budget);
+    let title_used = prefix_txt.width() + rt_txt.width() + badge_w;
+    let title_pad = iw.saturating_sub(title_used);
+    let mut title_spans = vec![
+        Span::styled(
+            prefix_txt,
+            Style::default()
+                .fg(pal.foreground)
+                .bg(pal.footer_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            rt_txt,
+            runtime_label_style(runtime, pal.is_dark).bg(pal.footer_bg),
+        ),
+    ];
+    if title_pad > 0 {
+        title_spans.push(Span::styled(
+            " ".repeat(title_pad),
+            Style::default().bg(pal.footer_bg),
+        ));
+    }
+    if !scroll_badge.is_empty() {
+        title_spans.push(Span::styled(
+            scroll_badge,
+            Style::default().fg(pal.muted).bg(pal.footer_bg),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(title_spans)), r_title);
+
+    // Left column: Filter + Models
+    let left_w = cols[0].width as usize;
+    let filter_bg = if left_active {
+        pal.primary_muted
+    } else {
+        pal.panel
+    };
+    let filter_label_fg = if left_active { pal.primary } else { pal.muted };
+    if left_active {
+        app.hits.modal_cursor = Some((
+            (cols[0].x + 9 + model_filter.width() as u16)
+                .min(cols[0].x + cols[0].width.saturating_sub(1)),
+            cols[0].y,
+        ));
+    }
+    let mut left_lines = vec![Line::from(vec![
+        Span::styled(
+            " Filter: ",
+            Style::default()
+                .fg(filter_label_fg)
+                .bg(filter_bg)
+                .add_modifier(if left_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        Span::styled(
+            fit_cell(model_filter, left_w.saturating_sub(9)),
+            Style::default()
+                .fg(pal.foreground)
+                .bg(filter_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])];
+
+    if models.is_empty() {
+        left_lines.push(Line::from(Span::styled(
+            fit_cell("  Loading models…", left_w),
+            Style::default().fg(pal.muted).bg(pal.surface),
+        )));
+    } else if filtered.is_empty() {
+        left_lines.push(Line::from(Span::styled(
+            fit_cell("  No matching models", left_w),
+            Style::default().fg(pal.muted).bg(pal.surface),
+        )));
+    } else {
+        for (row_idx, fi) in vis_models.enumerate() {
+            let mi = filtered[fi];
+            let opt = &models[mi];
+            let row_y = cols[0].y + 1 + row_idx as u16;
+            app.hits
+                .model_picker_model_rects
+                .push((Rect::new(cols[0].x, row_y, cols[0].width, 1), fi));
+
+            let is_selected = fi == clamped_mc;
+            let is_focused = is_selected && left_active;
+            let is_cur = current_model.is_some_and(|cm| {
+                crate::app::chat_features::SessionModelInfo::matches_option(opt, cm)
+            });
+            let bg = if is_focused {
+                pal.selection_bg
+            } else if is_selected {
+                pal.split_active
+            } else {
+                pal.surface
+            };
+            let marker = if is_focused {
+                "▎ "
+            } else if is_selected {
+                "✓ "
+            } else {
+                "  "
+            };
+            let dot = if is_cur { "● " } else { "  " };
+            let raw_label = if opt.label.trim().is_empty() {
+                crate::app::chat_features::shorten_model_label(&opt.id)
+            } else {
+                crate::app::chat_features::shorten_model_label(&opt.label)
+            };
+            let right_pad = usize::from(left_w >= 5);
+            let content_budget = left_w.saturating_sub(4 + right_pad);
+            let label_txt = truncate_ellipsis(&raw_label, content_budget);
+            let label_w = label_txt.width();
+            let rem_w = content_budget.saturating_sub(label_w);
+            let show_id = !raw_label.eq_ignore_ascii_case(&opt.id) && rem_w >= 4;
+            let id_txt = if show_id {
+                format!("  {}", truncate_ellipsis(&opt.id, rem_w - 2))
+            } else {
+                String::new()
+            };
+            let tail_pad = content_budget.saturating_sub(label_w + id_txt.width()) + right_pad;
+
+            let mut row_spans = vec![
+                Span::styled(
+                    marker,
+                    Style::default()
+                        .fg(pal.primary)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    dot,
+                    Style::default()
+                        .fg(if is_cur { pal.primary } else { pal.muted })
+                        .bg(bg),
+                ),
+                Span::styled(
+                    label_txt,
+                    Style::default().fg(pal.foreground).bg(bg).add_modifier(
+                        if is_selected || is_cur {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        },
+                    ),
+                ),
+            ];
+            if !id_txt.is_empty() {
+                row_spans.push(Span::styled(
+                    id_txt,
+                    Style::default()
+                        .fg(if is_focused { pal.soft } else { pal.muted })
+                        .bg(bg),
+                ));
+            }
+            if tail_pad > 0 {
+                row_spans.push(Span::styled(" ".repeat(tail_pad), Style::default().bg(bg)));
+            }
+            left_lines.push(Line::from(row_spans));
+        }
+    }
+    while left_lines.len() < cols[0].height as usize {
+        left_lines.push(Line::from(Span::styled(
+            fit_cell("", left_w),
+            Style::default().bg(pal.surface),
+        )));
+    }
+    frame.render_widget(Paragraph::new(left_lines), cols[0]);
+
+    // Right column: Reasoning effort list for the highlighted model
+    let right_w = cols[1].width as usize;
+    let right_hdr_bg = if right_active {
+        pal.primary_muted
+    } else {
+        pal.panel
+    };
+    let right_hdr_fg = if right_active { pal.primary } else { pal.muted };
+    let mut right_lines = vec![Line::from(vec![
+        Span::styled("│", Style::default().fg(pal.rule).bg(right_hdr_bg)),
+        Span::styled(
+            fit_cell(" Reasoning", right_w.saturating_sub(1)),
+            Style::default()
+                .fg(right_hdr_fg)
+                .bg(right_hdr_bg)
+                .add_modifier(if right_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+    ])];
+
+    if let Some(opt) = selected_model {
+        let is_cur_model = current_model
+            .is_some_and(|cm| crate::app::chat_features::SessionModelInfo::matches_option(opt, cm));
+        if opt.efforts.is_empty() {
+            let cur_lbl = if is_cur_model {
+                current_effort
+                    .map(crate::app::chat_features::format_effort_label)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Default".into())
+            } else {
+                "Default".into()
+            };
+            right_lines.push(Line::from(vec![
+                Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
+                Span::styled(
+                    fit_cell(&format!("   {cur_lbl}"), right_w.saturating_sub(1)),
+                    Style::default().fg(pal.muted).bg(pal.surface),
+                ),
+            ]));
+        } else {
+            let clamped_ec = effort_cursor.min(opt.efforts.len().saturating_sub(1));
+            for (row_idx, ei) in visible_items(opt.efforts.len(), clamped_ec, list_cap).enumerate()
+            {
+                let eff = &opt.efforts[ei];
+                let row_y = cols[1].y + 1 + row_idx as u16;
+                if row_y < cols[1].y + cols[1].height {
+                    app.hits
+                        .model_effort_rects
+                        .push((Rect::new(cols[1].x, row_y, cols[1].width, 1), ei));
+                }
+                let is_selected = ei == clamped_ec;
+                let is_focused = is_selected && right_active;
+                let is_cur_eff =
+                    is_cur_model && current_effort.is_some_and(|ce| ce.eq_ignore_ascii_case(eff));
+                let bg = if is_focused {
+                    pal.selection_bg
+                } else if is_selected {
+                    pal.split_active
+                } else {
+                    pal.surface
+                };
+                let marker = if is_focused {
+                    "▎ "
+                } else if is_selected {
+                    "✓ "
+                } else {
+                    "  "
+                };
+                let dot = if is_cur_eff { "● " } else { "  " };
+                let lbl_budget = right_w.saturating_sub(5);
+                let eff_lbl = truncate_ellipsis(
+                    &crate::app::chat_features::format_effort_label(eff),
+                    lbl_budget,
+                );
+                let tail_pad = lbl_budget.saturating_sub(eff_lbl.width());
+                let mut spans = vec![
+                    Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
+                    Span::styled(
+                        marker,
+                        Style::default()
+                            .fg(pal.primary)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        dot,
+                        Style::default()
+                            .fg(if is_cur_eff { pal.primary } else { pal.muted })
+                            .bg(bg),
+                    ),
+                    Span::styled(
+                        eff_lbl,
+                        Style::default().fg(pal.foreground).bg(bg).add_modifier(
+                            if is_selected || is_cur_eff {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            },
+                        ),
+                    ),
+                ];
+                if tail_pad > 0 {
+                    spans.push(Span::styled(" ".repeat(tail_pad), Style::default().bg(bg)));
+                }
+                right_lines.push(Line::from(spans));
+            }
+        }
+    }
+    while right_lines.len() < cols[1].height as usize {
+        right_lines.push(Line::from(vec![
+            Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
+            Span::styled(
+                fit_cell("", right_w.saturating_sub(1)),
+                Style::default().bg(pal.surface),
+            ),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(right_lines), cols[1]);
+
+    // Footer hint inside modal border (mirrors NewSession)
+    let footer_hint = if iw >= 60 {
+        " ←/→ Switch column · ↑/↓ Select · Enter Next/Apply · Esc Cancel"
+    } else {
+        " ←/→ Column · Enter Apply · Esc Cancel"
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            fit_cell(&truncate_ellipsis(footer_hint, iw), iw),
+            Style::default().fg(pal.muted).bg(pal.footer_bg),
+        ))),
+        r_foot,
+    );
+}
+
+fn render_coco_memory_modal(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut AppState,
+    records: &[corral_core::coco_memory::MemoryRecord],
+    query: &str,
+    cursor: usize,
+    status: &str,
+) {
+    let pal = app.palette;
+    let lang = app.lang;
+    let mw = area.width.saturating_sub(6).clamp(40, 88);
+    let mh = area.height.saturating_sub(4).clamp(10, 26);
+    let mx = area.x + (area.width.saturating_sub(mw)) / 2;
+    let my = area.y + (area.height.saturating_sub(mh)) / 2;
+    let modal_rect = Rect::new(mx, my, mw, mh);
+    app.hits.modal_rect = modal_rect;
+    frame.render_widget(Clear, modal_rect);
+
+    let title = if lang.is_zh() {
+        " ✦ Coco 记忆 "
+    } else {
+        " ✦ Coco Memory "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(pal.primary).bg(pal.panel))
-        .style(Style::default().bg(pal.panel))
+        .border_style(Style::default().fg(pal.primary).bg(pal.surface))
+        .style(Style::default().bg(pal.surface).fg(pal.foreground))
         .title(Span::styled(
-            format!(" ◇ Model & Reasoning Effort · {runtime}{scroll_badge} "),
+            title,
             Style::default()
-                .fg(pal.foreground)
+                .fg(pal.primary)
                 .add_modifier(Modifier::BOLD),
         ));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-    if inner.height < 4 || inner.width < 20 {
+    let inner = block.inner(modal_rect);
+    frame.render_widget(block, modal_rect);
+    if inner.height < 4 || inner.width < 12 {
         return;
     }
 
-    let list_h = inner.height.saturating_sub(3) as usize;
-    let scroll_top = if list_h > 0 && model_cursor >= list_h {
-        model_cursor + 1 - list_h
-    } else {
-        0
-    };
+    let filter_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+    let list_h = inner.height.saturating_sub(2);
+    let list_rect = Rect::new(inner.x, inner.y + 1, inner.width, list_h);
+    let foot_rect = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
 
-    if models.is_empty() {
+    let ph = if lang.is_zh() {
+        "搜索记忆…"
+    } else {
+        "Filter memories…"
+    };
+    let ftxt = if query.is_empty() {
+        format!(" / {ph}")
+    } else {
+        format!(" / {query}▏")
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            fit_cell(
+                &truncate_ellipsis(&ftxt, inner.width as usize),
+                inner.width as usize,
+            ),
+            Style::default()
+                .fg(if query.is_empty() {
+                    pal.muted
+                } else {
+                    pal.foreground
+                })
+                .bg(pal.surface),
+        ))),
+        filter_rect,
+    );
+
+    let q = query.trim().to_ascii_lowercase();
+    let filtered: Vec<&corral_core::coco_memory::MemoryRecord> = records
+        .iter()
+        .filter(|r| {
+            q.is_empty()
+                || r.id.to_ascii_lowercase().contains(&q)
+                || r.content.to_ascii_lowercase().contains(&q)
+                || r.kind.as_str().to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        let empty = if !status.is_empty() {
+            status
+        } else if lang.is_zh() {
+            "暂无匹配的记忆"
+        } else {
+            "No matching memories"
+        };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "  Loading models…",
-                Style::default().fg(pal.muted).bg(pal.panel),
-            )))
-            .style(Style::default().bg(pal.panel)),
-            Rect::new(inner.x, inner.y, inner.width, 1),
+                format!(" {empty}"),
+                Style::default().fg(pal.muted).bg(pal.surface),
+            ))),
+            list_rect,
         );
-    }
-
-    for (vi, (mi, opt)) in models
-        .iter()
-        .enumerate()
-        .skip(scroll_top)
-        .take(list_h)
-        .enumerate()
-    {
-        let y = inner.y + vi as u16;
-        let is_sel = mi == model_cursor;
-        let is_cur = current_model
-            .is_some_and(|cm| crate::app::chat_features::SessionModelInfo::matches_option(opt, cm));
-        let row_bg = if is_sel { pal.pane_active } else { pal.panel };
-        let prefix = if is_sel { " ▸ " } else { "   " };
-        let dot = if is_cur { "● " } else { "  " };
-        let label = if opt.label.trim().is_empty() {
-            crate::app::chat_features::shorten_model_label(&opt.id)
-        } else {
-            crate::app::chat_features::shorten_model_label(&opt.label)
-        };
-        let mut row_spans = vec![
-            Span::styled(prefix, Style::default().fg(pal.primary).bg(row_bg)),
-            Span::styled(
-                dot,
+    } else {
+        let vis = list_h as usize;
+        let sel = cursor.min(filtered.len().saturating_sub(1));
+        let start = if sel >= vis { sel + 1 - vis } else { 0 };
+        let mut lines = Vec::new();
+        for (i, rec) in filtered.iter().enumerate().skip(start).take(vis) {
+            let is_sel = i == sel;
+            let bg = if is_sel {
+                pal.selection_bg
+            } else {
+                pal.surface
+            };
+            let pin = if rec.pinned { "★ " } else { "  " };
+            let row_str = format!(
+                "{pin}[{}] {}: {}",
+                rec.kind.as_str(),
+                rec.id,
+                rec.content.replace('\n', " ")
+            );
+            let clipped = truncate_ellipsis(&row_str, inner.width.saturating_sub(1) as usize);
+            lines.push(Line::from(Span::styled(
+                fit_cell(&clipped, inner.width as usize),
                 Style::default()
-                    .fg(if is_cur { pal.primary } else { pal.muted })
-                    .bg(row_bg),
-            ),
-            Span::styled(
-                label.clone(),
-                Style::default()
-                    .fg(pal.foreground)
-                    .bg(row_bg)
-                    .add_modifier(if is_sel || is_cur {
+                    .fg(if is_sel { pal.foreground } else { pal.soft })
+                    .bg(bg)
+                    .add_modifier(if is_sel {
                         Modifier::BOLD
                     } else {
                         Modifier::empty()
                     }),
+            )));
+            app.hits.modal_item_rects.push((
+                Rect::new(
+                    list_rect.x,
+                    list_rect.y + (i - start) as u16,
+                    list_rect.width,
+                    1,
+                ),
+                i,
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines), list_rect);
+    }
+
+    let hint = if !status.is_empty() {
+        status.to_string()
+    } else if lang.is_zh() {
+        " ↑/↓ 选择 · x 遗忘 · Esc 关闭".to_string()
+    } else {
+        " ↑/↓ Select · x Forget · Esc Close".to_string()
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            fit_cell(
+                &truncate_ellipsis(&hint, inner.width as usize),
+                inner.width as usize,
             ),
-        ];
-        if !label.eq_ignore_ascii_case(&opt.id) {
-            row_spans.push(Span::styled(
-                format!("  {}", opt.id),
-                Style::default().fg(pal.muted).bg(row_bg),
-            ));
-        }
-        let line = Line::from(row_spans);
-        frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(row_bg)),
-            Rect::new(inner.x, y, inner.width, 1),
-        );
-        app.hits
-            .modal_item_rects
-            .push((Rect::new(inner.x, y, inner.width, 1), mi));
+            Style::default().fg(pal.muted).bg(pal.footer_bg),
+        ))),
+        foot_rect,
+    );
+}
+
+fn render_coco_jobs_modal(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut AppState,
+    jobs: &[corral_core::coco_timeline::CocoJob],
+    cursor: usize,
+    status: &str,
+) {
+    let pal = app.palette;
+    let lang = app.lang;
+    let mw = area.width.saturating_sub(6).clamp(40, 88);
+    let mh = area.height.saturating_sub(4).clamp(10, 24);
+    let mx = area.x + (area.width.saturating_sub(mw)) / 2;
+    let my = area.y + (area.height.saturating_sub(mh)) / 2;
+    let modal_rect = Rect::new(mx, my, mw, mh);
+    app.hits.modal_rect = modal_rect;
+    frame.render_widget(Clear, modal_rect);
+
+    let title = if lang.is_zh() {
+        " ✦ Coco 后台任务 "
+    } else {
+        " ✦ Coco Jobs "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(pal.primary).bg(pal.surface))
+        .style(Style::default().bg(pal.surface).fg(pal.foreground))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(pal.primary)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(modal_rect);
+    frame.render_widget(block, modal_rect);
+    if inner.height < 3 || inner.width < 12 {
+        return;
     }
 
-    // Reasoning effort selector bar for the currently highlighted model
-    let eff_y = inner.y + inner.height.saturating_sub(2);
-    let prefix_str = " Reasoning: ";
-    let mut eff_spans: Vec<Span<'static>> = vec![Span::styled(
-        prefix_str,
-        Style::default().fg(pal.muted).bg(pal.panel),
-    )];
-    let mut ex = inner
-        .x
-        .saturating_add(unicode_width::UnicodeWidthStr::width(prefix_str) as u16);
-    let max_x = inner.x.saturating_add(inner.width);
-    if let Some(opt) = models.get(model_cursor) {
-        if opt.efforts.is_empty() {
-            let cur_lbl = current_effort
-                .map(crate::app::chat_features::format_effort_label)
-                .unwrap_or_else(|| "Default".into());
-            eff_spans.push(Span::styled(
-                cur_lbl,
-                Style::default().fg(pal.foreground).bg(pal.panel),
-            ));
+    let list_h = inner.height.saturating_sub(1);
+    let list_rect = Rect::new(inner.x, inner.y, inner.width, list_h);
+    let foot_rect = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+
+    if jobs.is_empty() {
+        let empty = if !status.is_empty() {
+            status
+        } else if lang.is_zh() {
+            "暂无后台任务"
         } else {
-            for (ei, eff) in opt.efforts.iter().enumerate() {
-                let lbl = crate::app::chat_features::format_effort_label(eff);
-                let pill_text = format!(" {lbl} ");
-                let pill_w = unicode_width::UnicodeWidthStr::width(pill_text.as_str()) as u16;
-                if ex < max_x {
-                    let clipped_w = pill_w.min(max_x.saturating_sub(ex));
-                    if clipped_w > 0 {
-                        app.hits
-                            .model_effort_rects
-                            .push((Rect::new(ex, eff_y, clipped_w, 1), ei));
-                    }
-                }
-                ex = ex.saturating_add(pill_w).saturating_add(1);
-                let active = ei == effort_cursor;
-                let st = if active {
-                    Style::default()
-                        .fg(pal.background)
-                        .bg(pal.primary)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(pal.muted).bg(pal.panel)
-                };
-                eff_spans.push(Span::styled(pill_text, st));
-                eff_spans.push(Span::styled(" ", Style::default().bg(pal.panel)));
-            }
+            "No background jobs"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {empty}"),
+                Style::default().fg(pal.muted).bg(pal.surface),
+            ))),
+            list_rect,
+        );
+    } else {
+        let vis = list_h as usize;
+        let sel = cursor.min(jobs.len().saturating_sub(1));
+        let start = if sel >= vis { sel + 1 - vis } else { 0 };
+        let mut lines = Vec::new();
+        for (i, job) in jobs.iter().enumerate().skip(start).take(vis) {
+            let is_sel = i == sel;
+            let bg = if is_sel {
+                pal.selection_bg
+            } else {
+                pal.surface
+            };
+            let detail = job
+                .progress_text
+                .as_deref()
+                .or(job.result_summary.as_deref())
+                .unwrap_or("")
+                .replace('\n', " ");
+            let row_str = if detail.is_empty() {
+                format!(" [{}] {}", job.status, job.title)
+            } else {
+                format!(" [{}] {} — {}", job.status, job.title, detail)
+            };
+            let clipped = truncate_ellipsis(&row_str, inner.width.saturating_sub(1) as usize);
+            lines.push(Line::from(Span::styled(
+                fit_cell(&clipped, inner.width as usize),
+                Style::default()
+                    .fg(if is_sel { pal.foreground } else { pal.soft })
+                    .bg(bg)
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            )));
+            app.hits.modal_item_rects.push((
+                Rect::new(
+                    list_rect.x,
+                    list_rect.y + (i - start) as u16,
+                    list_rect.width,
+                    1,
+                ),
+                i,
+            ));
         }
+        frame.render_widget(Paragraph::new(lines), list_rect);
     }
+
+    let hint = if !status.is_empty() {
+        status.to_string()
+    } else if lang.is_zh() {
+        " ↑/↓ 选择 · x 取消任务 · Esc 关闭".to_string()
+    } else {
+        " ↑/↓ Select · x Cancel · Esc Close".to_string()
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(eff_spans)),
-        Rect::new(inner.x, eff_y, inner.width, 1),
+        Paragraph::new(Line::from(Span::styled(
+            fit_cell(
+                &truncate_ellipsis(&hint, inner.width as usize),
+                inner.width as usize,
+            ),
+            Style::default().fg(pal.muted).bg(pal.footer_bg),
+        ))),
+        foot_rect,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_image_viewer_modal(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut AppState,
+    session_key: &str,
+    session_cwd: &str,
+    raw_ref: &str,
+    display_name: &str,
+    open_path: Option<&std::path::Path>,
+) {
+    use crate::ui::pane::chat_image::{
+        color_to_rgb, ChatImageCacheKey, ChatImageLookup, ImageSymbolTier,
+    };
+    use crate::ui::{draw_line_direct, draw_str, CellStyle, RowSpan};
+
+    let pal = app.palette;
+    let lang = app.lang;
+    let backdrop = pal.footer_bg;
+    let bg_rgb = color_to_rgb(
+        backdrop,
+        if pal.is_dark {
+            [19, 21, 24]
+        } else {
+            [236, 239, 242]
+        },
     );
 
-    let hint_y = inner.y + inner.height - 1;
-    let hint = Line::from(Span::styled(
-        " ↑↓/Wheel Model · ←→/Click Reasoning · Enter Apply · Esc Cancel",
-        Style::default().fg(pal.muted).bg(pal.panel),
-    ));
-    frame.render_widget(
-        Paragraph::new(hint),
-        Rect::new(inner.x, hint_y, inner.width, 1),
-    );
+    // Clear the full terminal viewport so no underlying pane bleeds through.
+    frame.render_widget(Clear, area);
+    fill_rect(frame.buffer_mut(), area, pal.foreground, backdrop);
+    app.hits.modal_rect = area;
+    app.hits.image_viewer_close_rect = Rect::default();
+    app.hits.image_viewer_content_rect = Rect::default();
+    app.hits.image_viewer_open_rect = Rect::default();
+
+    // Reserve breathing room for the bottom bar and top-right big close button.
+    let top_pad = u16::from(area.height >= 6);
+    let bottom_bar_h = u16::from(area.height >= 3);
+    let side_pad = if area.width >= 16 { 2u16 } else { 1u16 };
+    let avail_w = area.width.saturating_sub(side_pad * 2).max(4);
+    let avail_h = area
+        .height
+        .saturating_sub(top_pad + bottom_bar_h + u16::from(area.height >= 8))
+        .max(2);
+
+    let tier = if app.chat_images.tier == ImageSymbolTier::Off {
+        ImageSymbolTier::Quadrant
+    } else {
+        app.chat_images.tier
+    };
+    let key = ChatImageCacheKey {
+        session_key: session_key.to_string(),
+        raw_ref: raw_ref.to_string(),
+        cols: avail_w as usize,
+        max_rows: avail_h as usize,
+        tier,
+        bg_rgb,
+        truecolor: app.chat_images.truecolor,
+    };
+
+    let rendered_opt =
+        match app
+            .chat_images
+            .lookup_or_enqueue(key, session_cwd, !app.dragging_resizer)
+        {
+            ChatImageLookup::Ready(r) => Some(r),
+            ChatImageLookup::Pending | ChatImageLookup::Failed => None,
+        };
+
+    let buf = frame.buffer_mut();
+    let right_edge = area.x.saturating_add(area.width);
+    let mut dims_suffix = String::new();
+
+    if let Some(rendered) = rendered_opt {
+        let img_w = (rendered.cols as u16).min(avail_w);
+        let img_h = (rendered.rows as u16).min(avail_h);
+        let img_x = area.x + side_pad + avail_w.saturating_sub(img_w) / 2;
+        let img_y = area.y + top_pad + avail_h.saturating_sub(img_h) / 2;
+        let img_right = img_x.saturating_add(img_w).min(right_edge);
+
+        for (ri, line) in rendered.lines.iter().take(img_h as usize).enumerate() {
+            draw_line_direct(
+                buf,
+                RowSpan::new(img_x, img_y + ri as u16, img_right),
+                line,
+                pal.foreground,
+                backdrop,
+                None,
+                pal.selection_bg,
+            );
+        }
+        app.hits.image_viewer_content_rect = Rect::new(img_x, img_y, img_w, img_h);
+        dims_suffix = format!("  {}×{}", rendered.src_w, rendered.src_h);
+    } else {
+        let msg = truncate_ellipsis(&format!("▪ {display_name}"), avail_w as usize);
+        let mw = msg.width() as u16;
+        let mx = area.x + area.width.saturating_sub(mw) / 2;
+        let my = area.y + area.height / 2;
+        draw_str(
+            buf,
+            mx,
+            my,
+            right_edge,
+            &msg,
+            CellStyle::plain(pal.muted, backdrop),
+        );
+    }
+
+    // Bottom info & action bar.
+    if bottom_bar_h > 0 {
+        let by = area.bottom() - 1;
+        let esc_label = if lang.is_zh() {
+            " Esc 关闭 "
+        } else {
+            " Esc Close "
+        };
+        let open_label = if open_path.is_some() {
+            if lang.is_zh() {
+                " [o 打开原图] "
+            } else {
+                " [o Open] "
+            }
+        } else {
+            ""
+        };
+        let esc_w = esc_label.width() as u16;
+        let open_w = open_label.width() as u16;
+        let right_cluster_w = esc_w + open_w;
+
+        let max_left_w = (area.width as usize).saturating_sub(right_cluster_w as usize + 4);
+        let left_raw = format!(" ▸ {display_name}{dims_suffix}");
+        let left_clip = truncate_ellipsis(&left_raw, max_left_w.max(4));
+        draw_str(
+            buf,
+            area.x,
+            by,
+            right_edge,
+            &left_clip,
+            CellStyle::plain(pal.soft, backdrop),
+        );
+
+        let esc_x = right_edge.saturating_sub(esc_w + 1);
+        draw_str(
+            buf,
+            esc_x,
+            by,
+            right_edge,
+            esc_label,
+            CellStyle::plain(pal.muted, backdrop),
+        );
+        if open_w > 0 && esc_x > area.x + open_w + 6 {
+            let open_x = esc_x.saturating_sub(open_w + 1);
+            draw_str(
+                buf,
+                open_x,
+                by,
+                esc_x,
+                open_label,
+                CellStyle::plain(pal.primary, pal.surface),
+            );
+            app.hits.image_viewer_open_rect = Rect::new(open_x, by, open_w, 1);
+        }
+    }
+
+    // Prominent top-right big × close button (5×3 elevated geometric X, fallback 3×1).
+    if area.width >= 20 && area.height >= 8 {
+        let bx = right_edge.saturating_sub(6);
+        let by = area.y + 1;
+        let close_rect = Rect::new(bx, by, 5, 3);
+        fill_rect(buf, close_rect, pal.foreground, pal.panel);
+        let st = CellStyle::bold(pal.foreground, pal.panel);
+        draw_str(buf, bx, by, right_edge, " ╲ ╱ ", st);
+        draw_str(buf, bx, by + 1, right_edge, "  ╳  ", st);
+        draw_str(buf, bx, by + 2, right_edge, " ╱ ╲ ", st);
+        app.hits.image_viewer_close_rect = close_rect;
+    } else if area.width >= 6 && area.height >= 2 {
+        let bx = right_edge.saturating_sub(4);
+        let by = area.y;
+        let close_rect = Rect::new(bx, by, 3, 1);
+        draw_str(
+            buf,
+            bx,
+            by,
+            right_edge,
+            " × ",
+            CellStyle::bold(pal.foreground, pal.panel),
+        );
+        app.hits.image_viewer_close_rect = close_rect;
+    }
 }

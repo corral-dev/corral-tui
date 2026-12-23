@@ -456,6 +456,26 @@ pub fn clone_opencode_session(
         }
     }
 
+    if tables.contains("session_part") {
+        let pcols = table_cols(&tx, "session_part");
+        if pcols.iter().any(|c| c == "message_id") && pcols.iter().any(|c| c == "session_id") {
+            let col_list = pcols.join(", ");
+            let select_exprs: Vec<String> = pcols
+                .iter()
+                .map(|c| match c.as_str() {
+                    "message_id" => "message_id || '_fk_' || ?3".to_string(),
+                    "session_id" => "?2".to_string(),
+                    other => other.to_string(),
+                })
+                .collect();
+            let sql = format!(
+                "INSERT INTO session_part ({col_list}) SELECT {} FROM session_part WHERE session_id = ?1",
+                select_exprs.join(", ")
+            );
+            let _ = tx.execute(&sql, rusqlite::params![source_id, &new_id, &fk_suffix]);
+        }
+    }
+
     if tables.contains("message") {
         let mcols = table_cols(&tx, "message");
         if mcols.iter().any(|c| c == "id") && mcols.iter().any(|c| c == "session_id") {
@@ -724,6 +744,11 @@ mod tests {
                  CREATE TABLE session_message (
                     id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER,
                     type TEXT, data TEXT, time_created INTEGER
+                 );
+                 CREATE TABLE session_part (
+                    message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                    type TEXT NOT NULL, call_id TEXT, time_created INTEGER, time_updated INTEGER,
+                    data TEXT NOT NULL, PRIMARY KEY(message_id, ordinal)
                  );",
             )
             .unwrap();
@@ -734,6 +759,16 @@ mod tests {
             .unwrap();
             conn.execute(
                 "INSERT INTO session_message VALUES ('sm_1', 'ses_v2', 1, 'user', '{\"text\":\"hi\"}', 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message VALUES ('sm_2', 'ses_v2', 2, 'assistant', '{\"content\":[]}', 110)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_part VALUES ('sm_2', 'ses_v2', 0, 'text', NULL, 111, 111, '{\"type\":\"text\",\"text\":\"hello\"}')",
                 [],
             )
             .unwrap();
@@ -761,7 +796,17 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(msg_count, 1);
+        assert_eq!(msg_count, 2);
+
+        let (part_msg_id, part_data): (String, String) = conn
+            .query_row(
+                "SELECT message_id, data FROM session_part WHERE session_id = ?1",
+                rusqlite::params![&new_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(part_msg_id.starts_with("sm_2_fk_"));
+        assert!(part_data.contains("hello"));
 
         let _ = std::fs::remove_file(&db_path);
     }

@@ -260,6 +260,10 @@ pub fn models_cache_dir() -> PathBuf {
     cache_dir().join("models")
 }
 
+pub fn media_archive_dir() -> PathBuf {
+    cache_dir().join("media-archive")
+}
+
 pub fn recall_config_path() -> PathBuf {
     config_dir().join("recall.json")
 }

@@ -274,10 +274,30 @@ pub enum Modal {
         session_key: String,
         runtime: String,
         models: Vec<corral_core::model_switch::ModelOption>,
+        model_filter: String,
         model_cursor: usize,
         effort_cursor: usize,
+        column: u8, // 0 = filter/models, 1 = reasoning efforts
         current_model: Option<String>,
         current_effort: Option<String>,
+    },
+    CocoMemory {
+        records: Vec<corral_core::coco_memory::MemoryRecord>,
+        query: String,
+        cursor: usize,
+        status: String,
+    },
+    CocoJobs {
+        jobs: Vec<corral_core::coco_timeline::CocoJob>,
+        cursor: usize,
+        status: String,
+    },
+    ImageViewer {
+        session_key: String,
+        session_cwd: String,
+        raw_ref: String,
+        display_name: String,
+        open_path: Option<PathBuf>,
     },
 }
 
@@ -297,6 +317,9 @@ impl Modal {
             Self::Quotas { .. } => "Quotas",
             Self::ToolActivity { .. } => "ToolActivity",
             Self::ModelPicker { .. } => "ModelPicker",
+            Self::CocoMemory { .. } => "CocoMemory",
+            Self::CocoJobs { .. } => "CocoJobs",
+            Self::ImageViewer { .. } => "Image",
         }
     }
 }

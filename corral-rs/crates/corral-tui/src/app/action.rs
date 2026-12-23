@@ -47,6 +47,10 @@ pub enum Action {
         id: u64,
         result: Result<String, String>,
     },
+    ChatImageRendered {
+        key: crate::ui::pane::chat_image::ChatImageCacheKey,
+        result: Option<std::sync::Arc<crate::ui::pane::chat_image::RenderedChatImage>>,
+    },
     Resize,
     FocusChanged(bool),
     // Background completion events
@@ -59,6 +63,13 @@ pub enum Action {
     SessionPromptsLoaded {
         key: String,
         prompts: Vec<corral_core::questions::PendingPrompt>,
+    },
+    LiveStreamEvent {
+        key: String,
+        payload: serde_json::Value,
+    },
+    LiveStreamTurnActivity {
+        key: String,
     },
     ChatQuestionAnswered {
         key: String,
@@ -110,6 +121,7 @@ pub enum Action {
     },
     ChatSendFailed {
         key: String,
+        opt_id: u64,
         text: String,
         error: String,
     },
@@ -144,6 +156,24 @@ pub enum Action {
         status: String,
     },
     QuotasLoaded(QuotaFetchResult),
+    CocoSnapshotLoaded {
+        summary: corral_core::coco_frontoffice::CocoSummarySnapshot,
+        messages: Vec<ConversationMessage>,
+        latest_proactive_seq: Option<i64>,
+        latest_proactive_text: Option<String>,
+    },
+    CocoTurnFinished {
+        ok: bool,
+        error: Option<String>,
+    },
+    CocoMemoryLoaded {
+        records: Vec<corral_core::coco_memory::MemoryRecord>,
+        status: String,
+    },
+    CocoJobsLoaded {
+        jobs: Vec<corral_core::coco_timeline::CocoJob>,
+        status: String,
+    },
     SmartListSnapshot {
         snapshot: SmartListSnapshot,
         refreshing: bool,
@@ -301,6 +331,7 @@ pub enum Effect {
     SendChatMessage {
         session: SessionItem,
         tmux_name: Option<String>,
+        opt_id: u64,
         text: String,
         attention_hint: Option<String>,
         width: u16,
@@ -380,6 +411,7 @@ pub enum Effect {
     SetSmartListEnabled(bool),
     SetDefaultPaneMode(PaneViewMode),
     SetShowAgentActivity(bool),
+    SetAutoCollapseCompletedTurns(bool),
     SetUiLang(crate::core::i18n::UiLangPref),
     ActivateSmartList,
     DeactivateSmartList,
@@ -422,8 +454,20 @@ pub enum Effect {
         tmux_names: Vec<String>,
     },
     SaveScreenshot,
+    RenderChatImage(crate::ui::pane::chat_image::ChatImageLoadReq),
+    OpenExternalPath(PathBuf),
     CheckWorkspaceChanged,
     CheckConversationFreshness,
     KillTmuxSession(String),
     ColdScanWorkspace,
+    LoadCocoState,
+    SendCocoMessage {
+        text: String,
+    },
+    CancelCocoTurn,
+    MarkCocoRead,
+    LoadCocoMemory,
+    DeleteCocoMemory(String),
+    LoadCocoJobs,
+    CancelCocoJob(String),
 }

@@ -7,6 +7,29 @@ import tempfile
 import time
 from pathlib import Path
 
+NEUTRAL_MODEL_LABELS = {"model", "模型"}
+MODEL_SCAN_ROWS = 12
+
+
+def extract_model_label(row):
+    if "◇" not in row:
+        return None
+    return row.rsplit("◇", 1)[-1].split("[", 1)[0].strip()
+
+
+def find_model_badge(rows):
+    """Locate the model control in the bottom composer region of captured rows."""
+    start = max(0, len(rows) - MODEL_SCAN_ROWS)
+    for idx in range(len(rows) - 1, start - 1, -1):
+        label = extract_model_label(rows[idx])
+        if label is not None:
+            return idx, label
+    return None, None
+
+
+def is_neutral_model_label(label):
+    return label.strip().casefold() in NEUTRAL_MODEL_LABELS
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -17,6 +40,11 @@ def main():
     parser.add_argument("--bin", default="corral")
     parser.add_argument("--expect")
     parser.add_argument("--frame", type=Path)
+    parser.add_argument(
+        "--require-resolved",
+        action="store_true",
+        help="Fail when the model badge stays neutral Model/模型 (also after resize)",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="corral-model-test-") as work:
         outer = f"corral-model-{os.getpid()}"
@@ -69,13 +97,16 @@ def main():
                 os.getcwd(),
             )
             last = None
+            rows = []
+            model_idx = None
             start = time.monotonic()
             while time.monotonic() - start < 22:
                 time.sleep(0.4)
                 rows = mux(outer, "capture-pane", "-p").splitlines()
-                if len(rows) < 2 or "◇" not in rows[-2]:
+                idx, label = find_model_badge(rows)
+                if idx is None:
                     continue
-                label = rows[-2].rsplit("◇", 1)[-1].split("[", 1)[0].strip()
+                model_idx = idx
                 if label != last:
                     print(
                         args.runtime,
@@ -84,24 +115,39 @@ def main():
                         flush=True,
                     )
                     last = label
-                if label not in ("Model", "模型") and time.monotonic() - start > 5:
+                if not is_neutral_model_label(label) and time.monotonic() - start > 5:
                     break
             if args.frame:
-                args.frame.write_text("\n".join(row[39:] for row in rows[-5:-1]))
+                frame_start = (
+                    model_idx if model_idx is not None else max(0, len(rows) - 6)
+                )
+                frame_end = max(frame_start + 1, len(rows) - 1)
+                args.frame.write_text(
+                    "\n".join(row[39:] for row in rows[frame_start:frame_end])
+                )
             if not last or (args.expect and args.expect.lower() not in last.lower()):
                 raise SystemExit(
                     f"{args.runtime}: expected {args.expect or 'a model control'}, got {last}"
                 )
+            if args.require_resolved and is_neutral_model_label(last):
+                raise SystemExit(
+                    f"{args.runtime}: expected a resolved model, got neutral {last}"
+                )
             for width in (96, 112, 140):
                 mux(outer, "resize-window", "-x", str(width), "-y", "42")
                 time.sleep(0.35)
-                row = mux(outer, "capture-pane", "-p").splitlines()[-2]
-                if "◇" not in row:
+                rows = mux(outer, "capture-pane", "-p").splitlines()
+                idx, label = find_model_badge(rows)
+                if idx is None:
                     raise SystemExit(f"{args.runtime}: model control lost at {width}")
+                if args.require_resolved and is_neutral_model_label(label):
+                    raise SystemExit(
+                        f"{args.runtime}: neutral model control after resize to {width}: {label}"
+                    )
                 print(
                     args.runtime,
                     width,
-                    row.rsplit("◇", 1)[1].split("[", 1)[0].strip(),
+                    label,
                     flush=True,
                 )
         finally:

@@ -733,6 +733,9 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
             let (res, err_json, compact) = dispatch_plugin(sub);
             handle_cli_result(res, err_json, compact);
         }
+        Commands::Models { sub } => {
+            dispatch_models(sub);
+        }
         Commands::Flex { args } => {
             handle_cli_result(runs::cmd_flex(&args), false, false);
         }
@@ -967,6 +970,10 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
         } => {
             let _ = corral_core::plugins::ensure_default_plugins_installed();
             let dir = remote_dir();
+            // Migrate a pre-fix launchd plist (for example a missing
+            // AssociatedBundleIdentifiers key) when an upgraded binary starts
+            // under the old job definition.
+            remote_cli::migrate_launchd_plist_permission_association_if_needed();
             let (state, id_key, host_ed_key) = ensure_initialized_state(&dir)?;
             let bind_port = port.unwrap_or(if state.local_port > 0 {
                 state.local_port
@@ -1552,7 +1559,11 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
                                             if new_ver != running_ver {
                                                 handoff_triggered = true;
                                                 let mut cmd = Command::new(exe);
-                                                cmd.args(["remote", "on", "--force", "--quiet"])
+                                                // Non-forced: `remote on` restarts only when the
+                                                // plist or daemon version is stale, so the
+                                                // self-update path and this watcher cannot
+                                                // double-restart the service.
+                                                cmd.args(["remote", "on", "--quiet"])
                                                     .stdin(std::process::Stdio::null())
                                                     .stdout(std::process::Stdio::null())
                                                     .stderr(std::process::Stdio::null());
@@ -1813,4 +1824,164 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn dispatch_models(sub: ModelsCommands) {
+    use corral_core::model_profiles::{
+        load_effective_profiles, remove_user_profile, resolve_target, upsert_user_profile,
+        ModelProfile,
+    };
+
+    match sub {
+        ModelsCommands::List {
+            all,
+            json: as_json,
+            compact,
+        } => {
+            let res = load_effective_profiles(None, None, all)
+                .map_err(|e| CliError::usage(format!("failed to load model profiles: {e}")));
+            match res {
+                Ok(profiles) => {
+                    if as_json || compact {
+                        print_json(&ok_envelope(json!({ "profiles": profiles }), None), compact);
+                    } else if profiles.is_empty() {
+                        println!("No available model profiles.");
+                    } else {
+                        for entry in profiles {
+                            let p = &entry.profile;
+                            let model = p.model.as_deref().unwrap_or("<default>");
+                            let status = if !entry.installed {
+                                "missing"
+                            } else if !p.enabled {
+                                "disabled"
+                            } else {
+                                "ready"
+                            };
+                            println!(
+                                "{}  runtime={} model={} cost={} speed={} status={} source={}",
+                                p.id,
+                                p.runtime,
+                                model,
+                                p.cost_tier,
+                                p.speed_tier,
+                                status,
+                                entry.source
+                            );
+                            if !p.strengths.is_empty() {
+                                println!("  strengths: {}", p.strengths.join(", "));
+                            }
+                            if !p.avoid_for.is_empty() {
+                                println!("  avoid_for: {}", p.avoid_for.join(", "));
+                            }
+                            if !p.preconditions.is_empty() {
+                                println!("  preconditions: {}", p.preconditions.join("; "));
+                            }
+                        }
+                    }
+                }
+                Err(err) => handle_cli_result(Err(err), as_json || compact, compact),
+            }
+        }
+        ModelsCommands::Set {
+            id,
+            runtime,
+            model,
+            effort,
+            cost_tier,
+            speed_tier,
+            disabled,
+            strengths,
+            avoid_for,
+            preconditions,
+            notes,
+            json: as_json,
+            compact,
+        } => {
+            let prof = ModelProfile {
+                id,
+                runtime,
+                model,
+                effort,
+                cost_tier,
+                speed_tier,
+                enabled: !disabled,
+                strengths,
+                avoid_for,
+                preconditions,
+                notes,
+            };
+            match upsert_user_profile(None, prof) {
+                Ok(saved) => {
+                    if as_json || compact {
+                        print_json(&ok_envelope(json!({ "profile": saved }), None), compact);
+                    } else {
+                        println!("Saved model profile '{}' ({})", saved.id, saved.runtime);
+                    }
+                }
+                Err(e) => handle_cli_result(
+                    Err(CliError::usage(e.to_string())),
+                    as_json || compact,
+                    compact,
+                ),
+            }
+        }
+        ModelsCommands::Remove {
+            id,
+            json: as_json,
+            compact,
+        } => match remove_user_profile(None, &id) {
+            Ok(removed) => {
+                if as_json || compact {
+                    print_json(
+                        &ok_envelope(json!({ "id": id, "removed": removed }), None),
+                        compact,
+                    );
+                } else if removed {
+                    println!("Removed model profile '{id}'");
+                } else {
+                    println!("No user profile named '{id}'");
+                }
+            }
+            Err(e) => handle_cli_result(
+                Err(CliError::usage(e.to_string())),
+                as_json || compact,
+                compact,
+            ),
+        },
+        ModelsCommands::Resolve {
+            hint,
+            runtime,
+            model,
+            effort,
+            json: as_json,
+            compact,
+        } => match load_effective_profiles(None, None, false) {
+            Ok(profiles) => {
+                let target = resolve_target(
+                    runtime.as_deref(),
+                    model.as_deref(),
+                    effort.as_deref(),
+                    Some(hint.as_str()),
+                    None,
+                    &profiles,
+                );
+                if as_json || compact {
+                    print_json(&ok_envelope(json!({ "target": target }), None), compact);
+                } else {
+                    println!(
+                        "runtime={} model={} effort={} ({})",
+                        target.runtime,
+                        target.model.as_deref().unwrap_or("<default>"),
+                        target.effort.as_deref().unwrap_or("<default>"),
+                        target.reason
+                    );
+                }
+            }
+            Err(e) => handle_cli_result(
+                Err(CliError::usage(e.to_string())),
+                as_json || compact,
+                compact,
+            ),
+        },
+    }
 }

@@ -138,35 +138,19 @@ enum LedgerRow {
 }
 
 fn border_color(pal: &Palette) -> Color {
-    if pal.is_dark {
-        Color::Rgb(68, 76, 80)
-    } else {
-        Color::Rgb(190, 198, 196)
-    }
+    pal.rule
 }
 
 fn hairline_color(pal: &Palette) -> Color {
-    if pal.is_dark {
-        Color::Rgb(56, 63, 66)
-    } else {
-        Color::Rgb(206, 213, 211)
-    }
+    pal.rule
 }
 
 fn track_color(pal: &Palette) -> Color {
-    if pal.is_dark {
-        Color::Rgb(66, 74, 77)
-    } else {
-        Color::Rgb(196, 204, 202)
-    }
+    pal.line
 }
 
 fn active_row_bg(pal: &Palette) -> Color {
-    if pal.is_dark {
-        Color::Rgb(40, 46, 48)
-    } else {
-        Color::Rgb(228, 234, 232)
-    }
+    pal.panel
 }
 
 fn draw_right_aligned(
@@ -958,7 +942,7 @@ pub fn render_quotas_modal(frame: &mut Frame, area: Rect, app: &mut AppState, sc
     let pal = app.palette;
     let lang = app.lang;
     let canvas_bg = pal.surface;
-    let chrome_bg = pal.panel;
+    let chrome_bg = pal.footer_bg;
     let hl = hairline_color(&pal);
 
     let w = (area.width * 82 / 100)

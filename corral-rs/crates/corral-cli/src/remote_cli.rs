@@ -22,6 +22,8 @@ use crate::envelope::{ok_envelope, print_json, CliError, EXIT_NOT_FOUND, EXIT_US
 
 const DEFAULT_LOCAL_PORT: u16 = 8737;
 const LAUNCHD_LABEL: &str = "com.x0c.corral.remote";
+#[cfg(any(target_os = "macos", test))]
+const APP_BUNDLE_IDENTIFIER: &str = "com.caozc.corral";
 
 #[derive(Subcommand)]
 pub enum RemoteCommands {
@@ -303,11 +305,14 @@ pub fn is_custom_state_dir() -> bool {
             .is_some_and(|v| !v.trim().is_empty())
 }
 
-fn launchd_plist_path() -> PathBuf {
-    corral_core::paths::home_dir()
-        .join("Library")
+fn launchd_plist_path_in(home: &Path) -> PathBuf {
+    home.join("Library")
         .join("LaunchAgents")
         .join(format!("{LAUNCHD_LABEL}.plist"))
+}
+
+fn launchd_plist_path() -> PathBuf {
+    launchd_plist_path_in(&corral_core::paths::home_dir())
 }
 
 fn autostart_is_installed() -> bool {
@@ -443,15 +448,152 @@ fn extract_running_version(snapshot: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+struct InstalledCorralApp {
+    path: PathBuf,
+    team_id: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn corral_app_candidates(home: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![PathBuf::from("/Applications/Corral.app")];
+    let user_app = home.join("Applications").join("Corral.app");
+    if user_app != candidates[0] {
+        candidates.push(user_app);
+    }
+    candidates
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn detect_genuine_corral_app_with<F>(home: &Path, mut inspect: F) -> Option<InstalledCorralApp>
+where
+    F: FnMut(&Path) -> Option<InstalledCorralApp>,
+{
+    corral_app_candidates(home)
+        .into_iter()
+        .find_map(|path| inspect(&path))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_codesign_developer_id(output: &str) -> Option<String> {
+    let mut identifier_ok = false;
+    let mut developer_id = false;
+    let mut team_id = None;
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("Identifier=") {
+            identifier_ok = value == APP_BUNDLE_IDENTIFIER;
+        } else if line.starts_with("Authority=Developer ID Application:") {
+            developer_id = true;
+        } else if let Some(value) = line.strip_prefix("TeamIdentifier=") {
+            let value = value.trim();
+            if !value.is_empty() && value != "not set" {
+                team_id = Some(value.to_string());
+            }
+        }
+    }
+    if identifier_ok && developer_id {
+        team_id.filter(|team| team == "SHZQ3MWP3B")
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn render_launchd_plist(exe: &Path, path_env: &str, home: &Path) -> String {
+fn inspect_corral_app(app_path: &Path) -> Option<InstalledCorralApp> {
+    let info_plist = app_path.join("Contents").join("Info.plist");
+    if !info_plist.is_file() {
+        return None;
+    }
+    let plist = Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(&info_plist)
+        .output()
+        .ok()?;
+    if !plist.status.success() {
+        return None;
+    }
+    let metadata: Value = serde_json::from_slice(&plist.stdout).ok()?;
+    if metadata.get("CFBundleIdentifier").and_then(Value::as_str) != Some(APP_BUNDLE_IDENTIFIER) {
+        return None;
+    }
+    let version = metadata
+        .get("CFBundleShortVersionString")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let build = metadata
+        .get("CFBundleVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if version.is_empty() || build.is_empty() {
+        return None;
+    }
+    let verify = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(app_path)
+        .output()
+        .ok()?;
+    if !verify.status.success() {
+        return None;
+    }
+    let signature = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=2"])
+        .arg(app_path)
+        .output()
+        .ok()?;
+    let signature_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&signature.stdout),
+        String::from_utf8_lossy(&signature.stderr)
+    );
+    let team_id = parse_codesign_developer_id(&signature_text)?;
+    Some(InstalledCorralApp {
+        path: app_path.to_path_buf(),
+        team_id,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn detect_genuine_corral_app_in(home: &Path) -> Option<InstalledCorralApp> {
+    detect_genuine_corral_app_with(home, inspect_corral_app)
+}
+
+#[cfg(target_os = "macos")]
+fn associated_bundle_identifier_for(home: &Path) -> Option<&'static str> {
+    detect_genuine_corral_app_in(home).map(|_| APP_BUNDLE_IDENTIFIER)
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+fn associated_bundle_identifier_for(_home: &Path) -> Option<&'static str> {
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn render_launchd_plist_with_association(
+    exe: &Path,
+    path_env: &str,
+    home: &Path,
+    associated_bundle_identifier: Option<&str>,
+) -> String {
     let logs_dir = home.join("Library").join("Logs").join("corral");
+    let associated_block = associated_bundle_identifier
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| {
+            format!(
+                "\t<key>AssociatedBundleIdentifiers</key>\n\t<array>\n\t\t<string>{id}</string>\n\t</array>\n"
+            )
+        })
+        .unwrap_or_default();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>EnvironmentVariables</key>
+{associated_block}	<key>EnvironmentVariables</key>
 	<dict>
 		<key>HOME</key>
 		<string>{home}</string>
@@ -489,6 +631,7 @@ fn render_launchd_plist(exe: &Path, path_env: &str, home: &Path) -> String {
 </dict>
 </plist>
 "#,
+        associated_block = associated_block,
         home = home.display(),
         path_env = path_env,
         exe = exe.display(),
@@ -497,9 +640,32 @@ fn render_launchd_plist(exe: &Path, path_env: &str, home: &Path) -> String {
     )
 }
 
-#[cfg(target_os = "macos")]
-fn sync_launchd_plist(exe: &Path) -> Result<(PathBuf, bool), CliError> {
-    let plist_path = launchd_plist_path();
+#[cfg(any(target_os = "macos", test))]
+fn plist_matches_permission_association(
+    xml: &str,
+    associated_bundle_identifier: Option<&str>,
+) -> bool {
+    let has_key = xml.contains("<key>AssociatedBundleIdentifiers</key>");
+    match associated_bundle_identifier
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => {
+            xml.contains("<key>AssociatedBundleIdentifiers</key>")
+                && xml.contains(&format!("<string>{id}</string>"))
+        }
+        None => !has_key,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn sync_launchd_plist_at(
+    plist_path: &Path,
+    exe: &Path,
+    path_env: &str,
+    home: &Path,
+    associated_bundle_identifier: Option<&str>,
+) -> Result<(PathBuf, bool), CliError> {
     if let Some(parent) = plist_path.parent() {
         fs::create_dir_all(parent).map_err(|e| CliError {
             exit_code: 1,
@@ -509,30 +675,195 @@ fn sync_launchd_plist(exe: &Path) -> Result<(PathBuf, bool), CliError> {
             next_commands: Vec::new(),
         })?;
     }
-    let home = corral_core::paths::home_dir();
     let logs_dir = home.join("Library").join("Logs").join("corral");
     let _ = fs::create_dir_all(&logs_dir);
-    let stable_exe = stable_corral_exe(exe);
-    let path_env = corral_core::shell_env::resolved_path();
-    let xml = render_launchd_plist(&stable_exe, path_env, &home);
-    let unchanged = fs::read_to_string(&plist_path)
+    let xml =
+        render_launchd_plist_with_association(exe, path_env, home, associated_bundle_identifier);
+    let unchanged = fs::read_to_string(plist_path)
         .ok()
         .is_some_and(|existing| existing == xml);
     if unchanged {
-        return Ok((plist_path, false));
+        return Ok((plist_path.to_path_buf(), false));
     }
-    fs::write(&plist_path, xml).map_err(|e| CliError {
+    fs::write(plist_path, xml).map_err(|e| CliError {
         exit_code: 1,
         code: "io_error".into(),
         message: format!("Failed writing launchd plist: {e}"),
         hint: None,
         next_commands: Vec::new(),
     })?;
-    Ok((plist_path, true))
+    Ok((plist_path.to_path_buf(), true))
 }
 
-/// Restarts an already-running local remote service using the newly installed
-/// `corral` executable after an in-place CLI upgrade (`corral update`).
+#[cfg(target_os = "macos")]
+fn sync_launchd_plist(exe: &Path) -> Result<(PathBuf, bool), CliError> {
+    let plist_path = launchd_plist_path();
+    let home = corral_core::paths::home_dir();
+    let stable_exe = stable_corral_exe(exe);
+    let path_env = corral_core::shell_env::resolved_path();
+    let associated_bundle_identifier = associated_bundle_identifier_for(&home);
+    sync_launchd_plist_at(
+        &plist_path,
+        &stable_exe,
+        path_env,
+        &home,
+        associated_bundle_identifier,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
+enum LaunchdAction {
+    None,
+    ReloadPlist,
+    RestartInPlace,
+    Bootstrap,
+    Kickstart,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plan_launchd_action(
+    previous_pid: Option<u32>,
+    plist_changed: bool,
+    version_stale: bool,
+    force: bool,
+    job_loaded: bool,
+) -> LaunchdAction {
+    let need_restart = force || plist_changed || version_stale;
+    if previous_pid.is_some() && !need_restart {
+        return LaunchdAction::None;
+    }
+    if plist_changed {
+        return LaunchdAction::ReloadPlist;
+    }
+    if need_restart {
+        if job_loaded {
+            LaunchdAction::RestartInPlace
+        } else {
+            LaunchdAction::Bootstrap
+        }
+    } else if job_loaded {
+        LaunchdAction::Kickstart
+    } else {
+        LaunchdAction::Bootstrap
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_launchctl(args: &[&str]) -> bool {
+    Command::new("launchctl")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_job_loaded(uid: &str) -> bool {
+    run_launchctl(&["print", &format!("gui/{uid}/{LAUNCHD_LABEL}")])
+}
+
+#[cfg(target_os = "macos")]
+fn bootstrap_launchd_job(uid: &str, plist: &Path) -> bool {
+    let domain = format!("gui/{uid}");
+    let plist_arg = plist.to_string_lossy().into_owned();
+    let args = ["bootstrap", domain.as_str(), plist_arg.as_str()];
+    if run_launchctl(&args) || launchd_job_loaded(uid) {
+        return true;
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    if run_launchctl(&args) || launchd_job_loaded(uid) {
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn kickstart_launchd_job(uid: &str, kill_existing: bool) {
+    let service = format!("gui/{uid}/{LAUNCHD_LABEL}");
+    if kill_existing {
+        let _ = run_launchctl(&["kickstart", "-k", service.as_str()]);
+    } else {
+        let _ = run_launchctl(&["kickstart", service.as_str()]);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn unload_launchd_job(uid: &str, old_pid: Option<u32>) {
+    let service = format!("gui/{uid}/{LAUNCHD_LABEL}");
+    let _ = run_launchctl(&["bootout", service.as_str()]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !launchd_job_loaded(uid) && !old_pid.is_some_and(is_pid_alive) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    if let Some(pid) = old_pid {
+        if is_pid_alive(pid) {
+            let _ = send_sigterm(pid);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && is_pid_alive(pid) {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+    }
+}
+
+/// Repairs a pre-fix launchd plist (missing or stale `AssociatedBundleIdentifiers`)
+/// when `corral serve` starts from an old job definition. Spawns one non-forced
+/// `remote on` to rewrite and reload the plist, then becomes a no-op once matched.
+pub fn migrate_launchd_plist_permission_association_if_needed() {
+    #[cfg(target_os = "macos")]
+    {
+        if is_custom_state_dir()
+            || std::env::var("CORRAL_REMOTE_NO_SPAWN").ok().as_deref() == Some("1")
+            || std::env::var("CORRAL_REMOTE_NO_SELF_RESTART")
+                .ok()
+                .as_deref()
+                == Some("1")
+        {
+            return;
+        }
+        let plist_path = launchd_plist_path();
+        let Ok(existing) = fs::read_to_string(&plist_path) else {
+            return;
+        };
+        let home = corral_core::paths::home_dir();
+        let desired = associated_bundle_identifier_for(&home);
+        if plist_matches_permission_association(&existing, desired) {
+            return;
+        }
+        let dir = remote_dir();
+        if !load_state_from(&dir).wanted {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let stable_exe = stable_corral_exe(&exe);
+        let mut cmd = Command::new(stable_exe);
+        cmd.args(["remote", "on", "--quiet"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {}
+}
+
+/// Reconciles the local remote service using the newly installed `corral`
+/// executable after an in-place CLI upgrade (`corral update`). Uses a non-forced
+/// `remote on` so plist migrations and stale versions restart once, while an
+/// already-current service is left untouched.
 pub fn restart_if_running_via_installed_exe() {
     let dir = remote_dir();
     let state = load_state_from(&dir);
@@ -543,7 +874,7 @@ pub fn restart_if_running_via_installed_exe() {
         .or_else(|| std::env::current_exe().ok().map(|p| stable_corral_exe(&p)));
     if let Some(exe) = bin {
         let _ = Command::new(exe)
-            .args(["remote", "on", "--force", "--quiet"])
+            .args(["remote", "on", "--quiet"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -582,44 +913,59 @@ fn ensure_service_running(dir: &Path, force: bool) -> Result<(Option<u32>, bool)
             return Ok((previous_pid, false));
         }
         if let Some(uid) = current_uid() {
-            let domain_service = format!("gui/{uid}/{LAUNCHD_LABEL}");
-            if need_restart {
-                // Reload the job definition whenever the plist or binary version changed;
-                // `launchctl kickstart -k` alone keeps the old cached ProgramArguments.
-                let _ = Command::new("launchctl")
-                    .args(["bootout", &domain_service])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                if let Some(old_pid) = previous_pid {
-                    let wait_old = Instant::now() + Duration::from_secs(2);
-                    while Instant::now() < wait_old && is_pid_alive(old_pid) {
-                        std::thread::sleep(Duration::from_millis(80));
-                    }
-                    if is_pid_alive(old_pid) {
-                        let _ = stop_service(dir);
-                    }
+            let job_loaded = launchd_job_loaded(&uid);
+            let action = plan_launchd_action(
+                previous_pid,
+                plist_changed,
+                version_stale,
+                force,
+                job_loaded,
+            );
+            match action {
+                LaunchdAction::None => {}
+                LaunchdAction::ReloadPlist => {
+                    // The plist definition changed (e.g. AssociatedBundleIdentifiers migration):
+                    // unload the old job, wait for teardown, then bootstrap the new plist once.
+                    unload_launchd_job(&uid, previous_pid);
+                    let _ = bootstrap_launchd_job(&uid, &plist);
                 }
+                LaunchdAction::RestartInPlace => {
+                    // ProgramArguments are unchanged, so an in-place kickstart keeps launchd's
+                    // cached definition and avoids a bootout/bootstrap race or duplicate job.
+                    kickstart_launchd_job(&uid, true);
+                }
+                LaunchdAction::Bootstrap => {
+                    let _ = bootstrap_launchd_job(&uid, &plist);
+                }
+                LaunchdAction::Kickstart => kickstart_launchd_job(&uid, false),
             }
-            let _ = Command::new("launchctl")
-                .args(["bootstrap", &format!("gui/{uid}"), &plist.to_string_lossy()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = Command::new("launchctl")
-                .args(["kickstart", "-k", &domain_service])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
 
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(5);
+            let mut retried_start = false;
             while Instant::now() < deadline {
                 if let Some(pid) = read_live_pid_in(dir) {
                     if !need_restart || Some(pid) != previous_pid {
                         return Ok((Some(pid), true));
                     }
                 }
+                if !retried_start
+                    && matches!(
+                        action,
+                        LaunchdAction::ReloadPlist | LaunchdAction::Bootstrap
+                    )
+                    && start.elapsed() >= Duration::from_secs(2)
+                    && launchd_job_loaded(&uid)
+                {
+                    retried_start = true;
+                    kickstart_launchd_job(&uid, false);
+                }
                 std::thread::sleep(Duration::from_millis(120));
+            }
+            // Never fall through to a direct spawn while launchd owns the job: that
+            // would create two competing remote hosts under the same label.
+            if launchd_job_loaded(&uid) {
+                return Ok((read_live_pid_in(dir).or(previous_pid), false));
             }
         }
     }
@@ -1693,17 +2039,249 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    fn temp_test_dir(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "corral-launchd-test-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
     #[test]
-    fn render_launchd_plist_embeds_exe_and_resolved_path() {
-        let xml = render_launchd_plist(
+    fn render_launchd_plist_embeds_exe_path_and_app_association() {
+        let xml = render_launchd_plist_with_association(
             Path::new("/opt/homebrew/bin/corral"),
             "/opt/homebrew/bin:/usr/bin:/bin",
             Path::new("/tmp/corral-test-home"),
+            Some(APP_BUNDLE_IDENTIFIER),
         );
+        assert!(xml.contains("<key>AssociatedBundleIdentifiers</key>\n\t<array>\n\t\t<string>com.caozc.corral</string>\n\t</array>"));
         assert!(xml.contains("<string>/opt/homebrew/bin/corral</string>"));
         assert!(xml.contains("<string>/opt/homebrew/bin:/usr/bin:/bin</string>"));
         assert!(xml.contains("<string>serve</string>"));
+        assert!(xml.contains("<key>ProcessType</key>\n\t<string>Interactive</string>"));
         assert!(xml.contains("<key>SoftResourceLimits</key>\n\t<dict>\n\t\t<key>NumberOfFiles</key>\n\t\t<integer>4096</integer>"));
+    }
+
+    #[test]
+    fn render_launchd_plist_omits_association_for_cli_only_install() {
+        let xml = render_launchd_plist_with_association(
+            Path::new("/Users/example/.local/bin/corral"),
+            "/usr/bin:/bin",
+            Path::new("/Users/example"),
+            None,
+        );
+        assert!(!xml.contains("AssociatedBundleIdentifiers"));
+        assert!(xml.contains("<string>com.x0c.corral.remote</string>"));
+        assert!(xml.contains("<string>/Users/example/.local/bin/corral</string>"));
+    }
+
+    #[test]
+    fn sync_launchd_plist_migrates_old_plist_once_and_is_idempotent() {
+        let dir = temp_test_dir("upgrade");
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let plist_path = launchd_plist_path_in(&home);
+        let exe = Path::new("/Users/example/.local/bin/corral");
+        let path_env = "/usr/bin:/bin";
+        let old_xml = render_launchd_plist_with_association(exe, path_env, &home, None);
+        fs::create_dir_all(plist_path.parent().unwrap()).unwrap();
+        fs::write(&plist_path, &old_xml).unwrap();
+
+        let (path, changed) = sync_launchd_plist_at(
+            &plist_path,
+            exe,
+            path_env,
+            &home,
+            Some(APP_BUNDLE_IDENTIFIER),
+        )
+        .unwrap();
+        assert_eq!(path, plist_path);
+        assert!(changed);
+        let migrated = fs::read_to_string(&plist_path).unwrap();
+        assert!(migrated.contains("<key>AssociatedBundleIdentifiers</key>"));
+        assert!(migrated.contains("<string>com.caozc.corral</string>"));
+        assert_eq!(
+            plan_launchd_action(Some(42), changed, false, false, true),
+            LaunchdAction::ReloadPlist
+        );
+
+        let (_, changed_again) = sync_launchd_plist_at(
+            &plist_path,
+            exe,
+            path_env,
+            &home,
+            Some(APP_BUNDLE_IDENTIFIER),
+        )
+        .unwrap();
+        assert!(!changed_again);
+        assert_eq!(fs::read_to_string(&plist_path).unwrap(), migrated);
+        assert_eq!(
+            plan_launchd_action(Some(42), changed_again, false, false, true),
+            LaunchdAction::None
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_launchd_plist_preserves_cli_only_plist_without_restart() {
+        let dir = temp_test_dir("standalone");
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let plist_path = launchd_plist_path_in(&home);
+        let exe = Path::new("/Users/example/.local/bin/corral");
+        let path_env = "/usr/bin:/bin";
+        let old_xml = render_launchd_plist_with_association(exe, path_env, &home, None);
+        fs::create_dir_all(plist_path.parent().unwrap()).unwrap();
+        fs::write(&plist_path, &old_xml).unwrap();
+
+        let (_, changed) = sync_launchd_plist_at(&plist_path, exe, path_env, &home, None).unwrap();
+        assert!(!changed);
+        assert_eq!(fs::read_to_string(&plist_path).unwrap(), old_xml);
+        assert!(!fs::read_to_string(&plist_path)
+            .unwrap()
+            .contains("AssociatedBundleIdentifiers"));
+        assert_eq!(
+            plan_launchd_action(Some(7), changed, false, false, true),
+            LaunchdAction::None
+        );
+
+        // If the app was removed later, the stale association is removed exactly once.
+        let associated = render_launchd_plist_with_association(
+            exe,
+            path_env,
+            &home,
+            Some(APP_BUNDLE_IDENTIFIER),
+        );
+        fs::write(&plist_path, &associated).unwrap();
+        let (_, changed) = sync_launchd_plist_at(&plist_path, exe, path_env, &home, None).unwrap();
+        assert!(changed);
+        assert!(!fs::read_to_string(&plist_path)
+            .unwrap()
+            .contains("AssociatedBundleIdentifiers"));
+        let (_, changed_again) =
+            sync_launchd_plist_at(&plist_path, exe, path_env, &home, None).unwrap();
+        assert!(!changed_again);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launchd_plan_avoids_duplicate_jobs_and_unnecessary_restarts() {
+        assert_eq!(
+            plan_launchd_action(None, false, false, false, false),
+            LaunchdAction::Bootstrap
+        );
+        assert_eq!(
+            plan_launchd_action(None, false, false, false, true),
+            LaunchdAction::Kickstart
+        );
+        assert_eq!(
+            plan_launchd_action(Some(1), false, false, false, true),
+            LaunchdAction::None
+        );
+        assert_eq!(
+            plan_launchd_action(Some(1), false, false, true, true),
+            LaunchdAction::RestartInPlace
+        );
+        assert_eq!(
+            plan_launchd_action(Some(1), true, false, false, true),
+            LaunchdAction::ReloadPlist
+        );
+        assert_eq!(
+            plan_launchd_action(None, true, false, false, false),
+            LaunchdAction::ReloadPlist
+        );
+    }
+
+    #[test]
+    fn permission_association_drift_is_detected() {
+        let dir = temp_test_dir("assoc-check");
+        let home = dir.join("home");
+        let old =
+            render_launchd_plist_with_association(Path::new("/bin/corral"), "/bin", &home, None);
+        let app = render_launchd_plist_with_association(
+            Path::new("/bin/corral"),
+            "/bin",
+            &home,
+            Some(APP_BUNDLE_IDENTIFIER),
+        );
+        assert!(plist_matches_permission_association(&old, None));
+        assert!(!plist_matches_permission_association(
+            &old,
+            Some(APP_BUNDLE_IDENTIFIER)
+        ));
+        assert!(plist_matches_permission_association(
+            &app,
+            Some(APP_BUNDLE_IDENTIFIER)
+        ));
+        assert!(!plist_matches_permission_association(&app, None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn genuine_app_detection_requires_developer_id_bundle_and_team() {
+        let dir = temp_test_dir("app-detect");
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let user_app = home.join("Applications").join("Corral.app");
+        fs::create_dir_all(&user_app).unwrap();
+        let detected = detect_genuine_corral_app_with(&home, |path| {
+            (path == user_app).then(|| InstalledCorralApp {
+                path: path.to_path_buf(),
+                team_id: "TEAM".to_string(),
+            })
+        });
+        assert_eq!(detected.unwrap().path, user_app);
+        assert!(detect_genuine_corral_app_with(&home, |_| None).is_none());
+        assert!(parse_codesign_developer_id(
+            "Identifier=com.caozc.corral\nAuthority=Developer ID Application: Example\nTeamIdentifier=SHZQ3MWP3B"
+        )
+        .is_some());
+        assert!(parse_codesign_developer_id(
+            "Identifier=com.caozc.corral\nAuthority=Developer ID Application: Example\nTeamIdentifier=OTHERTEAM"
+        )
+        .is_none());
+        assert!(parse_codesign_developer_id(
+            "Identifier=com.caozc.corral\nSignature=adhoc\nTeamIdentifier=not set"
+        )
+        .is_none());
+        assert!(parse_codesign_developer_id(
+            "Identifier=com.example.fake\nAuthority=Developer ID Application: Example\nTeamIdentifier=TEAM"
+        )
+        .is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detects_installed_genuine_corral_app_when_present() {
+        if !Path::new("/Applications/Corral.app").is_dir() {
+            return;
+        }
+        let home = corral_core::paths::home_dir();
+        assert!(detect_genuine_corral_app_in(&home).is_some());
+        assert_eq!(
+            associated_bundle_identifier_for(&home),
+            Some(APP_BUNDLE_IDENTIFIER)
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_has_no_launchd_autostart_or_app_association() {
+        let dir = temp_test_dir("non-mac");
+        assert!(!autostart_is_installed());
+        assert_eq!(associated_bundle_identifier_for(&dir), None);
+        migrate_launchd_plist_permission_association_if_needed();
+        assert!(!dir
+            .join("Library/LaunchAgents/com.x0c.corral.remote.plist")
+            .exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

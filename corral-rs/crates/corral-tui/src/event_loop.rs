@@ -127,7 +127,53 @@ pub(crate) async fn run_event_loop(
         None
     };
 
+    // Shared Option A live-stream broker (OpenCode SSE observer only; socket stays owned by `corral serve`).
+    struct LiveStreamStopGuard(Option<Arc<corral_core::live_stream::LiveStreamBroker>>);
+    impl Drop for LiveStreamStopGuard {
+        fn drop(&mut self) {
+            if let Some(ref broker) = self.0 {
+                broker.stop();
+            }
+        }
+    }
+    let live_stream_broker: Option<Arc<corral_core::live_stream::LiveStreamBroker>> =
+        if !app.is_demo {
+            let tx_ev = action_tx.clone();
+            let tx_act = action_tx.clone();
+            let broker = corral_core::live_stream::LiveStreamBroker::new(
+                corral_core::live_stream::LiveStreamBrokerConfig {
+                    emit_event: Arc::new(move |canonical_key, payload| {
+                        let _ = tx_ev.send(Action::LiveStreamEvent {
+                            key: canonical_key.to_string(),
+                            payload,
+                        });
+                    }),
+                    on_turn_activity: Some(Arc::new(move |canonical_key| {
+                        let _ = tx_act.send(Action::LiveStreamTurnActivity {
+                            key: canonical_key.to_string(),
+                        });
+                    })),
+                    after_seq_provider: None,
+                    opencode_resolver: None,
+                    socket_path: None,
+                    enable_socket: false,
+                    enable_opencode_sse: true,
+                    flush_interval: corral_core::live_stream::FLUSH_INTERVAL,
+                    complete_grace: corral_core::live_stream::COMPLETE_GRACE,
+                    idle_draft: corral_core::live_stream::IDLE_DRAFT_TIMEOUT,
+                    max_draft_bytes: corral_core::live_stream::MAX_DRAFT_BYTES,
+                },
+            );
+            broker.start();
+            Some(broker)
+        } else {
+            None
+        };
+    let _live_stream_guard = LiveStreamStopGuard(live_stream_broker.clone());
+    let mut last_watched_opencode: HashSet<String> = HashSet::new();
+
     let mut startup_effects = app.initial_effects();
+    startup_effects.extend(app.collect_pending_chat_image_effects());
     let initial_live_tmux: Vec<String> = app
         .panes
         .iter()
@@ -220,6 +266,18 @@ pub(crate) async fn run_event_loop(
     };
 
     loop {
+        if let Some(ref broker) = live_stream_broker {
+            let watched_oc: HashSet<String> = app
+                .panes
+                .iter()
+                .filter(|p| p.is_chat_view())
+                .filter_map(|p| p.session_key.strip_prefix("opencode:").map(str::to_string))
+                .collect();
+            if watched_oc != last_watched_opencode {
+                broker.set_watched_opencode(watched_oc.clone());
+                last_watched_opencode = watched_oc;
+            }
+        }
         if app.dirty {
             let frame_start = Instant::now();
             session.draw_synchronized(|f| ui::render(f, app))?;
@@ -233,8 +291,9 @@ pub(crate) async fn run_event_loop(
             }
 
             {
-                let model_effects = app.collect_missing_model_effects();
-                if !model_effects.is_empty() {
+                let mut post_effects = app.collect_missing_model_effects();
+                post_effects.extend(app.collect_pending_chat_image_effects());
+                if !post_effects.is_empty() {
                     let mut ctx = EffectExecCtx {
                         pending_search_query: &mut pending_search_query,
                         search_debounce_deadline: &mut search_debounce_deadline,
@@ -245,7 +304,7 @@ pub(crate) async fn run_event_loop(
                         capture_sched: &mut capture_sched,
                         smartlist_client: &smartlist_client,
                     };
-                    let _ = execute_effects(model_effects, app, &action_tx, &mut ctx);
+                    let _ = execute_effects(post_effects, app, &action_tx, &mut ctx);
                 }
             }
             if resize_sync_deadline.is_none() && !app.dragging_resizer {
@@ -295,6 +354,7 @@ pub(crate) async fn run_event_loop(
             .iter()
             .any(|p| p.hud_locating.is_some() || p.hud_locate_error.is_some());
         let has_sidebar_anim = app.has_sidebar_animation();
+        let has_notif_anim = app.notifications.has_animation();
         let has_chat_stream_anim = !app.is_demo
             && app.window_focused
             && (app
@@ -327,7 +387,7 @@ pub(crate) async fn run_event_loop(
             }
         };
         let hud_anim_sleep = async {
-            if has_sidebar_anim {
+            if has_sidebar_anim || has_notif_anim {
                 tokio::time::sleep(app::state::SIDEBAR_ANIM_TICK).await;
             } else if has_hud_anim {
                 tokio::time::sleep(Duration::from_millis(80)).await;
@@ -335,6 +395,17 @@ pub(crate) async fn run_event_loop(
                 tokio::time::sleep(Duration::from_millis(140)).await;
             } else {
                 std::future::pending::<()>().await;
+            }
+        };
+        let notif_deadline_sleep = async {
+            match app
+                .notifications
+                .next_deadline(data::now_epoch(), Instant::now())
+            {
+                Some(dl) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                }
+                None => std::future::pending::<()>().await,
             }
         };
         let reply_filter_sleep = async {
@@ -869,12 +940,28 @@ pub(crate) async fn run_event_loop(
                     break;
                 }
             }
+            _ = notif_deadline_sleep => {
+                let effects = app.update(Action::Tick);
+                let mut ctx = EffectExecCtx {
+                    pending_search_query: &mut pending_search_query,
+                    search_debounce_deadline: &mut search_debounce_deadline,
+                    active_search_cancel: &mut active_search_cancel,
+                    upgrade_plan,
+                    launch_cooldown_until: &mut launch_cooldown_until,
+                    outer_colors: &outer_colors,
+                    capture_sched: &mut capture_sched,
+                    smartlist_client: &smartlist_client,
+                };
+                if execute_effects(effects, app, &action_tx, &mut ctx) {
+                    break;
+                }
+            }
             _ = hud_anim_sleep => {
                 if has_chat_stream_anim {
                     app.dirty = true;
                     spawn_open_pane_freshness_check(app, &action_tx);
                 }
-                if has_sidebar_anim {
+                if has_sidebar_anim || has_notif_anim {
                     app.dirty = true;
                 }
                 let effects = app.update(Action::Tick);
@@ -994,6 +1081,25 @@ pub(crate) async fn run_event_loop(
             _ = viewer_tick.tick() => {
                 if !app.is_demo && app.window_focused {
                     spawn_open_pane_freshness_check(app, &action_tx);
+                }
+                if !app.is_demo {
+                    let mut periodic_effects = app.collect_unresolved_model_effects();
+                    periodic_effects.push(Effect::LoadCocoState);
+                    if !periodic_effects.is_empty() {
+                        let mut ctx = EffectExecCtx {
+                            pending_search_query: &mut pending_search_query,
+                            search_debounce_deadline: &mut search_debounce_deadline,
+                            active_search_cancel: &mut active_search_cancel,
+                            upgrade_plan,
+                            launch_cooldown_until: &mut launch_cooldown_until,
+                            outer_colors: &outer_colors,
+                            capture_sched: &mut capture_sched,
+                            smartlist_client: &smartlist_client,
+                        };
+                        if execute_effects(periodic_effects, app, &action_tx, &mut ctx) {
+                            break;
+                        }
+                    }
                 }
                 if !app.is_demo && !app.read_only {
                     let claims: Vec<(String, u16, u16)> = app

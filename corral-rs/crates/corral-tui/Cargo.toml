@@ -23,6 +23,7 @@ corral-core = { path = "../corral-core", default-features = false }
 corral-tmux = { path = "../corral-tmux" }
 crossterm.workspace = true
 futures.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 libc.workspace = true
 ratatui.workspace = true
 rusqlite.workspace = true

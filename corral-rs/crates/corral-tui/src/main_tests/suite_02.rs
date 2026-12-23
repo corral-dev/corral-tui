@@ -499,6 +499,10 @@ fn sidebar_bidirectional_sticky_headers_stack_and_jump_cleanly() {
                 status_tag: "done".into(),
                 dot: crate::infra::data::AttentionDot::None,
                 needs_attention: false,
+                completion_id: String::new(),
+                terminal_error_retryable: None,
+                event_time: None,
+                question_token: None,
                 delegated_run: None,
             },
         );
@@ -647,6 +651,10 @@ fn workspace_reloaded_refreshes_cached_open_pane_and_updates_your_prompts_hud() 
         status_tag: "running".into(),
         dot: data::AttentionDot::Working,
         needs_attention: true,
+        completion_id: String::new(),
+        terminal_error_retryable: None,
+        event_time: None,
+        question_token: None,
         delegated_run: None,
     };
     ws.sessions.insert(key.clone(), initial_session.clone());
@@ -798,6 +806,10 @@ fn conversation_loaded_queues_followup_when_workspace_updated_mid_flight() {
         status_tag: "running".into(),
         dot: data::AttentionDot::Working,
         needs_attention: true,
+        completion_id: String::new(),
+        terminal_error_retryable: None,
+        event_time: None,
+        question_token: None,
         delegated_run: None,
     };
     ws.sessions.insert(key.clone(), s1.clone());
@@ -892,6 +904,10 @@ fn expanding_hud_emits_check_conversation_freshness_effect() {
             status_tag: String::new(),
             dot: data::AttentionDot::None,
             needs_attention: false,
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             delegated_run: None,
         },
     );
@@ -991,6 +1007,10 @@ fn conversation_file_fingerprint_tracks_dedicated_and_companion_files_but_skips_
         status_tag: String::new(),
         dot: data::AttentionDot::None,
         needs_attention: false,
+        completion_id: String::new(),
+        terminal_error_retryable: None,
+        event_time: None,
+        question_token: None,
         delegated_run: None,
     };
 

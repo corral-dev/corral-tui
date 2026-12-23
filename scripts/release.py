@@ -586,13 +586,13 @@ def preflight(selected: list[str], *, rehearse: bool) -> None:
         recipe = Path(cfg.get("apple_export_recipe", PRIVATE / "apple-export/recipe.json")).expanduser()
         if not recipe.is_file():
             problems.append(f"apple export recipe missing: {recipe}")
-        if sys.platform == "darwin":
-            ident = subprocess.run(
-                ["security", "find-identity", "-v", "-p", "codesigning"],
-                capture_output=True, text=True, timeout=10,
-            )
-            if "Developer ID Application" not in ident.stdout:
-                problems.append("Developer ID Application signing identity not available in Keychain")
+    if ({"cli", "mac"} & set(selected)) and sys.platform == "darwin":
+        ident = subprocess.run(
+            ["security", "find-identity", "-v", "-p", "codesigning"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if "Developer ID Application" not in ident.stdout:
+            problems.append("Developer ID Application signing identity not available in Keychain")
     # Verify leakgate hook health and check for diverged remote branches before building.
     leakgate = CONFIG_HOME / "agentsync/scripts/leakgate/leakgate.py"
     if leakgate.is_file():

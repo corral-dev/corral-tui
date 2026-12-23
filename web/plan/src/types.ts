@@ -1,4 +1,5 @@
 export type NodeKind = 'agent' | 'shell' | 'gate';
+export type SessionMode = 'fresh' | 'slot';
 export type RunStatus = 'draft' | 'running' | 'completed' | 'blocked' | 'aborted';
 export type NodeStatus = 'pending' | 'running' | 'ci_gate' | 'passed' | 'failed' | 'blocked';
 
@@ -25,6 +26,9 @@ export interface PlanNode {
   acceptance: NodeAcceptance;
   skills: string[];
   target?: NodeTarget;
+  session_mode?: SessionMode;
+  session_slot?: string;
+  reset_session?: boolean;
 }
 
 export interface PlanEdge {
@@ -58,8 +62,22 @@ export interface NodeRunRecord {
   status: NodeStatus;
   retry_count: number;
   session_ref?: string;
+  run_id?: string;
   worktree_path?: string;
   last_error?: string;
+  gate_note?: string;
+  updated_at: string;
+}
+
+export interface PlanSessionRecord {
+  plan_id: string;
+  slot_id: string;
+  session_ref?: string;
+  runtime?: string;
+  model?: string;
+  worktree_path?: string;
+  worktree_branch?: string;
+  busy_node_id?: string;
   updated_at: string;
 }
 
@@ -84,11 +102,14 @@ export interface PlanSnapshot {
   e2e_cases: E2eCase[];
   node_runs: Record<string, NodeRunRecord>;
   node_artifacts: Record<string, NodeArtifacts>;
+  plan_sessions?: Record<string, PlanSessionRecord>;
 }
 
 export type BridgeAction =
   | { action: 'ready' }
   | { action: 'run'; plan_id: string }
   | { action: 'abort'; plan_id: string }
-  | { action: 'rerun'; plan_id: string; node_id: string }
+  | { action: 'rerun'; plan_id: string; node_id: string; reset_session?: boolean }
+  | { action: 'gate_approve'; plan_id: string; node_id: string; note?: string }
+  | { action: 'gate_reject'; plan_id: string; node_id: string; note: string }
   | { action: 'open_session'; session_ref: string };

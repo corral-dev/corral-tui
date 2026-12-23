@@ -115,7 +115,8 @@ When Corral dispatches `corral <cmd> ...`, it executes your entrypoint via `os.e
 | `CORRAL_PLUGIN_DIR` | Installed plugin root directory under `$XDG_CONFIG_HOME/corral/plugins/<name>`. |
 | `CORRAL_DEPENDENCY_<NAME>` | Verified absolute executable path for a declared dependency, with the name uppercased and hyphens replaced by underscores. Use this path instead of resolving it again on `PATH`. |
 | `CORRAL_DEPENDENCY_<NAME>_ERROR` | Error after automatic dependency recovery fails; surface it as a structured failure. |
-| `CORRAL_STATE_DIR` | Corral state root (`~/.config/corral/state` by default). |
+| `CORRAL_STATE_DIR` | Corral plugin config-state root (`paths::config_state_dir()`, `~/.config/corral/state` by default). Distinct from Corral's XDG state root (`~/.local/state/corral`); plugins isolating Coco sessions must honor `CORRAL_COCO_DIR` (with XDG fallback for older hosts). |
+| `CORRAL_COCO_DIR` | Authoritative Coco isolated workspace directory (`paths::coco_workspace_dir()`, `~/.local/state/corral/coco` by default). |
 | `CORRAL_ACTIVE_RUNTIMES` | Comma-separated active runtime allowlist (`claude,codex,opencode,cursor,pi,antigravity`). |
 
 On install, upgrade, and normal invocation, Corral verifies declared dependencies and automatically installs or updates incompatible ones from a registered official source. Help remains available offline. `corral plugin list` and `doctor` check locally without changing dependencies; `doctor --fix` requests repair subject to the same failure backoff. Recovery preserves accounts and plugin state, and reports persistent failures rather than claiming the plugin is ready. See [the recovery contract](design/PLUGIN_ARCHITECTURE_DESIGN.md#61-external-dependency-recovery-owner-correction-2026-11-30).

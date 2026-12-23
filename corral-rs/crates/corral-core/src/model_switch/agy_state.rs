@@ -225,22 +225,55 @@ fn parse_conversation_uuid_from_log(text: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn conversation_uuid_for_hosted_ident_in(dir: &Path, ident: &str) -> Option<String> {
-    let path = log_path_in(dir, ident)?;
+fn read_conversation_uuid_from_log_file(path: &Path) -> Option<String> {
     // Ignore LOG_MAX_AGE_SECS for actively hosted panes so >24h sessions still pick up
     // the latest conversation UUID from the tail instead of falling back to a stale head UUID.
-    if let Some(tail) = read_tail_with_max_age(&path, None) {
+    if let Some(tail) = read_tail_with_max_age(path, None) {
         if let Some(uuid) = parse_conversation_uuid_from_log(&tail) {
             return Some(uuid);
         }
     }
     // Long-running sessions may have scrolled `Created conversation <uuid>` past the tail.
-    let mut file = File::open(&path).ok()?;
+    let mut file = File::open(path).ok()?;
     let mut head = vec![0u8; LOG_HEAD_BYTES];
     let n = file.read(&mut head).ok()?;
     head.truncate(n);
     let head_str = String::from_utf8_lossy(&head);
     parse_conversation_uuid_from_log(&head_str)
+}
+
+pub(crate) fn conversation_uuid_for_hosted_ident_in(dir: &Path, ident: &str) -> Option<String> {
+    let path = log_path_in(dir, ident)?;
+    if let Some(uuid) = read_conversation_uuid_from_log_file(&path) {
+        return Some(uuid);
+    }
+    // Resumed Antigravity panes name their log `<full-uuid>.log` while the hosted tmux
+    // ident is only the 8-char hex prefix; accept a unique `<ident>-*.log` UUID match.
+    if ident.len() >= 8 && ident.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let prefix = format!("{}-", ident.to_ascii_lowercase());
+        let mut matches = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let candidate = entry.path();
+                if candidate.extension().and_then(|s| s.to_str()) != Some("log") {
+                    continue;
+                }
+                let Some(stem) = candidate.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem.to_ascii_lowercase().starts_with(&prefix) && identity::is_uuid_like(stem) {
+                    matches.push(candidate);
+                    if matches.len() > 1 {
+                        return None;
+                    }
+                }
+            }
+        }
+        if matches.len() == 1 {
+            return read_conversation_uuid_from_log_file(&matches[0]);
+        }
+    }
+    None
 }
 
 /// Resolves the canonical Antigravity conversation UUID bound to a hosted tmux pane
@@ -707,6 +740,44 @@ I1220 00:43:20.592450 1638 model_config_manager.go:410] Propagating selected mod
         assert_eq!(
             conversation_uuid_for_hosted_ident_in(&tmp, "tailnew"),
             Some(latest_uuid.to_string())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn conversation_uuid_resolves_unique_resumed_full_uuid_log_by_prefix() {
+        let tmp = std::env::temp_dir().join(format!(
+            "corral-agy-prefix-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let resumed_uuid = "3419ff23-06ae-4e2b-9700-0b076e6fdabb";
+        let switched_uuid = "99999999-1111-4111-8111-111111111111";
+        fs::write(
+            tmp.join(format!("{resumed_uuid}.log")),
+            format!("Resuming conversation {resumed_uuid}\nCreated conversation {switched_uuid}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            conversation_uuid_for_hosted_ident_in(&tmp, "3419ff23"),
+            Some(switched_uuid.to_string())
+        );
+
+        // Ambiguous prefix with two UUID logs must fail closed.
+        let colliding_uuid = "3419ff23-ffff-4fff-8fff-ffffffffffff";
+        fs::write(
+            tmp.join(format!("{colliding_uuid}.log")),
+            format!("Resuming conversation {colliding_uuid}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            conversation_uuid_for_hosted_ident_in(&tmp, "3419ff23"),
+            None
         );
 
         let _ = fs::remove_dir_all(&tmp);

@@ -1,11 +1,12 @@
-use crate::schema::{E2eCase, PlanGraph};
-use anyhow::{anyhow, Context, Result};
+use crate::schema::{E2eCase, NodeKind, PlanGraph};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,10 +84,43 @@ pub struct NodeRunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_note: Option<String>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanSessionRecord {
+    pub plan_id: String,
+    pub slot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_node_id: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlanSessionPatch<'a> {
+    pub session_ref: Option<Option<&'a str>>,
+    pub runtime: Option<Option<&'a str>>,
+    pub model: Option<Option<&'a str>>,
+    pub worktree_path: Option<Option<&'a str>>,
+    pub worktree_branch: Option<Option<&'a str>>,
+    pub busy_node_id: Option<Option<&'a str>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +152,8 @@ pub struct PlanSnapshot {
     pub e2e_cases: Vec<E2eCase>,
     pub node_runs: HashMap<String, NodeRunRecord>,
     pub node_artifacts: HashMap<String, NodeArtifacts>,
+    #[serde(default)]
+    pub plan_sessions: HashMap<String, PlanSessionRecord>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -132,8 +168,10 @@ pub struct NodeArtifacts {
 pub struct NodeRunPatch<'a> {
     pub retry_count: Option<u32>,
     pub session_ref: Option<&'a str>,
+    pub run_id: Option<Option<&'a str>>,
     pub worktree_path: Option<&'a str>,
     pub last_error: Option<&'a str>,
+    pub gate_note: Option<Option<&'a str>>,
 }
 
 pub struct PlanStore {
@@ -189,6 +227,7 @@ impl PlanStore {
                 initiator_session_ref TEXT,
                 status TEXT NOT NULL DEFAULT 'draft',
                 plan_dir TEXT NOT NULL,
+                owner_pid INTEGER,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -199,12 +238,42 @@ impl PlanStore {
                 status TEXT NOT NULL DEFAULT 'pending',
                 retry_count INTEGER NOT NULL DEFAULT 0,
                 session_ref TEXT,
+                run_id TEXT,
                 worktree_path TEXT,
                 last_error TEXT,
+                gate_note TEXT,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (plan_id, node_id)
+            );
+            CREATE TABLE IF NOT EXISTS plan_sessions (
+                plan_id TEXT NOT NULL,
+                slot_id TEXT NOT NULL,
+                session_ref TEXT,
+                runtime TEXT,
+                model TEXT,
+                worktree_path TEXT,
+                worktree_branch TEXT,
+                busy_node_id TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (plan_id, slot_id)
             );",
         )?;
+        Self::ensure_column(&conn, "plans", "owner_pid", "INTEGER")?;
+        Self::ensure_column(&conn, "node_runs", "run_id", "TEXT")?;
+        Self::ensure_column(&conn, "node_runs", "gate_note", "TEXT")?;
+        Ok(())
+    }
+
+    fn ensure_column(conn: &Connection, table: &str, col: &str, col_type: &str) -> Result<()> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&pragma)?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == col) {
+            let alter = format!("ALTER TABLE {table} ADD COLUMN {col} {col_type}");
+            conn.execute(&alter, [])?;
+        }
         Ok(())
     }
 
@@ -482,6 +551,233 @@ impl PlanStore {
         Ok(())
     }
 
+    pub fn set_plan_owner_pid(&self, plan_id: &str, pid: Option<u32>) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE plans SET owner_pid = ?1, updated_at = ?2 WHERE plan_id = ?3",
+            params![pid.map(|p| p as i64), Utc::now().to_rfc3339(), plan_id],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically claims the single-flight execution lock for `plan_id`.
+    /// Returns `Ok(false)` when another live PID is actively running the plan.
+    pub fn try_claim_plan_run(&self, plan_id: &str, pid: u32) -> Result<bool> {
+        let conn = self.conn()?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<bool> {
+            let row: Option<(String, Option<i64>)> = conn
+                .query_row(
+                    "SELECT status, owner_pid FROM plans WHERE plan_id = ?1",
+                    params![plan_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((status_str, owner_pid_opt)) = row else {
+                bail!("plan '{}' not found", plan_id);
+            };
+            if status_str == "running" {
+                if let Some(existing_pid) = owner_pid_opt.and_then(|p| u32::try_from(p).ok()) {
+                    if existing_pid != pid && is_pid_alive(existing_pid) {
+                        return Ok(false);
+                    }
+                }
+            }
+            conn.execute(
+                "UPDATE plans SET status = 'running', owner_pid = ?1, updated_at = ?2 WHERE plan_id = ?3",
+                params![pid as i64, Utc::now().to_rfc3339(), plan_id],
+            )?;
+            Ok(true)
+        })();
+        match res {
+            Ok(claimed) => {
+                conn.execute_batch("COMMIT;")?;
+                Ok(claimed)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    /// Checks whether a live scheduler process currently owns `plan_id`.
+    /// If `status == 'running'` with a dead `owner_pid`, recovers status to `blocked`.
+    pub fn is_plan_actively_running(&self, plan_id: &str) -> Result<bool> {
+        let conn = self.conn()?;
+        let row: Option<(String, Option<i64>)> = conn
+            .query_row(
+                "SELECT status, owner_pid FROM plans WHERE plan_id = ?1",
+                params![plan_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((status_str, owner_pid_opt)) = row else {
+            bail!("plan '{}' not found", plan_id);
+        };
+        if status_str != "running" {
+            return Ok(false);
+        }
+        if let Some(pid) = owner_pid_opt.and_then(|p| u32::try_from(p).ok()) {
+            if is_pid_alive(pid) {
+                return Ok(true);
+            }
+        }
+        conn.execute(
+            "UPDATE plans SET status = 'blocked', owner_pid = NULL, updated_at = ?1 WHERE plan_id = ?2",
+            params![Utc::now().to_rfc3339(), plan_id],
+        )?;
+        Ok(false)
+    }
+
+    pub fn release_plan_run(&self, plan_id: &str, final_status: RunStatus) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE plans SET status = ?1, owner_pid = NULL, updated_at = ?2 WHERE plan_id = ?3",
+            params![final_status.as_str(), Utc::now().to_rfc3339(), plan_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_plan_sessions(&self, plan_id: &str) -> Result<HashMap<String, PlanSessionRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT plan_id, slot_id, session_ref, runtime, model, worktree_path, worktree_branch, busy_node_id, updated_at
+             FROM plan_sessions WHERE plan_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![plan_id], |r| {
+            Ok(PlanSessionRecord {
+                plan_id: r.get(0)?,
+                slot_id: r.get(1)?,
+                session_ref: r.get(2)?,
+                runtime: r.get(3)?,
+                model: r.get(4)?,
+                worktree_path: r.get(5)?,
+                worktree_branch: r.get(6)?,
+                busy_node_id: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let rec = row?;
+            map.insert(rec.slot_id.clone(), rec);
+        }
+        Ok(map)
+    }
+
+    pub fn get_plan_session(
+        &self,
+        plan_id: &str,
+        slot_id: &str,
+    ) -> Result<Option<PlanSessionRecord>> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT plan_id, slot_id, session_ref, runtime, model, worktree_path, worktree_branch, busy_node_id, updated_at
+             FROM plan_sessions WHERE plan_id = ?1 AND slot_id = ?2",
+            params![plan_id, slot_id],
+            |r| {
+                Ok(PlanSessionRecord {
+                    plan_id: r.get(0)?,
+                    slot_id: r.get(1)?,
+                    session_ref: r.get(2)?,
+                    runtime: r.get(3)?,
+                    model: r.get(4)?,
+                    worktree_path: r.get(5)?,
+                    worktree_branch: r.get(6)?,
+                    busy_node_id: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_plan_session(
+        &self,
+        plan_id: &str,
+        slot_id: &str,
+        patch: PlanSessionPatch<'_>,
+    ) -> Result<()> {
+        let existing = self.get_plan_session(plan_id, slot_id)?;
+        let session_ref = match patch.session_ref {
+            Some(v) => v.map(str::to_string),
+            None => existing.as_ref().and_then(|e| e.session_ref.clone()),
+        };
+        let runtime = match patch.runtime {
+            Some(v) => v.map(str::to_string),
+            None => existing.as_ref().and_then(|e| e.runtime.clone()),
+        };
+        let model = match patch.model {
+            Some(v) => v.map(str::to_string),
+            None => existing.as_ref().and_then(|e| e.model.clone()),
+        };
+        let worktree_path = match patch.worktree_path {
+            Some(v) => v.map(str::to_string),
+            None => existing.as_ref().and_then(|e| e.worktree_path.clone()),
+        };
+        let worktree_branch = match patch.worktree_branch {
+            Some(v) => v.map(str::to_string),
+            None => existing.as_ref().and_then(|e| e.worktree_branch.clone()),
+        };
+        let busy_node_id = match patch.busy_node_id {
+            Some(v) => v.map(str::to_string),
+            None => existing.as_ref().and_then(|e| e.busy_node_id.clone()),
+        };
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO plan_sessions (plan_id, slot_id, session_ref, runtime, model, worktree_path, worktree_branch, busy_node_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(plan_id, slot_id) DO UPDATE SET
+               session_ref = excluded.session_ref,
+               runtime = excluded.runtime,
+               model = excluded.model,
+               worktree_path = excluded.worktree_path,
+               worktree_branch = excluded.worktree_branch,
+               busy_node_id = excluded.busy_node_id,
+               updated_at = excluded.updated_at",
+            params![
+                plan_id,
+                slot_id,
+                session_ref,
+                runtime,
+                model,
+                worktree_path,
+                worktree_branch,
+                busy_node_id,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_slot_session_ref(&self, plan_id: &str, slot_id: &str) -> Result<()> {
+        if slot_id == "initiator" {
+            return Ok(());
+        }
+        self.upsert_plan_session(
+            plan_id,
+            slot_id,
+            PlanSessionPatch {
+                session_ref: Some(None),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn clear_slot_worktree(&self, plan_id: &str, slot_id: &str) -> Result<()> {
+        self.upsert_plan_session(
+            plan_id,
+            slot_id,
+            PlanSessionPatch {
+                worktree_path: Some(None),
+                worktree_branch: Some(None),
+                ..Default::default()
+            },
+        )
+    }
+
     pub fn upsert_node_run(
         &self,
         plan_id: &str,
@@ -492,29 +788,42 @@ impl PlanStore {
         let NodeRunPatch {
             retry_count,
             session_ref,
+            run_id,
             worktree_path,
             last_error,
+            gate_note,
         } = patch;
         let conn = self.conn()?;
         let now = Utc::now().to_rfc3339();
-        let current_retries: u32 = conn
+        let existing: Option<(u32, Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT retry_count FROM node_runs WHERE plan_id = ?1 AND node_id = ?2",
+                "SELECT retry_count, run_id, gate_note FROM node_runs WHERE plan_id = ?1 AND node_id = ?2",
                 params![plan_id, node_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .optional()?
-            .unwrap_or(0);
+            .optional()?;
+        let (current_retries, existing_run_id, existing_gate_note) =
+            existing.unwrap_or((0, None, None));
         let retries = retry_count.unwrap_or(current_retries);
+        let next_run_id = match run_id {
+            Some(v) => v.map(str::to_string),
+            None => existing_run_id,
+        };
+        let next_gate_note = match gate_note {
+            Some(v) => v.map(str::to_string),
+            None => existing_gate_note,
+        };
         conn.execute(
-            "INSERT INTO node_runs (plan_id, node_id, status, retry_count, session_ref, worktree_path, last_error, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO node_runs (plan_id, node_id, status, retry_count, session_ref, run_id, worktree_path, last_error, gate_note, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(plan_id, node_id) DO UPDATE SET
                status = excluded.status,
                retry_count = excluded.retry_count,
                session_ref = COALESCE(excluded.session_ref, node_runs.session_ref),
+               run_id = excluded.run_id,
                worktree_path = COALESCE(excluded.worktree_path, node_runs.worktree_path),
                last_error = excluded.last_error,
+               gate_note = excluded.gate_note,
                updated_at = excluded.updated_at",
             params![
                 plan_id,
@@ -522,8 +831,10 @@ impl PlanStore {
                 status.as_str(),
                 retries,
                 session_ref,
+                next_run_id,
                 worktree_path,
                 last_error,
+                next_gate_note,
                 now
             ],
         )?;
@@ -533,7 +844,7 @@ impl PlanStore {
     pub fn load_node_runs(&self, plan_id: &str) -> Result<HashMap<String, NodeRunRecord>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT node_id, status, retry_count, session_ref, worktree_path, last_error, updated_at
+            "SELECT node_id, status, retry_count, session_ref, run_id, worktree_path, last_error, gate_note, updated_at
              FROM node_runs WHERE plan_id = ?1",
         )?;
         let rows = stmt.query_map(params![plan_id], |r| {
@@ -543,9 +854,11 @@ impl PlanStore {
                 status: NodeStatus::parse(&status_str),
                 retry_count: r.get(2)?,
                 session_ref: r.get(3)?,
-                worktree_path: r.get(4)?,
-                last_error: r.get(5)?,
-                updated_at: r.get(6)?,
+                run_id: r.get(4)?,
+                worktree_path: r.get(5)?,
+                last_error: r.get(6)?,
+                gate_note: r.get(7)?,
+                updated_at: r.get(8)?,
             })
         })?;
         let mut map = HashMap::new();
@@ -556,7 +869,12 @@ impl PlanStore {
         Ok(map)
     }
 
-    pub fn reset_from_node(&self, plan_id: &str, node_id: &str) -> Result<Vec<String>> {
+    pub fn reset_from_node(
+        &self,
+        plan_id: &str,
+        node_id: &str,
+        reset_sessions: bool,
+    ) -> Result<Vec<String>> {
         let graph = self.load_graph(plan_id)?;
         if !graph.nodes.iter().any(|n| n.id == node_id) {
             return Err(anyhow!(
@@ -567,6 +885,8 @@ impl PlanStore {
         }
         let mut targets = vec![node_id.to_string()];
         targets.extend(graph.downstream_dependents(node_id));
+        let target_set: HashSet<&str> = targets.iter().map(String::as_str).collect();
+
         for id in &targets {
             self.upsert_node_run(
                 plan_id,
@@ -574,12 +894,162 @@ impl PlanStore {
                 NodeStatus::Pending,
                 NodeRunPatch {
                     retry_count: Some(0),
+                    run_id: Some(None),
+                    gate_note: Some(None),
                     ..Default::default()
                 },
             )?;
         }
+
+        // Reset bound E2E acceptance cases so stale passes cannot short-circuit reruns.
+        let mut case_ids: HashSet<String> = HashSet::new();
+        for node in &graph.nodes {
+            if target_set.contains(node.id.as_str()) {
+                for cid in &node.acceptance.case_ids {
+                    case_ids.insert(cid.clone());
+                }
+            }
+        }
+        let mut cases = self.load_e2e_cases(plan_id)?;
+        let mut cases_changed = false;
+        for c in &mut cases {
+            if (target_set.contains(c.node_id.as_str()) || case_ids.contains(&c.id))
+                && (c.passes || c.last_evidence.is_some())
+            {
+                c.passes = false;
+                c.last_evidence = None;
+                cases_changed = true;
+            }
+        }
+        if cases_changed {
+            let summary = self.get_summary(plan_id)?;
+            fs::write(
+                Path::new(&summary.plan_dir).join("e2e_cases.json"),
+                serde_json::to_string_pretty(&cases)?,
+            )?;
+        }
+
+        if reset_sessions {
+            let mut slots: HashSet<String> = HashSet::new();
+            for node in &graph.nodes {
+                if target_set.contains(node.id.as_str()) {
+                    if let Some(slot) = node.effective_slot() {
+                        if slot != "initiator" {
+                            slots.insert(slot.to_string());
+                        }
+                    }
+                }
+            }
+            for slot in slots {
+                self.clear_slot_session_ref(plan_id, &slot)?;
+            }
+        }
+
         self.set_plan_status(plan_id, RunStatus::Draft)?;
         Ok(targets)
+    }
+
+    /// Approve a HITL `gate` node and mark it passed so downstream nodes unlock.
+    pub fn approve_gate(
+        &self,
+        plan_id: &str,
+        node_id: &str,
+        note: Option<&str>,
+    ) -> Result<NodeRunRecord> {
+        let graph = self.load_graph(plan_id)?;
+        let node = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| anyhow!("node '{}' not found in plan '{}'", node_id, plan_id))?;
+        if node.kind != NodeKind::Gate {
+            bail!("node '{}' is not a gate node", node_id);
+        }
+        let cleaned_note = note.map(str::trim).filter(|s| !s.is_empty());
+        self.upsert_node_run(
+            plan_id,
+            node_id,
+            NodeStatus::Passed,
+            NodeRunPatch {
+                last_error: None,
+                gate_note: Some(cleaned_note),
+                ..Default::default()
+            },
+        )?;
+        let summary = self.get_summary(plan_id)?;
+        if summary.status == RunStatus::Blocked {
+            self.set_plan_status(plan_id, RunStatus::Draft)?;
+        }
+        let runs = self.load_node_runs(plan_id)?;
+        runs.get(node_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("failed to load updated gate record '{}'", node_id))
+    }
+
+    /// Reject a HITL `gate` node with feedback and route execution back to its
+    /// `on_fail` target (or upstream dependencies), preserving producer session slots.
+    pub fn reject_gate(&self, plan_id: &str, node_id: &str, note: &str) -> Result<Vec<String>> {
+        let feedback = note.trim();
+        if feedback.is_empty() {
+            bail!("rejecting a gate requires non-empty feedback note");
+        }
+        let graph = self.load_graph(plan_id)?;
+        let node = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| anyhow!("node '{}' not found in plan '{}'", node_id, plan_id))?;
+        if node.kind != NodeKind::Gate {
+            bail!("node '{}' is not a gate node", node_id);
+        }
+
+        let _ = self.write_node_artifact(plan_id, node_id, "audit.md", feedback);
+
+        let rollback_roots: Vec<String> = if let Some((target, _)) = graph.on_fail_target(node_id) {
+            vec![target]
+        } else {
+            let upstream = graph.upstream_dependencies(node_id);
+            if upstream.is_empty() {
+                vec![node_id.to_string()]
+            } else {
+                upstream
+            }
+        };
+
+        let mut all_reset: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for root in &rollback_roots {
+            for id in self.reset_from_node(plan_id, root, false)? {
+                if seen.insert(id.clone()) {
+                    all_reset.push(id);
+                }
+            }
+        }
+
+        let err_msg = format!("Gate '{}' requested changes: {}", node_id, feedback);
+        for root in &rollback_roots {
+            self.upsert_node_run(
+                plan_id,
+                root,
+                NodeStatus::Pending,
+                NodeRunPatch {
+                    retry_count: Some(0),
+                    last_error: Some(&err_msg),
+                    ..Default::default()
+                },
+            )?;
+        }
+        self.upsert_node_run(
+            plan_id,
+            node_id,
+            NodeStatus::Pending,
+            NodeRunPatch {
+                last_error: Some(&err_msg),
+                gate_note: Some(Some(feedback)),
+                ..Default::default()
+            },
+        )?;
+        Ok(all_reset)
     }
 
     pub fn write_node_artifact(
@@ -604,6 +1074,7 @@ impl PlanStore {
             fs::read_to_string(Path::new(&summary.plan_dir).join("spec.md")).unwrap_or_default();
         let e2e_cases = self.load_e2e_cases(plan_id)?;
         let node_runs = self.load_node_runs(plan_id)?;
+        let plan_sessions = self.load_plan_sessions(plan_id)?;
         let mut node_artifacts = HashMap::new();
         for node in &graph.nodes {
             let ndir = Path::new(&summary.plan_dir).join("nodes").join(&node.id);
@@ -626,6 +1097,31 @@ impl PlanStore {
             e2e_cases,
             node_runs,
             node_artifacts,
+            plan_sessions,
         })
+    }
+}
+
+pub(crate) fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }

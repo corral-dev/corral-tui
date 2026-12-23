@@ -241,8 +241,78 @@ pub fn inspect_opencode(session: &SnapshotSession) -> AttentionEvidence {
                     data: parse_json_str(r.get::<_, Option<String>>(4).ok().flatten()),
                 })
             }) {
-                let tail: Vec<OpenCodeV2Row> = iter.flatten().collect();
+                let mut tail: Vec<OpenCodeV2Row> = iter.flatten().collect();
                 if !tail.is_empty() {
+                    let has_session_part = conn
+                        .query_row(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_part' LIMIT 1",
+                            [],
+                            |_| Ok(()),
+                        )
+                        .is_ok();
+                    if has_session_part {
+                        let mut parts_by_msg: HashMap<String, Vec<Value>> = HashMap::new();
+                        let mut part_max_t: HashMap<String, f64> = HashMap::new();
+                        if let Ok(mut pstmt) = conn.prepare(
+                            "SELECT message_id, time_created, time_updated, data FROM session_part \
+                             WHERE session_id = ?1 ORDER BY message_id ASC, ordinal ASC",
+                        ) {
+                            if let Ok(piter) = pstmt.query_map([&session.id], |r| {
+                                let mid = r.get::<_, String>(0).unwrap_or_default();
+                                let tc = r.get::<_, Option<f64>>(1).ok().flatten().map(|n| {
+                                    if n > 10_000_000_000.0 {
+                                        n / 1000.0
+                                    } else {
+                                        n
+                                    }
+                                });
+                                let tu = r.get::<_, Option<f64>>(2).ok().flatten().map(|n| {
+                                    if n > 10_000_000_000.0 {
+                                        n / 1000.0
+                                    } else {
+                                        n
+                                    }
+                                });
+                                let data =
+                                    parse_json_str(r.get::<_, Option<String>>(3).ok().flatten());
+                                Ok((mid, tu.or(tc), data))
+                            }) {
+                                for (mid, ts, pdata) in piter.flatten() {
+                                    if mid.is_empty() {
+                                        continue;
+                                    }
+                                    if let Some(t) = ts {
+                                        part_max_t
+                                            .entry(mid.clone())
+                                            .and_modify(|cur| *cur = cur.max(t))
+                                            .or_insert(t);
+                                    }
+                                    parts_by_msg.entry(mid).or_default().push(pdata);
+                                }
+                            }
+                        }
+                        for row in &mut tail {
+                            if row.row_type != "assistant" {
+                                continue;
+                            }
+                            let inline_nonempty = row
+                                .data
+                                .get("content")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty());
+                            if !inline_nonempty {
+                                if let Some(ext) = parts_by_msg.remove(&row.id) {
+                                    if let Some(obj) = row.data.as_object_mut() {
+                                        obj.insert("content".to_string(), Value::Array(ext));
+                                    }
+                                    if let Some(pt) = part_max_t.get(&row.id).copied() {
+                                        row.time_updated =
+                                            Some(row.time_updated.map_or(pt, |cur| cur.max(pt)));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(ev) = inspect_opencode_v2_tail(&tail, live, observed_at) {
                         return ev;
                     }

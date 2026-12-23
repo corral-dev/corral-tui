@@ -71,11 +71,11 @@ pub fn render(frame: &mut Frame, app: &mut AppState) -> Option<(u16, u16)> {
         // Interactive sidebar resizer rail drawn directly into buffer (zero Vec<Line> alloc)
         let (rail_sym, rail_fg, rail_bg, rail_mod) = if app.dragging_resizer && target_sb_w == sb_w
         {
-            ("┃", pal.match_fg, pal.primary_muted, Modifier::BOLD)
+            ("┃", pal.match_fg, pal.selection_bg, Modifier::BOLD)
         } else if app.hovering_resizer && !app.dragging_resizer {
-            ("┃", pal.primary, pal.primary_muted, Modifier::BOLD)
+            ("┃", pal.primary, pal.selection_bg, Modifier::BOLD)
         } else {
-            ("│", pal.panel, pal.background, Modifier::empty())
+            ("│", pal.divider, pal.background, Modifier::empty())
         };
         draw_vertical_rail(
             frame.buffer_mut(),
@@ -93,6 +93,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState) -> Option<(u16, u16)> {
     pane::render_right_area(frame, right_area, app);
     chrome::render_footer(frame, footer_area, app);
     pane::render_update_toast(frame, main_area, app);
+    pane::render_notification_toasts(frame, main_area, app);
 
     // Ghost preview rail overlay while dragging the sidebar resizer
     if let Some((px, target_w)) = drag_preview_x {
@@ -122,7 +123,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState) -> Option<(u16, u16)> {
             preview_rect,
             "┃",
             pal.match_fg,
-            pal.primary_muted,
+            pal.selection_bg,
             Modifier::BOLD,
         );
         // Compact width badge next to the top of the preview rail
@@ -161,7 +162,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState) -> Option<(u16, u16)> {
         match app.base_focus {
             BaseFocus::FilterInput => {
                 let r = app.hits.filter_input_rect;
-                let cx = (r.x + 3 + app.filter_query.width() as u16)
+                let cx = (r.x + 4 + app.filter_query.width() as u16)
                     .min(r.x + r.width.saturating_sub(1));
                 frame.set_cursor_position((cx, r.y));
             }
@@ -182,6 +183,11 @@ pub fn render(frame: &mut Frame, app: &mut AppState) -> Option<(u16, u16)> {
                             frame.set_cursor_position((cx, cy));
                         }
                     }
+                }
+            }
+            BaseFocus::Coco => {
+                if let Some((cx, cy)) = app.hits.coco_composer_cursor {
+                    frame.set_cursor_position((cx, cy));
                 }
             }
             BaseFocus::Sidebar => {}

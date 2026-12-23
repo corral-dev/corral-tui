@@ -187,6 +187,13 @@ def build_formula(version: str, slots: dict[str, tuple[str, str, bool]], repo: s
             '    bin.install_symlink "corral" => "corral-rs"',
             '    pkgshare.install "plugins" if File.directory?("plugins")',
         ]
+    install_lines += [
+        "    if OS.mac?",
+        '      system "/usr/bin/codesign", "--verify", "--strict",',
+        '        "-R=identifier \\"com.caozc.corral.cli\\" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",',
+        '        (bin/"corral").to_s',
+        "    end",
+    ]
     install_lines.append("  end")
 
     parts = [
@@ -253,6 +260,11 @@ def main() -> int:
         name = assets.find(pattern)
         if name:
             return assets.asset_url(name), assets.asset_sha(name), True
+        if target.endswith("-apple-darwin"):
+            raise RuntimeError(
+                f"缺少 macOS 预编译包 corral-{version}-{target}.tar.gz；"
+                "拒绝回退到未签名的源码编译（会破坏 Local Network 权限签名连续性）"
+            )
         src_url, src_sha = get_source()
         return src_url, src_sha, False
 

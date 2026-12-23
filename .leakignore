@@ -51,3 +51,6 @@ fp:02160cec91a3ca4f
 # Synthetic test fixtures verifying secret rejection in coco_memory.rs
 fp:b293aa48bd06fe9c
 fp:82193d9e3c2f6fa7
+
+# Synthetic test fixture verifying secret rejection in coco_sleep_consolidation.rs
+fp:734a6329fd4386a1

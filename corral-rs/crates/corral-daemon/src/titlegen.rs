@@ -13,6 +13,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+pub use corral_core::llm_gateway::{call_gateway_chat, LlmGatewayConfig as GatewayConfig};
 use corral_core::paths::{cache_dir, config_dir, titles_path};
 use corral_core::snapshot::{
     sanitize_title, task_title, without_image_prefix, SidebarSnapshot, SnapshotSession,
@@ -32,48 +33,6 @@ fn retry_delay(attempt: u64) -> f64 {
     }
 }
 const DEFAULT_MAX_PER_TICK: usize = 2;
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct GatewayConfig {
-    #[serde(default)]
-    pub base_url: String,
-    #[serde(default)]
-    pub api_key: String,
-    #[serde(default)]
-    pub model: String,
-}
-
-impl GatewayConfig {
-    pub fn load() -> Option<Self> {
-        let cfg_path = corral_core::paths::corral_env("LLM_GATEWAY_CONFIG")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| config_dir().join("llm-gateway.json"));
-
-        let mut cfg = fs::read_to_string(&cfg_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<GatewayConfig>(&raw).ok())
-            .unwrap_or_default();
-
-        if let Some(url) = corral_core::paths::corral_env("LLM_GATEWAY_URL") {
-            cfg.base_url = url.trim().to_string();
-        }
-        if let Some(key) = corral_core::paths::corral_env("LLM_GATEWAY_KEY") {
-            cfg.api_key = key.trim().to_string();
-        }
-        if let Some(model) = corral_core::paths::corral_env("TITLE_MODEL") {
-            cfg.model = model.trim().to_string();
-        }
-
-        cfg.base_url = cfg.base_url.trim_end_matches('/').to_string();
-        if cfg.base_url.is_empty() || cfg.api_key.is_empty() {
-            return None;
-        }
-        if cfg.model.is_empty() {
-            cfg.model = "budget-chat".to_string();
-        }
-        Some(cfg)
-    }
-}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TitlegenStats {
@@ -212,137 +171,6 @@ pub fn is_valid_generated_title(title: &str) -> bool {
         .collect::<String>()
         .to_ascii_lowercase();
     !matches!(compact.as_str(), "待生成标题" | "pendingtitle")
-}
-
-/// Calls the configured OpenAI-compatible gateway via `curl` with bounded timeout.
-/// (Helper `resolve_gateway_model` probes `/v1/models` when using the default model.)
-fn resolve_gateway_model(cfg: &GatewayConfig, timeout_secs: u64) -> String {
-    if cfg.model != "budget-chat" && !cfg.model.trim().is_empty() {
-        return cfg.model.clone();
-    }
-    let url = format!("{}/models", cfg.base_url);
-    let mut child = match Command::new("/usr/bin/curl")
-        .args([
-            "-sS",
-            "--max-time",
-            &timeout_secs.min(5).to_string(),
-            "-K",
-            "-",
-            "-H",
-            "Accept: application/json",
-            &url,
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return cfg.model.clone(),
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let escaped_key = cfg.api_key.replace('\\', "\\\\").replace('"', "\\\"");
-        let _ = writeln!(stdin, "header = \"Authorization: Bearer {escaped_key}\"");
-    }
-    if let Ok(out) = child.wait_with_output() {
-        if out.status.success() {
-            if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
-                if let Some(data) = val.get("data").and_then(Value::as_array) {
-                    if let Some(id) = data
-                        .iter()
-                        .filter_map(|m| m.get("id").and_then(Value::as_str))
-                        .find(|id| !id.trim().is_empty())
-                    {
-                        return id.to_string();
-                    }
-                }
-            }
-        }
-    }
-    cfg.model.clone()
-}
-
-pub fn call_gateway_chat(cfg: &GatewayConfig, prompt: &str, timeout_secs: u64) -> Option<String> {
-    let model = resolve_gateway_model(cfg, timeout_secs);
-    let body = json!({
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0,
-        "max_tokens": 2048,
-        "stream": false,
-    });
-    let body_str = serde_json::to_string(&body).ok()?;
-    let url = format!("{}/chat/completions", cfg.base_url);
-    // Security: pass Authorization header via curl config stdin (`-K -`) so API keys
-    // are never exposed in process argv (`ps aux`).
-    let mut child = Command::new("/usr/bin/curl")
-        .args([
-            "-sS",
-            "--max-time",
-            &timeout_secs.to_string(),
-            "-K",
-            "-",
-            "-H",
-            "Accept: application/json",
-            "-H",
-            "Content-Type: application/json",
-            "--write-out",
-            "\\n%{http_code}",
-            &url,
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| eprintln!("[corral-daemon] title gateway spawn: {:?}", e.kind()))
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let escaped_key = cfg.api_key.replace('\\', "\\\\").replace('"', "\\\"");
-        writeln!(stdin, "header = \"Authorization: Bearer {escaped_key}\"").ok()?;
-        // Keep user excerpts out of process listings as well as the credential.
-        writeln!(stdin, "data = {}", serde_json::to_string(&body_str).ok()?).ok()?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| eprintln!("[corral-daemon] title gateway wait: {:?}", e.kind()))
-        .ok()?;
-    if !out.status.success() {
-        eprintln!(
-            "[corral-daemon] title gateway curl exit: {:?}",
-            out.status.code()
-        );
-        return None;
-    }
-    let raw = std::str::from_utf8(&out.stdout).ok()?;
-    let (body, status) = raw.rsplit_once('\n')?;
-    let status = status.parse::<u16>().ok()?;
-    if !(200..300).contains(&status) {
-        eprintln!("[corral-daemon] title gateway HTTP {status}");
-        return None;
-    }
-    let resp: Value = serde_json::from_str(body)
-        .map_err(|_| eprintln!("[corral-daemon] title gateway invalid JSON"))
-        .ok()?;
-    let content = resp.pointer("/choices/0/message/content").or_else(|| {
-        eprintln!("[corral-daemon] title gateway missing content");
-        None
-    })?;
-    if let Some(s) = content.as_str() {
-        return Some(s.to_string());
-    }
-    if let Some(arr) = content.as_array() {
-        let joined: String = arr
-            .iter()
-            .filter_map(|item| {
-                item.as_str()
-                    .or_else(|| item.get("text").and_then(|v| v.as_str()))
-            })
-            .collect();
-        if !joined.is_empty() {
-            return Some(joined);
-        }
-    }
-    None
 }
 
 fn acquire_titles_lock(lock_path: &Path) -> Result<File> {

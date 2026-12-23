@@ -96,6 +96,10 @@ fn test_insert_empty_session(app: &mut AppState, runtime: &str, id: &str) -> Str
             status_tag: String::new(),
             dot: data::AttentionDot::None,
             needs_attention: false,
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             delegated_run: None,
         },
     );

@@ -265,7 +265,8 @@ When Core invokes a plugin executable, it passes:
   - `CORRAL_PLUGIN_NAME`: manifest `name`
   - `CORRAL_PLUGIN_DIR`: absolute path to `~/.config/corral/plugins/<name>`
   - `CORRAL_CONFIG_DIR`: `~/.config/corral` (respecting `XDG_CONFIG_HOME`)
-  - `CORRAL_STATE_DIR`: `~/.config/corral/state`
+  - `CORRAL_STATE_DIR`: `~/.config/corral/state` (`[FACT]` injected as `paths::config_state_dir()`, distinct from Corral's XDG state root `~/.local/state/corral`)
+  - `CORRAL_COCO_DIR`: resolved Coco isolated workspace directory (`paths::coco_workspace_dir()`, `~/.local/state/corral/coco` by default). `[FACT]` Host launchers (`corral-rs/crates/corral-core/src/plugins.rs:905`, `:929` and `corral-rs/crates/corral-remote/src/plugin_rpc.rs:432`) forward `CORRAL_COCO_DIR` explicitly alongside `CORRAL_STATE_DIR` so plugins never lose the host's Coco workspace root.
   - `CORRAL_CACHE_DIR`: resolved Corral cache dir (respecting `CORRAL_CACHE_DIR`)
   - `CORRAL_ACTIVE_RUNTIMES`: comma-separated allowlist (`claude,codex,opencode,cursor,pi,antigravity`)
   - `CORRAL_REMOTE_SOCKET`: `~/.config/corral/state/remote-events.sock`
@@ -681,7 +682,7 @@ One invalid sibling `plugin.json` must not abort an unrelated lifecycle operatio
 
 ### 12.3 Remote RPC Bridges Use the Real Plugin Environment Contract
 
-`PluginRpcManager._get_or_spawn` builds the bridge environment with `plugins.build_plugin_env(spec)` — the same `CORRAL_BIN`, `CORRAL_CORE_VERSION`, `CORRAL_PLUGIN_NAME`, `CORRAL_PLUGIN_DIR`, `CORRAL_CONFIG_DIR`, `CORRAL_STATE_DIR`, `CORRAL_CACHE_DIR`, `CORRAL_ACTIVE_RUNTIMES`, and `CORRAL_REMOTE_SOCKET` contract used for CLI dispatch. It applies `plugins.dependency_exec_env(spec, argv)` overrides (resolved dependency paths, or removal of stale variables plus their error markers), and it verifies the entrypoint with the shared `exec_plugin` verification (resolved containment inside the plugin directory plus executable safety) before spawning. A raw `os.environ` fallback is prohibited: a bridge child that cannot be given the documented contract fails with `E_UNAVAILABLE` instead of running with an unverified environment.
+`PluginRpcManager._get_or_spawn` builds the bridge environment with `plugins.build_plugin_env(spec)` — the same `CORRAL_BIN`, `CORRAL_CORE_VERSION`, `CORRAL_PLUGIN_NAME`, `CORRAL_PLUGIN_DIR`, `CORRAL_CONFIG_DIR`, `CORRAL_STATE_DIR`, `CORRAL_COCO_DIR`, `CORRAL_CACHE_DIR`, `CORRAL_ACTIVE_RUNTIMES`, and `CORRAL_REMOTE_SOCKET` contract used for CLI dispatch. It applies `plugins.dependency_exec_env(spec, argv)` overrides (resolved dependency paths, or removal of stale variables plus their error markers), and it verifies the entrypoint with the shared `exec_plugin` verification (resolved containment inside the plugin directory plus executable safety) before spawning. A raw `os.environ` fallback is prohibited: a bridge child that cannot be given the documented contract fails with `E_UNAVAILABLE` instead of running with an unverified environment.
 
 ### 12.4 Plugin Dispatch Errors Are Structured
 

@@ -10,7 +10,7 @@ description = "Pure-Rust high-availability WebSocket/UDS remote gateway, E2E cry
 anyhow.workspace = true
 seshctl-core.workspace = true
 aws-lc-rs = "1"
-base64 = "0.22"
+base64.workspace = true
 corral-core = { path = "../corral-core" }
 corral-planner = { path = "../corral-planner" }
 corral-tmux = { path = "../corral-tmux" }

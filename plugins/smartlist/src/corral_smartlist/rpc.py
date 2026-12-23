@@ -84,6 +84,17 @@ class SmartlistRpcServer:
                     else grp
                     for grp in v
                 ]
+            elif k == "sections" and isinstance(v, list):
+                stable[k] = [
+                    {
+                        sk: (_strip_members(sv) if sk == "sessions" else sv)
+                        for sk, sv in sec.items()
+                        if sk != "last_active_at"
+                    }
+                    if isinstance(sec, dict)
+                    else sec
+                    for sec in v
+                ]
             elif k in {"staging_new", "fallback_recent", "pinned_active"}:
                 stable[k] = _strip_members(v)
             else:

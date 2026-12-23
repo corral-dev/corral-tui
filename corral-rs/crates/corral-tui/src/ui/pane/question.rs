@@ -134,7 +134,7 @@ pub(super) fn render_question_panel(
                 break;
             }
             let (fg, bg) = if qi == panel.active_idx {
-                (pal.foreground, pal.primary_muted)
+                (pal.foreground, pal.selection_bg)
             } else if panel.is_question_answered(pq) {
                 (pal.primary, pal.surface)
             } else {
@@ -242,7 +242,7 @@ pub(super) fn render_question_panel(
         let selected = panel.is_option_selected(&q.question_id, &opt.id);
         let focused_row = pane_has_kbd && !panel.editing_custom && panel.option_cursor == opt_idx;
         let row_bg = if focused_row {
-            pal.primary_muted
+            pal.selection_bg
         } else {
             pal.surface
         };
@@ -338,7 +338,7 @@ pub(super) fn render_question_panel(
         let focused_custom =
             pane_has_kbd && (panel.editing_custom || panel.option_cursor == q.options.len());
         let bg = if panel.editing_custom && pane_has_kbd {
-            pal.primary_muted
+            pal.selection_bg
         } else {
             pal.panel
         };
@@ -418,7 +418,7 @@ pub(super) fn render_question_panel(
             let bx = right.saturating_sub(bw + 1);
             let can_submit = panel.can_submit();
             let (fg, bg) = if can_submit {
-                (pal.primary, pal.chat_user_bg)
+                (pal.primary, pal.selection_bg)
             } else {
                 (pal.muted, pal.panel)
             };

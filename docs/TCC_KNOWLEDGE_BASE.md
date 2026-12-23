@@ -28,6 +28,9 @@ macOS 权限弹窗署名跟的是**二进制身份**，不是你敲的命令名�
   （扫描、`embed.save_image_and_paste_path` 落盘、查 `pane_current_path`）
   触发的记 Python/tmux 头上；agent 二进制自己直接读文件记它自己头上，
   这一类收敛不到 corral 名下（系统限制，不是 corral 能修的）。
+- Local Network privacy is enforced by the network stack, not ordinary TCC.
+  For LaunchAgent attribution, standalone TUI behavior and upgrade checks, see
+  [Local Network ownership](REMOTE_KNOWLEDGE_BASE.md#local-network-ownership).
 
 自查（本机跑）：
 

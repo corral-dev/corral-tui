@@ -17,6 +17,8 @@ const SKILLS_CACHE_TTL: Duration = Duration::from_secs(15);
 struct CachedSkillEntry {
     name: String,
     name_lower: String,
+    segments: Vec<String>,
+    initials: String,
     description: String,
     desc_lower: String,
     scope: &'static str,
@@ -105,9 +107,13 @@ fn load_all_skills_cached(roots: &[(PathBuf, &'static str)]) -> Vec<CachedSkillE
             }
             let description = extract_skill_description(&skill_md);
             let desc_lower = description.to_ascii_lowercase();
+            let segments = skill_name_segments(name);
+            let initials = skill_initials(&segments);
             items.push(CachedSkillEntry {
                 name: name.to_string(),
                 name_lower,
+                segments,
+                initials,
                 description,
                 desc_lower,
                 scope,
@@ -131,28 +137,205 @@ fn load_all_skills_cached(roots: &[(PathBuf, &'static str)]) -> Vec<CachedSkillE
     items
 }
 
+fn skill_name_segments(name: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut prev_is_lower = false;
+
+    for ch in name.chars() {
+        if !ch.is_alphanumeric() {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            prev_is_lower = false;
+            continue;
+        }
+        if !current.is_empty() && prev_is_lower && ch.is_uppercase() {
+            segments.push(std::mem::take(&mut current));
+        }
+        for lower in ch.to_lowercase() {
+            current.push(lower);
+        }
+        prev_is_lower = ch.is_lowercase();
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn skill_initials(segments: &[String]) -> String {
+    segments.iter().filter_map(|s| s.chars().next()).collect()
+}
+
+fn matches_multi_segment(segments: &[String], q: &str) -> bool {
+    if segments.len() < 2 {
+        return false;
+    }
+    if q.chars().any(|c| !c.is_alphanumeric()) {
+        let q_tokens: Vec<&str> = q
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if q_tokens.len() < 2 {
+            return false;
+        }
+        let mut seg_idx = 0usize;
+        for token in q_tokens {
+            let mut matched = false;
+            while seg_idx < segments.len() {
+                let candidate = &segments[seg_idx];
+                seg_idx += 1;
+                if candidate.starts_with(token) {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    let q_chars: Vec<char> = q.chars().collect();
+    if q_chars.len() < 2 {
+        return false;
+    }
+    let seg_chars: Vec<Vec<char>> = segments.iter().map(|s| s.chars().collect()).collect();
+    let q_len = q_chars.len();
+    let mut visited = vec![false; (seg_chars.len() + 1) * (q_len + 1) * 3];
+
+    fn dfs(
+        seg_chars: &[Vec<char>],
+        q_chars: &[char],
+        seg_idx: usize,
+        q_idx: usize,
+        matched_segs: usize,
+        visited: &mut [bool],
+    ) -> bool {
+        let m = matched_segs.min(2);
+        if q_idx == q_chars.len() {
+            return m >= 2;
+        }
+        if seg_idx == seg_chars.len() {
+            return false;
+        }
+        let q_stride = q_chars.len() + 1;
+        let visit_idx = (seg_idx * q_stride + q_idx) * 3 + m;
+        if visited[visit_idx] {
+            return false;
+        }
+        if dfs(seg_chars, q_chars, seg_idx + 1, q_idx, m, visited) {
+            return true;
+        }
+        let seg = &seg_chars[seg_idx];
+        let max_take = seg.len().min(q_chars.len() - q_idx);
+        for take in 0..max_take {
+            if seg[take] != q_chars[q_idx + take] {
+                break;
+            }
+            if dfs(
+                seg_chars,
+                q_chars,
+                seg_idx + 1,
+                q_idx + take + 1,
+                (m + 1).min(2),
+                visited,
+            ) {
+                return true;
+            }
+        }
+        visited[visit_idx] = true;
+        false
+    }
+
+    dfs(&seg_chars, &q_chars, 0, 0, 0, &mut visited)
+}
+
+fn skill_match_tier_prepared(
+    name_lower: &str,
+    segments: &[String],
+    initials: &str,
+    desc_lower: &str,
+    q: &str,
+) -> Option<u8> {
+    if q.is_empty() {
+        return Some(0);
+    }
+    if name_lower == q {
+        return Some(0);
+    }
+    if name_lower.starts_with(q) {
+        return Some(1);
+    }
+    if segments.iter().any(|s| s == q) {
+        return Some(2);
+    }
+    if segments.iter().any(|s| s.starts_with(q)) {
+        return Some(3);
+    }
+    if q.chars().count() >= 2 {
+        if initials == q {
+            return Some(4);
+        }
+        if initials.starts_with(q) {
+            return Some(5);
+        }
+        if matches_multi_segment(segments, q) {
+            return Some(6);
+        }
+    }
+    if name_lower.contains(q) {
+        return Some(7);
+    }
+    if desc_lower.contains(q) {
+        return Some(8);
+    }
+    None
+}
+
+/// Computes the match priority tier (`0` = exact name, `8` = description substring)
+/// for a skill against `query`. Returns `None` when the skill does not match.
+pub fn skill_match_tier(name: &str, description: &str, query: &str) -> Option<u8> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let name_lower = name.to_lowercase();
+    let segments = skill_name_segments(name);
+    let initials = skill_initials(&segments);
+    let desc_lower = description.to_lowercase();
+    skill_match_tier_prepared(&name_lower, &segments, &initials, &desc_lower, &q)
+}
+
 pub fn list_session_skills_in(
     roots: &[(PathBuf, &'static str)],
     query: &str,
     limit: usize,
 ) -> Vec<Value> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim().to_lowercase();
     let cap = limit.clamp(1, 500);
     let items = load_all_skills_cached(roots);
 
-    let mut rows: Vec<&CachedSkillEntry> = items
+    let mut rows: Vec<(u8, &CachedSkillEntry)> = items
         .iter()
-        .filter(|item| q.is_empty() || item.name_lower.contains(&q) || item.desc_lower.contains(&q))
+        .filter_map(|item| {
+            skill_match_tier_prepared(
+                &item.name_lower,
+                &item.segments,
+                &item.initials,
+                &item.desc_lower,
+                &q,
+            )
+            .map(|tier| (tier, item))
+        })
         .collect();
 
-    rows.sort_by(|a, b| {
-        let a_exact = !q.is_empty() && a.name_lower.starts_with(&q);
-        let b_exact = !q.is_empty() && b.name_lower.starts_with(&q);
-        b_exact.cmp(&a_exact).then_with(|| a.name.cmp(&b.name))
-    });
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
     rows.truncate(cap);
     rows.into_iter()
-        .map(|item| {
+        .map(|(_, item)| {
             json!({
                 "name": item.name,
                 "description": item.description,
@@ -386,6 +569,103 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0]["name"], "beta");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skill_ranking_puts_segment_matches_before_description_matches() {
+        let tmp = std::env::temp_dir().join(format!("corral-skills-rank-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("user");
+        let fixtures = [
+            (
+                "agents-md-edit",
+                "Update AGENTS.md; for docs use repomem-sync",
+            ),
+            ("repomem-compact", "Compact cards; not for repomem-sync"),
+            ("repomem-sync", "Capture session decisions into memory"),
+            ("repomem-xray", "Onboard repo; do not use for repomem-sync"),
+            ("corral-smartlist", "Smart session list"),
+            ("product-demo", "Record product walkthrough demos"),
+            ("version-bump", "Bump release versions"),
+            ("macos-window-screenshot", "Capture macOS windows"),
+            ("apple-app-icon-pack", "Design Apple app icons"),
+        ];
+        for (name, desc) in fixtures {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(
+                root.join(name).join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {desc}\n---\n"),
+            )
+            .unwrap();
+        }
+        let roots = [(root, "user")];
+
+        let sync_names: Vec<String> = list_session_skills_in(&roots, "sync", 20)
+            .into_iter()
+            .filter_map(|v| v["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(sync_names[0], "repomem-sync");
+        assert_eq!(
+            &sync_names[1..],
+            &["agents-md-edit", "repomem-compact", "repomem-xray"]
+        );
+
+        let rs_rows = list_session_skills_in(&roots, "rs", 20);
+        let rs_names: Vec<&str> = rs_rows.iter().filter_map(|v| v["name"].as_str()).collect();
+        assert_eq!(rs_names, vec!["repomem-sync", "version-bump"]);
+        assert!(!rs_names.contains(&"corral-smartlist"));
+        assert!(!rs_names.contains(&"product-demo"));
+
+        let rsy_rows = list_session_skills_in(&roots, "rsy", 20);
+        assert_eq!(rsy_rows.len(), 1);
+        assert_eq!(rsy_rows[0]["name"], "repomem-sync");
+
+        let dash_rows = list_session_skills_in(&roots, "r-s", 20);
+        assert_eq!(dash_rows.len(), 1);
+        assert_eq!(dash_rows[0]["name"], "repomem-sync");
+
+        let resy_rows = list_session_skills_in(&roots, "re-sy", 20);
+        assert_eq!(resy_rows.len(), 1);
+        assert_eq!(resy_rows[0]["name"], "repomem-sync");
+
+        let mws_rows = list_session_skills_in(&roots, "mws", 20);
+        assert_eq!(mws_rows[0]["name"], "macos-window-screenshot");
+
+        let ms_rows = list_session_skills_in(&roots, "ms", 20);
+        assert_eq!(ms_rows[0]["name"], "macos-window-screenshot");
+
+        let aa_rows = list_session_skills_in(&roots, "aa", 20);
+        assert_eq!(aa_rows[0]["name"], "apple-app-icon-pack");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skill_match_tier_covers_full_precedence_and_camelcase() {
+        assert_eq!(skill_match_tier("sync", "", "sync"), Some(0));
+        assert_eq!(skill_match_tier("sync-tool", "", "sync"), Some(1));
+        assert_eq!(skill_match_tier("repomem-sync", "", "sync"), Some(2));
+        assert_eq!(skill_match_tier("repomem-syncing", "", "sync"), Some(3));
+        assert_eq!(skill_match_tier("repomem-sync", "", "rs"), Some(4));
+        assert_eq!(
+            skill_match_tier("macos-window-screenshot", "", "mw"),
+            Some(5)
+        );
+        assert_eq!(
+            skill_match_tier("macos-window-screenshot", "", "ms"),
+            Some(6)
+        );
+        assert_eq!(skill_match_tier("repomem-sync", "", "rsy"), Some(6));
+        assert_eq!(skill_match_tier("repomem-sync", "", "r-s"), Some(6));
+        assert_eq!(skill_match_tier("repomem-sync", "", "re-sy"), Some(6));
+        assert_eq!(skill_match_tier("version-bump", "", "rs"), Some(7));
+        assert_eq!(
+            skill_match_tier("agents-md-edit", "Use repomem-sync", "sync"),
+            Some(8)
+        );
+        assert_eq!(skill_match_tier("corral-smartlist", "", "rs"), None);
+        assert_eq!(skill_match_tier("mySkillTool", "", "mst"), Some(4));
+        assert_eq!(skill_match_tier("alpha", "", ""), Some(0));
     }
 
     #[test]

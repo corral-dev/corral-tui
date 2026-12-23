@@ -42,6 +42,7 @@ pub fn strip_turn_sync_prefix(text: &str) -> &str {
         "[Coco Core Memory]",
         "[Coco Memory Updates ",
         "[Coco Background Task Results]",
+        "[Coco Recent Proactive Messages You Sent]",
         "[Coco Loop Rollover Brief]",
     ];
     if !HEADERS.iter().any(|h| trimmed.starts_with(h)) {
@@ -248,6 +249,166 @@ pub struct ProactiveCandidate {
     pub decision: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CocoProactiveState {
+    pub thread_id: String,
+    pub last_eval_at_ms: i64,
+    pub last_signal_fp: String,
+    pub last_autonomous_sent_ms: i64,
+    pub last_autonomous_event_seq: i64,
+    pub last_consolidated_event_seq: i64,
+    pub last_consolidated_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutonomousPolicyConfig {
+    /// Quiet-hours window (`"HH:MM-HH:MM"` local time); `None` disables quiet-hour suppression.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<String>,
+    /// Minimum interval between two autonomous unprompted outreaches.
+    pub cooldown_ms: i64,
+    /// Maximum autonomous unprompted outreaches allowed in any rolling 24h window.
+    pub daily_cap: usize,
+    /// Minimum interval between Tier-1 heartbeat LLM evaluations.
+    pub eval_interval_ms: i64,
+    /// Suppress autonomous outreach while user is actively chatting with Coco.
+    pub active_chat_grace_ms: i64,
+    /// Extended backoff when the user did not reply to the previous autonomous outreach.
+    pub unanswered_backoff_ms: i64,
+    /// Lookback window for unviewed coding-session signals.
+    pub signal_lookback_ms: i64,
+}
+
+impl Default for AutonomousPolicyConfig {
+    fn default() -> Self {
+        Self {
+            quiet_hours: Some("23:00-08:00".to_string()),
+            cooldown_ms: 90 * 60 * 1_000,
+            daily_cap: 3,
+            eval_interval_ms: 15 * 60 * 1_000,
+            active_chat_grace_ms: 3 * 60 * 1_000,
+            unanswered_backoff_ms: 6 * 3_600 * 1_000,
+            signal_lookback_ms: 60 * 60 * 1_000,
+        }
+    }
+}
+
+impl AutonomousPolicyConfig {
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(raw) = std::env::var("CORRAL_COCO_QUIET_HOURS") {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+                cfg.quiet_hours = None;
+            } else if !trimmed.is_empty() {
+                cfg.quiet_hours = Some(trimmed.to_string());
+            }
+        }
+        if let Ok(raw) = std::env::var("CORRAL_COCO_AUTONOMOUS_COOLDOWN_SECS") {
+            if let Ok(secs) = raw.trim().parse::<i64>() {
+                cfg.cooldown_ms = secs.max(0) * 1_000;
+            }
+        }
+        if let Ok(raw) = std::env::var("CORRAL_COCO_AUTONOMOUS_DAILY_CAP") {
+            if let Ok(cap) = raw.trim().parse::<usize>() {
+                cfg.daily_cap = cap;
+            }
+        }
+        if let Ok(raw) = std::env::var("CORRAL_COCO_AUTONOMOUS_INTERVAL_SECS") {
+            if let Ok(secs) = raw.trim().parse::<i64>() {
+                cfg.eval_interval_ms = secs.max(0) * 1_000;
+            }
+        }
+        if let Ok(raw) = std::env::var("CORRAL_COCO_ACTIVE_CHAT_GRACE_SECS") {
+            if let Ok(secs) = raw.trim().parse::<i64>() {
+                cfg.active_chat_grace_ms = secs.max(0) * 1_000;
+            }
+        }
+        if let Ok(raw) = std::env::var("CORRAL_COCO_UNANSWERED_BACKOFF_SECS") {
+            if let Ok(secs) = raw.trim().parse::<i64>() {
+                cfg.unanswered_backoff_ms = secs.max(0) * 1_000;
+            }
+        }
+        cfg
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutonomousSignal {
+    pub kind: String,
+    pub key: String,
+    pub title: String,
+    pub status: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<String>,
+    pub updated_at_ms: i64,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutonomousGateStatus {
+    pub should_invoke_tier1: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    pub signal_fp: String,
+    pub signals: Vec<AutonomousSignal>,
+    pub sent_24h: usize,
+    pub daily_cap: usize,
+    pub unanswered_waiting_reply: bool,
+    pub cooldown_remaining_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepConsolidationConfig {
+    /// Minimum idle duration after the latest Coco activity before running sleep consolidation.
+    pub idle_grace_ms: i64,
+    /// Minimum interval between consecutive sleep consolidation attempts (also serves as failure backoff).
+    pub min_interval_ms: i64,
+    /// Maximum number of user-visible events processed per consolidation batch.
+    pub max_events_per_batch: usize,
+}
+
+impl Default for SleepConsolidationConfig {
+    fn default() -> Self {
+        Self {
+            idle_grace_ms: 10 * 60 * 1_000,
+            min_interval_ms: 30 * 60 * 1_000,
+            max_events_per_batch: 30,
+        }
+    }
+}
+
+impl SleepConsolidationConfig {
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(raw) = std::env::var("CORRAL_COCO_SLEEP_IDLE_SECS") {
+            if let Ok(secs) = raw.trim().parse::<i64>() {
+                cfg.idle_grace_ms = secs.max(0) * 1_000;
+            }
+        }
+        if let Ok(raw) = std::env::var("CORRAL_COCO_SLEEP_INTERVAL_SECS") {
+            if let Ok(secs) = raw.trim().parse::<i64>() {
+                cfg.min_interval_ms = secs.max(0) * 1_000;
+            }
+        }
+        cfg
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepGateStatus {
+    pub should_consolidate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    pub unconsolidated_count: usize,
+    pub latest_event_seq: i64,
+    pub last_consolidated_event_seq: i64,
+    pub last_consolidated_at_ms: i64,
+    pub idle_remaining_ms: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewCocoEvent<'a> {
     pub thread_id: &'a str,
@@ -337,6 +498,33 @@ impl CocoTimelineStore {
             .map_err(Into::into)
     }
 
+    /// Advances `read_seq` monotonically to `seq` (clamped at `latest_seq`).
+    pub fn mark_thread_read(&mut self, thread_id: &str, seq: i64) -> Result<i64> {
+        self.mark_thread_read_at(thread_id, seq, now_unix_ms())
+    }
+
+    pub fn mark_thread_read_at(&mut self, thread_id: &str, seq: i64, now_ms: i64) -> Result<i64> {
+        let tid = normalize_thread_id(thread_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_thread_tx(&tx, &tid, now_ms)?;
+        let (latest_seq, current_read): (i64, i64) = tx.query_row(
+            "SELECT latest_seq, read_seq FROM coco_threads WHERE thread_id = ?1",
+            params![tid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let next_read = seq.min(latest_seq).max(current_read);
+        if next_read > current_read {
+            tx.execute(
+                "UPDATE coco_threads SET read_seq = ?2, updated_at_ms = ?3 WHERE thread_id = ?1",
+                params![tid, next_read, now_ms],
+            )?;
+            tx.commit()?;
+        }
+        Ok(next_read)
+    }
+
     /// Appends an immutable canonical event idempotently on `command_id` or
     /// `(source_loop_id, source_turn_id)`. Writes `coco_audit_log` atomically.
     pub fn append_event(&mut self, req: NewCocoEvent<'_>) -> Result<CocoEvent> {
@@ -421,6 +609,105 @@ impl CocoTimelineStore {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Returns user-visible proactive messages and non-duplicated finished background
+    /// job results suitable for chronological merging into Coco's single chat timeline.
+    pub fn list_timeline_bubble_events(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CocoEvent>> {
+        let tid = normalize_thread_id(thread_id);
+        let cap = limit.clamp(1, 500) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, thread_id, event_id, command_id, kind, visibility, role, text,
+                    payload_json, source_loop_id, source_job_id, source_turn_id, created_at_ms
+             FROM coco_events
+             WHERE thread_id = ?1 AND visibility = 'user'
+               AND kind IN ('proactive_message', 'job_completed', 'job_failed')
+             ORDER BY seq DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![tid, cap], row_to_event)?;
+        let mut raw = Vec::new();
+        for r in rows {
+            raw.push(r?);
+        }
+        raw.reverse();
+
+        let proactive_job_ids: std::collections::HashSet<String> = raw
+            .iter()
+            .filter(|e| e.kind == "proactive_message")
+            .filter_map(|e| e.source_job_id.clone())
+            .collect();
+        let proactive_timestamps: Vec<(i64, String)> = raw
+            .iter()
+            .filter(|e| e.kind == "proactive_message")
+            .map(|e| (e.created_at_ms, e.text.clone()))
+            .collect();
+
+        let mut out = Vec::with_capacity(raw.len());
+        for ev in raw {
+            if ev.text.trim().is_empty() {
+                continue;
+            }
+            if matches!(ev.kind.as_str(), "job_completed" | "job_failed") {
+                if ev
+                    .source_job_id
+                    .as_deref()
+                    .is_some_and(|jid| proactive_job_ids.contains(jid))
+                {
+                    continue;
+                }
+                let trimmed_job = ev.text.trim();
+                let dup_by_text = proactive_timestamps.iter().any(|(ts, ptxt)| {
+                    (ts - ev.created_at_ms).abs() <= 15_000
+                        && (ptxt.contains(trimmed_job)
+                            || trimmed_job
+                                .split_once("] ")
+                                .is_some_and(|(_, body)| !body.is_empty() && ptxt.contains(body)))
+                });
+                if dup_by_text {
+                    continue;
+                }
+            }
+            out.push(ev);
+        }
+        Ok(out)
+    }
+
+    /// Returns the most recent user-visible proactive or finished-job bubble event.
+    pub fn latest_proactive_event(&self, thread_id: &str) -> Result<Option<CocoEvent>> {
+        let mut events = self.list_timeline_bubble_events(thread_id, 8)?;
+        Ok(events.pop())
+    }
+
+    /// Returns `(started_at_ms, retired_at_ms, is_active_loop)` for `session_key` when
+    /// registered in `coco_loops`, so transcript merging scopes proactive bubbles across
+    /// rotated foreground loops without leaking future events into retired loops.
+    pub fn loop_bounds_for_session(
+        &self,
+        thread_id: &str,
+        session_key: &str,
+    ) -> Result<Option<(i64, Option<i64>, bool)>> {
+        let tid = normalize_thread_id(thread_id);
+        let active_id = self.get_thread(&tid)?.and_then(|t| t.active_loop_id);
+        let row: Option<(String, i64, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT loop_id, started_at_ms, retired_at_ms
+                 FROM coco_loops
+                 WHERE thread_id = ?1 AND session_key = ?2 AND role = 'foreground'
+                 ORDER BY started_at_ms DESC LIMIT 1",
+                params![tid, session_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(lid, started, retired)| {
+            let is_active = retired.is_none() && active_id.as_deref().is_none_or(|aid| aid == lid);
+            (started, retired, is_active)
+        }))
     }
 
     /// Searches past Coco conversation events across rotated loops using CJK-bigram
@@ -1306,9 +1593,10 @@ impl CocoTimelineStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some((loop_id, prev_mem_seq, rotated_from, handoff_injected)) = tx
+        let Some((loop_id, prev_mem_seq, prev_proactive_seq, rotated_from, handoff_injected)) = tx
             .query_row(
-                "SELECT loop_id, last_injected_memory_seq, rotated_from_loop_id, handoff_injected
+                "SELECT loop_id, last_injected_memory_seq, last_injected_proactive_seq,
+                        rotated_from_loop_id, handoff_injected
                  FROM coco_loops
                  WHERE thread_id = ?1 AND session_key = ?2 AND role = 'foreground' AND retired_at_ms IS NULL
                  ORDER BY started_at_ms DESC LIMIT 1",
@@ -1317,8 +1605,9 @@ impl CocoTimelineStore {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?,
                     ))
                 },
             )
@@ -1430,10 +1719,79 @@ impl CocoTimelineStore {
             sections.push(block);
         }
 
+        let mut pending_proactive = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT seq, text, payload_json, created_at_ms
+                 FROM coco_events
+                 WHERE thread_id = ?1 AND kind = 'proactive_message'
+                   AND visibility = 'user' AND seq > ?2
+                 ORDER BY seq ASC LIMIT 10",
+            )?;
+            let rows = stmt.query_map(params![tid, prev_proactive_seq], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            for r in rows {
+                pending_proactive.push(r?);
+            }
+        }
+
+        let mut max_proactive_seq = prev_proactive_seq;
+        if !pending_proactive.is_empty() {
+            let mut block = String::from("[Coco Recent Proactive Messages You Sent]\n");
+            for (seq, text, payload_json, created_ms) in &pending_proactive {
+                max_proactive_seq = max_proactive_seq.max(*seq);
+                let time_label = Local
+                    .timestamp_millis_opt(*created_ms)
+                    .single()
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_else(|| created_ms.to_string());
+                let meta_hint = payload_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .map(|v| {
+                        let mut parts = Vec::new();
+                        if let Some(arr) = v.get("matter_ids").and_then(|m| m.as_array()) {
+                            let ids: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
+                            if !ids.is_empty() {
+                                parts.push(format!("matters:{}", ids.join(",")));
+                            }
+                        }
+                        if let Some(sk) = v
+                            .get("session_key")
+                            .and_then(|s| s.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            parts.push(format!("session:{sk}"));
+                        }
+                        if parts.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", parts.join(" "))
+                        }
+                    })
+                    .unwrap_or_default();
+                let compact = truncate_utf8(&text.replace('\n', " "), 600);
+                block.push_str(&format!("- ({time_label}){meta_hint} {compact}\n"));
+            }
+            sections.push(block);
+        }
+
         if latest_mem_seq > prev_mem_seq {
             tx.execute(
                 "UPDATE coco_loops SET last_injected_memory_seq = ?2 WHERE loop_id = ?1",
                 params![loop_id, latest_mem_seq],
+            )?;
+        }
+        if max_proactive_seq > prev_proactive_seq {
+            tx.execute(
+                "UPDATE coco_loops SET last_injected_proactive_seq = ?2 WHERE loop_id = ?1",
+                params![loop_id, max_proactive_seq],
             )?;
         }
         tx.commit()?;
@@ -2150,9 +2508,12 @@ impl CocoTimelineStore {
 
         let mut emitted = Vec::new();
         for w in watches {
-            let mut matched: Option<(String, String, String)> = None;
+            let mut matched: Option<(String, String, String, bool)> = None;
             for sess in snapshot.sessions.values().flatten() {
                 if crate::paths::is_coco_workspace_cwd(&sess.cwd) {
+                    continue;
+                }
+                if sess.superseded_by.is_some() {
                     continue;
                 }
                 let key = sess.key();
@@ -2188,19 +2549,44 @@ impl CocoTimelineStore {
                 if !key_hit && !fresh_for_cwd_watch {
                     continue;
                 }
+                let already_seen = sess
+                    .viewed_at
+                    .is_some_and(|v| v + 2.0 >= sess.effective_mtime());
                 let sess_title = sess
                     .native_title
                     .as_deref()
                     .filter(|t| !t.trim().is_empty())
                     .unwrap_or(&sess.fallback_title)
                     .to_string();
-                matched = Some((key, sess_title, st_label.to_string()));
+                matched = Some((key, sess_title, st_label.to_string(), already_seen));
                 break;
             }
 
-            let Some((sess_key, sess_title, st_label)) = matched else {
+            let Some((sess_key, sess_title, st_label, already_seen)) = matched else {
                 continue;
             };
+            if already_seen {
+                let suppressed = ProactiveCandidate {
+                    source_kind: "session_watch".to_string(),
+                    source_id: w.matter_id.clone(),
+                    dedupe_key: format!("seen:watch:{}:{sess_key}:{st_label}", w.matter_id),
+                    title: w.title.clone(),
+                    body: sess_title,
+                    session_key: Some(sess_key),
+                    matter_ids: vec![w.matter_id.clone()],
+                    tier: 0,
+                    decision: "suppressed_already_seen".to_string(),
+                };
+                let _ = self.record_outreach_and_event(&tid, &suppressed, now_ms, actor);
+                let _ = self.complete_matter_at(
+                    &w.matter_id,
+                    "done",
+                    Some("already_seen"),
+                    actor,
+                    now_ms,
+                );
+                continue;
+            }
             let probe = format!("{} {} {}", w.title, sess_title, sess_key);
             if self.is_muted(&tid, &probe, now_ms)? {
                 let suppressed = ProactiveCandidate {
@@ -2249,6 +2635,546 @@ impl CocoTimelineStore {
             emitted.push(cand);
         }
         Ok(emitted)
+    }
+
+    // MARK: - Autonomous Proactive State & Tier-0 Cost-Benefit Gate
+
+    pub fn get_proactive_state(&self, thread_id: &str) -> Result<CocoProactiveState> {
+        let tid = normalize_thread_id(thread_id);
+        let row = self
+            .conn
+            .query_row(
+                "SELECT thread_id, last_eval_at_ms, last_signal_fp, last_autonomous_sent_ms,
+                        last_autonomous_event_seq, last_consolidated_event_seq,
+                        last_consolidated_at_ms, updated_at_ms
+                 FROM coco_proactive_state WHERE thread_id = ?1",
+                params![tid],
+                |r| {
+                    Ok(CocoProactiveState {
+                        thread_id: r.get(0)?,
+                        last_eval_at_ms: r.get(1)?,
+                        last_signal_fp: r.get(2)?,
+                        last_autonomous_sent_ms: r.get(3)?,
+                        last_autonomous_event_seq: r.get(4)?,
+                        last_consolidated_event_seq: r.get(5)?,
+                        last_consolidated_at_ms: r.get(6)?,
+                        updated_at_ms: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or_else(|| CocoProactiveState {
+            thread_id: tid,
+            ..Default::default()
+        }))
+    }
+
+    /// Lists user-visible events strictly after `after_seq` in ascending chronological order.
+    pub fn list_events_after_seq(
+        &self,
+        thread_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<CocoEvent>> {
+        let tid = normalize_thread_id(thread_id);
+        let cap = limit.clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, thread_id, event_id, command_id, kind, visibility, role, text,
+                    payload_json, source_loop_id, source_job_id, source_turn_id, created_at_ms
+             FROM coco_events
+             WHERE thread_id = ?1 AND visibility = 'user' AND seq > ?2
+             ORDER BY seq ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![tid, after_seq, cap], row_to_event)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Returns `(seq, created_at_ms)` of the newest user-visible event, if any.
+    pub fn latest_user_visible_event_meta(&self, thread_id: &str) -> Result<Option<(i64, i64)>> {
+        let tid = normalize_thread_id(thread_id);
+        self.conn
+            .query_row(
+                "SELECT seq, created_at_ms FROM coco_events
+                 WHERE thread_id = ?1 AND visibility = 'user'
+                 ORDER BY seq DESC LIMIT 1",
+                params![tid],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Evaluates whether idle-window sleep-time consolidation should run right now.
+    pub fn evaluate_sleep_consolidation_gate_at(
+        &self,
+        thread_id: &str,
+        snapshot: &SidebarSnapshot,
+        now_ms: i64,
+        cfg: &SleepConsolidationConfig,
+    ) -> Result<SleepGateStatus> {
+        let tid = normalize_thread_id(thread_id);
+        let state = self.get_proactive_state(&tid)?;
+        let (latest_event_seq, latest_event_ms) =
+            self.latest_user_visible_event_meta(&tid)?.unwrap_or((0, 0));
+        let unconsolidated_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM coco_events
+             WHERE thread_id = ?1 AND visibility = 'user' AND seq > ?2",
+            params![tid, state.last_consolidated_event_seq],
+            |r| r.get(0),
+        )?;
+        let unconsolidated_count = unconsolidated_count.max(0) as usize;
+
+        let mut coco_session_working = false;
+        let mut max_coco_mtime_ms: i64 = 0;
+        for s in snapshot
+            .sessions
+            .values()
+            .flatten()
+            .filter(|s| crate::paths::is_coco_workspace_cwd(&s.cwd))
+        {
+            if s.live && s.status_tag != "✅已完成" && s.status_tag != "⚠️已中断" {
+                coco_session_working = true;
+            }
+            let m_ms = (s.effective_mtime() * 1000.0) as i64;
+            if m_ms > max_coco_mtime_ms && m_ms <= now_ms + 60_000 {
+                max_coco_mtime_ms = m_ms;
+            }
+        }
+
+        let valid_event_ms = if latest_event_ms <= now_ms + 60_000 {
+            latest_event_ms
+        } else {
+            0
+        };
+        let latest_activity_ms = valid_event_ms.max(max_coco_mtime_ms);
+        let idle_remaining_ms = if latest_activity_ms > 0 {
+            (latest_activity_ms + cfg.idle_grace_ms - now_ms).max(0)
+        } else {
+            0
+        };
+
+        let blocked_reason = if coco_session_working {
+            Some("active_chat_working".to_string())
+        } else if unconsolidated_count == 0 {
+            Some("no_new_events".to_string())
+        } else if idle_remaining_ms > 0 {
+            Some("idle_grace".to_string())
+        } else if state.last_consolidated_at_ms > 0
+            && now_ms >= state.last_consolidated_at_ms
+            && (now_ms - state.last_consolidated_at_ms) < cfg.min_interval_ms
+        {
+            Some("min_interval".to_string())
+        } else {
+            None
+        };
+
+        Ok(SleepGateStatus {
+            should_consolidate: blocked_reason.is_none(),
+            blocked_reason,
+            unconsolidated_count,
+            latest_event_seq,
+            last_consolidated_event_seq: state.last_consolidated_event_seq,
+            last_consolidated_at_ms: state.last_consolidated_at_ms,
+            idle_remaining_ms,
+        })
+    }
+
+    /// Persists the sleep consolidation timestamp, optional high-water event cursor
+    /// (pass `None` on transient LLM/parse failure to back off without dropping events),
+    /// and optional updated `rolling_summary` with an append-only audit log entry.
+    pub fn record_sleep_consolidation(
+        &mut self,
+        thread_id: &str,
+        consolidated_seq: Option<i64>,
+        rolling_summary: Option<&str>,
+        now_ms: i64,
+        actor: &str,
+    ) -> Result<()> {
+        let tid = normalize_thread_id(thread_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_thread_tx(&tx, &tid, now_ms)?;
+        let seq_val = consolidated_seq.unwrap_or(0);
+        tx.execute(
+            "INSERT INTO coco_proactive_state (
+                thread_id, last_eval_at_ms, last_signal_fp,
+                last_autonomous_sent_ms, last_autonomous_event_seq,
+                last_consolidated_event_seq, last_consolidated_at_ms, updated_at_ms
+             ) VALUES (?1, 0, '', 0, 0, ?2, ?3, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                last_consolidated_event_seq = CASE
+                    WHEN ?2 > last_consolidated_event_seq THEN ?2
+                    ELSE last_consolidated_event_seq
+                END,
+                last_consolidated_at_ms = excluded.last_consolidated_at_ms,
+                updated_at_ms = excluded.updated_at_ms",
+            params![tid, seq_val, now_ms],
+        )?;
+        let clean_summary = rolling_summary.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(summary) = clean_summary {
+            tx.execute(
+                "UPDATE coco_threads SET rolling_summary = ?2, updated_at_ms = ?3
+                 WHERE thread_id = ?1",
+                params![tid, summary, now_ms],
+            )?;
+        }
+        write_audit_tx(
+            &tx,
+            actor,
+            "sleep_consolidate",
+            "coco_proactive_state",
+            &tid,
+            Some(
+                &serde_json::json!({
+                    "consolidated_seq": consolidated_seq,
+                    "summary_updated": clean_summary.is_some(),
+                })
+                .to_string(),
+            ),
+            now_ms,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_proactive_eval(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+        signal_fp: &str,
+    ) -> Result<()> {
+        let tid = normalize_thread_id(thread_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_thread_tx(&tx, &tid, now_ms)?;
+        tx.execute(
+            "INSERT INTO coco_proactive_state (
+                thread_id, last_eval_at_ms, last_signal_fp,
+                last_autonomous_sent_ms, last_autonomous_event_seq, updated_at_ms
+             ) VALUES (?1, ?2, ?3, 0, 0, ?2)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                last_eval_at_ms = excluded.last_eval_at_ms,
+                last_signal_fp = excluded.last_signal_fp,
+                updated_at_ms = excluded.updated_at_ms",
+            params![tid, now_ms, signal_fp],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_autonomous_sent(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+        event_seq: i64,
+    ) -> Result<()> {
+        let tid = normalize_thread_id(thread_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_thread_tx(&tx, &tid, now_ms)?;
+        tx.execute(
+            "INSERT INTO coco_proactive_state (
+                thread_id, last_eval_at_ms, last_signal_fp,
+                last_autonomous_sent_ms, last_autonomous_event_seq, updated_at_ms
+             ) VALUES (?1, ?2, '', ?2, ?3, ?2)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                last_autonomous_sent_ms = excluded.last_autonomous_sent_ms,
+                last_autonomous_event_seq = excluded.last_autonomous_event_seq,
+                updated_at_ms = excluded.updated_at_ms",
+            params![tid, now_ms, event_seq],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn count_autonomous_sent_since(&self, thread_id: &str, since_ms: i64) -> Result<usize> {
+        let tid = normalize_thread_id(thread_id);
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM coco_outreach_ledger
+             WHERE thread_id = ?1
+               AND source_kind = 'autonomous_heartbeat'
+               AND decision = 'sent'
+               AND created_at_ms >= ?2",
+            params![tid, since_ms],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn has_user_message_after_seq(&self, thread_id: &str, after_seq: i64) -> Result<bool> {
+        let tid = normalize_thread_id(thread_id);
+        let hit: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM coco_events
+                 WHERE thread_id = ?1 AND kind = 'user_message' AND seq > ?2
+                 LIMIT 1",
+                params![tid, after_seq],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hit.is_some())
+    }
+
+    pub fn latest_user_message_at_ms(&self, thread_id: &str) -> Result<Option<i64>> {
+        let tid = normalize_thread_id(thread_id);
+        self.conn
+            .query_row(
+                "SELECT MAX(created_at_ms) FROM coco_events
+                 WHERE thread_id = ?1 AND kind = 'user_message'",
+                params![tid],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn has_recent_outreach_topic(
+        &self,
+        thread_id: &str,
+        topic_key: &str,
+        since_ms: i64,
+    ) -> Result<bool> {
+        let clean = topic_key.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let tid = normalize_thread_id(thread_id);
+        let hit: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT outreach_id FROM coco_outreach_ledger
+                 WHERE thread_id = ?1
+                   AND decision = 'sent'
+                   AND created_at_ms >= ?2
+                   AND LOWER(source_id) = ?3
+                 LIMIT 1",
+                params![tid, since_ms, clean],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hit.is_some())
+    }
+
+    /// Evaluates deterministic Tier-0 interruptibility guardrails and collects fresh
+    /// unseen signals for autonomous Tier-1 silent heartbeat triage.
+    pub fn evaluate_autonomous_gate_at(
+        &self,
+        thread_id: &str,
+        snapshot: &SidebarSnapshot,
+        attention_map: &HashMap<String, AttentionRow>,
+        now_ms: i64,
+        cfg: &AutonomousPolicyConfig,
+    ) -> Result<AutonomousGateStatus> {
+        let tid = normalize_thread_id(thread_id);
+        let state = self.get_proactive_state(&tid)?;
+        let sent_24h = self.count_autonomous_sent_since(&tid, now_ms - 86_400_000)?;
+        let unanswered_waiting_reply = state.last_autonomous_event_seq > 0
+            && !self.has_user_message_after_seq(&tid, state.last_autonomous_event_seq)?;
+        let cooldown_remaining_ms = if state.last_autonomous_sent_ms > 0 {
+            (state.last_autonomous_sent_ms + cfg.cooldown_ms - now_ms).max(0)
+        } else {
+            0
+        };
+
+        // Collect fresh unseen signals deterministically (0 tokens).
+        let mut signals: Vec<AutonomousSignal> = Vec::new();
+        for sess in snapshot.sessions.values().flatten() {
+            if crate::paths::is_coco_workspace_cwd(&sess.cwd) {
+                continue;
+            }
+            if sess.superseded_by.is_some() {
+                continue;
+            }
+            let eff_mtime = sess.effective_mtime();
+            if eff_mtime <= 0.0 {
+                continue;
+            }
+            let sess_ms = (eff_mtime * 1000.0) as i64;
+            if now_ms - sess_ms > cfg.signal_lookback_ms || sess_ms > now_ms + 60_000 {
+                continue;
+            }
+            // Replannable withdrawal: if the user already opened/viewed this session
+            // after its latest activity, they already know.
+            if sess.viewed_at.is_some_and(|v| v + 2.0 >= eff_mtime) {
+                continue;
+            }
+            let key = sess.key();
+            let att_waiting = attention_map
+                .get(&key)
+                .is_some_and(|r| r.phase == "waiting");
+            let status = if att_waiting {
+                "waiting"
+            } else if sess.status_tag == "⚠️已中断" {
+                "aborted"
+            } else if sess.status_tag == "✅已完成" {
+                "completed"
+            } else {
+                continue;
+            };
+            let title = sess
+                .native_title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(&sess.fallback_title)
+                .to_string();
+            let probe = format!("{title} {} {key}", sess.cwd_display);
+            if self.is_muted(&tid, &probe, now_ms)? {
+                continue;
+            }
+            let snippet = truncate_utf8(sess.last_agent_msg.replace('\n', " ").trim(), 180);
+            let detail = if snippet.is_empty() {
+                format!("project={} status={status}", sess.cwd_display)
+            } else {
+                format!(
+                    "project={} status={status} last={snippet}",
+                    sess.cwd_display
+                )
+            };
+            let fp = format!(
+                "sess:{key}:{status}:{}:{}",
+                sess.completion_id,
+                sess_ms / 1000
+            );
+            signals.push(AutonomousSignal {
+                kind: "coding_session".to_string(),
+                key: key.clone(),
+                title,
+                status: status.to_string(),
+                detail,
+                session_key: Some(key),
+                updated_at_ms: sess_ms,
+                fingerprint: fp,
+            });
+        }
+
+        // Approaching reminders/commitments (within next 2h) and stale unscheduled commitments.
+        for m in self.list_matters(&tid, None, 50)? {
+            if !matches!(m.status.as_str(), "open" | "snoozed") {
+                continue;
+            }
+            if !matches!(m.kind.as_str(), "reminder" | "commitment") {
+                continue;
+            }
+            let probe = format!("{} {}", m.title, m.body);
+            if self.is_muted(&tid, &probe, now_ms)? {
+                continue;
+            }
+            if let Some(due) = m.next_nudge_at_ms.or(m.due_at_ms) {
+                if due > now_ms && due <= now_ms + 2 * 3_600 * 1_000 {
+                    let mins_left = ((due - now_ms) / 60_000).max(1);
+                    signals.push(AutonomousSignal {
+                        kind: "upcoming_matter".to_string(),
+                        key: m.matter_id.clone(),
+                        title: m.title.clone(),
+                        status: format!("due_in_{mins_left}m"),
+                        detail: truncate_utf8(&m.body, 180),
+                        session_key: None,
+                        updated_at_ms: m.updated_at_ms,
+                        fingerprint: format!("up:{}:{}", m.matter_id, due / 300_000),
+                    });
+                }
+            } else if m.kind == "commitment" && now_ms - m.created_at_ms >= 24 * 3_600 * 1_000 {
+                signals.push(AutonomousSignal {
+                    kind: "stale_commitment".to_string(),
+                    key: m.matter_id.clone(),
+                    title: m.title.clone(),
+                    status: "open_24h+".to_string(),
+                    detail: truncate_utf8(&m.body, 180),
+                    session_key: None,
+                    updated_at_ms: m.updated_at_ms,
+                    fingerprint: format!("stale:{}:{}", m.matter_id, now_ms / 86_400_000),
+                });
+            }
+        }
+
+        signals.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        signals.truncate(8);
+
+        let signal_fp = if signals.is_empty() {
+            String::new()
+        } else {
+            let mut fps: Vec<&str> = signals.iter().map(|s| s.fingerprint.as_str()).collect();
+            fps.sort_unstable();
+            let mut hasher = Sha256::new();
+            for item in fps {
+                hasher.update(item.as_bytes());
+                hasher.update(b"\n");
+            }
+            let hex = format!("{:x}", hasher.finalize());
+            hex[..24].to_string()
+        };
+
+        // Check active Coco conversation (`skipWhenBusy`).
+        let latest_user_ms = self.latest_user_message_at_ms(&tid)?.unwrap_or(0);
+        let recent_user_turn = latest_user_ms > 0
+            && now_ms >= latest_user_ms
+            && (now_ms - latest_user_ms) < cfg.active_chat_grace_ms;
+        let coco_session_busy = snapshot
+            .sessions
+            .values()
+            .flatten()
+            .filter(|s| crate::paths::is_coco_workspace_cwd(&s.cwd))
+            .any(|s| {
+                let working = s.live && s.status_tag != "✅已完成" && s.status_tag != "⚠️已中断";
+                let recent_ms = (s.effective_mtime() * 1000.0) as i64;
+                let recently_active = recent_ms > 0
+                    && now_ms >= recent_ms
+                    && (now_ms - recent_ms) < cfg.active_chat_grace_ms;
+                working || recently_active
+            });
+
+        let blocked_reason = if cfg
+            .quiet_hours
+            .as_deref()
+            .is_some_and(|spec| is_in_quiet_hours(now_ms, spec))
+        {
+            Some("quiet_hours".to_string())
+        } else if recent_user_turn || coco_session_busy {
+            Some("active_chat_busy".to_string())
+        } else if cfg.daily_cap == 0 || sent_24h >= cfg.daily_cap {
+            Some("daily_cap".to_string())
+        } else if cooldown_remaining_ms > 0 {
+            Some("cooldown".to_string())
+        } else if unanswered_waiting_reply
+            && state.last_autonomous_sent_ms > 0
+            && (now_ms - state.last_autonomous_sent_ms) < cfg.unanswered_backoff_ms
+        {
+            Some("unanswered_backoff".to_string())
+        } else if state.last_eval_at_ms > 0
+            && now_ms >= state.last_eval_at_ms
+            && (now_ms - state.last_eval_at_ms) < cfg.eval_interval_ms
+        {
+            Some("eval_interval".to_string())
+        } else if signals.is_empty() {
+            Some("no_signals".to_string())
+        } else if !signal_fp.is_empty() && signal_fp == state.last_signal_fp {
+            Some("unchanged_signals".to_string())
+        } else {
+            None
+        };
+
+        Ok(AutonomousGateStatus {
+            should_invoke_tier1: blocked_reason.is_none(),
+            blocked_reason,
+            signal_fp,
+            signals,
+            sent_24h,
+            daily_cap: cfg.daily_cap,
+            unanswered_waiting_reply,
+            cooldown_remaining_ms,
+        })
     }
 }
 
@@ -2388,6 +3314,16 @@ fn init_schema(conn: &Connection) -> Result<()> {
             body TEXT NOT NULL,
             session_key TEXT NULL,
             created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS coco_proactive_state (
+            thread_id TEXT PRIMARY KEY,
+            last_eval_at_ms INTEGER NOT NULL DEFAULT 0,
+            last_signal_fp TEXT NOT NULL DEFAULT '',
+            last_autonomous_sent_ms INTEGER NOT NULL DEFAULT 0,
+            last_autonomous_event_seq INTEGER NOT NULL DEFAULT 0,
+            last_consolidated_event_seq INTEGER NOT NULL DEFAULT 0,
+            last_consolidated_at_ms INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms INTEGER NOT NULL DEFAULT 0
         );",
     )?;
 
@@ -2396,6 +3332,24 @@ fn init_schema(conn: &Connection) -> Result<()> {
         conn,
         "coco_loops",
         "handoff_injected",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "coco_loops",
+        "last_injected_proactive_seq",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "coco_proactive_state",
+        "last_consolidated_event_seq",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "coco_proactive_state",
+        "last_consolidated_at_ms",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
 
@@ -2835,6 +3789,37 @@ fn row_to_outreach(r: &rusqlite::Row<'_>) -> rusqlite::Result<CocoOutreachRecord
         session_key: r.get(9)?,
         created_at_ms: r.get(10)?,
     })
+}
+
+/// Lightweight read-only query returning all session keys ever registered in
+/// `coco_loops` (plus lowercase aliases) so coding lists and Smart List relays
+/// never leak Coco backend sessions even when snapshots omit full `cwd`.
+pub fn list_all_coco_loop_session_keys(coco_dir: &Path) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let db_path = coco_dir.join("coco-timeline.sqlite3");
+    if !db_path.is_file() {
+        return out;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = Connection::open_with_flags(&db_path, flags) else {
+        return out;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT session_key FROM coco_loops WHERE session_key IS NOT NULL AND session_key != ''",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for k in rows.flatten() {
+                let trimmed = k.trim();
+                if !trimmed.is_empty() {
+                    out.insert(trimmed.to_string());
+                    out.insert(trimmed.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3391,5 +4376,457 @@ mod tests {
 
         let normal = "Intro line\n---\nSecond section";
         assert_eq!(strip_turn_sync_prefix(normal), normal);
+
+        let proactive = "[Coco Recent Proactive Messages You Sent]\n- (2026-12-23 11:00) [session:codex:s1] Build finished\n---\n晚点再看";
+        assert_eq!(strip_turn_sync_prefix(proactive), "晚点再看");
+    }
+
+    #[test]
+    fn build_turn_sync_injects_recent_proactive_messages_once() {
+        let dir = temp_dir("proactive-sync");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let mem = CocoMemoryStore::open_in_dir(&dir).unwrap();
+        tl.touch_foreground_loop_at(DEFAULT_THREAD_ID, "pi:coco-main", "pi", "/tmp/coco", 1000)
+            .unwrap();
+        let cand = ProactiveCandidate {
+            source_kind: "session_watch".to_string(),
+            source_id: "mtr_1".to_string(),
+            dedupe_key: "watch:1".to_string(),
+            title: "Coco".to_string(),
+            body: "「Release」已完成".to_string(),
+            session_key: Some("codex:rel-1".to_string()),
+            matter_ids: vec!["mtr_1".to_string()],
+            tier: 0,
+            decision: "sent".to_string(),
+        };
+        tl.record_outreach_and_event(DEFAULT_THREAD_ID, &cand, 2000, "daemon")
+            .unwrap();
+
+        let first = tl
+            .build_turn_sync_prefix(DEFAULT_THREAD_ID, "pi:coco-main", &mem)
+            .unwrap()
+            .expect("should inject proactive context");
+        assert!(first
+            .prefix
+            .contains("[Coco Recent Proactive Messages You Sent]"));
+        assert!(first.prefix.contains("「Release」已完成"));
+        assert!(first.prefix.contains("session:codex:rel-1"));
+
+        // Second turn with no new proactive messages produces no redundant prefix.
+        let second = tl
+            .build_turn_sync_prefix(DEFAULT_THREAD_ID, "pi:coco-main", &mem)
+            .unwrap();
+        assert!(second.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_watch_withdraws_when_user_already_viewed_session() {
+        let dir = temp_dir("watch-seen");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        tl.add_matter_at(
+            NewCocoMatter {
+                thread_id: DEFAULT_THREAD_ID,
+                kind: "session_watch",
+                title: "Watch build",
+                body: "",
+                due_at_ms: None,
+                window_minutes: None,
+                watch_session_key: Some("pi:build-seen"),
+                watch_cwd_contains: None,
+                dedupe_key: None,
+                actor: "coco",
+            },
+            10_000,
+        )
+        .unwrap();
+
+        let mut snap = SidebarSnapshot {
+            version: 1,
+            order: vec!["pi".to_string()],
+            sessions: std::collections::BTreeMap::new(),
+        };
+        snap.sessions.insert(
+            "pi".to_string(),
+            vec![crate::snapshot::SnapshotSession {
+                source: "pi".to_string(),
+                id: "build-seen".to_string(),
+                short_id: "build-se".to_string(),
+                keepalive_name: None,
+                path: "/tmp/build-seen.jsonl".to_string(),
+                cwd: "/Users/dev/Codes/App".to_string(),
+                cwd_display: "App".to_string(),
+                mtime: 20.0,
+                display_time: "00:00".to_string(),
+                time_source: "event".to_string(),
+                event_time: Some(20.0),
+                file_mtime: 20.0,
+                size_bytes: 100,
+                size_kb: 0.1,
+                native_title: Some("Build".to_string()),
+                fallback_title: "Build".to_string(),
+                status_tag: "✅已完成".to_string(),
+                live: false,
+                pid: None,
+                pid_started_at: None,
+                first_user_msg: String::new(),
+                last_user_msg: String::new(),
+                last_agent_msg: "done".to_string(),
+                last_msg_role: Some("assistant".to_string()),
+                loop_count: None,
+                viewed_at: Some(21.0),
+                completion_id: "cmp-seen".to_string(),
+                terminal_error_kind: None,
+                terminal_error_retryable: None,
+                superseded_by: None,
+            }],
+        );
+
+        let emitted = tl
+            .evaluate_session_watches_at(
+                DEFAULT_THREAD_ID,
+                &snap,
+                &HashMap::new(),
+                25_000,
+                "daemon",
+            )
+            .unwrap();
+        assert!(
+            emitted.is_empty(),
+            "already-viewed session must be withdrawn"
+        );
+        let ledger = tl.list_outreach(DEFAULT_THREAD_ID, 5).unwrap();
+        assert_eq!(ledger[0].decision, "suppressed_already_seen");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autonomous_gate_enforces_guardrails_backoff_and_signal_dedupe() {
+        let dir = temp_dir("auto-gate");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let now_ms: i64 = 1_750_000_000_000;
+        let now_s = now_ms as f64 / 1000.0;
+
+        let mut cfg = AutonomousPolicyConfig {
+            quiet_hours: None,
+            cooldown_ms: 90 * 60 * 1_000,
+            daily_cap: 2,
+            eval_interval_ms: 15 * 60 * 1_000,
+            active_chat_grace_ms: 3 * 60 * 1_000,
+            unanswered_backoff_ms: 6 * 3_600 * 1_000,
+            signal_lookback_ms: 60 * 60 * 1_000,
+        };
+
+        let mut snap = SidebarSnapshot {
+            version: 1,
+            order: vec!["pi".to_string()],
+            sessions: std::collections::BTreeMap::new(),
+        };
+        snap.sessions.insert(
+            "pi".to_string(),
+            vec![crate::snapshot::SnapshotSession {
+                source: "pi".to_string(),
+                id: "work-1".to_string(),
+                short_id: "work-1".to_string(),
+                keepalive_name: None,
+                path: "/tmp/work-1.jsonl".to_string(),
+                cwd: "/Users/dev/Codes/App".to_string(),
+                cwd_display: "App".to_string(),
+                mtime: now_s - 600.0,
+                display_time: "00:00".to_string(),
+                time_source: "event".to_string(),
+                event_time: Some(now_s - 600.0),
+                file_mtime: now_s - 600.0,
+                size_bytes: 100,
+                size_kb: 0.1,
+                native_title: Some("Deploy prod".to_string()),
+                fallback_title: "Deploy prod".to_string(),
+                status_tag: "⚠️已中断".to_string(),
+                live: false,
+                pid: None,
+                pid_started_at: None,
+                first_user_msg: String::new(),
+                last_user_msg: String::new(),
+                last_agent_msg: "Permission denied".to_string(),
+                last_msg_role: Some("assistant".to_string()),
+                loop_count: None,
+                viewed_at: None,
+                completion_id: "cmp-w1".to_string(),
+                terminal_error_kind: None,
+                terminal_error_retryable: None,
+                superseded_by: None,
+            }],
+        );
+
+        // 1. Fresh unseen signal passes Tier-0 gate.
+        let g1 = tl
+            .evaluate_autonomous_gate_at(DEFAULT_THREAD_ID, &snap, &HashMap::new(), now_ms, &cfg)
+            .unwrap();
+        assert!(g1.should_invoke_tier1, "gate={g1:?}");
+        assert_eq!(g1.signals.len(), 1);
+
+        // 2. Recording eval blocks identical snapshot even after eval_interval passes.
+        tl.record_proactive_eval(DEFAULT_THREAD_ID, now_ms, &g1.signal_fp)
+            .unwrap();
+        let g_interval = tl
+            .evaluate_autonomous_gate_at(
+                DEFAULT_THREAD_ID,
+                &snap,
+                &HashMap::new(),
+                now_ms + 60_000,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(g_interval.blocked_reason.as_deref(), Some("eval_interval"));
+
+        let g_unchanged = tl
+            .evaluate_autonomous_gate_at(
+                DEFAULT_THREAD_ID,
+                &snap,
+                &HashMap::new(),
+                now_ms + 20 * 60 * 1_000,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(
+            g_unchanged.blocked_reason.as_deref(),
+            Some("unchanged_signals")
+        );
+
+        // 3. Sending autonomous outreach enforces cooldown + unanswered backoff until user replies.
+        let ev = tl
+            .record_outreach_and_event(
+                DEFAULT_THREAD_ID,
+                &ProactiveCandidate {
+                    source_kind: "autonomous_heartbeat".to_string(),
+                    source_id: "session:pi:work-1".to_string(),
+                    dedupe_key: "auto:1".to_string(),
+                    title: "Coco".to_string(),
+                    body: "Deploy prod 中断了".to_string(),
+                    session_key: Some("pi:work-1".to_string()),
+                    matter_ids: Vec::new(),
+                    tier: 1,
+                    decision: "sent".to_string(),
+                },
+                now_ms,
+                "daemon",
+            )
+            .unwrap()
+            .unwrap();
+        tl.record_autonomous_sent(DEFAULT_THREAD_ID, now_ms, ev.seq)
+            .unwrap();
+
+        let later = now_ms + 2 * 3_600 * 1_000;
+        let g_backoff = tl
+            .evaluate_autonomous_gate_at(DEFAULT_THREAD_ID, &snap, &HashMap::new(), later, &cfg)
+            .unwrap();
+        assert_eq!(
+            g_backoff.blocked_reason.as_deref(),
+            Some("unanswered_backoff")
+        );
+        assert!(g_backoff.unanswered_waiting_reply);
+
+        // User replies -> unanswered backoff clears, and active_chat_busy applies during grace window.
+        tl.append_event_at(
+            NewCocoEvent {
+                thread_id: DEFAULT_THREAD_ID,
+                command_id: None,
+                kind: "user_message",
+                visibility: "user",
+                role: "user",
+                text: "知道了",
+                payload_json: None,
+                source_loop_id: None,
+                source_job_id: None,
+                source_turn_id: None,
+                actor: "user",
+            },
+            later,
+        )
+        .unwrap();
+        let g_busy = tl
+            .evaluate_autonomous_gate_at(
+                DEFAULT_THREAD_ID,
+                &snap,
+                &HashMap::new(),
+                later + 30_000,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(g_busy.blocked_reason.as_deref(), Some("active_chat_busy"));
+        assert!(!g_busy.unanswered_waiting_reply);
+
+        // Daily cap=0 blocks immediately.
+        cfg.daily_cap = 0;
+        let g_cap = tl
+            .evaluate_autonomous_gate_at(
+                DEFAULT_THREAD_ID,
+                &snap,
+                &HashMap::new(),
+                later + 10 * 60 * 1_000,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(g_cap.blocked_reason.as_deref(), Some("daily_cap"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sleep_consolidation_gate_enforces_idle_interval_and_cursor_progress() {
+        let dir = temp_dir("sleep-gate");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let cfg = SleepConsolidationConfig {
+            idle_grace_ms: 10 * 60 * 1_000,
+            min_interval_ms: 30 * 60 * 1_000,
+            max_events_per_batch: 30,
+        };
+        let empty_snap = SidebarSnapshot {
+            version: 1,
+            order: Vec::new(),
+            sessions: std::collections::BTreeMap::new(),
+        };
+        let t0: i64 = 1_750_000_000_000;
+
+        // 1. Empty timeline -> no_new_events
+        let g0 = tl
+            .evaluate_sleep_consolidation_gate_at(DEFAULT_THREAD_ID, &empty_snap, t0, &cfg)
+            .unwrap();
+        assert!(!g0.should_consolidate);
+        assert_eq!(g0.blocked_reason.as_deref(), Some("no_new_events"));
+
+        // 2. Fresh user event -> idle_grace
+        let ev1 = tl
+            .append_event_at(
+                NewCocoEvent {
+                    thread_id: DEFAULT_THREAD_ID,
+                    command_id: None,
+                    kind: "user_message",
+                    visibility: "user",
+                    role: "user",
+                    text: "我以后更喜欢简短回答",
+                    payload_json: None,
+                    source_loop_id: None,
+                    source_job_id: None,
+                    source_turn_id: None,
+                    actor: "user",
+                },
+                t0,
+            )
+            .unwrap();
+        let g_idle = tl
+            .evaluate_sleep_consolidation_gate_at(
+                DEFAULT_THREAD_ID,
+                &empty_snap,
+                t0 + 2 * 60 * 1_000,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(g_idle.blocked_reason.as_deref(), Some("idle_grace"));
+        assert_eq!(g_idle.unconsolidated_count, 1);
+
+        // 3. Actively working Coco session blocks even after idle grace
+        let coco_cwd = crate::paths::coco_workspace_dir().display().to_string();
+        let mut working_snap = SidebarSnapshot {
+            version: 1,
+            order: vec!["pi".to_string()],
+            sessions: std::collections::BTreeMap::new(),
+        };
+        working_snap.sessions.insert(
+            "pi".to_string(),
+            vec![crate::snapshot::SnapshotSession {
+                source: "pi".to_string(),
+                id: "coco-live".to_string(),
+                short_id: "coco-liv".to_string(),
+                keepalive_name: None,
+                path: "/tmp/coco-live.jsonl".to_string(),
+                cwd: coco_cwd,
+                cwd_display: "coco".to_string(),
+                mtime: (t0 as f64) / 1000.0,
+                display_time: "00:00".to_string(),
+                time_source: "event".to_string(),
+                event_time: Some((t0 as f64) / 1000.0),
+                file_mtime: (t0 as f64) / 1000.0,
+                size_bytes: 100,
+                size_kb: 0.1,
+                native_title: Some("Coco".to_string()),
+                fallback_title: "Coco".to_string(),
+                status_tag: "⏳执行中".to_string(),
+                live: true,
+                pid: None,
+                pid_started_at: None,
+                first_user_msg: String::new(),
+                last_user_msg: String::new(),
+                last_agent_msg: String::new(),
+                last_msg_role: None,
+                loop_count: None,
+                viewed_at: None,
+                completion_id: String::new(),
+                terminal_error_kind: None,
+                terminal_error_retryable: None,
+                superseded_by: None,
+            }],
+        );
+        let t_ready = t0 + 15 * 60 * 1_000;
+        let g_working = tl
+            .evaluate_sleep_consolidation_gate_at(DEFAULT_THREAD_ID, &working_snap, t_ready, &cfg)
+            .unwrap();
+        assert_eq!(
+            g_working.blocked_reason.as_deref(),
+            Some("active_chat_working")
+        );
+
+        // 4. Ready once idle grace elapsed and no Coco session is working
+        let g_ready = tl
+            .evaluate_sleep_consolidation_gate_at(DEFAULT_THREAD_ID, &empty_snap, t_ready, &cfg)
+            .unwrap();
+        assert!(g_ready.should_consolidate);
+        assert_eq!(g_ready.latest_event_seq, ev1.seq);
+
+        // 5. Failed attempt records backoff timestamp without advancing cursor
+        tl.record_sleep_consolidation(DEFAULT_THREAD_ID, None, None, t_ready, "coco-sleep")
+            .unwrap();
+        let st_fail = tl.get_proactive_state(DEFAULT_THREAD_ID).unwrap();
+        assert_eq!(st_fail.last_consolidated_event_seq, 0);
+        assert_eq!(st_fail.last_consolidated_at_ms, t_ready);
+        let g_backoff = tl
+            .evaluate_sleep_consolidation_gate_at(
+                DEFAULT_THREAD_ID,
+                &empty_snap,
+                t_ready + 5 * 60 * 1_000,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(g_backoff.blocked_reason.as_deref(), Some("min_interval"));
+
+        // 6. Successful consolidation advances cursor and writes rolling_summary
+        let t_retry = t_ready + 35 * 60 * 1_000;
+        tl.record_sleep_consolidation(
+            DEFAULT_THREAD_ID,
+            Some(ev1.seq),
+            Some("用户偏好简短直接的回复风格。"),
+            t_retry,
+            "coco-sleep",
+        )
+        .unwrap();
+        let th = tl.get_thread(DEFAULT_THREAD_ID).unwrap().unwrap();
+        assert_eq!(
+            th.rolling_summary.as_deref(),
+            Some("用户偏好简短直接的回复风格。")
+        );
+        let g_done = tl
+            .evaluate_sleep_consolidation_gate_at(
+                DEFAULT_THREAD_ID,
+                &empty_snap,
+                t_retry + 60 * 60 * 1_000,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(g_done.blocked_reason.as_deref(), Some("no_new_events"));
+        assert_eq!(g_done.last_consolidated_event_seq, ev1.seq);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -78,6 +78,8 @@ pub fn deliver_chat_text(
     if !submit {
         return backend.submit_text_verified_with_key(pane, text, runtime, false, SUBMIT_KEY_ENTER);
     }
+    let normalized = crate::chat_projection::normalize_chat_line_endings(text);
+    let text = normalized.as_ref();
     let steering_key = steering_submit_key(runtime);
     let att = if matches!(runtime, "opencode" | "cursor" | "antigravity")
         || steering_key != SUBMIT_KEY_ENTER

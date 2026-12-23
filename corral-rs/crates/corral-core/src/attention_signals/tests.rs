@@ -278,6 +278,58 @@ fn opencode_v1_question_waiting_and_stop_idle() {
 }
 
 #[test]
+fn opencode_v2_session_part_question_waiting_working_and_stop_idle() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!("corral-sig-oc-v2-part-{nanos}.db"));
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY);
+         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created REAL, time_updated REAL, data TEXT);
+         CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT, time_created REAL, time_updated REAL, data TEXT, PRIMARY KEY(message_id, ordinal));
+         INSERT INTO session_v2 VALUES ('ses_v2_p');
+         INSERT INTO session_message VALUES ('m1', 'ses_v2_p', 1, 'user', 1798011000000, 1798011000000, '{\"text\":\"go\"}');
+         INSERT INTO session_message VALUES ('m2', 'ses_v2_p', 2, 'assistant', 1798011001000, 1798011001000, '{\"content\":[]}');
+         INSERT INTO session_part VALUES ('m2', 'ses_v2_p', 0, 'text', NULL, 1798011002000, 1798011002000, '{\"type\":\"text\",\"text\":\"Working on it\"}');",
+    )
+    .unwrap();
+    let s = stub_session("opencode", "ses_v2_p", &db_path, true);
+    let ev_work = inspect_opencode(&s);
+    assert_eq!(ev_work.phase, "working");
+
+    conn.execute(
+        "INSERT INTO session_part VALUES ('m2', 'ses_v2_p', 1, 'tool', 'q_v2', 1798011003000, 1798011003000, '{\"type\":\"tool\",\"name\":\"question\",\"id\":\"q_v2\",\"state\":{\"status\":\"running\"}}')",
+        [],
+    )
+    .unwrap();
+    let ev_wait = inspect_opencode(&s);
+    assert_eq!(ev_wait.phase, "waiting");
+    assert_eq!(
+        ev_wait.question_token,
+        make_token("opencode", "question", "q_v2")
+    );
+
+    conn.execute(
+        "UPDATE session_part SET data = '{\"type\":\"tool\",\"name\":\"question\",\"id\":\"q_v2\",\"state\":{\"status\":\"completed\",\"metadata\":{\"answers\":[[\"yes\"]]}}}' WHERE message_id = 'm2' AND ordinal = 1",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE session_message SET data = '{\"content\":[],\"finish\":\"stop\"}' WHERE id = 'm2'",
+        [],
+    )
+    .unwrap();
+    let ev_idle = inspect_opencode(&s);
+    assert_eq!(ev_idle.phase, "idle");
+    assert_eq!(ev_idle.question_token, None);
+
+    drop(conn);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[test]
 fn cursor_working_tool_and_idle_assistant_reply() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

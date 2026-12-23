@@ -638,6 +638,7 @@ fn smartlist_toggle_renders_sections_collapse_show_more_and_refresh() {
             ..Default::default()
         }],
         fallback_recent: vec![mk_member(&keys[5], now - 5.0)],
+        sections: None,
         failure_state: None,
     };
     for k in [&keys[3], &keys[4]] {
@@ -690,28 +691,44 @@ fn smartlist_toggle_renders_sections_collapse_show_more_and_refresh() {
     for &(rect, row_idx) in &app.hits.list_row_rects {
         match app.rows.get(row_idx) {
             Some(SidebarRow::SmartSectionHeader { .. }) => {
-                let title_cell = term.backend().buffer().cell((rect.x + 3, rect.y)).unwrap();
+                let is_sel = row_idx == app.selected_row;
+                let title_cell = term.backend().buffer().cell((rect.x + 4, rect.y)).unwrap();
+                let expected_fg = if is_sel {
+                    app.palette.foreground
+                } else {
+                    app.palette.muted
+                };
                 assert_eq!(
-                    title_cell.fg, app.palette.primary,
-                    "smart section header title must use green primary color"
+                    title_cell.fg, expected_fg,
+                    "smart section header title must use calm Design A foreground"
                 );
+                let expected_rule_fg = if is_sel {
+                    app.palette.accent_dim
+                } else {
+                    app.palette.rule
+                };
+                let mut found_rule = false;
                 for x in rect.x..rect.x + rect.width {
-                    let sym = term.backend().buffer().cell((x, rect.y)).unwrap().symbol();
-                    assert_ne!(
-                        sym, "─",
-                        "smart section header row should not draw inline leader dashes"
-                    );
+                    let cell = term.backend().buffer().cell((x, rect.y)).unwrap();
+                    if cell.symbol() == "─" {
+                        assert_eq!(cell.fg, expected_rule_fg);
+                        found_rule = true;
+                    }
                 }
+                assert!(
+                    found_rule,
+                    "smart section header row must render subtle inline leader rule"
+                );
             }
             Some(SidebarRow::Divider) => {
                 for x in rect.x..rect.x + rect.width {
                     let cell = term.backend().buffer().cell((x, rect.y)).unwrap();
                     assert_eq!(
                         cell.symbol(),
-                        "─",
-                        "smart group divider row must span the full sidebar width"
+                        " ",
+                        "smart group divider row must render clean breathing space on canvas"
                     );
-                    assert_eq!(cell.fg, app.palette.time_tiers[2]);
+                    assert_eq!(cell.bg, app.palette.background);
                 }
             }
             _ => {}
@@ -858,16 +875,20 @@ fn smartlist_optimistic_staging_and_default_four_groups_expanded() {
         refreshing: false,
     });
 
-    // Optimistic staging section should be first
-    assert!(matches!(
-        app.rows.first(),
-        Some(SidebarRow::SmartSectionHeader {
-            is_staging: true,
+    // Optimistic new row overlays the unified Other section (no legacy staging header).
+    assert!(app.rows.iter().any(|r| match r {
+        SidebarRow::SmartSectionHeader {
+            section_id,
+            is_staging: false,
             collapsed: false,
             ..
-        })
+        } => section_id == "smart.fallback",
+        _ => false,
+    }));
+    assert!(app.rows.iter().any(
+        |r| matches!(r, SidebarRow::SessionCard { session_key, .. } if session_key == &fresh_key)
     ));
-    // Among the 5 domain groups, first 4 expanded and 5th collapsed by default
+    // Among the 5 domain groups, first 4 expanded and 5th collapsed by default.
     let domain_headers: Vec<bool> = app
         .rows
         .iter()
@@ -1089,6 +1110,10 @@ fn smartlist_new_session_survives_promotion_lag_and_auto_expands_collapsed_group
             status_tag: String::new(),
             dot: data::AttentionDot::None,
             needs_attention: false,
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             delegated_run: None,
         },
     );
@@ -1215,4 +1240,499 @@ fn smart_fallback_hides_uninstalled_runtime_and_matches_canonical_project_filter
         })
         .collect();
     assert_eq!(visible_keys, vec!["codex:trailing-slash"]);
+}
+
+#[test]
+fn smartlist_silent_refresh_never_surfaces_classifier_progress() {
+    use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
+
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    app.smart_available = true;
+    app.smart_enabled = true;
+    app.lang = crate::core::i18n::UiLang::En;
+    let now = data::now_epoch();
+    let key = app.data.order[0].clone();
+    let snapshot = SmartListSnapshot {
+        revision: 1,
+        groups: vec![SmartListGroup {
+            id: "grp_silent".into(),
+            name: "Silent".into(),
+            last_active_at: now,
+            sessions: vec![SmartListMember {
+                key: key.clone(),
+                ref_id: key,
+                title: "Silent Session".into(),
+                runtime: "codex".into(),
+                mtime: now,
+                effective_active_at: now,
+                live: true,
+                attention_kind: "none".into(),
+                project: "Corral".into(),
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    app.smart_loading = true;
+    app.smart_refreshing = true;
+    app.rebuild_rows(None);
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let rendered: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    for forbidden in ["Organizing", "正在整理", "整理中", "Refreshing Smart", "◌"] {
+        assert!(
+            !rendered.contains(forbidden),
+            "silent refresh must never render classifier progress ({forbidden})"
+        );
+    }
+    assert_eq!(app.hits.smart_banner_rect, ratatui::layout::Rect::default());
+    assert_eq!(app.hits.list_rect.y, 5);
+    let chip_row: String = (app.hits.focus_chip_rect.x
+        ..app.hits.focus_chip_rect.x + app.hits.focus_chip_rect.width)
+        .filter_map(|x| {
+            term.backend()
+                .buffer()
+                .cell((x, app.hits.focus_chip_rect.y))
+                .map(|c| c.symbol().to_string())
+        })
+        .collect();
+    assert!(
+        chip_row.contains("✦"),
+        "busy chip must stay calm: {chip_row:?}"
+    );
+
+    // Refreshing progress event updates silent state only.
+    app.update(Action::SmartListSnapshot {
+        snapshot: snapshot.clone(),
+        refreshing: true,
+    });
+    assert!(!app.smart_loading);
+    assert!(app.smart_refreshing);
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let rendered: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(!rendered.contains("Organizing") && !rendered.contains("整理中"));
+    assert_eq!(app.hits.smart_banner_rect, ratatui::layout::Rect::default());
+
+    // Final completion snapshot clears refreshing silently.
+    app.update(Action::SmartListSnapshot {
+        snapshot,
+        refreshing: false,
+    });
+    assert!(!app.smart_refreshing);
+    assert!(!app.smart_loading);
+}
+
+#[test]
+fn smartlist_unified_other_merges_sole_flat_and_localizes_title() {
+    use crate::app::state::SidebarRow;
+    use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
+
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    app.smart_available = true;
+    app.smart_enabled = true;
+    app.lang = crate::core::i18n::UiLang::Zh;
+    app.data.sessions.clear();
+    app.data.order.clear();
+    app.installed_runtimes.insert("codex".into(), true);
+    let now = data::now_epoch();
+    let a = test_insert_empty_session(&mut app, "codex", "other-a");
+    let b = test_insert_empty_session(&mut app, "codex", "other-b");
+    let c = test_insert_empty_session(&mut app, "codex", "topic-c");
+    for (key, mtime, live) in [
+        (&a, now - 30.0, true),
+        (&b, now - 10.0, true),
+        (&c, now - 200.0, false),
+    ] {
+        let s = app.data.sessions.get_mut(key).unwrap();
+        s.mtime = mtime;
+        s.live = live;
+    }
+    let mk = |key: &str, mtime: f64| SmartListMember {
+        key: key.to_string(),
+        ref_id: key.to_string(),
+        title: format!("Title {key}"),
+        runtime: "codex".into(),
+        mtime,
+        effective_active_at: mtime,
+        live: true,
+        attention_kind: "none".into(),
+        project: "Corral".into(),
+    };
+    app.smart_section_collapsed
+        .insert("smart.fallback".into(), true);
+    app.update(Action::SmartListSnapshot {
+        snapshot: SmartListSnapshot {
+            staging_new: vec![mk(&a, now - 30.0)],
+            fallback_recent: vec![mk(&a, now - 10.0), mk(&b, now - 10.0)],
+            ..Default::default()
+        },
+        refreshing: false,
+    });
+    assert!(app
+        .rows
+        .iter()
+        .all(|r| !matches!(r, SidebarRow::SmartSectionHeader { .. })));
+    let keys: Vec<String> = app
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            SidebarRow::SessionCard { session_key, .. } => Some(session_key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, vec![b.clone(), a.clone()]);
+    assert!(!app
+        .rows
+        .iter()
+        .any(|r| matches!(r, SidebarRow::Divider | SidebarRow::Spacer)));
+
+    app.update(Action::SmartListSnapshot {
+        snapshot: SmartListSnapshot {
+            groups: vec![SmartListGroup {
+                id: "grp_topic".into(),
+                name: "Topic".into(),
+                last_active_at: now - 200.0,
+                sessions: vec![mk(&c, now - 200.0)],
+                ..Default::default()
+            }],
+            fallback_recent: vec![mk(&a, now - 30.0), mk(&b, now - 10.0)],
+            ..Default::default()
+        },
+        refreshing: false,
+    });
+    let headers: Vec<(String, String, bool)> = app
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            SidebarRow::SmartSectionHeader {
+                section_id,
+                title,
+                collapsed,
+                ..
+            } => Some((section_id.clone(), title.clone(), *collapsed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        headers,
+        vec![
+            ("smart.fallback".into(), "其他".into(), true),
+            ("smart.group.grp_topic".into(), "Topic".into(), false),
+        ]
+    );
+}
+
+#[test]
+fn smartlist_server_sections_respect_order_member_order_and_empty_array() {
+    use crate::app::state::SidebarRow;
+    use crate::infra::smartlist::{
+        SmartListGroup, SmartListMember, SmartListSection, SmartListSnapshot,
+    };
+
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    app.smart_available = true;
+    app.smart_enabled = true;
+    app.lang = crate::core::i18n::UiLang::En;
+    app.data.sessions.clear();
+    app.data.order.clear();
+    app.panes.clear();
+    app.installed_runtimes.insert("codex".into(), true);
+    let now = data::now_epoch();
+    let o1 = test_insert_empty_session(&mut app, "codex", "srv-o1");
+    let o2 = test_insert_empty_session(&mut app, "codex", "srv-o2");
+    let t1 = test_insert_empty_session(&mut app, "codex", "srv-t1");
+    let p1 = test_insert_empty_session(&mut app, "codex", "srv-p1");
+    for key in [&o1, &o2, &t1, &p1] {
+        app.data.sessions.get_mut(key).unwrap().mtime = now - 500.0;
+    }
+    let mk = |key: &str, mtime: f64| SmartListMember {
+        key: key.to_string(),
+        ref_id: key.to_string(),
+        title: format!("Title {key}"),
+        runtime: "codex".into(),
+        mtime,
+        effective_active_at: mtime,
+        live: false,
+        attention_kind: "none".into(),
+        project: "Corral".into(),
+    };
+    let snapshot = SmartListSnapshot {
+        revision: 4,
+        sections: Some(vec![
+            SmartListSection {
+                id: "other".into(),
+                name: "Other".into(),
+                kind: "other".into(),
+                last_active_at: now - 100.0,
+                sessions: vec![mk(&o2, now - 50.0), mk(&o1, now - 200.0)],
+            },
+            SmartListSection {
+                id: "grp_personal".into(),
+                name: "Personal".into(),
+                kind: "topic".into(),
+                last_active_at: now - 300.0,
+                sessions: vec![mk(&t1, now - 300.0)],
+            },
+            SmartListSection {
+                id: "pinned_active".into(),
+                name: "Active".into(),
+                kind: "pinned_active".into(),
+                last_active_at: now - 400.0,
+                sessions: vec![mk(&p1, now - 400.0)],
+            },
+        ]),
+        groups: vec![SmartListGroup {
+            id: "legacy".into(),
+            name: "Legacy".into(),
+            sessions: vec![mk("codex:legacy", now)],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    app.update(Action::SmartListSnapshot {
+        snapshot,
+        refreshing: false,
+    });
+    let headers: Vec<(String, String)> = app
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            SidebarRow::SmartSectionHeader {
+                section_id, title, ..
+            } => Some((section_id.clone(), title.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        headers,
+        vec![
+            ("smart.fallback".into(), "Other".into()),
+            ("smart.group.grp_personal".into(), "Personal".into()),
+            ("smart.pinned_active".into(), "Active".into()),
+        ]
+    );
+    let cards: Vec<String> = app
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            SidebarRow::SessionCard { session_key, .. } => Some(session_key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cards, vec![o2.clone(), o1.clone(), t1.clone(), p1.clone()]);
+
+    // Explicit empty sections array must be respected, never reconstructing legacy buckets
+    // or resurrecting omitted recent live sessions merely active within 5 minutes.
+    {
+        let s = app.data.sessions.get_mut(&o1).unwrap();
+        s.mtime = now - 30.0;
+        s.live = true;
+    }
+    app.update(Action::SmartListSnapshot {
+        snapshot: SmartListSnapshot {
+            generated_at: now - 10.0,
+            sections: Some(vec![]),
+            groups: vec![SmartListGroup {
+                id: "legacy".into(),
+                name: "Legacy".into(),
+                sessions: vec![mk(&o1, now)],
+                ..Default::default()
+            }],
+            fallback_recent: vec![mk(&o1, now)],
+            ..Default::default()
+        },
+        refreshing: false,
+    });
+    let non_coco_rows: Vec<_> = app
+        .rows
+        .iter()
+        .filter(|r| !matches!(r, SidebarRow::CocoPinned))
+        .collect();
+    assert!(
+        non_coco_rows.is_empty(),
+        "empty sections array must produce no coding rows (got {})",
+        non_coco_rows.len()
+    );
+    assert!(
+        matches!(app.rows.first(), Some(SidebarRow::CocoPinned)),
+        "pinned Coco row remains fixed at index 0"
+    );
+
+    // Pending local creation overlays Other until acknowledged by server sections.
+    let pending = test_insert_empty_session(&mut app, "codex", "srv-pending");
+    {
+        let s = app.data.sessions.get_mut(&pending).unwrap();
+        s.mtime = now - 5.0;
+        s.live = true;
+    }
+    app.update(Action::SmartListSnapshot {
+        snapshot: SmartListSnapshot {
+            generated_at: now - 10.0,
+            sections: Some(vec![]),
+            ..Default::default()
+        },
+        refreshing: false,
+    });
+    let pending_cards: Vec<String> = app
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            SidebarRow::SessionCard { session_key, .. } => Some(session_key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pending_cards, vec![pending.clone()]);
+    assert!(!app
+        .rows
+        .iter()
+        .any(|r| matches!(r, SidebarRow::SmartSectionHeader { .. })));
+    app.update(Action::SmartListSnapshot {
+        snapshot: SmartListSnapshot {
+            sections: Some(vec![SmartListSection {
+                id: "grp_pending".into(),
+                name: "Pending Topic".into(),
+                kind: "topic".into(),
+                last_active_at: now - 5.0,
+                sessions: vec![mk(&pending, now - 5.0)],
+            }]),
+            ..Default::default()
+        },
+        refreshing: false,
+    });
+    assert!(app.rows.iter().any(|r| matches!(
+        r,
+        SidebarRow::SmartSectionHeader { section_id, .. } if section_id == "smart.group.grp_pending"
+    )));
+    assert!(app.rows.iter().any(|r| matches!(
+        r,
+        SidebarRow::SessionCard { session_key, .. } if session_key == &pending
+    )));
+    assert!(!app.rows.iter().any(|r| matches!(
+        r,
+        SidebarRow::SmartSectionHeader { section_id, .. } if section_id == "smart.fallback"
+    )));
+}
+
+#[test]
+fn smartlist_reclassified_selection_preserves_selection_focus_and_reveals_row() {
+    use crate::app::state::{BaseFocus, SidebarRow};
+    use crate::infra::smartlist::{SmartListMember, SmartListSection, SmartListSnapshot};
+
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    app.smart_available = true;
+    app.smart_enabled = true;
+    app.lang = crate::core::i18n::UiLang::En;
+    app.data.sessions.clear();
+    app.data.order.clear();
+    app.panes.clear();
+    app.installed_runtimes.insert("codex".into(), true);
+    let now = data::now_epoch();
+    let mover = test_insert_empty_session(&mut app, "codex", "mover");
+    let s1 = test_insert_empty_session(&mut app, "codex", "stay-1");
+    let s2 = test_insert_empty_session(&mut app, "codex", "stay-2");
+    let s3 = test_insert_empty_session(&mut app, "codex", "stay-3");
+    for key in [&mover, &s1, &s2, &s3] {
+        app.data.sessions.get_mut(key).unwrap().mtime = now - 500.0;
+    }
+    let mk = |key: &str, mtime: f64| SmartListMember {
+        key: key.to_string(),
+        ref_id: key.to_string(),
+        title: format!("Title {key}"),
+        runtime: "codex".into(),
+        mtime,
+        effective_active_at: mtime,
+        live: false,
+        attention_kind: "none".into(),
+        project: "Corral".into(),
+    };
+    app.update(Action::SmartListSnapshot {
+        snapshot: SmartListSnapshot {
+            sections: Some(vec![
+                SmartListSection {
+                    id: "other".into(),
+                    name: "Other".into(),
+                    kind: "other".into(),
+                    last_active_at: now - 100.0,
+                    sessions: vec![mk(&mover, now - 100.0)],
+                },
+                SmartListSection {
+                    id: "grp_topic".into(),
+                    name: "Topic".into(),
+                    kind: "topic".into(),
+                    last_active_at: now - 200.0,
+                    sessions: vec![
+                        mk(&s1, now - 200.0),
+                        mk(&s2, now - 210.0),
+                        mk(&s3, now - 220.0),
+                    ],
+                },
+            ]),
+            ..Default::default()
+        },
+        refreshing: false,
+    });
+    let mover_row = app
+        .rows
+        .iter()
+        .position(
+            |r| matches!(r, SidebarRow::SessionCard { session_key, .. } if session_key == &mover),
+        )
+        .expect("mover row visible in Other");
+    app.selected_row = mover_row;
+    app.base_focus = BaseFocus::Sidebar;
+    app.smart_section_collapsed
+        .insert("smart.group.grp_topic".into(), true);
+    app.update(Action::SmartListSnapshot {
+        snapshot: SmartListSnapshot {
+            sections: Some(vec![SmartListSection {
+                id: "grp_topic".into(),
+                name: "Topic".into(),
+                kind: "topic".into(),
+                last_active_at: now - 50.0,
+                sessions: vec![
+                    mk(&s1, now - 200.0),
+                    mk(&s2, now - 210.0),
+                    mk(&s3, now - 220.0),
+                    mk(&mover, now - 50.0),
+                ],
+            }]),
+            ..Default::default()
+        },
+        refreshing: false,
+    });
+    assert_eq!(app.selected_session_key().as_deref(), Some(mover.as_str()));
+    assert_eq!(app.base_focus, BaseFocus::Sidebar);
+    assert!(app.scroll_to_selected);
+    assert_eq!(
+        app.smart_section_collapsed.get("smart.group.grp_topic"),
+        Some(&false)
+    );
+    assert!(
+        app.rows.iter().any(
+            |r| matches!(r, SidebarRow::SessionCard { session_key, .. } if session_key == &mover)
+        ),
+        "moved selected row must be revealed even when it lands past the collapsed preview"
+    );
 }

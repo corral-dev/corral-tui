@@ -9,7 +9,8 @@ use chrono::DateTime;
 use clap::Subcommand;
 use corral_core::coco_memory::CocoMemoryStore;
 use corral_core::coco_timeline::{
-    now_unix_ms, CocoJob, CocoMatter, CocoMute, CocoTimelineStore, NewCocoMatter, DEFAULT_THREAD_ID,
+    now_unix_ms, AutonomousPolicyConfig, CocoJob, CocoMatter, CocoMute, CocoTimelineStore,
+    NewCocoMatter, SleepConsolidationConfig, DEFAULT_THREAD_ID,
 };
 use serde_json::json;
 
@@ -45,6 +46,11 @@ pub enum CocoCommands {
         #[command(subcommand)]
         sub: CocoProactiveCommands,
     },
+    /// Inspect or run idle-window sleep-time memory consolidation
+    Sleep {
+        #[command(subcommand)]
+        sub: CocoSleepCommands,
+    },
     /// Rotate Coco's active foreground loop while keeping the continuous timeline
     Rotate {
         #[arg(long)]
@@ -53,6 +59,14 @@ pub enum CocoCommands {
         model: Option<String>,
         #[arg(long, default_value = "manual_rotate")]
         reason: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Ask Coco's fast front-office directly (non-blocking dispatch to background jobs)
+    Ask {
+        prompt: String,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -169,14 +183,49 @@ pub enum CocoMuteCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum CocoProactiveCommands {
-    /// Run a single deterministic proactive evaluation pass
+    /// Inspect Coco's autonomous proactive gate, unseen signals, cooldowns, and recent ledger
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Run a single proactive evaluation pass (deterministic Tier-0 + optional Tier-1 triage)
     Tick {
         #[arg(long)]
         now_ms: Option<i64>,
         #[arg(long)]
         quiet_hours: Option<String>,
         #[arg(long)]
+        allow_llm: bool,
+        #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CocoSleepCommands {
+    /// Inspect sleep-time consolidation gate, cursor, and thread rolling summary
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Run one idle-window sleep-time consolidation pass
+    Run {
+        #[arg(long)]
+        now_ms: Option<i64>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        allow_llm: bool,
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -266,6 +315,7 @@ pub fn run_coco_command(sub: CocoCommands) -> Result<()> {
         CocoCommands::Matter { sub } => run_matter_command(sub),
         CocoCommands::Mute { sub } => run_mute_command(sub),
         CocoCommands::Proactive { sub } => run_proactive_command(sub),
+        CocoCommands::Sleep { sub } => run_sleep_command(sub),
         CocoCommands::Rotate {
             runtime,
             model,
@@ -305,6 +355,39 @@ pub fn run_coco_command(sub: CocoCommands) -> Result<()> {
             }
             Ok(())
         }
+        CocoCommands::Ask {
+            prompt,
+            json: as_json,
+            compact,
+        } => {
+            let coco_dir = corral_core::paths::ensure_coco_workspace();
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let outcome = corral_core::coco_frontoffice::run_frontoffice_turn(
+                &coco_dir,
+                DEFAULT_THREAD_ID,
+                &prompt,
+                None,
+                None,
+                "cli",
+                cancel,
+            )?;
+            if as_json || compact {
+                emit_json(&json!({ "ok": true, "outcome": outcome }), compact);
+            } else {
+                println!("{}", outcome.reply);
+                if !outcome.spawned_job_ids.is_empty() {
+                    eprintln!(
+                        "[coco] {}ms · model={} · spawned_jobs={}",
+                        outcome.latency_ms,
+                        outcome.model,
+                        outcome.spawned_job_ids.join(",")
+                    );
+                } else {
+                    eprintln!("[coco] {}ms · model={}", outcome.latency_ms, outcome.model);
+                }
+            }
+            Ok(())
+        }
         CocoCommands::RunJob { job_id } => run_job_worker(&job_id),
     }
 }
@@ -336,7 +419,8 @@ fn run_job_command(sub: CocoJobCommands) -> Result<()> {
                 &resolved_cwd,
                 "coco-agent",
             )?;
-            if let Err(err) = spawn_detached_worker(&job.job_id) {
+            if let Err(err) = corral_core::coco_frontoffice::spawn_detached_coco_worker(&job.job_id)
+            {
                 let _ = tl.finish_job(
                     &job.job_id,
                     "failed",
@@ -420,24 +504,6 @@ fn run_job_command(sub: CocoJobCommands) -> Result<()> {
             Ok(())
         }
     }
-}
-
-pub fn spawn_detached_worker(job_id: &str) -> Result<()> {
-    let exe = std::env::current_exe().context("failed to resolve current executable")?;
-    let mut cmd = Command::new(exe);
-    cmd.args(["coco", "run-job", job_id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let _child = cmd
-        .spawn()
-        .context("failed to spawn detached coco worker")?;
-    Ok(())
 }
 
 fn run_job_worker(job_id: &str) -> Result<()> {
@@ -844,61 +910,421 @@ fn run_mute_command(sub: CocoMuteCommands) -> Result<()> {
     }
 }
 
+fn load_live_proactive_context() -> (
+    std::sync::Arc<corral_core::snapshot::SidebarSnapshot>,
+    std::collections::HashMap<String, corral_core::attention::AttentionRow>,
+) {
+    let snapshot = corral_core::snapshot::SidebarSnapshot::read_cached_from(
+        &corral_core::paths::sidebar_snapshot_path(),
+    )
+    .unwrap_or_else(|_| {
+        std::sync::Arc::new(corral_core::snapshot::SidebarSnapshot {
+            version: 1,
+            order: Vec::new(),
+            sessions: std::collections::BTreeMap::new(),
+        })
+    });
+    let attention_map =
+        corral_core::attention::load_attention_map(&corral_core::paths::attention_db_path());
+    (snapshot, attention_map)
+}
+
 fn run_proactive_command(sub: CocoProactiveCommands) -> Result<()> {
     match sub {
-        CocoProactiveCommands::Tick {
-            now_ms,
-            quiet_hours,
-            dry_run,
+        CocoProactiveCommands::Status {
             json: as_json,
             compact,
         } => {
-            let ts = now_ms.unwrap_or_else(now_unix_ms);
-            let mut tl = CocoTimelineStore::open_default()?;
-            let mut emitted_jobs = Vec::new();
-            let unnotified = tl.list_unnotified_finished_jobs(DEFAULT_THREAD_ID, 20)?;
-            for j in unnotified {
-                emitted_jobs.push(json!({
-                    "kind": "job_finished",
-                    "job_id": j.job_id,
-                    "title": j.title,
-                    "status": j.status,
-                }));
-                if !dry_run {
-                    let _ = tl.mark_job_notified(&j.job_id, ts);
-                }
-            }
-            let candidates = if dry_run {
-                Vec::new()
-            } else {
-                let cands = tl.evaluate_due_matters_at(
-                    DEFAULT_THREAD_ID,
-                    ts,
-                    quiet_hours.as_deref(),
-                    "coco-cli",
-                )?;
-                for c in &cands {
-                    let _ = tl.record_outreach_and_event(DEFAULT_THREAD_ID, c, ts, "coco-cli");
-                }
-                cands
-            };
+            let ts = now_unix_ms();
+            let tl = CocoTimelineStore::open_default()?;
+            let (snapshot, attention_map) = load_live_proactive_context();
+            let cfg = AutonomousPolicyConfig::from_env();
+            let state = tl.get_proactive_state(DEFAULT_THREAD_ID)?;
+            let gate = tl.evaluate_autonomous_gate_at(
+                DEFAULT_THREAD_ID,
+                &snapshot,
+                &attention_map,
+                ts,
+                &cfg,
+            )?;
+            let recent_outreach = tl.list_outreach(DEFAULT_THREAD_ID, 10)?;
+            let open_matters = tl.list_matters(DEFAULT_THREAD_ID, Some("open"), 20)?;
+            let active_mutes = tl.list_mutes(DEFAULT_THREAD_ID)?;
+            let llm_gateway_configured = corral_daemon::titlegen::GatewayConfig::load().is_some();
+            let sleep_cfg = SleepConsolidationConfig::from_env();
+            let sleep_gate = tl.evaluate_sleep_consolidation_gate_at(
+                DEFAULT_THREAD_ID,
+                &snapshot,
+                ts,
+                &sleep_cfg,
+            )?;
+
             if as_json || compact {
                 emit_json(
                     &json!({
                         "ok": true,
                         "now_ms": ts,
-                        "dry_run": dry_run,
-                        "job_triggers": emitted_jobs,
-                        "candidates": candidates,
+                        "llm_gateway_configured": llm_gateway_configured,
+                        "policy": cfg,
+                        "state": state,
+                        "gate": gate,
+                        "sleep_consolidation": sleep_gate,
+                        "open_matters_count": open_matters.len(),
+                        "active_mutes_count": active_mutes.len(),
+                        "recent_outreach": recent_outreach,
                     }),
                     compact,
                 );
             } else {
                 println!(
-                    "Proactive tick: {} job triggers, {} matter candidates.",
-                    emitted_jobs.len(),
-                    candidates.len()
+                    "Coco Proactive Status (gateway: {}, 24h autonomous: {}/{})",
+                    if llm_gateway_configured {
+                        "ready"
+                    } else {
+                        "unconfigured"
+                    },
+                    gate.sent_24h,
+                    gate.daily_cap
                 );
+                println!(
+                    "  Tier-1 gate: {}",
+                    if gate.should_invoke_tier1 {
+                        "READY".to_string()
+                    } else {
+                        format!(
+                            "blocked ({})",
+                            gate.blocked_reason.as_deref().unwrap_or("unknown")
+                        )
+                    }
+                );
+                println!(
+                    "  Signals: {} | Open matters: {} | Mutes: {} | Unanswered backoff: {}",
+                    gate.signals.len(),
+                    open_matters.len(),
+                    active_mutes.len(),
+                    gate.unanswered_waiting_reply
+                );
+                println!(
+                    "  Sleep cursor: seq {}/{} | pending: {} | gate: {}",
+                    sleep_gate.last_consolidated_event_seq,
+                    sleep_gate.latest_event_seq,
+                    sleep_gate.unconsolidated_count,
+                    if sleep_gate.should_consolidate {
+                        "READY".to_string()
+                    } else {
+                        format!(
+                            "blocked ({})",
+                            sleep_gate.blocked_reason.as_deref().unwrap_or("unknown")
+                        )
+                    }
+                );
+                for sig in &gate.signals {
+                    println!("  - [{}] {} ({})", sig.kind, sig.title, sig.status);
+                }
+                if !recent_outreach.is_empty() {
+                    println!("  Recent outreach ({}):", recent_outreach.len());
+                    for rec in recent_outreach.iter().take(5) {
+                        println!(
+                            "  - [{}] {} (T{}): {}",
+                            rec.decision, rec.source_kind, rec.tier, rec.body
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        CocoProactiveCommands::Tick {
+            now_ms,
+            quiet_hours,
+            allow_llm,
+            dry_run,
+            json: as_json,
+            compact,
+        } => {
+            let ts = now_ms.unwrap_or_else(now_unix_ms);
+            let (snapshot, attention_map) = load_live_proactive_context();
+            let mut cfg = AutonomousPolicyConfig::from_env();
+            if let Some(ref qh) = quiet_hours {
+                let trimmed = qh.trim();
+                if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+                    cfg.quiet_hours = None;
+                } else if !trimmed.is_empty() {
+                    cfg.quiet_hours = Some(trimmed.to_string());
+                }
+            }
+
+            if dry_run {
+                let tl = CocoTimelineStore::open_default()?;
+                let unnotified = tl.list_unnotified_finished_jobs(DEFAULT_THREAD_ID, 20)?;
+                let job_triggers: Vec<serde_json::Value> = unnotified
+                    .into_iter()
+                    .map(|j| {
+                        json!({
+                            "kind": "job_finished",
+                            "job_id": j.job_id,
+                            "title": j.title,
+                            "status": j.status,
+                        })
+                    })
+                    .collect();
+                let matters = tl.list_matters(DEFAULT_THREAD_ID, None, 50)?;
+                let due_matters: Vec<&CocoMatter> = matters
+                    .iter()
+                    .filter(|m| {
+                        matches!(m.status.as_str(), "open" | "snoozed")
+                            && matches!(m.kind.as_str(), "reminder" | "commitment")
+                            && m.next_nudge_at_ms.or(m.due_at_ms).is_some_and(|d| d <= ts)
+                    })
+                    .collect();
+                let open_watches: Vec<&CocoMatter> = matters
+                    .iter()
+                    .filter(|m| m.status == "open" && m.kind == "session_watch")
+                    .collect();
+                let gate = tl.evaluate_autonomous_gate_at(
+                    DEFAULT_THREAD_ID,
+                    &snapshot,
+                    &attention_map,
+                    ts,
+                    &cfg,
+                )?;
+                if as_json || compact {
+                    emit_json(
+                        &json!({
+                            "ok": true,
+                            "now_ms": ts,
+                            "dry_run": true,
+                            "allow_llm": allow_llm,
+                            "job_triggers": job_triggers,
+                            "due_matters": due_matters,
+                            "open_watches": open_watches,
+                            "autonomous_gate": gate,
+                        }),
+                        compact,
+                    );
+                } else {
+                    println!(
+                        "Proactive dry-run: {} job triggers, {} due matters, {} open watches, Tier-1 gate={}",
+                        job_triggers.len(),
+                        due_matters.len(),
+                        open_watches.len(),
+                        if gate.should_invoke_tier1 {
+                            "ready"
+                        } else {
+                            gate.blocked_reason.as_deref().unwrap_or("blocked")
+                        }
+                    );
+                }
+                return Ok(());
+            }
+
+            let gateway_cfg = if allow_llm {
+                corral_daemon::titlegen::GatewayConfig::load()
+            } else {
+                None
+            };
+            let emitted = corral_daemon::coco_proactive_tick::run_coco_proactive_tick_with_triage(
+                &corral_core::paths::coco_workspace_dir(),
+                &snapshot,
+                &attention_map,
+                ts,
+                allow_llm && gateway_cfg.is_some(),
+                &cfg,
+                |prompt| {
+                    gateway_cfg
+                        .as_ref()
+                        .and_then(|g| corral_daemon::titlegen::call_gateway_chat(g, prompt, 12))
+                },
+            );
+            let events_json: Vec<serde_json::Value> = emitted
+                .iter()
+                .map(|e| {
+                    json!({
+                        "key": e.key,
+                        "title": e.title,
+                        "body": e.body,
+                        "session_key": e.cwd,
+                        "completion_id": e.completion_id,
+                        "ts": e.ts,
+                    })
+                })
+                .collect();
+            if as_json || compact {
+                emit_json(
+                    &json!({
+                        "ok": true,
+                        "now_ms": ts,
+                        "dry_run": false,
+                        "allow_llm": allow_llm,
+                        "emitted_count": events_json.len(),
+                        "events": events_json,
+                    }),
+                    compact,
+                );
+            } else {
+                println!("Proactive tick emitted {} event(s).", events_json.len());
+                for ev in &emitted {
+                    println!("- {}: {}", ev.title, ev.body);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_sleep_command(sub: CocoSleepCommands) -> Result<()> {
+    match sub {
+        CocoSleepCommands::Status {
+            json: as_json,
+            compact,
+        } => {
+            let ts = now_unix_ms();
+            let tl = CocoTimelineStore::open_default()?;
+            let (snapshot, _) = load_live_proactive_context();
+            let cfg = SleepConsolidationConfig::from_env();
+            let gate =
+                tl.evaluate_sleep_consolidation_gate_at(DEFAULT_THREAD_ID, &snapshot, ts, &cfg)?;
+            let rolling_summary = tl
+                .get_thread(DEFAULT_THREAD_ID)?
+                .and_then(|t| t.rolling_summary);
+            let llm_gateway_configured = corral_daemon::titlegen::GatewayConfig::load().is_some();
+
+            if as_json || compact {
+                emit_json(
+                    &json!({
+                        "ok": true,
+                        "now_ms": ts,
+                        "llm_gateway_configured": llm_gateway_configured,
+                        "config": cfg,
+                        "gate": gate,
+                        "rolling_summary": rolling_summary,
+                    }),
+                    compact,
+                );
+            } else {
+                println!(
+                    "Coco Sleep Consolidation (gateway: {}, cursor: {}/{}, pending: {})",
+                    if llm_gateway_configured {
+                        "ready"
+                    } else {
+                        "unconfigured"
+                    },
+                    gate.last_consolidated_event_seq,
+                    gate.latest_event_seq,
+                    gate.unconsolidated_count
+                );
+                println!(
+                    "  Gate: {} (idle remaining: {}s)",
+                    if gate.should_consolidate {
+                        "READY".to_string()
+                    } else {
+                        format!(
+                            "blocked ({})",
+                            gate.blocked_reason.as_deref().unwrap_or("unknown")
+                        )
+                    },
+                    gate.idle_remaining_ms / 1_000
+                );
+                if let Some(summary) = rolling_summary {
+                    println!("  Rolling summary: {summary}");
+                }
+            }
+            Ok(())
+        }
+        CocoSleepCommands::Run {
+            now_ms,
+            dry_run,
+            allow_llm,
+            force,
+            json: as_json,
+            compact,
+        } => {
+            let ts = now_ms.unwrap_or_else(now_unix_ms);
+            let (snapshot, _) = load_live_proactive_context();
+            let cfg = SleepConsolidationConfig::from_env();
+
+            if dry_run {
+                let tl = CocoTimelineStore::open_default()?;
+                let gate = tl.evaluate_sleep_consolidation_gate_at(
+                    DEFAULT_THREAD_ID,
+                    &snapshot,
+                    ts,
+                    &cfg,
+                )?;
+                let preview = tl.list_events_after_seq(
+                    DEFAULT_THREAD_ID,
+                    gate.last_consolidated_event_seq,
+                    cfg.max_events_per_batch,
+                )?;
+                let preview_json: Vec<serde_json::Value> = preview
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "seq": e.seq,
+                            "kind": e.kind,
+                            "role": e.role,
+                            "text_chars": e.text.chars().count(),
+                        })
+                    })
+                    .collect();
+                if as_json || compact {
+                    emit_json(
+                        &json!({
+                            "ok": true,
+                            "now_ms": ts,
+                            "dry_run": true,
+                            "allow_llm": allow_llm,
+                            "force": force,
+                            "gate": gate,
+                            "pending_events": preview_json,
+                        }),
+                        compact,
+                    );
+                } else {
+                    println!(
+                        "Sleep dry-run: {} pending event(s), gate={}",
+                        preview.len(),
+                        if gate.should_consolidate {
+                            "ready"
+                        } else {
+                            gate.blocked_reason.as_deref().unwrap_or("blocked")
+                        }
+                    );
+                }
+                return Ok(());
+            }
+
+            let report = corral_daemon::coco_sleep_consolidation::run_sleep_consolidation_in_dir(
+                &corral_core::paths::coco_workspace_dir(),
+                &snapshot,
+                ts,
+                allow_llm,
+                force,
+                &cfg,
+            );
+            if as_json || compact {
+                emit_json(
+                    &json!({ "ok": true, "now_ms": ts, "report": report }),
+                    compact,
+                );
+            } else if !report.ran {
+                println!(
+                    "Sleep consolidation skipped ({}).",
+                    report.blocked_reason.as_deref().unwrap_or("unknown")
+                );
+            } else {
+                println!(
+                    "Sleep consolidation done: events={}, seq {}->{}, memories={}, matters_done={}, mutes={}, summary_updated={}",
+                    report.events_inspected,
+                    report.consolidated_from_seq,
+                    report.consolidated_to_seq,
+                    report.memories_upserted,
+                    report.matters_completed,
+                    report.mutes_added,
+                    report.rolling_summary_updated
+                );
+                if !report.skipped_errors.is_empty() {
+                    println!("  Skipped/errors: {}", report.skipped_errors.join("; "));
+                }
             }
             Ok(())
         }

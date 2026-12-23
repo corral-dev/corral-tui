@@ -191,6 +191,14 @@ fn delete_opencode_session(db_path: &Path, session_id: &str) -> Result<bool> {
                 .execute("DELETE FROM message WHERE session_id = ?1", params![tid])
                 .unwrap_or(0);
         }
+        if existing.contains("session_part") {
+            total_deleted += tx
+                .execute(
+                    "DELETE FROM session_part WHERE session_id = ?1",
+                    params![tid],
+                )
+                .unwrap_or(0);
+        }
         if existing.contains("session_message") {
             total_deleted += tx
                 .execute(
@@ -378,11 +386,13 @@ mod tests {
              CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT);
              CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT);
              CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT);
+             CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER);
              INSERT INTO session VALUES ('ses_target', NULL), ('ses_child', 'ses_target'), ('ses_keep', NULL);
              INSERT INTO message VALUES ('m1', 'ses_target'), ('m2', 'ses_child'), ('m3', 'ses_keep');
              INSERT INTO part VALUES ('p1', 'm1', 'ses_target'), ('p2', 'm2', 'ses_child'), ('p3', 'm3', 'ses_keep');
              INSERT INTO session_v2 VALUES ('ses_target', NULL), ('ses_keep', NULL);
-             INSERT INTO session_message VALUES ('sm1', 'ses_target'), ('sm2', 'ses_keep');",
+             INSERT INTO session_message VALUES ('sm1', 'ses_target'), ('sm2', 'ses_keep');
+             INSERT INTO session_part VALUES ('sm1', 'ses_target', 0), ('sm2', 'ses_keep', 0);",
         )
         .unwrap();
         drop(conn);
@@ -415,6 +425,15 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM part", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining_parts, 1);
+
+        let remaining_v2_parts: Vec<String> = conn
+            .prepare("SELECT session_id FROM session_part")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(remaining_v2_parts, vec!["ses_keep"]);
 
         let _ = fs::remove_dir_all(dir);
     }

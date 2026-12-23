@@ -27,4 +27,4 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if args and args[0] == "planner":
         args = args[1:]
-    os.execv(corral, [corral, "internal", "planner-dispatch", *args])
+    os.execv(corral, [corral, "internal", "planner-dispatch", "--", *args])

@@ -1129,6 +1129,8 @@ class SmartlistEngine:
             active_sessions,
             rebase=(force or did_bootstrap),
             now=now,
+            pinned_active=pinned_active,
+            session_ttl=self.session_ttl,
         )
         if _sig_has_real_files(sig):
             working["source_signature"] = sig

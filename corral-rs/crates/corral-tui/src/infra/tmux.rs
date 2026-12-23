@@ -1173,6 +1173,20 @@ pub fn kill_session_and_wait(tmux_name: &str, max_wait: Duration) {
     }
 }
 
+fn resolve_restart_ident(pane_name: &str, session_id: &str) -> String {
+    corral_core::scanner::parse_hosted_session_name(pane_name)
+        .map(|(_, id)| id)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!session_id.trim().is_empty()).then(|| session_id.to_string()))
+        .unwrap_or_else(|| {
+            pane_name
+                .rsplit('-')
+                .next()
+                .unwrap_or(pane_name)
+                .to_string()
+        })
+}
+
 /// Restarts a hosted tmux session in-place with model/effort switch extra argv,
 /// using the full Corral tmux environment (resolved binary, keepalive config,
 /// truecolor, identity bindings, and proper pane dimensions).
@@ -1200,15 +1214,11 @@ pub fn restart_hosted_session_with_extra_argv(
     let argv = corral_core::model_switch::apply_switch_argv_to_plan(runtime, base_argv, extra_argv);
     kill_session_and_wait(pane_name, Duration::from_millis(1500));
 
-    let ident = if !session_id.trim().is_empty() {
-        session_id
-    } else {
-        pane_name.rsplit('-').next().unwrap_or(pane_name)
-    };
+    let ident = resolve_restart_ident(pane_name, session_id);
     let socket = corral_tmux::tmux_socket_name();
     let conf = corral_tmux::prepare_keepalive_server(&socket);
     let (bound_argv, identity_env) =
-        corral_core::identity::hosted_identity_bindings(runtime, &argv, effective_cwd, ident);
+        corral_core::identity::hosted_identity_bindings(runtime, &argv, effective_cwd, &ident);
     #[cfg(windows)]
     let bound_argv = normalize_windows_spawn_argv(bound_argv);
     let w = width.max(40).to_string();
@@ -1971,5 +1981,24 @@ finally:
             "STEERED:answer-q"
         };
         assert_eq!(recorded.trim(), expected_waiting);
+    }
+
+    #[test]
+    fn resolve_restart_ident_prefers_pane_name_ident_over_full_session_uuid() {
+        assert_eq!(
+            resolve_restart_ident("corral-pi-54113c27", "01a2470f-0de3-7720-9ea6-709500b523ab"),
+            "54113c27"
+        );
+        assert_eq!(
+            resolve_restart_ident(
+                "corral-codex-abcdef01",
+                "01a20000-0000-7000-8000-000000000001"
+            ),
+            "abcdef01"
+        );
+        assert_eq!(
+            resolve_restart_ident("custom-pane", "fallback-id"),
+            "fallback-id"
+        );
     }
 }

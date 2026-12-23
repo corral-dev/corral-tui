@@ -301,8 +301,10 @@ fn model_picker_scroll_clamps_effort_and_clicks_target_after_scroll() {
         session_key: key.clone(),
         runtime: "codex".into(),
         models,
+        model_filter: String::new(),
         model_cursor: 0,
         effort_cursor: 2,
+        column: 0,
         current_model: Some("model-00".into()),
         current_effort: Some("high".into()),
     });
@@ -315,15 +317,16 @@ fn model_picker_scroll_clamps_effort_and_clicks_target_after_scroll() {
     .unwrap();
 
     let title_row: String = (0..110)
-        .map(|x| term.backend().buffer()[(x, app.hits.modal_rect.y)].symbol())
+        .map(|x| term.backend().buffer()[(x, app.hits.modal_rect.y + 1)].symbol())
         .collect();
     assert!(
         title_row.contains("(1/14▼)"),
         "expected scroll badge (1/14▼), got: {title_row}"
     );
 
-    let mx = app.hits.modal_rect.x + 4;
-    let my = app.hits.modal_rect.y + 3;
+    let left_col = app.hits.model_picker_columns[0];
+    let mx = left_col.x + 2;
+    let my = left_col.y + 2;
     for _ in 0..11 {
         let _ = app.update(Action::Mouse(MouseEvent {
             kind: MouseEventKind::ScrollDown,
@@ -349,7 +352,7 @@ fn model_picker_scroll_clamps_effort_and_clicks_target_after_scroll() {
     })
     .unwrap();
     let title_row_scrolled: String = (0..110)
-        .map(|x| term.backend().buffer()[(x, app.hits.modal_rect.y)].symbol())
+        .map(|x| term.backend().buffer()[(x, app.hits.modal_rect.y + 1)].symbol())
         .collect();
     assert!(
         title_row_scrolled.contains("(12/14▲▼)"),
@@ -373,7 +376,7 @@ fn model_picker_scroll_clamps_effort_and_clicks_target_after_scroll() {
     .unwrap();
     let target_rect = app
         .hits
-        .modal_item_rects
+        .model_picker_model_rects
         .iter()
         .find(|(_, idx)| *idx == 10)
         .map(|(r, _)| *r)
@@ -385,16 +388,49 @@ fn model_picker_scroll_clamps_effort_and_clicks_target_after_scroll() {
         modifiers: KeyModifiers::NONE,
     }));
     assert!(
+        effects.is_empty(),
+        "clicking left-column model with efforts should not submit yet"
+    );
+    match app.modals.last() {
+        Some(Modal::ModelPicker {
+            model_cursor,
+            column,
+            ..
+        }) => {
+            assert_eq!(*model_cursor, 10);
+            assert_eq!(*column, 1);
+        }
+        other => panic!("expected ModelPicker modal open on right column, got {other:?}"),
+    }
+
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let eff_rect = app
+        .hits
+        .model_effort_rects
+        .iter()
+        .find(|(_, idx)| *idx == 1)
+        .map(|(r, _)| *r)
+        .expect("effort row 1 should be visible in right column");
+    let effects = app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: eff_rect.x + 2,
+        row: eff_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(
         app.modals.is_empty(),
-        "clicking model row should close modal"
+        "clicking right-column effort row should close modal"
     );
     assert!(
         effects.iter().any(|e| matches!(
             e,
-            Effect::SwitchSessionModel { model: Some(m), width, height, .. }
-                if m == "model-10" && *width >= 40 && *height >= 10
+            Effect::SwitchSessionModel { model: Some(m), effort: Some(eff), width, height, .. }
+                if m == "model-10" && eff == "medium" && *width >= 40 && *height >= 10
         )),
-        "expected SwitchSessionModel for model-10 with pane dimensions, got: {effects:?}"
+        "expected SwitchSessionModel for model-10/medium with pane dimensions, got: {effects:?}"
     );
 }
 
@@ -421,9 +457,11 @@ fn model_picker_effort_pill_click_and_switch_result_handling() {
     app.push_modal(Modal::ModelPicker {
         session_key: key.clone(),
         runtime: "codex".into(),
-        models,
+        models: models.clone(),
+        model_filter: String::new(),
         model_cursor: 0,
         effort_cursor: 0,
+        column: 0,
         current_model: Some("gpt-5.4".into()),
         current_effort: Some("low".into()),
     });
@@ -435,47 +473,104 @@ fn model_picker_effort_pill_click_and_switch_result_handling() {
     })
     .unwrap();
 
+    // Clicking high effort directly on the current model commits in 1 click.
     let high_rect = app
         .hits
         .model_effort_rects
         .iter()
         .find(|(_, idx)| *idx == 2)
         .map(|(r, _)| *r)
-        .expect("effort pill 2 should be registered in model_effort_rects");
+        .expect("effort row 2 should be registered in model_effort_rects");
     assert_eq!(
-        resolve_pointer_shape(&app, high_rect.x, high_rect.y),
+        resolve_pointer_shape(&app, high_rect.x + 1, high_rect.y),
         PointerShape::Pointer
     );
-    let effects = app.update(Action::Mouse(MouseEvent {
+    let one_click_effects = app.update(Action::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: high_rect.x,
+        column: high_rect.x + 1,
         row: high_rect.y,
         modifiers: KeyModifiers::NONE,
     }));
     assert!(
-        effects.is_empty(),
-        "clicking effort pill should not submit yet"
+        app.modals.is_empty(),
+        "clicking right-column effort should immediately commit and close modal"
     );
     assert!(
-        !app.modals.is_empty(),
-        "clicking effort pill should keep modal open"
+        one_click_effects.iter().any(|e| matches!(
+            e,
+            Effect::SwitchSessionModel { model: Some(m), effort: Some(eff), .. }
+                if m == "gpt-5.4" && eff == "high"
+        )),
+        "expected SwitchSessionModel(gpt-5.4, high), got: {one_click_effects:?}"
     );
-    match app.modals.last() {
-        Some(Modal::ModelPicker { effort_cursor, .. }) => assert_eq!(*effort_cursor, 2),
-        other => panic!("expected ModelPicker, got {other:?}"),
-    }
+
+    // Re-open picker: clicking model row 1 selects it & advances to right column without closing.
+    app.push_modal(Modal::ModelPicker {
+        session_key: key.clone(),
+        runtime: "codex".into(),
+        models,
+        model_filter: String::new(),
+        model_cursor: 0,
+        effort_cursor: 0,
+        column: 0,
+        current_model: Some("gpt-5.4".into()),
+        current_effort: Some("low".into()),
+    });
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
 
     let row1 = app
         .hits
-        .modal_item_rects
+        .model_picker_model_rects
         .iter()
         .find(|(_, idx)| *idx == 1)
         .map(|(r, _)| *r)
         .expect("model row 1 should be clickable");
+    assert_eq!(
+        resolve_pointer_shape(&app, row1.x + 1, row1.y),
+        PointerShape::Pointer
+    );
     let effects = app.update(Action::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: row1.x + 1,
         row: row1.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(
+        effects.is_empty(),
+        "clicking left-column model with efforts should not submit yet"
+    );
+    match app.modals.last() {
+        Some(Modal::ModelPicker {
+            model_cursor,
+            column,
+            effort_cursor,
+            ..
+        }) => {
+            assert_eq!(*model_cursor, 1);
+            assert_eq!(*column, 1);
+            assert_eq!(*effort_cursor, 0);
+        }
+        other => panic!("expected ModelPicker on column 1, got {other:?}"),
+    }
+
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let low_rect = app
+        .hits
+        .model_effort_rects
+        .iter()
+        .find(|(_, idx)| *idx == 0)
+        .map(|(r, _)| *r)
+        .expect("effort row 0 (low) should be visible for gpt-5.4-mini");
+    let effects = app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: low_rect.x + 1,
+        row: low_rect.y,
         modifiers: KeyModifiers::NONE,
     }));
     assert!(
@@ -517,6 +612,368 @@ fn model_picker_effort_pill_click_and_switch_result_handling() {
         .status_toast
         .as_deref()
         .is_some_and(|t| t.contains("boom")));
+}
+
+#[test]
+fn model_picker_two_column_highlights_filter_wheel_and_zero_effort_apply() {
+    use corral_core::model_switch::ModelOption;
+
+    // 1. Dark & Light dual-column active/passive highlights (mirrors NewSession)
+    for dark in [true, false] {
+        let mut app = make_demo_app();
+        app.palette = if dark {
+            Palette::dark()
+        } else {
+            Palette::light()
+        };
+        let pal = app.palette;
+        let key = app.panes[0].session_key.clone();
+        app.push_modal(Modal::ModelPicker {
+            session_key: key,
+            runtime: "codex".into(),
+            models: vec![
+                ModelOption {
+                    id: "model-alpha".into(),
+                    label: "Model Alpha".into(),
+                    efforts: vec!["low".into(), "medium".into(), "high".into()],
+                    ..Default::default()
+                },
+                ModelOption {
+                    id: "model-beta".into(),
+                    label: "Model Beta".into(),
+                    efforts: vec![
+                        "off".into(),
+                        "minimal".into(),
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            model_filter: String::new(),
+            model_cursor: 0,
+            effort_cursor: 1, // "medium"
+            column: 0,
+            current_model: Some("model-alpha".into()),
+            current_effort: Some("medium".into()),
+        });
+
+        let mut term = Terminal::new(TestBackend::new(110, 28)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+
+        let (m0, _) = app.hits.model_picker_model_rects[0];
+        let (e1, _) = app.hits.model_effort_rects[1];
+        {
+            let buf = term.backend().buffer();
+            assert_eq!(buf[(m0.x, m0.y)].symbol(), "▎");
+            assert_eq!(buf[(m0.x + 2, m0.y)].bg, pal.selection_bg);
+            assert_eq!(buf[(e1.x + 1, e1.y)].symbol(), "✓");
+            assert_eq!(buf[(e1.x + 3, e1.y)].bg, pal.split_active);
+        }
+
+        // Pressing Down preserves semantic effort "medium" (idx 1 -> idx 3 in model-beta)
+        let _ = app.update(Action::Key(KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )));
+        match app.modals.last() {
+            Some(Modal::ModelPicker {
+                model_cursor,
+                effort_cursor,
+                ..
+            }) => {
+                assert_eq!(*model_cursor, 1);
+                assert_eq!(
+                    *effort_cursor, 3,
+                    "medium should map semantically to idx 3 in model-beta"
+                );
+            }
+            other => panic!("expected ModelPicker, got {other:?}"),
+        }
+
+        // Pressing Right moves focus to right column while keeping left model passively highlighted
+        let _ = app.update(Action::Key(KeyEvent::new(
+            KeyCode::Right,
+            KeyModifiers::NONE,
+        )));
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let (m1, _) = app.hits.model_picker_model_rects[1];
+        let (e3, _) = app.hits.model_effort_rects[3];
+        {
+            let buf = term.backend().buffer();
+            assert_eq!(buf[(m1.x, m1.y)].symbol(), "✓");
+            assert_eq!(buf[(m1.x + 2, m1.y)].bg, pal.split_active);
+            assert_eq!(buf[(e3.x + 1, e3.y)].symbol(), "▎");
+            assert_eq!(buf[(e3.x + 3, e3.y)].bg, pal.selection_bg);
+        }
+    }
+
+    // 2. Filter typing + Esc clears filter before closing modal
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    let key = app.panes[0].session_key.clone();
+    let models = vec![
+        ModelOption {
+            id: "alpha-1".into(),
+            label: "Alpha One".into(),
+            efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
+        },
+        ModelOption {
+            id: "beta-2".into(),
+            label: "Beta Two".into(),
+            efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
+        },
+        ModelOption {
+            id: "bare-3".into(),
+            label: "Bare Three".into(),
+            efforts: vec![],
+            ..Default::default()
+        },
+    ];
+    app.push_modal(Modal::ModelPicker {
+        session_key: key.clone(),
+        runtime: "codex".into(),
+        models: models.clone(),
+        model_filter: String::new(),
+        model_cursor: 0,
+        effort_cursor: 0,
+        column: 0,
+        current_model: Some("alpha-1".into()),
+        current_effort: Some("low".into()),
+    });
+    for ch in "beta".chars() {
+        let _ = app.update(Action::Key(KeyEvent::new(
+            KeyCode::Char(ch),
+            KeyModifiers::NONE,
+        )));
+    }
+    match app.modals.last() {
+        Some(Modal::ModelPicker {
+            model_filter,
+            models,
+            model_cursor,
+            ..
+        }) => {
+            assert_eq!(model_filter, "beta");
+            assert_eq!(
+                crate::app::state::filtered_model_indices(models, model_filter),
+                vec![1]
+            );
+            assert_eq!(*model_cursor, 0);
+        }
+        other => panic!("expected filtered ModelPicker, got {other:?}"),
+    }
+    // First Esc clears filter and preserves highlighted model (index 1 -> beta-2)
+    let _ = app.update(Action::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    match app.modals.last() {
+        Some(Modal::ModelPicker {
+            model_filter,
+            model_cursor,
+            ..
+        }) => {
+            assert!(model_filter.is_empty());
+            assert_eq!(*model_cursor, 1);
+        }
+        other => panic!("expected cleared-filter ModelPicker, got {other:?}"),
+    }
+
+    // 3. Wheel over right/left column switches active column and scrolls hovered column
+    let mut term = Terminal::new(TestBackend::new(110, 28)).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let [left, right] = app.hits.model_picker_columns;
+    let _ = app.update(wheel_at(right, false));
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::ModelPicker {
+            column: 1,
+            model_cursor: 1,
+            effort_cursor: 1,
+            ..
+        })
+    ));
+    let _ = app.update(wheel_at(left, false));
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::ModelPicker {
+            column: 0,
+            model_cursor: 2,
+            ..
+        })
+    ));
+
+    // 4. Zero-effort model applies immediately on Enter and on left-column click
+    let enter_effects = app.update(Action::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert!(app.modals.is_empty());
+    assert!(enter_effects.iter().any(|e| matches!(
+        e,
+        Effect::SwitchSessionModel { model: Some(m), effort: None, .. } if m == "bare-3"
+    )));
+
+    app.push_modal(Modal::ModelPicker {
+        session_key: key,
+        runtime: "codex".into(),
+        models,
+        model_filter: String::new(),
+        model_cursor: 0,
+        effort_cursor: 0,
+        column: 0,
+        current_model: Some("alpha-1".into()),
+        current_effort: Some("low".into()),
+    });
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let (bare_rect, _) = app
+        .hits
+        .model_picker_model_rects
+        .iter()
+        .copied()
+        .find(|(_, idx)| *idx == 2)
+        .expect("bare-3 row should be visible");
+    let click_effects = app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: bare_rect.x + 2,
+        row: bare_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(app.modals.is_empty());
+    assert!(click_effects.iter().any(|e| matches!(
+        e,
+        Effect::SwitchSessionModel { model: Some(m), effort: None, .. } if m == "bare-3"
+    )));
+}
+
+#[test]
+fn model_picker_layout_preserves_divider_and_dumps_previews() {
+    use corral_core::model_switch::ModelOption;
+
+    let long_models = vec![
+        ModelOption {
+            id: "subswap-opencode-go/deepseek-v4.1-flash".into(),
+            label: "DeepSeek V4.1 Flash".into(),
+            efforts: vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+                "max".into(),
+            ],
+            ..Default::default()
+        },
+        ModelOption {
+            id: "claude-opus-4-6".into(),
+            label: "Opus 4.6".into(),
+            efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            ..Default::default()
+        },
+        ModelOption {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            ..Default::default()
+        },
+        ModelOption {
+            id: "gpt-6.3-astra-preview-ultra-long-identifier".into(),
+            label: "GPT-6.3 Astra".into(),
+            efforts: vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+                "max".into(),
+                "ultra".into(),
+                "persistent".into(),
+            ],
+            ..Default::default()
+        },
+        ModelOption {
+            id: "local-fast-no-effort".into(),
+            label: "Local Fast".into(),
+            efforts: vec![],
+            ..Default::default()
+        },
+    ];
+
+    let out_dir = std::env::var("CORRAL_MODEL_PICKER_PREVIEW_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref d) = out_dir {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    for (theme_name, pal) in [("dark", Palette::dark()), ("light", Palette::light())] {
+        for (col_name, col) in [("col0", 0u8), ("col1", 1u8)] {
+            let mut app = make_demo_app();
+            app.palette = pal;
+            app.open_single_pane("claude:demo-login", false);
+            app.panes[0].view_mode = data::PaneViewMode::Chat;
+            app.push_modal(Modal::ModelPicker {
+                session_key: app.panes[0].session_key.clone(),
+                runtime: "claude".into(),
+                models: long_models.clone(),
+                model_filter: String::new(),
+                model_cursor: 0,
+                effort_cursor: 2,
+                column: col,
+                current_model: Some("claude-opus-4-6".into()),
+                current_effort: Some("high".into()),
+            });
+            let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+            term.draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+            let [left, right] = app.hits.model_picker_columns;
+            assert_eq!(left.right(), right.x);
+            let buf = term.backend().buffer();
+            for row in right.y..right.bottom() {
+                assert_eq!(
+                    buf[(right.x, row)].symbol(),
+                    "│",
+                    "divider broken at row {row} ({theme_name}/{col_name})"
+                );
+            }
+            if let Some(ref d) = out_dir {
+                let svg = render_buffer_to_svg(buf, 120, 32, &app.palette);
+                std::fs::write(
+                    d.join(format!("model_picker_{theme_name}_{col_name}.svg")),
+                    svg,
+                )
+                .unwrap();
+            }
+        }
+        if let Some(ref d) = out_dir {
+            let mut ns_app = make_demo_app();
+            ns_app.palette = pal;
+            ns_app.open_single_pane("claude:demo-login", false);
+            ns_app.panes[0].view_mode = data::PaneViewMode::Chat;
+            ns_app.open_new_session_modal();
+            let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+            term.draw(|f| {
+                ui::render(f, &mut ns_app);
+            })
+            .unwrap();
+            let svg = render_buffer_to_svg(term.backend().buffer(), 120, 32, &ns_app.palette);
+            std::fs::write(d.join(format!("new_session_{theme_name}.svg")), svg).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -622,6 +1079,208 @@ fn chat_model_refreshes_on_mode_switch_conversation_reload_focus_and_picker_open
 }
 
 #[test]
+fn idle_model_retry_recovers_after_empty_response_and_stops_on_delayed_evidence() {
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    let key = app.panes[0].session_key.clone();
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.session_models.clear();
+    app.pending_session_models.clear();
+    let catalog = serde_json::json!({
+        "runtime": "claude",
+        "current_model": null,
+        "current_effort": null,
+        "can_switch_model": true,
+        "can_switch_effort": true,
+        "models": [
+            {
+                "id": "claude-opus-4-6",
+                "label": "Opus 4.6",
+                "efforts": ["low", "high"]
+            }
+        ]
+    });
+
+    // Initial after-draw missing fast path still runs once.
+    let fast = app.collect_missing_model_effects();
+    assert_eq!(
+        fast.len(),
+        1,
+        "missing Chat model should fast-path once: {fast:?}"
+    );
+    assert!(app.collect_missing_model_effects().is_empty());
+    assert!(app.pending_session_models.contains(&key));
+
+    // Empty result with a catalog must remain unresolved.
+    app.update(Action::SessionModelLoaded {
+        started: std::time::Instant::now(),
+        key: key.clone(),
+        model: None,
+        effort: None,
+        catalog: Some(catalog.clone()),
+    });
+    assert!(app
+        .session_models
+        .get(&key)
+        .is_some_and(|info| info.model.is_none() && info.catalog.is_some()));
+    assert!(app.collect_missing_model_effects().is_empty());
+
+    // Idle tick retries non-blocking; pending prevents duplicate requests.
+    let retry = app.collect_unresolved_model_effects();
+    assert_eq!(
+        retry.len(),
+        1,
+        "blank cached model should trigger retry: {retry:?}"
+    );
+    assert!(retry.iter().all(|e| matches!(
+        e,
+        Effect::LoadSessionModel { key: k, allow_blocking: false, .. } if k == &key
+    )));
+    assert!(app.collect_unresolved_model_effects().is_empty());
+    assert!(app.pending_session_models.contains(&key));
+
+    // Identical empty result clears pending without forcing a redraw loop.
+    app.dirty = false;
+    app.update(Action::SessionModelLoaded {
+        started: std::time::Instant::now(),
+        key: key.clone(),
+        model: None,
+        effort: None,
+        catalog: Some(catalog.clone()),
+    });
+    assert!(!app.dirty, "repeated empty result must not dirty redraw");
+    assert!(!app.pending_session_models.contains(&key));
+
+    // Next idle tick retries again; delayed real session evidence resolves it.
+    let retry_again = app.collect_unresolved_model_effects();
+    assert_eq!(
+        retry_again.len(),
+        1,
+        "unresolved Chat model should retry after idle: {retry_again:?}"
+    );
+    app.update(Action::SessionModelLoaded {
+        started: std::time::Instant::now(),
+        key: key.clone(),
+        model: Some("claude-opus-4-6".into()),
+        effort: Some("high".into()),
+        catalog: Some(catalog),
+    });
+    assert_eq!(
+        app.session_models
+            .get(&key)
+            .and_then(|info| info.model.as_deref()),
+        Some("claude-opus-4-6")
+    );
+    assert!(app.collect_unresolved_model_effects().is_empty());
+    assert!(!app.pending_session_models.contains(&key));
+
+    // A blank cached model is also unresolved even when a catalog exists.
+    if let Some(info) = app.session_models.get_mut(&key) {
+        info.model = Some("   ".into());
+    }
+    let blank_retry = app.collect_unresolved_model_effects();
+    assert_eq!(
+        blank_retry.len(),
+        1,
+        "blank cached model should retry even with catalog: {blank_retry:?}"
+    );
+}
+
+#[test]
+fn idle_model_retry_deduplicates_and_skips_pending_switching_nonchat_closed_and_demo() {
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    let key = app.panes[0].session_key.clone();
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.panes.push(app.panes[0].clone());
+    app.session_models.insert(
+        key.clone(),
+        crate::app::chat_features::SessionModelInfo {
+            model: Some("  ".into()),
+            effort: None,
+            catalog: Some(serde_json::json!({"models": []})),
+            switching: false,
+        },
+    );
+    app.pending_session_models.clear();
+
+    // Lookup uses the latest session snapshot.
+    if let Some(session) = app.data.sessions.get_mut(&key) {
+        session.path = "/tmp/latest-model-history.jsonl".into();
+    }
+    let effects = app.collect_unresolved_model_effects();
+    assert_eq!(
+        effects.len(),
+        1,
+        "duplicate panes should emit one effect: {effects:?}"
+    );
+    match &effects[0] {
+        Effect::LoadSessionModel {
+            key: effect_key,
+            runtime,
+            id,
+            path,
+            allow_blocking,
+        } => {
+            let latest = app.lookup_session(&key).expect("latest session");
+            assert_eq!(effect_key, &key);
+            assert_eq!(runtime, &latest.runtime);
+            assert_eq!(id, &latest.id);
+            assert_eq!(path, "/tmp/latest-model-history.jsonl");
+            assert!(!allow_blocking);
+        }
+        other => panic!("expected LoadSessionModel, got {other:?}"),
+    }
+    assert!(app.pending_session_models.contains(&key));
+
+    // Pending in-flight request blocks duplicate effects.
+    assert!(app.collect_unresolved_model_effects().is_empty());
+    app.pending_session_models.clear();
+
+    // Switching skips periodic retry.
+    if let Some(info) = app.session_models.get_mut(&key) {
+        info.switching = true;
+    }
+    assert!(app.collect_unresolved_model_effects().is_empty());
+    if let Some(info) = app.session_models.get_mut(&key) {
+        info.switching = false;
+    }
+
+    // Resolved model stops retries.
+    if let Some(info) = app.session_models.get_mut(&key) {
+        info.model = Some("claude-opus-4-6".into());
+    }
+    assert!(app.collect_unresolved_model_effects().is_empty());
+    if let Some(info) = app.session_models.get_mut(&key) {
+        info.model = Some("   ".into());
+    }
+
+    // Non-chat (Terminal) panes are skipped.
+    app.panes[0].view_mode = data::PaneViewMode::Terminal;
+    app.panes[1].view_mode = data::PaneViewMode::Terminal;
+    assert!(app.collect_unresolved_model_effects().is_empty());
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.panes[1].view_mode = data::PaneViewMode::Chat;
+
+    // Shell panes are skipped.
+    let original_key = key.clone();
+    app.panes[0].session_key = "shell:test".into();
+    app.panes[1].session_key = "shell:test".into();
+    assert!(app.collect_unresolved_model_effects().is_empty());
+    app.panes[0].session_key = original_key.clone();
+    app.panes[1].session_key = original_key.clone();
+
+    // Demo mode skips idle model retries.
+    app.is_demo = true;
+    assert!(app.collect_unresolved_model_effects().is_empty());
+    app.is_demo = false;
+
+    // No open panes (closed) emits no effects.
+    app.panes.clear();
+    assert!(app.collect_unresolved_model_effects().is_empty());
+}
+
+#[test]
 fn chat_mode_never_scrapes_vt_text_and_renders_structured_history() {
     let mut app = make_demo_app();
     app.is_demo = false;
@@ -646,6 +1305,10 @@ fn chat_mode_never_scrapes_vt_text_and_renders_structured_history() {
             status_tag: String::new(),
             dot: data::AttentionDot::Working,
             needs_attention: true,
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
             delegated_run: None,
         },
     );
@@ -809,6 +1472,10 @@ fn chat_mode_ignores_vt_noise_across_all_six_runtimes() {
                 status_tag: String::new(),
                 dot: data::AttentionDot::Working,
                 needs_attention: true,
+                completion_id: String::new(),
+                terminal_error_retryable: None,
+                event_time: None,
+                question_token: None,
                 delegated_run: None,
             },
         );
@@ -863,7 +1530,7 @@ fn chat_matching_a_previous_prompt_requires_a_new_echo() {
         data::ConversationMessage::text_only("assistant", "ok", None),
     ];
     app.conversations.insert(sk.into(), messages.clone());
-    app.panes[0].chat_optimistic_msgs.push(prompt.clone());
+    app.panes[0].push_optimistic_message(prompt.clone(), 1, messages.len(), true);
     for pending in [true, false] {
         app.update(Action::ConversationLoaded {
             key: sk.into(),
@@ -878,6 +1545,287 @@ fn chat_matching_a_previous_prompt_requires_a_new_echo() {
         messages.push(prompt.clone());
     }
     assert!(crate::app::chat_stream::current_reply(&app.conversations[sk]).is_none());
+}
+
+#[test]
+fn chat_multiline_cr_paste_tabs_and_attachments_never_duplicate_bubbles_across_runtimes() {
+    let pasted_cr = concat!(
+        "继续 把反对claude全部给我都安排上：仓库禁止 Claude 使用的许可证 https://github.com/the-shop/mitnc\r",
+        "GitHub 仓库一键添加 Claude 禁用声明 https://github.com/no-claude/guard\r",
+        "Claude 官方 IP cidr https://platform.claude.com/docs/en/api/ip-addresses\r\r",
+        "Claude ASN: AS4167、AS60808\r",
+        "Claude UA: ClaudeBot、claude-cli"
+    );
+    let persisted_lf = pasted_cr.replace('\r', "\n");
+
+    for rt in ["claude", "codex", "opencode", "cursor", "pi", "antigravity"] {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        let sk = format!("{rt}:dup-guard");
+        let mut s = app.data.sessions.values().next().unwrap().clone();
+        s.key = sk.clone();
+        s.runtime = rt.into();
+        s.id = "dup-guard".into();
+        s.title = "Resume handoff, fix license, sync".into();
+        s.live = true;
+        s.hosted_tmux_name = Some(format!("corral-{rt}-dupguard"));
+        s.dot = data::AttentionDot::None;
+        app.data.sessions.insert(sk.clone(), s);
+        app.data.order.insert(0, sk.clone());
+        app.conversations.insert(
+            sk.clone(),
+            vec![data::ConversationMessage::text_only(
+                "assistant",
+                "关于 GitHub 右侧栏仍缓存 @claude 的 6 个仓库，等你确认方案 A / B / C 我再继续处理。",
+                Some("14:15".into()),
+            )],
+        );
+        app.open_single_pane(&sk, true);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.base_focus = crate::app::state::BaseFocus::Pane(0);
+
+        // 1. Bracketed paste with bare \r (exact macOS terminal payload).
+        app.update(Action::Paste(pasted_cr.into()));
+        let draft_text = &app.chat_drafts[&sk].text;
+        assert!(
+            !draft_text.contains('\r'),
+            "{rt}: draft must normalize bare CR to LF"
+        );
+        assert!(draft_text.contains("mitnc\nGitHub"));
+
+        // 2. Submit -> sends LF text and stages one normalized optimistic bubble.
+        let eff = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        let sent_text = eff
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendChatMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("SendChatMessage effect");
+        assert!(
+            !sent_text.contains('\r'),
+            "{rt}: wire text must not contain CR"
+        );
+        let sent_text_owned = sent_text.to_string();
+        assert_eq!(app.panes[0].chat_optimistic_msgs.len(), 1);
+        app.update(Action::ChatMessageSent {
+            key: sk.clone(),
+            tmux_name: format!("corral-{rt}-dupguard"),
+            text: sent_text_owned,
+        });
+
+        // 3. Persisted LF turn arrives -> consumes optimistic bubble cleanly.
+        let mut msgs = app.conversations[&sk].clone();
+        msgs.push(data::ConversationMessage {
+            role: "user".into(),
+            text: persisted_lf.clone(),
+            timestamp: Some("14:15".into()),
+            ts_epoch: Some(1_797_833_735.0),
+            tools: Vec::new(),
+            ..Default::default()
+        });
+        app.update(Action::ConversationLoaded {
+            key: sk.clone(),
+            messages: msgs.clone(),
+            stamp: SessionConvStamp::default(),
+            file_fp: 1,
+        });
+        assert!(
+            app.panes[0].chat_optimistic_msgs.is_empty(),
+            "{rt}: persisted LF turn must consume optimistic bubble"
+        );
+
+        // Render and assert single user bubble with preserved line breaks (never "mitncGitHub").
+        app.palette = Palette::light();
+        let mut term = Terminal::new(TestBackend::new(132, 34)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .filter(|s| !s.trim().is_empty())
+                    .collect()
+            })
+            .collect();
+        let joined_rows = rows.join("\n");
+        for needle in [
+            "把反对claude全部给我都安排上",
+            "the-shop/mitnc",
+            "no-claude/guard",
+            "AS4167",
+            "ClaudeBot",
+        ] {
+            assert_eq!(
+                joined_rows.matches(needle).count(),
+                1,
+                "{rt}: '{needle}' must appear in exactly one user bubble"
+            );
+        }
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.contains("mitncGitHub") || r.contains("guardClaude")),
+            "{rt}: bare CR must not glue lines together on any row"
+        );
+        let row_mitnc = rows
+            .iter()
+            .position(|r| r.contains("the-shop/mitnc"))
+            .expect("mitnc row");
+        let row_guard = rows
+            .iter()
+            .position(|r| r.contains("no-claude/guard"))
+            .expect("guard row");
+        assert!(
+            row_mitnc < row_guard,
+            "{rt}: multi-line user prompt lines must render on separate rows (mitnc={row_mitnc}, guard={row_guard})"
+        );
+        if rt == "antigravity" {
+            if let Ok(dir) = std::env::var("CORRAL_CHAT_TEST_FRAMES") {
+                let _ = std::fs::create_dir_all(&dir);
+                let svg = render_buffer_to_svg(term.backend().buffer(), 132, 34, &app.palette);
+                let _ = std::fs::write(format!("{dir}/single-multiline-bubble.svg"), svg);
+            }
+        }
+
+        // 4. Tab -> spaces and pasted image path rewrite (.corral-pastes -> .user_uploaded).
+        app.update(Action::Paste(
+            "/Users/me/proj/.corral-pastes/paste-abc123.jpg fn\tmain()\r\tcheck()".into(),
+        ));
+        app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.panes[0].chat_optimistic_msgs.len(), 1);
+        msgs.push(data::ConversationMessage::text_only(
+            "user",
+            "fn    main()\n    check()\n/Users/me/.gemini/antigravity-cli/brain/id/.user_uploaded/uploaded_media_1.jpg",
+            Some("14:16".into()),
+        ));
+        app.update(Action::ConversationLoaded {
+            key: sk.clone(),
+            messages: msgs,
+            stamp: SessionConvStamp::default(),
+            file_fp: 2,
+        });
+        assert!(
+            app.panes[0].chat_optimistic_msgs.is_empty(),
+            "{rt}: tab-expanded + rewritten attachment path must consume optimistic bubble"
+        );
+    }
+}
+
+#[test]
+fn chat_optimistic_watermark_survives_stale_reload_and_exact_failure_rollback() {
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    let sk = "antigravity:watermark-race";
+    let mut s = app.data.sessions.values().next().unwrap().clone();
+    s.key = sk.into();
+    s.runtime = "antigravity".into();
+    s.id = "watermark-race".into();
+    s.live = true;
+    s.hosted_tmux_name = Some("corral-antigravity-wm".into());
+    app.data.sessions.insert(sk.into(), s);
+    app.data.order.insert(0, sk.into());
+    let base_msgs = vec![
+        data::ConversationMessage::text_only("user", "继续", None),
+        data::ConversationMessage::text_only("assistant", "第一轮完成", None),
+    ];
+    app.conversations.insert(sk.into(), base_msgs.clone());
+    app.open_single_pane(sk, true);
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.base_focus = crate::app::state::BaseFocus::Pane(0);
+
+    // Send two consecutive identical "继续" turns.
+    app.update(Action::Paste("继续".into()));
+    let eff1 = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    let opt_id_1 = eff1
+        .iter()
+        .find_map(|e| match e {
+            Effect::SendChatMessage { opt_id, .. } => Some(*opt_id),
+            _ => None,
+        })
+        .expect("opt_id_1");
+    // Allow second send (chat_sending cleared once first transport acked).
+    app.panes[0].chat_sending = false;
+    app.update(Action::Paste("继续".into()));
+    let eff2 = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    let opt_id_2 = eff2
+        .iter()
+        .find_map(|e| match e {
+            Effect::SendChatMessage { opt_id, .. } => Some(*opt_id),
+            _ => None,
+        })
+        .expect("opt_id_2");
+    assert_ne!(opt_id_1, opt_id_2);
+    assert_eq!(app.panes[0].chat_optimistic_msgs.len(), 2);
+
+    // If send #2 fails, only opt_id_2 is removed; opt_id_1 remains.
+    app.update(Action::ChatSendFailed {
+        key: sk.into(),
+        opt_id: opt_id_2,
+        text: "继续".into(),
+        error: "busy".into(),
+    });
+    assert_eq!(app.panes[0].chat_optimistic_msgs.len(), 1);
+    assert_eq!(app.panes[0].chat_optimistic_msgs[0].id, opt_id_1);
+
+    // Stale reload with an unrelated assistant reply arrives before user turn persists:
+    // the optimistic user bubble must stay anchored BEFORE that later assistant reply,
+    // and the watermark must not advance past opt_id_1.
+    let mut intermediate = base_msgs.clone();
+    intermediate.push(data::ConversationMessage::text_only(
+        "assistant",
+        "later-assistant-reply",
+        None,
+    ));
+    app.update(Action::ConversationLoaded {
+        key: sk.into(),
+        messages: intermediate,
+        stamp: SessionConvStamp::default(),
+        file_fp: 10,
+    });
+    assert_eq!(app.panes[0].chat_optimistic_msgs.len(), 1);
+    let mut term = Terminal::new(TestBackend::new(112, 30)).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let lines_text: String = app.panes[0]
+        .preview_cached_lines
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let first_reply_pos = lines_text.find("第一轮完成").expect("first reply");
+    let opt_pos = lines_text[first_reply_pos..]
+        .find("继续")
+        .map(|p| p + first_reply_pos)
+        .expect("anchored optimistic user bubble");
+    let later_reply_pos = lines_text
+        .find("later-assistant-reply")
+        .expect("later reply");
+    assert!(
+        opt_pos < later_reply_pos,
+        "optimistic user bubble must remain anchored before later assistant reply"
+    );
+
+    // Once the real persisted user turn arrives, opt_id_1 is consumed cleanly.
+    let mut persisted = base_msgs;
+    persisted.push(data::ConversationMessage::text_only("user", "继续", None));
+    app.update(Action::ConversationLoaded {
+        key: sk.into(),
+        messages: persisted,
+        stamp: SessionConvStamp::default(),
+        file_fp: 11,
+    });
+    assert!(app.panes[0].chat_optimistic_msgs.is_empty());
+
+    // Single-line paste normalization in FilterInput collapses bare CR/LF to spaces.
+    app.base_focus = crate::app::state::BaseFocus::FilterInput;
+    app.update(Action::Paste("alpha\rbeta\r\ngamma".into()));
+    assert_eq!(app.filter_query, "alpha beta gamma");
 }
 
 #[test]

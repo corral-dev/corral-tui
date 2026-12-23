@@ -1,8 +1,6 @@
 //! Remote RPC endpoints for Coco's canonical timeline, loop rotation, and
 //! concurrent background sub-loop jobs (`coco.thread.*`, `coco.jobs.*`).
 
-use std::process::{Command, Stdio};
-
 use corral_core::coco_memory::CocoMemoryStore;
 use corral_core::coco_timeline::{
     now_unix_ms, CocoTimelineStore, NewCocoEvent, NewCocoMatter, DEFAULT_THREAD_ID,
@@ -139,7 +137,8 @@ pub fn handle_coco_timeline_rpc(
                 Ok(j) => j,
                 Err(e) => return err_response(req_id, "usage_error", &e.to_string()),
             };
-            if let Err(err) = spawn_detached_coco_worker(&job.job_id) {
+            if let Err(err) = corral_core::coco_frontoffice::spawn_detached_coco_worker(&job.job_id)
+            {
                 let _ = tl.finish_job(
                     &job.job_id,
                     "failed",
@@ -514,30 +513,14 @@ pub fn prepare_turn_injection(
     Some(format!("{}\n---\n{}", sync.prefix.trim(), user_text))
 }
 
-fn spawn_detached_coco_worker(job_id: &str) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(exe);
-    cmd.args(["coco", "run-job", job_id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let _child = cmd.spawn()?;
-    Ok(())
-}
-
 #[cfg(unix)]
 fn send_sigterm(pid: i64) {
     if pid > 0 {
-        let _ = Command::new("kill")
+        let _ = std::process::Command::new("kill")
             .args(["-TERM", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
 }

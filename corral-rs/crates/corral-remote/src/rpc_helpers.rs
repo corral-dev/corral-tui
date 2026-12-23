@@ -405,6 +405,9 @@ mod tests {
             text: "done".into(),
             ts: Some(1.0),
             tools,
+            turn_id: None,
+            phase: None,
+            turn_duration_s: None,
         };
         let slim = msg.to_wire_value(false);
         assert_eq!(slim["tools"].as_array().unwrap().len(), 32);

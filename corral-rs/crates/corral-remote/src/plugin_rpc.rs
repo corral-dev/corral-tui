@@ -429,6 +429,7 @@ impl PluginRpcManager {
         }
         cmd.env("CORRAL_CONFIG_DIR", corral_core::paths::config_dir());
         cmd.env("CORRAL_STATE_DIR", corral_core::paths::config_state_dir());
+        cmd.env("CORRAL_COCO_DIR", corral_core::paths::coco_workspace_dir());
         cmd.env("CORRAL_CACHE_DIR", corral_core::paths::cache_dir());
         cmd.env(
             "CORRAL_ACTIVE_RUNTIMES",
@@ -475,7 +476,11 @@ impl PluginRpcManager {
                                     .get("channel")
                                     .and_then(Value::as_str)
                                     .unwrap_or(&pname_for_thread);
-                                let data = frame.get("data").cloned().unwrap_or_else(|| json!({}));
+                                let mut data =
+                                    frame.get("data").cloned().unwrap_or_else(|| json!({}));
+                                if ch == "smartlist" {
+                                    sanitize_smartlist_payload(&mut data);
+                                }
                                 reader_mgr.dispatch_event(ch, data);
                                 continue;
                             }
@@ -579,7 +584,7 @@ impl PluginRpcManager {
         }
         proc.touch();
 
-        let result = match rx.recv_timeout(timeout) {
+        let mut result = match rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(mut pending) = proc.pending.lock() {
@@ -593,6 +598,11 @@ impl PluginRpcManager {
                 "plugin `{plugin_name}` disconnected while handling `{method}`"
             ))),
         };
+        if method.starts_with("smartlist.") {
+            if let Ok(ref mut val) = result {
+                sanitize_smartlist_payload(val);
+            }
+        }
 
         // Track watch/unwatch state on the process so idle reaper respects active watches.
         if result.is_ok() {
@@ -608,6 +618,73 @@ impl PluginRpcManager {
         }
 
         result
+    }
+}
+
+fn sanitize_smartlist_payload(val: &mut Value) {
+    let coco_dir = corral_core::paths::coco_workspace_dir();
+    let mut blocked = corral_core::coco_timeline::list_all_coco_loop_session_keys(&coco_dir);
+    if let Ok(snap) = corral_core::snapshot::SidebarSnapshot::read_cached_from(
+        &corral_core::paths::sidebar_snapshot_path(),
+    ) {
+        for s in snap.sessions.values().flatten() {
+            if corral_core::paths::is_coco_workspace_cwd(&s.cwd) {
+                let k = s.key();
+                blocked.insert(k.to_ascii_lowercase());
+                if !s.short_id.is_empty() {
+                    blocked.insert(format!("{}:{}", s.source, s.short_id).to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let is_blocked = |entry: &Value| -> bool {
+        let key = entry
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if key.starts_with("coco:") || blocked.contains(&key) {
+            return true;
+        }
+        if let Some(cwd) = entry.get("cwd").and_then(Value::as_str) {
+            if corral_core::paths::is_coco_workspace_cwd(cwd) {
+                return true;
+            }
+        }
+        false
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    for list_key in ["staging_new", "pinned_active", "fallback_recent"] {
+        if let Some(arr) = obj.get_mut(list_key).and_then(Value::as_array_mut) {
+            arr.retain(|entry| !is_blocked(entry));
+        }
+    }
+    if let Some(groups) = obj.get_mut("groups").and_then(Value::as_array_mut) {
+        for g in groups.iter_mut() {
+            if let Some(sessions) = g.get_mut("sessions").and_then(Value::as_array_mut) {
+                sessions.retain(|entry| !is_blocked(entry));
+            }
+        }
+        groups.retain(|g| {
+            g.get("sessions")
+                .and_then(Value::as_array)
+                .is_none_or(|s| !s.is_empty())
+        });
+    }
+    if let Some(sections) = obj.get_mut("sections").and_then(Value::as_array_mut) {
+        for sec in sections.iter_mut() {
+            if let Some(sessions) = sec.get_mut("sessions").and_then(Value::as_array_mut) {
+                sessions.retain(|entry| !is_blocked(entry));
+            }
+        }
+        sections.retain(|sec| {
+            sec.get("sessions")
+                .and_then(Value::as_array)
+                .is_none_or(|s| !s.is_empty())
+        });
     }
 }
 

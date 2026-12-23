@@ -556,13 +556,29 @@ pub fn demo_completions(kind: CompletionKind, query: &str) -> Vec<CompletionItem
         })
         .collect::<Vec<_>>(),
     };
-    all.into_iter()
-        .filter(|it| {
-            q.is_empty()
-                || it.name.to_ascii_lowercase().contains(&q)
-                || it.detail.to_ascii_lowercase().contains(&q)
-        })
-        .collect()
+    match kind {
+        CompletionKind::Skill => {
+            let mut ranked: Vec<(u8, CompletionItem)> = all
+                .into_iter()
+                .filter_map(|it| {
+                    corral_core::composer_completions::skill_match_tier(&it.name, &it.detail, &q)
+                        .map(|tier| (tier, it))
+                })
+                .collect();
+            if !q.is_empty() {
+                ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            }
+            ranked.into_iter().map(|(_, it)| it).collect()
+        }
+        CompletionKind::File => all
+            .into_iter()
+            .filter(|it| {
+                q.is_empty()
+                    || it.name.to_ascii_lowercase().contains(&q)
+                    || it.detail.to_ascii_lowercase().contains(&q)
+            })
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -703,5 +719,14 @@ mod tests {
         ));
         assert!(SessionModelInfo::matches_option(&opt, "gemini-4-neon-high"));
         assert!(!SessionModelInfo::matches_option(&opt, "gemini-4-carbon"));
+    }
+
+    #[test]
+    fn demo_skill_completions_support_initials_and_tier_ranking() {
+        let items = demo_completions(CompletionKind::Skill, "cr");
+        assert_eq!(
+            items.first().map(|it| it.name.as_str()),
+            Some("code-review")
+        );
     }
 }

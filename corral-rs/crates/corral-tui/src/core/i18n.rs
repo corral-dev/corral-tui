@@ -12,6 +12,13 @@ pub enum UiLang {
     Ja,
 }
 
+impl UiLang {
+    #[inline]
+    pub const fn is_zh(self) -> bool {
+        matches!(self, Self::Zh)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UiLangPref {
     #[default]
@@ -785,14 +792,6 @@ impl UiLang {
         }
     }
 
-    pub fn smart_staging_title(self) -> &'static str {
-        match self {
-            Self::En => "New & Organizing",
-            Self::Zh => "新会话 · 整理中",
-            Self::Ja => "新規・整理中",
-        }
-    }
-
     pub fn smart_pinned_active_title(self) -> &'static str {
         match self {
             Self::En => "Active",
@@ -803,9 +802,9 @@ impl UiLang {
 
     pub fn smart_fallback_title(self) -> &'static str {
         match self {
-            Self::En => "Recent Other",
-            Self::Zh => "近期其他",
-            Self::Ja => "最近のその他",
+            Self::En => "Other",
+            Self::Zh => "其他",
+            Self::Ja => "その他",
         }
     }
 
@@ -822,22 +821,6 @@ impl UiLang {
             Self::En => "Show less",
             Self::Zh => "收起部分",
             Self::Ja => "表示を減らす",
-        }
-    }
-
-    pub fn smart_organizing_initial(self) -> &'static str {
-        match self {
-            Self::En => "Organizing recent sessions…",
-            Self::Zh => "正在整理近期会话…",
-            Self::Ja => "最近のセッションを整理中…",
-        }
-    }
-
-    pub fn smart_organizing_new(self, count: usize) -> String {
-        match self {
-            Self::En => format!("Organizing {count} new sessions…"),
-            Self::Zh => format!("正在归类 {count} 条新会话…"),
-            Self::Ja => format!("新しいセッション {count} 件を分類中…"),
         }
     }
 
@@ -1067,14 +1050,6 @@ impl UiLang {
         }
     }
 
-    pub fn smart_refreshing(self) -> &'static str {
-        match self {
-            Self::En => "Refreshing Smart Groups…",
-            Self::Zh => "正在整理智能分组…",
-            Self::Ja => "スマートグループを更新中…",
-        }
-    }
-
     pub fn chat_mode_label(self) -> &'static str {
         match self {
             Self::En => "Chat",
@@ -1120,6 +1095,30 @@ impl UiLang {
             Self::En => "Agent activity",
             Self::Zh => "助手操作记录",
             Self::Ja => "ツール操作表示",
+        }
+    }
+
+    pub fn settings_auto_collapse_turns_label(self) -> &'static str {
+        match self {
+            Self::En => "Auto-collapse steps",
+            Self::Zh => "自动折叠已完成步骤",
+            Self::Ja => "完了手順を自動折りたたみ",
+        }
+    }
+
+    pub fn toggle_collapse_on_label(self) -> &'static str {
+        match self {
+            Self::En => "On",
+            Self::Zh => "开启",
+            Self::Ja => "オン",
+        }
+    }
+
+    pub fn toggle_collapse_off_label(self) -> &'static str {
+        match self {
+            Self::En => "Off",
+            Self::Zh => "关闭",
+            Self::Ja => "オフ",
         }
     }
 
@@ -1214,6 +1213,50 @@ impl UiLang {
             }
             Self::Zh => format!("{count} 步操作"),
             Self::Ja => format!("{count} ステップ"),
+        }
+    }
+
+    pub fn chat_turn_fold_label(self, duration_s: Option<f64>) -> String {
+        if let Some(d) = duration_s.filter(|v| v.is_finite() && *v >= 0.0) {
+            let secs = (d.round() as u64).max(1);
+            let dur_str = if secs >= 3600 {
+                let h = secs / 3600;
+                let m = (secs % 3600) / 60;
+                if m > 0 {
+                    format!("{h}h {m}m")
+                } else {
+                    format!("{h}h")
+                }
+            } else if secs >= 60 {
+                let m = secs / 60;
+                let s = secs % 60;
+                if s > 0 {
+                    format!("{m}m {s}s")
+                } else {
+                    format!("{m}m")
+                }
+            } else {
+                format!("{secs}s")
+            };
+            match self {
+                Self::En => format!("Worked for {dur_str}"),
+                Self::Zh => format!("用时 {dur_str}"),
+                Self::Ja => format!("処理時間 {dur_str}"),
+            }
+        } else {
+            match self {
+                Self::En => "Steps".to_string(),
+                Self::Zh => "执行过程".to_string(),
+                Self::Ja => "実行経過".to_string(),
+            }
+        }
+    }
+
+    pub fn chat_turn_fold_collapse_label(self) -> &'static str {
+        match self {
+            Self::En => "Collapse",
+            Self::Zh => "收起",
+            Self::Ja => "折りたたむ",
         }
     }
 
@@ -1334,6 +1377,50 @@ impl UiLang {
             Self::En => "↑/↓ · 1-9 · Tab Next · Ctrl+Enter Submit",
             Self::Zh => "↑/↓ 选择 · 1-9 快选 · Tab 切题 · Ctrl+Enter 提交",
             Self::Ja => "↑/↓ · 1-9 · Tab 次へ · Ctrl+Enter 送信",
+        }
+    }
+
+    pub fn notification_kind_title(
+        self,
+        kind: crate::app::notifications::NotificationKind,
+    ) -> &'static str {
+        use crate::app::notifications::NotificationKind;
+        match (self, kind) {
+            (Self::En, NotificationKind::Completed) => "Work finished",
+            (Self::Zh, NotificationKind::Completed) => "工作已完成",
+            (Self::Ja, NotificationKind::Completed) => "処理が完了しました",
+            (Self::En, NotificationKind::Waiting) => "Waiting for your reply",
+            (Self::Zh, NotificationKind::Waiting) => "等待你的回复",
+            (Self::Ja, NotificationKind::Waiting) => "返信を待っています",
+            (Self::En, NotificationKind::Aborted) => "Work interrupted",
+            (Self::Zh, NotificationKind::Aborted) => "工作已中断",
+            (Self::Ja, NotificationKind::Aborted) => "処理が中断されました",
+        }
+    }
+
+    pub fn notification_fallback_body(
+        self,
+        kind: crate::app::notifications::NotificationKind,
+    ) -> &'static str {
+        use crate::app::notifications::NotificationKind;
+        match (self, kind) {
+            (Self::En, NotificationKind::Completed) => "Session finished",
+            (Self::Zh, NotificationKind::Completed) => "会话已完成",
+            (Self::Ja, NotificationKind::Completed) => "セッションが完了しました",
+            (Self::En, NotificationKind::Waiting) => "Assistant is waiting for your reply",
+            (Self::Zh, NotificationKind::Waiting) => "助手正在等待你的回复",
+            (Self::Ja, NotificationKind::Waiting) => "アシスタントが返信を待っています",
+            (Self::En, NotificationKind::Aborted) => "Session stopped with an error",
+            (Self::Zh, NotificationKind::Aborted) => "会话因错误已中断",
+            (Self::Ja, NotificationKind::Aborted) => "エラーでセッションが中断されました",
+        }
+    }
+
+    pub fn notification_session_missing(self) -> &'static str {
+        match self {
+            Self::En => "That session is no longer in the list",
+            Self::Zh => "该会话已不在列表中",
+            Self::Ja => "そのセッションはリストにありません",
         }
     }
 }

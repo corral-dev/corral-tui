@@ -50,6 +50,12 @@ pub struct FileFingerprint {
     pub companion_size_bytes: u64,
     pub companion_wal_mtime_nanos: u128,
     pub companion_wal_size_bytes: u64,
+    /// Companion Coco canonical timeline SQLite DB (+ WAL) when this session belongs to
+    /// Coco's workspace, so new proactive assistant bubbles invalidate the cache immediately.
+    pub coco_timeline_mtime_nanos: u128,
+    pub coco_timeline_size_bytes: u64,
+    pub coco_timeline_wal_mtime_nanos: u128,
+    pub coco_timeline_wal_size_bytes: u64,
 }
 
 fn stat_pair(path: &Path) -> (bool, u128, u64) {
@@ -115,7 +121,42 @@ pub fn fingerprint_for_path(path: &Path) -> FileFingerprint {
         companion_size_bytes,
         companion_wal_mtime_nanos,
         companion_wal_size_bytes,
+        coco_timeline_mtime_nanos: 0,
+        coco_timeline_size_bytes: 0,
+        coco_timeline_wal_mtime_nanos: 0,
+        coco_timeline_wal_size_bytes: 0,
     }
+}
+
+fn coco_timeline_dir_for_session(info: &SessionInfo) -> Option<std::path::PathBuf> {
+    if info.cwd.is_empty() {
+        return None;
+    }
+    let cwd_path = Path::new(&info.cwd);
+    if cwd_path.join("coco-timeline.sqlite3").exists() {
+        return Some(cwd_path.to_path_buf());
+    }
+    if corral_core::paths::is_coco_workspace_cwd(&info.cwd) {
+        return Some(corral_core::paths::coco_workspace_dir());
+    }
+    None
+}
+
+/// Computes a freshness fingerprint for `info`, including Coco's canonical
+/// `coco-timeline.sqlite3` (+ WAL) when `info` belongs to Coco's workspace.
+pub fn fingerprint_for_session(info: &SessionInfo) -> FileFingerprint {
+    let mut fp = fingerprint_for_path(Path::new(&info.path));
+    if let Some(dir) = coco_timeline_dir_for_session(info) {
+        let db = dir.join("coco-timeline.sqlite3");
+        let (_, db_m, db_s) = stat_pair(&db);
+        let db_raw = db.to_string_lossy();
+        let (_, wal_m, wal_s) = stat_pair(Path::new(&format!("{db_raw}-wal")));
+        fp.coco_timeline_mtime_nanos = db_m;
+        fp.coco_timeline_size_bytes = db_s;
+        fp.coco_timeline_wal_mtime_nanos = wal_m;
+        fp.coco_timeline_wal_size_bytes = wal_s;
+    }
+    fp
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -292,7 +333,7 @@ impl MessageCache {
         include_tool_bodies: bool,
     ) -> Result<(Arc<Vec<Value>>, String), String> {
         let session_key = info.key();
-        let fp = fingerprint_for_path(Path::new(&info.path));
+        let fp = fingerprint_for_session(info);
         let ckey = CacheKey {
             session_key,
             include_tool_bodies,
@@ -312,8 +353,9 @@ impl MessageCache {
 
         self.misses.fetch_add(1, Ordering::Relaxed);
         let (mut msgs, revision) = load_session_rich_messages(info, include_tool_bodies)?;
-        if corral_core::paths::is_coco_workspace_cwd(&info.cwd) {
+        if let Some(coco_dir) = coco_timeline_dir_for_session(info) {
             sanitize_coco_sync_prefixes(&mut msgs);
+            merge_coco_proactive_messages(&mut msgs, info, &coco_dir);
         }
         let arc_msgs = Arc::new(msgs);
 
@@ -415,6 +457,143 @@ fn sanitize_coco_sync_prefixes(msgs: &mut [Value]) {
                 }
             }
         }
+    }
+}
+
+/// Chronologically merges user-visible Coco proactive messages (and non-duplicated
+/// finished background job results) from `coco-timeline.sqlite3` into the runtime
+/// message stream as ordinary `"role": "assistant"` chat bubbles.
+fn merge_coco_proactive_messages(msgs: &mut Vec<Value>, info: &SessionInfo, coco_dir: &Path) {
+    let Ok(tl) = corral_core::coco_timeline::CocoTimelineStore::open_in_dir(coco_dir) else {
+        return;
+    };
+    let Ok(bubble_events) =
+        tl.list_timeline_bubble_events(corral_core::coco_timeline::DEFAULT_THREAD_ID, 200)
+    else {
+        return;
+    };
+    if bubble_events.is_empty() {
+        return;
+    }
+
+    let loop_bounds = tl
+        .loop_bounds_for_session(corral_core::coco_timeline::DEFAULT_THREAD_ID, &info.key())
+        .ok()
+        .flatten();
+    let other_active_loop_started_ms = if loop_bounds.is_none() {
+        tl.active_loop(corral_core::coco_timeline::DEFAULT_THREAD_ID)
+            .ok()
+            .flatten()
+            .filter(|l| {
+                l.session_key
+                    .as_deref()
+                    .is_some_and(|ak| !ak.eq_ignore_ascii_case(&info.key()))
+            })
+            .map(|l| l.started_at_ms)
+    } else {
+        None
+    };
+
+    // Compute carry-forward timestamps for runtime messages so messages without `ts`
+    // stay anchored next to their neighbors during chronological sorting.
+    let first_valid_ts = msgs
+        .iter()
+        .filter_map(|m| m.get("ts").and_then(Value::as_f64))
+        .find(|&t| t > 0.0);
+    let mut runtime_ts = Vec::with_capacity(msgs.len());
+    let mut last_ts = first_valid_ts.unwrap_or(0.0);
+    for msg in msgs.iter() {
+        if let Some(ts) = msg.get("ts").and_then(Value::as_f64).filter(|&t| t > 0.0) {
+            last_ts = ts;
+        }
+        runtime_ts.push(last_ts);
+    }
+
+    let mut to_insert = Vec::new();
+    for ev in bubble_events {
+        let ev_ts = ev.created_at_ms as f64 / 1000.0;
+        let in_loop_window = match loop_bounds {
+            Some((started_ms, Some(retired_ms), false)) => {
+                ev.created_at_ms >= started_ms - 60_000 && ev.created_at_ms <= retired_ms
+            }
+            Some((started_ms, _, true)) => {
+                let started_ts = (started_ms - 60_000) as f64 / 1000.0;
+                let lower_ts = match first_valid_ts {
+                    Some(first) => first.min(started_ts) - 60.0,
+                    None => started_ts,
+                };
+                ev_ts >= lower_ts
+            }
+            _ => {
+                let above_start = match first_valid_ts {
+                    Some(first) => ev_ts >= first - 60.0,
+                    None => true,
+                };
+                let before_other_active =
+                    other_active_loop_started_ms.is_none_or(|s| ev.created_at_ms <= s);
+                above_start && before_other_active
+            }
+        };
+        if !in_loop_window {
+            continue;
+        }
+
+        let trimmed = ev.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dup_existing = msgs.iter().enumerate().any(|(idx, m)| {
+            if m.get("role").and_then(Value::as_str) != Some("assistant") {
+                return false;
+            }
+            let same_text = m
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.trim() == trimmed);
+            if !same_text {
+                return false;
+            }
+            let mts = runtime_ts[idx];
+            mts <= 0.0 || (mts - ev_ts).abs() <= 30.0
+        });
+        if dup_existing {
+            continue;
+        }
+
+        to_insert.push((
+            ev_ts,
+            serde_json::json!({
+                "seq": 0,
+                "role": "assistant",
+                "text": ev.text,
+                "ts": ev_ts,
+            }),
+        ));
+    }
+
+    if to_insert.is_empty() {
+        return;
+    }
+
+    let mut merged: Vec<(f64, bool, usize, Value)> =
+        Vec::with_capacity(msgs.len() + to_insert.len());
+    for (idx, msg) in msgs.drain(..).enumerate() {
+        merged.push((runtime_ts[idx], false, idx, msg));
+    }
+    for (idx, (ts, val)) in to_insert.into_iter().enumerate() {
+        merged.push((ts, true, idx, val));
+    }
+    merged.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    for (i, (_, _, _, mut val)) in merged.into_iter().enumerate() {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("seq".to_string(), Value::from((i + 1) as u64));
+        }
+        msgs.push(val);
     }
 }
 
@@ -621,5 +800,113 @@ mod tests {
             msgs[1]["text"],
             "[Coco Core Memory]\n---\nShould not touch assistant"
         );
+    }
+
+    #[test]
+    fn coco_proactive_bubbles_merge_chronologically_and_invalidate_cache() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("corral-coco-merge-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("coco-sess.jsonl");
+        let line1 = r#"{"type":"user","timestamp":"2026-12-20T13:53:00Z","cwd":"/tmp","message":{"role":"user","content":"我现在叫什么名字？"}}"#;
+        let line2 = r#"{"type":"assistant","timestamp":"2026-12-20T13:53:05Z","cwd":"/tmp","message":{"role":"assistant","content":"你叫 Max。"}}"#;
+        let line3 = r#"{"type":"user","timestamp":"2026-12-20T14:04:00Z","cwd":"/tmp","message":{"role":"user","content":"刚才后台查的版本是多少？"}}"#;
+        std::fs::write(&file, format!("{line1}\n{line2}\n{line3}\n")).unwrap();
+
+        let mut tl = corral_core::coco_timeline::CocoTimelineStore::open_in_dir(&dir).unwrap();
+        // 2026-12-20T14:03:54Z in Unix milliseconds.
+        let mid_ms: i64 = 1_797_775_434_000;
+        let cand = corral_core::coco_timeline::ProactiveCandidate {
+            source_kind: "reminder".to_string(),
+            source_id: "mtr-1".to_string(),
+            dedupe_key: "rem:mtr-1".to_string(),
+            title: "Coco".to_string(),
+            body: "后台查完了：macOS 27.3。".to_string(),
+            session_key: None,
+            matter_ids: vec!["mtr-1".to_string()],
+            tier: 0,
+            decision: "sent".to_string(),
+        };
+        tl.record_outreach_and_event(
+            corral_core::coco_timeline::DEFAULT_THREAD_ID,
+            &cand,
+            mid_ms,
+            "daemon",
+        )
+        .unwrap();
+
+        let mut info = make_claude_info(&file, "coco-sess");
+        info.cwd = dir.display().to_string();
+
+        let cache = MessageCache::new(4);
+        let (m1, _) = cache.get_or_load(&info, false).unwrap();
+        assert_eq!(m1.len(), 4);
+        assert_eq!(m1[0]["seq"], 1);
+        assert_eq!(m1[1]["seq"], 2);
+        assert_eq!(m1[2]["seq"], 3);
+        assert_eq!(m1[2]["role"], "assistant");
+        assert_eq!(m1[2]["text"], "后台查完了：macOS 27.3。");
+        assert_eq!(m1[3]["seq"], 4);
+        assert_eq!(m1[3]["role"], "user");
+
+        // Second load hits cache when neither transcript nor coco-timeline changed.
+        let (_, _) = cache.get_or_load(&info, false).unwrap();
+        assert_eq!(cache.stats(), (1, 1));
+
+        // Appending a new tail proactive bubble invalidates the cache and appends at seq 5.
+        // 2026-12-20T14:10:00Z in Unix milliseconds.
+        let tail_ms: i64 = 1_797_775_800_000;
+        let cand2 = corral_core::coco_timeline::ProactiveCandidate {
+            source_kind: "autonomous_heartbeat".to_string(),
+            source_id: "pi:build-9".to_string(),
+            dedupe_key: "auto:pi:build-9:1".to_string(),
+            title: "Coco".to_string(),
+            body: "Corral 的测试已经跑绿了。".to_string(),
+            session_key: Some("pi:build-9".to_string()),
+            matter_ids: Vec::new(),
+            tier: 1,
+            decision: "sent".to_string(),
+        };
+        tl.record_outreach_and_event(
+            corral_core::coco_timeline::DEFAULT_THREAD_ID,
+            &cand2,
+            tail_ms,
+            "daemon-auto",
+        )
+        .unwrap();
+
+        let (m2, _) = cache.get_or_load(&info, false).unwrap();
+        assert_eq!(m2.len(), 5);
+        assert_eq!(cache.stats(), (1, 2));
+        // Prefix stays identical so incremental push replay stays contiguous.
+        for i in 0..4 {
+            assert_eq!(m2[i]["seq"], m1[i]["seq"]);
+            assert_eq!(m2[i]["text"], m1[i]["text"]);
+        }
+        assert_eq!(m2[4]["seq"], 5);
+        assert_eq!(m2[4]["role"], "assistant");
+        assert_eq!(m2[4]["text"], "Corral 的测试已经跑绿了。");
+
+        // Register an active loop for a different session started BEFORE `tail_ms`:
+        // an older unregistered session must not leak future proactive events from the newer active loop.
+        tl.touch_foreground_loop_at(
+            corral_core::coco_timeline::DEFAULT_THREAD_ID,
+            "claude:newer-active",
+            "claude",
+            &dir.display().to_string(),
+            mid_ms + 60_000,
+        )
+        .unwrap();
+        let (m3, _) = cache.get_or_load(&info, false).unwrap();
+        assert_eq!(
+            m3.len(),
+            4,
+            "older unregistered Coco session must not include proactive events after a newer active loop started"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

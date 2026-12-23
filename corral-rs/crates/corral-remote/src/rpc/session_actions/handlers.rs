@@ -69,6 +69,125 @@ pub fn handle_session_action_rpc(
                     crate::command_receipts::ReceiptBegin::New => {}
                 }
             }
+            if corral_core::coco_frontoffice::is_coco_main_key(key) {
+                let submit = params
+                    .get("submit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !submit {
+                    let payload =
+                        json!({ "ok": true, "status": "ignored", "backend": "coco_frontoffice" });
+                    if !cmd_id.is_empty() {
+                        crate::command_receipts::global_receipts().complete(cmd_id, &payload);
+                    }
+                    return ok_response(req_id, payload);
+                }
+                let coco_dir = corral_core::paths::ensure_coco_workspace();
+                let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
+                let cmd_id_opt = (!cmd_id.is_empty()).then_some(cmd_id);
+                let actor = ctx
+                    .map(|c| {
+                        if let Some(pk) = c.device_pubkey {
+                            let mut hex = String::with_capacity(12);
+                            for b in &pk[..6] {
+                                hex.push_str(&format!("{b:02x}"));
+                            }
+                            format!("rpc:{hex}")
+                        } else {
+                            let mut hex = String::with_capacity(12);
+                            for b in &c.channel_id[..6] {
+                                hex.push_str(&format!("{b:02x}"));
+                            }
+                            format!("rpc-ch:{hex}")
+                        }
+                    })
+                    .unwrap_or_else(|| "remote".to_string());
+                let user_ev = match corral_core::coco_frontoffice::record_user_message(
+                    &coco_dir, tid, text, cmd_id_opt, &actor,
+                ) {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if !cmd_id.is_empty() {
+                            crate::command_receipts::global_receipts().fail(
+                                cmd_id,
+                                "internal_error",
+                                &msg,
+                            );
+                        }
+                        return err_response(req_id, "internal_error", &msg);
+                    }
+                };
+                if let Some(c) = ctx {
+                    c.hub.broadcast_session_input_echo(key, text, cmd_id_opt);
+                }
+                let cancel = corral_core::coco_frontoffice::CocoTurnRegistry::global().begin(tid);
+                crate::push::notify_global_session_activity(
+                    corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                );
+                crate::push::notify_global_sessions_changed();
+                let text_owned = text.to_string();
+                let cmd_owned = cmd_id_opt.map(ToString::to_string);
+                let user_seq = user_ev.seq;
+                std::thread::spawn(move || {
+                    struct FinishGuard {
+                        tid: &'static str,
+                        token: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                    }
+                    impl Drop for FinishGuard {
+                        fn drop(&mut self) {
+                            corral_core::coco_frontoffice::CocoTurnRegistry::global()
+                                .finish(self.tid, &self.token);
+                            corral_core::attention::notify_daemon_wake();
+                            crate::push::notify_global_session_activity(
+                                corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                            );
+                            crate::push::notify_global_sessions_changed();
+                        }
+                    }
+                    let _guard = FinishGuard {
+                        tid: corral_core::coco_timeline::DEFAULT_THREAD_ID,
+                        token: std::sync::Arc::clone(&cancel),
+                    };
+                    if let Err(err) = corral_core::coco_frontoffice::run_frontoffice_turn(
+                        &coco_dir,
+                        corral_core::coco_timeline::DEFAULT_THREAD_ID,
+                        &text_owned,
+                        cmd_owned.as_deref(),
+                        Some(user_seq),
+                        &actor,
+                        cancel,
+                    ) {
+                        let _ =
+                            corral_core::coco_timeline::CocoTimelineStore::open_in_dir(&coco_dir)
+                                .and_then(|mut tl| {
+                                    tl.append_event(corral_core::coco_timeline::NewCocoEvent {
+                                        thread_id: corral_core::coco_timeline::DEFAULT_THREAD_ID,
+                                        command_id: None,
+                                        kind: "assistant_message",
+                                        visibility: "user",
+                                        role: "assistant",
+                                        text: &format!("抱歉，刚才前台响应出错：{err}"),
+                                        payload_json: None,
+                                        source_loop_id: None,
+                                        source_job_id: None,
+                                        source_turn_id: None,
+                                        actor: "coco-frontoffice",
+                                    })
+                                });
+                    }
+                });
+                let payload = json!({
+                    "ok": true,
+                    "status": "delivered",
+                    "backend": "coco_frontoffice",
+                    "seq": user_seq,
+                });
+                if !cmd_id.is_empty() {
+                    crate::command_receipts::global_receipts().complete(cmd_id, &payload);
+                }
+                return ok_response(req_id, payload);
+            }
             let submit = params
                 .get("submit")
                 .and_then(Value::as_bool)
@@ -571,6 +690,34 @@ pub fn handle_session_action_rpc(
                 }
             }
 
+            if corral_core::coco_frontoffice::is_coco_main_key(key) {
+                let saved = match stage_uploaded_file(filename, &bytes) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if !cmd_id.is_empty() {
+                            crate::command_receipts::global_receipts().fail(
+                                cmd_id,
+                                "unavailable",
+                                &e,
+                            );
+                        }
+                        return err_response(req_id, "unavailable", &e);
+                    }
+                };
+                let path_str = saved.display().to_string();
+                let payload = json!({
+                    "ok": true,
+                    "status": "delivered",
+                    "staged": true,
+                    "backend": "coco_frontoffice",
+                    "path": path_str,
+                });
+                if !cmd_id.is_empty() {
+                    crate::command_receipts::global_receipts().complete(cmd_id, &payload);
+                }
+                return ok_response(req_id, payload);
+            }
+
             let theme = crate::rpc::remember_client_theme(ctx, params);
             let canonical_for_lock = crate::rpc::resolve_canonical_session_key(key);
             crate::rpc::sessions::flush_pending_model_switch_if_idle(
@@ -654,6 +801,21 @@ pub fn handle_session_action_rpc(
             let Some(key) = params.get("key").and_then(Value::as_str) else {
                 return err_response(req_id, "usage_error", "missing required param: key");
             };
+            if corral_core::coco_frontoffice::is_coco_main_key(key) {
+                let canceled = corral_core::coco_frontoffice::CocoTurnRegistry::global()
+                    .cancel(corral_core::coco_timeline::DEFAULT_THREAD_ID);
+                crate::push::notify_global_session_activity(
+                    corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                );
+                return ok_response(
+                    req_id,
+                    json!({
+                        "ok": true,
+                        "status": if canceled { "interrupted" } else { "idle" },
+                        "backend": "coco_frontoffice",
+                    }),
+                );
+            }
             let canonical = resolve_canonical_session_key(key);
             let Some(pane) = find_hosted_pane_for_key(key) else {
                 if crate::acp_chat::global_acp_chat_manager().interrupt(&canonical) {
@@ -727,6 +889,16 @@ pub fn handle_session_action_rpc(
                 .map(str::trim)
                 .unwrap_or("");
             let is_coco_scope = scope.eq_ignore_ascii_case("coco");
+            if is_coco_scope && corral_core::coco_frontoffice::frontoffice_available() {
+                let payload = json!({
+                    "ok": true,
+                    "session": crate::rpc::session_list::coco_main_wire_payload(),
+                });
+                if !client_req_id.is_empty() {
+                    crate::command_receipts::global_receipts().complete(client_req_id, &payload);
+                }
+                return ok_response(req_id, payload);
+            }
             let default_home = corral_core::paths::home_dir().display().to_string();
             let explicit_cwd = params
                 .get("cwd")

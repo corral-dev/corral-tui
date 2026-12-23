@@ -236,6 +236,279 @@ else:
             self.assertIn("mtime", recorded)
 
 
+class CocoWorkspaceIsolationTests(unittest.TestCase):
+    def test_explicit_coco_scope_excluded_from_active_fallback_and_pinned(self) -> None:
+        now = 1_765_000_000.0
+        with mock.patch.dict(os.environ, {"HOME": "/Users/dev"}, clear=True):
+            new_coco = _sess("claude:coco_new", title="Coco personal chat", mtime=now - 10, live=True)
+            new_coco["scope"] = "coco"
+            new_coco["cwd"] = "/work/ordinary-project"
+            stale_pinned = _sess(
+                "pi:coco_stale",
+                title="Coco stale active",
+                mtime=now - 80 * 3600,
+                live=True,
+                attention="working",
+            )
+            stale_pinned["scope"] = " CoCo "
+            stale_pinned["cwd"] = "/work/ordinary-project"
+            real = _sess("codex:real", title="Ordinary coding task", mtime=now - 20)
+            real["cwd"] = "/work/ordinary-project"
+
+            active, pinned = ingest.normalize_and_filter_sessions(
+                [new_coco, stale_pinned, real], now=now
+            )
+            self.assertEqual([s["key"] for s in active], ["codex:real"])
+            self.assertEqual(pinned, [])
+
+    def test_default_workspace_cwd_boundaries_and_basename_lookalikes(self) -> None:
+        now = 1_765_000_000.0
+        home = "/Users/dev"
+        coco_root = f"{home}/.local/state/corral/coco"
+        excluded = [
+            _sess("claude:new_exact", title="New Coco", mtime=now - 10, live=True),
+            _sess("claude:new_child", title="Coco child", mtime=now - 20, live=True),
+            _sess("pi:coco_tilde", title="Tilde Coco", mtime=now - 30),
+            _sess(
+                "pi:stale_pinned",
+                title="Stale Coco working",
+                mtime=now - 80 * 3600,
+                live=True,
+                attention="waiting",
+            ),
+        ]
+        excluded[0]["cwd"] = coco_root
+        excluded[1]["cwd"] = f"{coco_root}/nested/project/"
+        excluded[2]["cwd"] = "~/.local/state/corral/coco"
+        excluded[3]["project"] = "coco"
+        excluded[3]["cwd"] = f"{coco_root}/stale"
+
+        lookalikes = {
+            "claude:work_coco": "/work/coco",
+            "claude:coco_tools": "/Users/dev/Codes/coco-tools",
+            "claude:project_coco": "/Users/dev/Codes/coco",
+            "claude:coco_tools_state": f"{home}/.local/state/corral/coco-tools",
+            "claude:cocos_state": f"{home}/.local/state/corral/cocos",
+            "claude:coco_suffix": f"{coco_root}2",
+        }
+        raw = list(excluded)
+        for idx, (key, cwd) in enumerate(lookalikes.items()):
+            rec = _sess(key, title=f"Ordinary {idx}", mtime=now - 100 - idx, project="coco")
+            rec["cwd"] = cwd
+            raw.append(rec)
+
+        with mock.patch.dict(os.environ, {"HOME": home}, clear=True):
+            active, pinned = ingest.normalize_and_filter_sessions(raw, now=now)
+        self.assertEqual(set(s["key"] for s in active), set(lookalikes))
+        self.assertEqual(pinned, [])
+
+    def test_custom_state_roots_and_legacy_env_prefixes(self) -> None:
+        now = 1_765_000_000.0
+        cases = [
+            (
+                {"HOME": "/Users/dev", "CORRAL_COCO_DIR": "/custom/coco-root"},
+                "/custom/coco-root/sub",
+                "/custom/coco-root-other",
+            ),
+            (
+                {"HOME": "/Users/dev", "CORRAL_STATE_DIR": "/srv/corral-state"},
+                "/srv/corral-state/coco",
+                "/srv/corral-state/coco-tools",
+            ),
+            (
+                {"HOME": "/Users/dev", "XDG_STATE_HOME": "/xdg/state"},
+                "/xdg/state/corral/coco/nested",
+                "/xdg/state/corral/coco2",
+            ),
+            (
+                {"HOME": "/Users/dev", "PICKUP_COCO_DIR": "/legacy-pickup/coco"},
+                "/legacy-pickup/coco",
+                "/legacy-pickup/coco-tools",
+            ),
+            (
+                {"HOME": "/Users/dev", "SC_STATE_DIR": "/legacy-sc/state"},
+                "/legacy-sc/state/coco/sub",
+                "/legacy-sc/state/cocos",
+            ),
+        ]
+        for env, coco_cwd, lookalike_cwd in cases:
+            coco = _sess("claude:c", title="Custom Coco", mtime=now - 5, live=True)
+            coco["cwd"] = coco_cwd
+            lookalike = _sess("claude:lookalike", title="Ordinary task", mtime=now - 10)
+            lookalike["cwd"] = lookalike_cwd
+            with self.subTest(env=env):
+                with mock.patch.dict(os.environ, env, clear=True):
+                    active, pinned = ingest.normalize_and_filter_sessions([coco, lookalike], now=now)
+                self.assertEqual([s["key"] for s in active], ["claude:lookalike"])
+                self.assertEqual(pinned, [])
+
+    def test_symlinked_coco_root_uses_canonical_path_boundary(self) -> None:
+        now = 1_765_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            real_root = base / "real-coco"
+            real_root.mkdir()
+            alias_root = base / "alias-coco"
+            alias_root.symlink_to(real_root)
+            coco = _sess("claude:canon", title="Canonical Coco", mtime=now - 5)
+            coco["cwd"] = f"{real_root}/sub"
+            lookalike = _sess("claude:canon_tools", title="Lookalike", mtime=now - 10)
+            lookalike["cwd"] = f"{real_root}-tools"
+            env = {"HOME": "/Users/dev", "CORRAL_COCO_DIR": str(alias_root)}
+            with mock.patch.dict(os.environ, env, clear=True):
+                active, pinned = ingest.normalize_and_filter_sessions([coco, lookalike], now=now)
+            self.assertEqual([s["key"] for s in active], ["claude:canon_tools"])
+            self.assertEqual(pinned, [])
+
+    def test_host_injected_state_dir_keeps_default_coco_workspace_excluded(self) -> None:
+        now = 1_765_000_000.0
+        cases = [
+            (
+                {
+                    "HOME": "/Users/dev",
+                    "CORRAL_CONFIG_DIR": "/Users/dev/.config/corral",
+                    "CORRAL_STATE_DIR": "/Users/dev/.config/corral/state",
+                },
+                [
+                    ("claude:coco_tilde", "~/.local/state/corral/coco"),
+                    ("claude:coco_default_nested", "/Users/dev/.local/state/corral/coco/nested"),
+                    ("claude:coco_config_state", "/Users/dev/.config/corral/state/coco"),
+                ],
+                [
+                    ("claude:codes_coco", "/Users/dev/Codes/coco"),
+                    ("claude:work_coco", "/work/coco"),
+                    ("claude:default_tools", "/Users/dev/.local/state/corral/coco-tools"),
+                    ("claude:config_tools", "/Users/dev/.config/corral/state/coco-tools"),
+                ],
+            ),
+            (
+                {
+                    "HOME": "/Users/dev",
+                    "XDG_STATE_HOME": "/xdg/state",
+                    "CORRAL_CONFIG_DIR": "/Users/dev/.config/corral",
+                    "CORRAL_STATE_DIR": "/Users/dev/.config/corral/state",
+                },
+                [
+                    ("claude:coco_xdg_nested", "/xdg/state/corral/coco/nested"),
+                    ("claude:coco_config_state", "/Users/dev/.config/corral/state/coco"),
+                ],
+                [
+                    ("claude:codes_coco", "/Users/dev/Codes/coco"),
+                    ("claude:xdg_tools", "/xdg/state/corral/coco-tools"),
+                ],
+            ),
+        ]
+        for env, excluded_pairs, kept_pairs in cases:
+            raw = []
+            for idx, (key, cwd) in enumerate(excluded_pairs):
+                rec = _sess(key, title=f"Coco {idx}", mtime=now - 5 - idx, live=True)
+                rec["cwd"] = cwd
+                raw.append(rec)
+            for idx, (key, cwd) in enumerate(kept_pairs):
+                rec = _sess(key, title=f"Work {idx}", mtime=now - 50 - idx, project="coco")
+                rec["cwd"] = cwd
+                raw.append(rec)
+            with self.subTest(env=env):
+                with mock.patch.dict(os.environ, env, clear=True):
+                    active, pinned = ingest.normalize_and_filter_sessions(raw, now=now)
+                self.assertEqual({s["key"] for s in active}, {k for k, _ in kept_pairs})
+                self.assertEqual(pinned, [])
+
+    def test_explicit_coco_dir_overrides_host_injected_state_dir(self) -> None:
+        now = 1_765_000_000.0
+        env = {
+            "HOME": "/Users/dev",
+            "CORRAL_CONFIG_DIR": "/Users/dev/.config/corral",
+            "CORRAL_STATE_DIR": "/Users/dev/.config/corral/state",
+            "CORRAL_COCO_DIR": "/custom/coco-root",
+        }
+        coco_explicit = _sess("claude:explicit", title="Explicit Coco", mtime=now - 5, live=True)
+        coco_explicit["cwd"] = "/custom/coco-root/sub"
+        lookalike_explicit = _sess("claude:lookalike", title="Lookalike", mtime=now - 10)
+        lookalike_explicit["cwd"] = "/custom/coco-root-tools"
+        default_dir_not_matched = _sess("claude:other_root", title="Other root", mtime=now - 15)
+        default_dir_not_matched["cwd"] = "/Users/dev/.local/state/corral/coco"
+        with mock.patch.dict(os.environ, env, clear=True):
+            active, pinned = ingest.normalize_and_filter_sessions(
+                [coco_explicit, lookalike_explicit, default_dir_not_matched],
+                now=now,
+            )
+        self.assertEqual(
+            {s["key"] for s in active},
+            {"claude:lookalike", "claude:other_root"},
+        )
+        self.assertEqual(pinned, [])
+
+    def test_coco_sessions_skipped_before_llm_path_hint_and_fallback(self) -> None:
+        now = 1_765_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SmartlistStore(Path(tmp) / "smartlist")
+            state = store.load()
+            state["groups"]["grp_work"] = state_machine.make_group_record(
+                name="Work", desc="Work", now=now - 500
+            )
+            state["assignments"]["claude:anchor"] = {
+                "group_id": "grp_work",
+                "input_fp": "v1:anchor",
+                "title_state": "stable",
+                "source": "llm",
+                "pinned": False,
+                "assigned_at": now - 300,
+            }
+            store.save_direct(state, now=now - 300)
+
+            anchor = _sess("claude:anchor", title="Work task", mtime=now - 30, live=True)
+            anchor["cwd"] = "/work/coco"
+            coco_hint = _sess(
+                "claude:coco_hint",
+                title="Coco fallback title",
+                mtime=now - 1,
+                live=True,
+                title_state="fallback",
+                user_intent="Personal assistant conversation",
+            )
+            coco_hint["cwd"] = "/work/coco"
+            coco_hint["scope"] = "coco"
+            coco_stale = _sess(
+                "pi:coco_stale_pin",
+                title="Coco stale pinned",
+                mtime=now - 80 * 3600,
+                live=True,
+                attention="working",
+            )
+            coco_stale["cwd"] = "/Users/dev/.local/state/corral/coco"
+
+            calls: list[str] = []
+
+            def handler(track: str, _prompt: str) -> llm.LlmCallResult:
+                calls.append(track)
+                return llm.LlmCallResult(ok=True, parsed={}, model="fake")
+
+            env = {"HOME": "/Users/dev"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                engine = SmartlistEngine(
+                    store=store,
+                    transport=_ScriptedTransport(handler),
+                    session_fetcher=lambda: [anchor, coco_hint, coco_stale],
+                    title_loader=lambda: {},
+                    clock=lambda: now,
+                )
+                res = engine.refresh(force=True)
+
+            self.assertEqual(calls, [])
+            st = store.load()
+            self.assertNotIn("claude:coco_hint", st["assignments"])
+            self.assertNotIn("pi:coco_stale_pin", st["assignments"])
+            snapshot_keys = {
+                item["key"]
+                for section in res["snapshot"]["sections"]
+                for item in section["sessions"]
+            }
+            self.assertEqual(snapshot_keys, {"claude:anchor"})
+            self.assertEqual(res["snapshot"]["pinned_active"], [])
+            self.assertNotIn("claude:coco_hint", {s["key"] for s in res["snapshot"]["fallback_recent"]})
+
+
 class DynamicDomainAreaStateMachineTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -414,6 +687,187 @@ class DynamicDomainAreaStateMachineTests(unittest.TestCase):
         self.assertIn("Corral · Remote", seen_prompts[0])
         self.assertNotIn("Other", seen_prompts[0])
         self.assertEqual(self.store.load()["assignments"]["pi:old"]["group_id"], "grp_c1")
+
+    def test_sections_unify_other_dedup_sort_interleave_and_preserve_legacy(self) -> None:
+        import copy as _copy
+
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_a"] = state_machine.make_group_record(name="Alpha", desc="Alpha work", now=now - 500)
+        state["groups"]["grp_b"] = state_machine.make_group_record(name="Beta", desc="Beta work", now=now - 500)
+        state["group_order"] = ["grp_a", "grp_b"]
+        for key, gid, assigned_at in (
+            ("pi:a1", "grp_a", now - 300),
+            ("pi:a2", "grp_a", now - 290),
+            ("pi:b1", "grp_b", now - 280),
+        ):
+            state["assignments"][key] = {
+                "group_id": gid,
+                "input_fp": f"v1:{key.split(':')[1]}",
+                "title_state": "stable",
+                "source": "llm",
+                "pinned": False,
+                "assigned_at": assigned_at,
+            }
+        raw = [
+            _sess("pi:a1", title="Alpha one", mtime=now - 100, project="Alpha"),
+            _sess("pi:a2", title="Alpha two", mtime=now - 110, project="Alpha"),
+            _sess("pi:b1", title="Beta one", mtime=now - 300, project="Beta"),
+            _sess("pi:fb_old", title="Older other", mtime=now - 250, project="Misc"),
+            _sess("pi:fb_mid", title="Mid other", mtime=now - 200, project="Misc"),
+        ]
+        new_raw = _sess(
+            "claude:new",
+            title="New Session",
+            mtime=now - 150,
+            project="Fresh",
+            live=True,
+        )
+        new_raw["ref"] = "ref-new"
+        new_raw["user_intent"] = ""
+        new_raw["first_user_msg"] = ""
+        new_raw["last_user"] = ""
+        raw.append(new_raw)
+        active, pinned = ingest.normalize_and_filter_sessions(raw, now=now)
+
+        # Duplicate staging key appears in fallback with an older timestamp/ref; sections keep newest.
+        stale_dup = _copy.deepcopy(next(item for item in active if item["key"] == "claude:new"))
+        stale_dup["live"] = False
+        stale_dup["is_staging_new"] = False
+        stale_dup["title"] = "Stale duplicate"
+        stale_dup["ref"] = "ref-stale"
+        stale_dup["mtime"] = now - 400
+        stale_dup["effective_active_at"] = now - 400
+        active.append(stale_dup)
+
+        # Pinned duplicate overlaps a topic member and is older than every section; pinned still wins.
+        pinned_dup = _copy.deepcopy(next(item for item in active if item["key"] == "pi:a1"))
+        pinned_dup["ref"] = "ref-pinned"
+        pinned_dup["mtime"] = now - 500
+        pinned_dup["effective_active_at"] = now - 500
+        pinned.append(pinned_dup)
+
+        snap = state_machine.project_snapshot(state, active, pinned, now=now)
+        sections = snap["sections"]
+        self.assertEqual(
+            [section["kind"] for section in sections],
+            ["pinned_active", "topic", "other", "topic"],
+        )
+        self.assertEqual(sections[0]["id"], state_machine.PINNED_ACTIVE_SECTION_ID)
+        self.assertEqual(sections[1]["id"], "grp_a")
+        self.assertEqual(sections[2]["id"], state_machine.OTHER_SECTION_ID)
+        self.assertEqual(sections[3]["id"], "grp_b")
+        for section in sections:
+            self.assertEqual(set(section.keys()), {"id", "name", "sessions", "last_active_at", "kind"})
+
+        pinned_keys = [item["key"] for item in sections[0]["sessions"]]
+        self.assertEqual(pinned_keys, ["pi:a1"])
+        self.assertEqual(sections[0]["sessions"][0]["ref"], "ref-pinned")
+        self.assertEqual(sections[0]["last_active_at"], now - 500)
+        self.assertEqual([item["key"] for item in sections[1]["sessions"]], ["pi:a2"])
+        self.assertEqual(
+            [item["key"] for item in sections[2]["sessions"]],
+            ["claude:new", "pi:fb_mid", "pi:fb_old"],
+        )
+        self.assertEqual(sections[2]["sessions"][0]["ref"], "ref-new")
+        self.assertEqual(sections[2]["last_active_at"], now - 150)
+        self.assertEqual([item["key"] for item in sections[3]["sessions"]], ["pi:b1"])
+
+        all_section_keys = [item["key"] for section in sections for item in section["sessions"]]
+        self.assertEqual(len(all_section_keys), len(set(all_section_keys)))
+
+        # Legacy fields remain intact for old clients.
+        self.assertEqual([grp["id"] for grp in snap["groups"]], ["grp_a", "grp_b"])
+        self.assertIn("desc", snap["groups"][0])
+        self.assertEqual([item["key"] for item in snap["staging_new"]], ["claude:new"])
+        self.assertEqual(
+            [item["key"] for item in snap["fallback_recent"]],
+            ["pi:fb_mid", "pi:fb_old", "claude:new"],
+        )
+        self.assertEqual([item["key"] for item in snap["pinned_active"]], ["pi:a1"])
+
+    def test_sections_other_slot_stays_stable_until_rebase(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_a"] = state_machine.make_group_record(name="Alpha", desc="A", now=now - 500)
+        state["groups"]["grp_b"] = state_machine.make_group_record(name="Beta", desc="B", now=now - 500)
+        state["group_order"] = ["grp_a", "grp_b"]
+        for key, gid in (("pi:a1", "grp_a"), ("pi:b1", "grp_b")):
+            state["assignments"][key] = {
+                "group_id": gid,
+                "input_fp": f"v1:{key.split(':')[1]}",
+                "title_state": "stable",
+                "source": "llm",
+                "pinned": False,
+                "assigned_at": now - 300,
+            }
+
+        def sessions(fb_mtime: float, b_mtime: float) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            raw = [
+                _sess("pi:a1", title="Alpha task", mtime=now - 100, project="Alpha"),
+                _sess("pi:b1", title="Beta task", mtime=b_mtime, project="Beta"),
+                _sess("pi:fb1", title="Other task", mtime=fb_mtime, project="Misc"),
+            ]
+            return ingest.normalize_and_filter_sessions(raw, now=now)
+
+        active, pinned = sessions(now - 200, now - 300)
+        state_machine.sync_stable_order(state, active, now=now, pinned_active=pinned)
+        self.assertEqual(state["section_order"], ["grp_a", state_machine.OTHER_SECTION_ID, "grp_b"])
+        snap1 = state_machine.project_snapshot(state, active, pinned, now=now)
+        self.assertEqual(
+            [section["id"] for section in snap1["sections"]],
+            ["grp_a", state_machine.OTHER_SECTION_ID, "grp_b"],
+        )
+
+        # Ordinary background activity changes relative recency; Other keeps its established slot.
+        active2, pinned2 = sessions(now - 5, now - 20)
+        state_machine.sync_stable_order(state, active2, now=now, pinned_active=pinned2)
+        self.assertEqual(state["section_order"], ["grp_a", state_machine.OTHER_SECTION_ID, "grp_b"])
+        snap2 = state_machine.project_snapshot(state, active2, pinned2, now=now)
+        self.assertEqual(
+            [section["id"] for section in snap2["sections"]],
+            ["grp_a", state_machine.OTHER_SECTION_ID, "grp_b"],
+        )
+
+        # Explicit rebase reseeds topic and Other ordering by current recency.
+        state_machine.sync_stable_order(state, active2, now=now, pinned_active=pinned2, rebase=True)
+        self.assertEqual(state["group_order"], ["grp_b", "grp_a"])
+        self.assertEqual(
+            state["section_order"],
+            [state_machine.OTHER_SECTION_ID, "grp_b", "grp_a"],
+        )
+        snap3 = state_machine.project_snapshot(state, active2, pinned2, now=now)
+        self.assertEqual(
+            [section["id"] for section in snap3["sections"]],
+            [state_machine.OTHER_SECTION_ID, "grp_b", "grp_a"],
+        )
+
+    def test_empty_snapshot_emits_empty_sections_and_omits_empty_other(self) -> None:
+        now = self.clock.now
+        snap = state_machine.project_snapshot(self.store.load(), [], [], now=now)
+        self.assertEqual(snap["sections"], [])
+        self.assertEqual(snap["groups"], [])
+        self.assertEqual(snap["staging_new"], [])
+        self.assertEqual(snap["fallback_recent"], [])
+        self.assertEqual(snap["pinned_active"], [])
+
+        state = self.store.load()
+        state["groups"]["grp_a"] = state_machine.make_group_record(name="Alpha", desc="A", now=now - 100)
+        state["assignments"]["pi:a1"] = {
+            "group_id": "grp_a",
+            "input_fp": "v1:a1",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 100,
+        }
+        active, pinned = ingest.normalize_and_filter_sessions(
+            [_sess("pi:a1", title="Alpha task", mtime=now - 100, project="Alpha")],
+            now=now,
+        )
+        snap2 = state_machine.project_snapshot(state, active, pinned, now=now)
+        self.assertEqual([section["kind"] for section in snap2["sections"]], ["topic"])
+        self.assertEqual([section["id"] for section in snap2["sections"]], ["grp_a"])
 
 
 class LlmPipelineAndResilienceTests(unittest.TestCase):
@@ -779,6 +1233,115 @@ class RpcAndCliTests(unittest.TestCase):
         data = json.loads(buf3.getvalue())["data"]
         self.assertTrue(data["reset"])
         self.assertGreaterEqual(data["preserved_locks"], 2)
+
+    def test_rpc_empty_watch_and_refresh_emit_authoritative_sections(self) -> None:
+        now = self.clock.now
+        sessions: list[dict[str, Any]] = []
+        emitted: list[dict[str, Any]] = []
+        engine = SmartlistEngine(
+            store=self.store,
+            transport=_ScriptedTransport(
+                lambda _t, _p: llm.LlmCallResult(ok=False, error_reason="missing_config"),
+                available=False,
+            ),
+            session_fetcher=lambda: list(sessions),
+            title_loader=lambda: {},
+            clock=self.clock,
+        )
+        server = SmartlistRpcServer(engine, emit_fn=emitted.append, poll_interval_sec=10.0)
+        try:
+            snapshot = server.handle_request("smartlist.snapshot", {}, readonly=True)
+            self.assertEqual(snapshot["sections"], [])
+            watched = server.handle_request("smartlist.watch", {}, readonly=True)
+            self.assertEqual(watched["sections"], [])
+
+            sessions.append(_sess("pi:r1", title="Alpha task", mtime=now - 10, project="Alpha"))
+            refreshed = server.handle_request("smartlist.refresh", {"force": True}, readonly=False)
+            sections = refreshed["snapshot"]["sections"]
+            self.assertEqual([section["kind"] for section in sections], ["other"])
+            self.assertEqual(sections[0]["id"], state_machine.OTHER_SECTION_ID)
+            self.assertEqual([item["key"] for item in sections[0]["sessions"]], ["pi:r1"])
+            self.assertEqual(sections[0]["sessions"][0]["ref"], "pi:r1")
+            events = [
+                frame
+                for frame in emitted
+                if frame.get("event") is True and frame.get("channel") == "smartlist"
+            ]
+            self.assertTrue(events)
+            self.assertEqual(events[-1]["data"]["sections"][0]["kind"], "other")
+            self.assertEqual(events[-1]["data"]["sections"][0]["sessions"][0]["key"], "pi:r1")
+        finally:
+            server.stop()
+
+    def test_cli_tsv_honors_sections_including_empty_array(self) -> None:
+        def member(key: str, ref: str) -> dict[str, Any]:
+            return {
+                "key": key,
+                "ref": ref,
+                "title": key,
+                "runtime": key.split(":", 1)[0],
+                "mtime": 10.0,
+                "effective_active_at": 10.0,
+                "live": False,
+                "attention_kind": "none",
+                "project": "P",
+            }
+
+        snapshot = {
+            "revision": 9,
+            "groups": [
+                {
+                    "id": "grp_legacy",
+                    "name": "LegacyGroup",
+                    "parent_domain_name": "Parent",
+                    "sessions": [member("pi:legacy", "L")],
+                }
+            ],
+            "fallback_recent": [member("pi:legacy_fb", "LF")],
+            "pinned_active": [member("pi:legacy_pin", "LP")],
+            "sections": [
+                {
+                    "id": state_machine.PINNED_ACTIVE_SECTION_ID,
+                    "name": "Pinned Active",
+                    "kind": "pinned_active",
+                    "last_active_at": 1.0,
+                    "sessions": [member("pi:pinned", "P1")],
+                },
+                {
+                    "id": "grp_topic",
+                    "name": "Topic",
+                    "kind": "topic",
+                    "last_active_at": 2.0,
+                    "sessions": [member("pi:topic", "T1")],
+                },
+                {
+                    "id": state_machine.OTHER_SECTION_ID,
+                    "name": "Other",
+                    "kind": "other",
+                    "last_active_at": 3.0,
+                    "sessions": [member("pi:other1", "O1"), member("pi:other2", "O2")],
+                },
+            ],
+        }
+        output = cli._format_list_tsv(snapshot)
+        row_keys = [
+            line.split("\t")[3]
+            for line in output.splitlines()
+            if line and not line.startswith("#") and not line.startswith("group_id\t")
+        ]
+        self.assertEqual(row_keys, ["pi:pinned", "pi:topic", "pi:other1", "pi:other2"])
+        self.assertNotIn("pi:legacy", output)
+        self.assertIn("# revision=9 groups=1 fallback=2 pinned_active=1", output)
+
+        empty_snapshot = {**snapshot, "sections": []}
+        empty_output = cli._format_list_tsv(empty_snapshot)
+        empty_rows = [
+            line
+            for line in empty_output.splitlines()
+            if line and not line.startswith("#") and not line.startswith("group_id\t")
+        ]
+        self.assertEqual(empty_rows, [])
+        self.assertEqual(empty_output.splitlines()[-1], "# revision=9 groups=0 fallback=0 pinned_active=0")
 
 
 class PluginLifecycleAndRpcBridgeIntegrationTests(unittest.TestCase):
@@ -1440,6 +2003,74 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
         status_changed["groups"][0]["sessions"][0]["attention_kind"] = "unread"
         self.assertNotEqual(SmartlistRpcServer._snapshot_sig(base), SmartlistRpcServer._snapshot_sig(status_changed))
 
+    def test_rpc_snapshot_sig_tracks_sections_order_and_ignores_volatile_section_fields(self) -> None:
+        import copy as _copy
+
+        base = {
+            "schema_version": 1,
+            "revision": 5,
+            "generated_at": 1000.0,
+            "groups": [],
+            "staging_new": [],
+            "fallback_recent": [],
+            "pinned_active": [],
+            "sections": [
+                {
+                    "id": "grp_a",
+                    "name": "Alpha",
+                    "kind": "topic",
+                    "last_active_at": 900.0,
+                    "sessions": [
+                        {
+                            "key": "pi:1",
+                            "ref": "REF1",
+                            "title": "Fix",
+                            "mtime": 900.0,
+                            "effective_active_at": 900.0,
+                            "live": True,
+                            "attention_kind": "working",
+                        }
+                    ],
+                },
+                {
+                    "id": "__other__",
+                    "name": "Other",
+                    "kind": "other",
+                    "last_active_at": 800.0,
+                    "sessions": [
+                        {
+                            "key": "pi:2",
+                            "ref": "REF2",
+                            "title": "Loose",
+                            "mtime": 800.0,
+                            "effective_active_at": 800.0,
+                            "live": False,
+                            "attention_kind": "none",
+                        }
+                    ],
+                },
+            ],
+            "failure_state": {"reason": None},
+        }
+        ticked = _copy.deepcopy(base)
+        ticked["generated_at"] = 1010.0
+        ticked["sections"][0]["last_active_at"] = 1009.0
+        ticked["sections"][0]["sessions"][0]["mtime"] = 1009.0
+        self.assertEqual(SmartlistRpcServer._snapshot_sig(base), SmartlistRpcServer._snapshot_sig(ticked))
+
+        reordered = _copy.deepcopy(base)
+        reordered["sections"] = list(reversed(reordered["sections"]))
+        self.assertNotEqual(SmartlistRpcServer._snapshot_sig(base), SmartlistRpcServer._snapshot_sig(reordered))
+
+        ref_changed = _copy.deepcopy(base)
+        ref_changed["sections"][0]["sessions"][0]["ref"] = "REF-NEW"
+        self.assertNotEqual(SmartlistRpcServer._snapshot_sig(base), SmartlistRpcServer._snapshot_sig(ref_changed))
+
+        emptied = _copy.deepcopy(base)
+        emptied["sections"] = []
+        self.assertNotEqual(SmartlistRpcServer._snapshot_sig(base), SmartlistRpcServer._snapshot_sig(emptied))
+        self.assertEqual(SmartlistRpcServer._snapshot_sig(emptied), SmartlistRpcServer._snapshot_sig({**emptied, "generated_at": 1011.0}))
+
     def test_unambiguous_project_cwd_preplaces_new_live_session_without_staging_bounce(self) -> None:
         now = self.clock.now
         state = self.store.load()
@@ -1482,8 +2113,14 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
         snap = state_machine.project_snapshot(self.store.load(), norm_active, norm_pinned, now=now)
         self.assertEqual(snap["staging_new"], [])
         self.assertEqual([g["id"] for g in snap["groups"]], ["grp_cr", "grp_wf"])
+        self.assertEqual(
+            [(section["id"], section["kind"]) for section in snap["sections"]],
+            [("grp_cr", "topic"), ("grp_wf", "topic")],
+        )
         wf_group = snap["groups"][1]
         self.assertEqual([s["key"] for s in wf_group["sessions"]], ["claude:wf_new", "pi:wf1"])
+        wf_section = next(section for section in snap["sections"] if section["id"] == "grp_wf")
+        self.assertEqual([s["key"] for s in wf_section["sessions"]], ["claude:wf_new", "pi:wf1"])
 
     def test_idle_host_fallback_window_groups_weekend_sessions_when_36h_empty(self) -> None:
         now = self.clock.now

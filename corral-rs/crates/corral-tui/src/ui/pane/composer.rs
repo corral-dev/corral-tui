@@ -138,6 +138,16 @@ pub(super) fn render_chat_composer(
         if focused {
             app.hits.chat_composer_cursor = Some((prompt_x, inner.y));
         }
+        app.hits.chat_composer_hits.push(ChatComposerHit {
+            pane_idx: idx,
+            field,
+            inner,
+            text_x: prompt_x,
+            rows: vec![ChatComposerRowHit {
+                cells: Vec::new(),
+                end_byte: 0,
+            }],
+        });
     } else {
         let vis_h = inner.height as usize;
         let max_scroll = layout.lines.len().saturating_sub(vis_h);
@@ -157,6 +167,19 @@ pub(super) fn render_chat_composer(
             let right = if y == last_y { last_right } else { full_right };
             draw_str(buf, prompt_x, y, right, line_txt, plain_st);
         }
+        app.hits.chat_composer_hits.push(ChatComposerHit {
+            pane_idx: idx,
+            field,
+            inner,
+            text_x: prompt_x,
+            rows: layout
+                .row_hits
+                .iter()
+                .skip(scroll_top)
+                .take(vis_h)
+                .cloned()
+                .collect(),
+        });
         if focused {
             let cy = inner.y + layout.cursor_row.saturating_sub(scroll_top) as u16;
             let right = if cy == last_y { last_right } else { full_right };
@@ -189,10 +212,10 @@ pub(super) fn render_composer_completion_popup(
     let py = content_rect.y + content_rect.height - popup_h;
     let popup_rect = Rect::new(px, py, popup_w, popup_h);
     hits.chat_completion_popup = Some((popup_rect, comp.pane_idx));
-    let bg = pal.panel;
+    let bg = pal.surface;
     fill_rect(buf, popup_rect, pal.foreground, bg);
 
-    let border_st = CellStyle::plain(pal.primary, bg);
+    let border_st = CellStyle::plain(pal.rule, bg);
     let inner_w = popup_w.saturating_sub(2) as usize;
     let title = match comp.kind {
         crate::app::chat_features::CompletionKind::Skill => {
@@ -204,20 +227,43 @@ pub(super) fn render_composer_completion_popup(
     };
     let clipped_title = truncate_ellipsis(&title, inner_w.saturating_sub(2));
     let top_dash = inner_w.saturating_sub(clipped_title.width() + 1);
-    let top_line = format!("╭─{clipped_title}{}╮", "─".repeat(top_dash));
-    draw_str(buf, px, py, px + popup_w, &top_line, border_st);
+    let mut tx = draw_str(buf, px, py, px + popup_w, "╭─", border_st);
+    tx = draw_str(
+        buf,
+        tx,
+        py,
+        px + popup_w,
+        &clipped_title,
+        CellStyle::bold(pal.primary, bg),
+    );
+    draw_str(
+        buf,
+        tx,
+        py,
+        px + popup_w,
+        &format!("{}╮", "─".repeat(top_dash)),
+        border_st,
+    );
 
     let hint = " ↑↓ Select · Tab/Enter Insert · Esc Close ";
     let clipped_hint = truncate_ellipsis(hint, inner_w.saturating_sub(2));
     let bot_dash = inner_w.saturating_sub(clipped_hint.width() + 1);
-    let bot_line = format!("╰─{clipped_hint}{}╯", "─".repeat(bot_dash));
-    draw_str(
+    let mut bx = draw_str(buf, px, py + popup_h - 1, px + popup_w, "╰─", border_st);
+    bx = draw_str(
         buf,
-        px,
+        bx,
         py + popup_h - 1,
         px + popup_w,
-        &bot_line,
+        &clipped_hint,
         CellStyle::plain(pal.muted, bg),
+    );
+    draw_str(
+        buf,
+        bx,
+        py + popup_h - 1,
+        px + popup_w,
+        &format!("{}╯", "─".repeat(bot_dash)),
+        border_st,
     );
 
     let scroll_top = if comp.cursor >= visible_n {
@@ -240,14 +286,14 @@ pub(super) fn render_composer_completion_popup(
     {
         let ry = py + 1 + vi as u16;
         let selected = item_idx == comp.cursor;
-        let row_bg = if selected { pal.pane_active } else { bg };
+        let row_bg = if selected { pal.selection_bg } else { bg };
         draw_str(buf, px, ry, px + 1, "│", border_st);
         draw_str(buf, px + popup_w - 1, ry, px + popup_w, "│", border_st);
         fill_row(buf, px + 1, ry, popup_w - 2, pal.foreground, row_bg);
 
         let row_right = px + popup_w - 1;
         let mut cx = px + 1;
-        let lead = if selected { " ▸ " } else { "   " };
+        let lead = if selected { "▎ " } else { "  " };
         cx = draw_str(
             buf,
             cx,
@@ -269,7 +315,7 @@ pub(super) fn render_composer_completion_popup(
                     ry,
                     avail_right,
                     &b_str,
-                    CellStyle::plain(pal.muted, row_bg),
+                    CellStyle::plain(if selected { pal.soft } else { pal.muted }, row_bg),
                 );
                 avail_right = bx;
             }
@@ -277,7 +323,7 @@ pub(super) fn render_composer_completion_popup(
 
         let label = format!("{sigil}{}", item.name);
         let name_st = if selected {
-            CellStyle::bold(pal.background, pal.primary)
+            CellStyle::bold(pal.foreground, row_bg)
         } else {
             CellStyle::bold(pal.primary, row_bg)
         };
@@ -302,7 +348,7 @@ pub(super) fn render_composer_completion_popup(
                 ry,
                 avail_right,
                 &clipped_desc,
-                CellStyle::plain(pal.muted, row_bg),
+                CellStyle::plain(if selected { pal.soft } else { pal.muted }, row_bg),
             );
         }
 

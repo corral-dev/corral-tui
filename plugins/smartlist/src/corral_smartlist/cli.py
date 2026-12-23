@@ -28,14 +28,77 @@ def _emit_json(payload: dict[str, Any]) -> None:
 
 def _format_list_tsv(snapshot: dict[str, Any]) -> str:
     lines = ["group_id\tgroup_name\tparent_domain\tsession_key\truntime\tproject\tlive\tattention\ttitle"]
-    for grp in snapshot.get("groups") or []:
-        for sess in grp.get("sessions") or []:
+    if "sections" in snapshot:
+        sections = snapshot.get("sections") if isinstance(snapshot.get("sections"), list) else []
+        legacy_groups = {
+            str(grp.get("id")): grp
+            for grp in snapshot.get("groups") or []
+            if isinstance(grp, dict) and grp.get("id") is not None
+        }
+        for section in sections:
+            if not isinstance(section, dict):
+                continue
+            section_id = _tsv_cell(section.get("id"))
+            section_name = _tsv_cell(section.get("name"))
+            parent_name = ""
+            if section.get("kind") == "topic":
+                legacy = legacy_groups.get(str(section.get("id") or ""))
+                if isinstance(legacy, dict):
+                    parent_name = _tsv_cell(legacy.get("parent_domain_name") or "")
+            for sess in section.get("sessions") or []:
+                if not isinstance(sess, dict):
+                    continue
+                lines.append(
+                    "\t".join(
+                        (
+                            section_id,
+                            section_name,
+                            parent_name,
+                            _tsv_cell(sess.get("key")),
+                            _tsv_cell(sess.get("runtime")),
+                            _tsv_cell(sess.get("project")),
+                            "true" if sess.get("live") else "false",
+                            _tsv_cell(sess.get("attention_kind")),
+                            _tsv_cell(sess.get("title")),
+                        )
+                    )
+                )
+        group_count = sum(1 for section in sections if isinstance(section, dict) and section.get("kind") == "topic")
+        fallback_count = sum(
+            len(section.get("sessions") or [])
+            for section in sections
+            if isinstance(section, dict) and section.get("kind") == "other"
+        )
+        pinned_count = sum(
+            len(section.get("sessions") or [])
+            for section in sections
+            if isinstance(section, dict) and section.get("kind") == "pinned_active"
+        )
+    else:
+        for grp in snapshot.get("groups") or []:
+            for sess in grp.get("sessions") or []:
+                lines.append(
+                    "\t".join(
+                        (
+                            _tsv_cell(grp.get("id")),
+                            _tsv_cell(grp.get("name")),
+                            _tsv_cell(grp.get("parent_domain_name") or ""),
+                            _tsv_cell(sess.get("key")),
+                            _tsv_cell(sess.get("runtime")),
+                            _tsv_cell(sess.get("project")),
+                            "true" if sess.get("live") else "false",
+                            _tsv_cell(sess.get("attention_kind")),
+                            _tsv_cell(sess.get("title")),
+                        )
+                    )
+                )
+        for sess in snapshot.get("fallback_recent") or []:
             lines.append(
                 "\t".join(
                     (
-                        _tsv_cell(grp.get("id")),
-                        _tsv_cell(grp.get("name")),
-                        _tsv_cell(grp.get("parent_domain_name") or ""),
+                        "unassigned",
+                        "Recent / Uncategorized",
+                        "",
                         _tsv_cell(sess.get("key")),
                         _tsv_cell(sess.get("runtime")),
                         _tsv_cell(sess.get("project")),
@@ -45,26 +108,13 @@ def _format_list_tsv(snapshot: dict[str, Any]) -> str:
                     )
                 )
             )
-    for sess in snapshot.get("fallback_recent") or []:
-        lines.append(
-            "\t".join(
-                (
-                    "unassigned",
-                    "Recent / Uncategorized",
-                    "",
-                    _tsv_cell(sess.get("key")),
-                    _tsv_cell(sess.get("runtime")),
-                    _tsv_cell(sess.get("project")),
-                    "true" if sess.get("live") else "false",
-                    _tsv_cell(sess.get("attention_kind")),
-                    _tsv_cell(sess.get("title")),
-                )
-            )
-        )
+        group_count = len(snapshot.get("groups") or [])
+        fallback_count = len(snapshot.get("fallback_recent") or [])
+        pinned_count = len(snapshot.get("pinned_active") or [])
     lines.append(
-        f"# revision={snapshot.get('revision', 0)} groups={len(snapshot.get('groups') or [])} "
-        f"fallback={len(snapshot.get('fallback_recent') or [])} "
-        f"pinned_active={len(snapshot.get('pinned_active') or [])}"
+        f"# revision={snapshot.get('revision', 0)} groups={group_count} "
+        f"fallback={fallback_count} "
+        f"pinned_active={pinned_count}"
     )
     return "\n".join(lines)
 

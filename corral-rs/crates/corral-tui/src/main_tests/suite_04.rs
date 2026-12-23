@@ -87,6 +87,7 @@ fn smartlist_collapsed_header_renders_dominant_status_dot_and_hides_when_expande
             },
         ],
         fallback_recent: vec![],
+        sections: None,
         failure_state: None,
     };
     app.update(Action::SmartListSnapshot {
@@ -254,6 +255,7 @@ fn smartlist_sticky_dock_renders_rollup_dot_for_offscreen_expanded_group() {
             },
         ],
         fallback_recent: vec![],
+        sections: None,
         failure_state: None,
     };
     app.update(Action::SmartListSnapshot {
@@ -297,23 +299,28 @@ fn smartlist_sticky_dock_renders_rollup_dot_for_offscreen_expanded_group() {
         "bottom-docked stacked smart header must render its red rollup dot even when logically expanded"
     );
     assert_eq!(
-        buf.cell((rect.x + 1, rect.y)).unwrap().symbol(),
-        "▼",
-        "expanded bottom-docked sticky header must render a left-aligned ▼ triangle"
+        buf.cell((rect.x + 2, rect.y)).unwrap().symbol(),
+        "▾",
+        "expanded bottom-docked sticky header must render a left-aligned ▾ arrow"
+    );
+    assert_eq!(
+        buf.cell((rect.x, rect.y)).unwrap().bg,
+        app.palette.footer_bg,
+        "sticky anchor row must sit on recessed footer_bg chrome"
     );
     let bottom_row_text: String = (rect.x..(rect.x + rect.width))
         .map(|x| buf.cell((x, rect.y)).unwrap().symbol())
         .collect();
     assert!(
-        bottom_row_text.starts_with(" ▼ Bottom Red") && !bottom_row_text.contains('─'),
-        "expanded bottom sticky header must be left-aligned with ▼ and no centering rules, got: {bottom_row_text:?}"
+        bottom_row_text.starts_with("  ▾ Bottom Red") && bottom_row_text.contains('─'),
+        "expanded bottom sticky header must be left-aligned with ▾ and subtle rule, got: {bottom_row_text:?}"
     );
     assert!(
         bottom_row_text.trim_end().ends_with("● 2"),
         "bottom sticky header must keep rollup dot + count on the right, got: {bottom_row_text:?}"
     );
 
-    // Collapsing grp_bottom_red flips its sticky dock indicator to ▶ while preserving the dot.
+    // Collapsing grp_bottom_red flips its sticky dock indicator to ▸ while preserving the dot.
     app.smart_section_collapsed
         .insert("smart.group.grp_bottom_red".into(), true);
     app.rebuild_rows(None);
@@ -339,15 +346,15 @@ fn smartlist_sticky_dock_renders_rollup_dot_for_offscreen_expanded_group() {
         .map(|x| collapsed_buf.cell((x, collapsed_rect.y)).unwrap().symbol())
         .collect();
     assert!(
-        collapsed_row_text.starts_with(" ▶ Bottom Red") && !collapsed_row_text.contains('─'),
-        "collapsed bottom sticky header must render left-aligned ▶, got: {collapsed_row_text:?}"
+        collapsed_row_text.starts_with("  ▸ Bottom Red") && collapsed_row_text.contains('─'),
+        "collapsed bottom sticky header must render left-aligned ▸ with subtle rule, got: {collapsed_row_text:?}"
     );
     assert!(
         collapsed_row_text.trim_end().ends_with("● 2"),
         "collapsed bottom sticky header must keep rollup dot + count on the right, got: {collapsed_row_text:?}"
     );
 
-    // Restore expanded state and scroll down so grp_top1 docks at the top with ▼ + count.
+    // Restore expanded state and scroll down so grp_top1 docks at the top with ▾ + count.
     app.smart_section_collapsed
         .insert("smart.group.grp_bottom_red".into(), false);
     app.rebuild_rows(None);
@@ -375,8 +382,8 @@ fn smartlist_sticky_dock_renders_rollup_dot_for_offscreen_expanded_group() {
         .map(|x| top_buf.cell((x, top_rect.y)).unwrap().symbol())
         .collect();
     assert!(
-        top_row_text.starts_with(" ▼ Top One") && !top_row_text.contains('─'),
-        "expanded top sticky header must be left-aligned with ▼ triangle and no centering rules, got: {top_row_text:?}"
+        top_row_text.starts_with("  ▾ Top One") && top_row_text.contains('─'),
+        "expanded top sticky header must be left-aligned with ▾ arrow and subtle rule, got: {top_row_text:?}"
     );
     assert!(
         top_row_text.trim_end().ends_with(" 3"),
@@ -439,6 +446,7 @@ fn smartlist_stable_order_prevents_live_group_jumping_and_disables_pin() {
             },
         ],
         fallback_recent: vec![],
+        sections: None,
         failure_state: None,
     };
     app.update(Action::SmartListSnapshot {
@@ -785,6 +793,7 @@ fn smart_show_more_rolls_up_hidden_member_status_dot() {
                 ..Default::default()
             }],
             fallback_recent: vec![],
+            sections: None,
             failure_state: None,
         },
         refreshing: false,
@@ -849,6 +858,7 @@ fn smart_group_with_dotted_session_stays_calmly_collapsed_beyond_top_four() {
             pinned_active: vec![],
             groups,
             fallback_recent: vec![],
+            sections: None,
             failure_state: None,
         },
         refreshing: false,
@@ -953,6 +963,7 @@ fn smart_fallback_interleaves_by_recency_and_matches_apple_expansion_order() {
             pinned_active: vec![],
             groups: groups_case1,
             fallback_recent: vec![mk("codex:fb_hot", now - 20.0, true, "working")],
+            sections: None,
             failure_state: None,
         },
         refreshing: false,
@@ -997,6 +1008,7 @@ fn smart_fallback_interleaves_by_recency_and_matches_apple_expansion_order() {
             pinned_active: vec![],
             groups: groups_case2.clone(),
             fallback_recent: vec![mk("codex:fb_mid", now - 100.0, true, "none")],
+            sections: None,
             failure_state: None,
         },
         refreshing: false,
@@ -1025,6 +1037,7 @@ fn smart_fallback_interleaves_by_recency_and_matches_apple_expansion_order() {
             pinned_active: vec![],
             groups: groups_case2.clone(),
             fallback_recent: vec![mk("codex:fb_mid", now + 5.0, true, "working")],
+            sections: None,
             failure_state: None,
         },
         refreshing: false,
@@ -1048,6 +1061,7 @@ fn smart_fallback_interleaves_by_recency_and_matches_apple_expansion_order() {
             pinned_active: vec![],
             groups: groups_case2,
             fallback_recent: vec![mk("codex:fb_mid", now + 10.0, true, "working")],
+            sections: None,
             failure_state: None,
         },
         refreshing: false,
@@ -1075,6 +1089,7 @@ fn smart_fallback_interleaves_by_recency_and_matches_apple_expansion_order() {
             pinned_active: vec![],
             groups: mk_groups(&[now - 10.0, now - 20.0, now - 30.0, now - 40.0, now - 50.0]),
             fallback_recent: vec![mk("codex:fb_old", now - 900.0, false, "none")],
+            sections: None,
             failure_state: None,
         },
         refreshing: false,
@@ -1441,6 +1456,7 @@ fn smart_sidebar_animates_structural_changes_but_not_first_snapshot_or_content_u
         pinned_active: vec![],
         groups,
         fallback_recent: vec![],
+        sections: None,
         failure_state: None,
     };
     let group_a = |name: &str, members: &[String], last: f64| SmartListGroup {

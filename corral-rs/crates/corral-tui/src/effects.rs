@@ -126,9 +126,9 @@ pub(crate) fn execute_effects(
                 let ro = app.read_only;
                 tokio::task::spawn_blocking(move || {
                     let stamp = SessionConvStamp::from_session(&session);
-                    // Sample backing-file fingerprint before reading so any write landing
+                    // Sample per-session fingerprint before reading so any write landing
                     // mid-read is still detected on the next freshness check.
-                    let file_fp = data::conversation_file_fingerprint(&session);
+                    let file_fp = data::conversation_session_fingerprint(&session);
                     let (messages, prompts) = data::load_conversation_with_prompts(&session);
                     if !ro {
                         data::mark_session_read(&session.runtime, &session.id);
@@ -1294,6 +1294,44 @@ pub(crate) fn execute_effects(
                     }
                 });
             }
+            Effect::RenderChatImage(req) => {
+                let tx_img = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result =
+                        ui::pane::chat_image::load_and_render(&req).map(std::sync::Arc::new);
+                    let _ = tx_img.send(Action::ChatImageRendered {
+                        key: req.key,
+                        result,
+                    });
+                });
+            }
+            Effect::OpenExternalPath(path) => {
+                tokio::task::spawn_blocking(move || {
+                    #[cfg(target_os = "macos")]
+                    let mut cmd = {
+                        let mut c = std::process::Command::new("open");
+                        c.arg(&path);
+                        c
+                    };
+                    #[cfg(target_os = "windows")]
+                    let mut cmd = {
+                        let mut c = std::process::Command::new("cmd");
+                        c.args(["/C", "start", ""]).arg(&path);
+                        c
+                    };
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    let mut cmd = {
+                        let mut c = std::process::Command::new("xdg-open");
+                        c.arg(&path);
+                        c
+                    };
+                    let _ = cmd
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                });
+            }
             Effect::SaveScreenshot => {
                 let tx_s = tx.clone();
                 let (w, h) = crossterm::terminal::size().unwrap_or((120, 36));
@@ -1369,6 +1407,7 @@ pub(crate) fn execute_effects(
             Effect::SendChatMessage {
                 session,
                 tmux_name,
+                opt_id,
                 text,
                 attention_hint,
                 width,
@@ -1420,6 +1459,7 @@ pub(crate) fn execute_effects(
                         Err(e) => {
                             let _ = tx_c.send(Action::ChatSendFailed {
                                 key: session.key,
+                                opt_id,
                                 text,
                                 error: e,
                             });
@@ -1593,6 +1633,193 @@ pub(crate) fn execute_effects(
                         SidebarLayoutDb::default_db().set_show_agent_activity(show);
                     });
                 }
+            }
+            Effect::SetAutoCollapseCompletedTurns(collapse) => {
+                if !app.is_demo && !app.read_only {
+                    tokio::task::spawn_blocking(move || {
+                        SidebarLayoutDb::default_db().set_auto_collapse_completed_turns(collapse);
+                    });
+                }
+            }
+            Effect::LoadCocoState => {
+                if app.is_demo {
+                    continue;
+                }
+                let tx_c = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let coco_dir = corral_core::paths::coco_workspace_dir();
+                    let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
+                    let is_working =
+                        corral_core::coco_frontoffice::CocoTurnRegistry::global().is_working(tid);
+                    let summary =
+                        corral_core::coco_frontoffice::coco_summary_snapshot(&coco_dir, is_working);
+                    let items = corral_core::coco_frontoffice::project_coco_conversation(
+                        &coco_dir, tid, 120,
+                    )
+                    .map(|(v, _, _)| v)
+                    .unwrap_or_default();
+                    let messages: Vec<infra::data::ConversationMessage> = items
+                        .into_iter()
+                        .map(|ev| {
+                            infra::data::ConversationMessage::text_only(ev.role, ev.text, None)
+                        })
+                        .collect();
+                    let (latest_proactive_seq, latest_proactive_text) =
+                        corral_core::coco_timeline::CocoTimelineStore::open_in_dir(&coco_dir)
+                            .ok()
+                            .and_then(|tl| tl.latest_proactive_event(tid).ok().flatten())
+                            .map(|ev| (Some(ev.seq), Some(ev.text)))
+                            .unwrap_or((None, None));
+                    let _ = tx_c.send(Action::CocoSnapshotLoaded {
+                        summary,
+                        messages,
+                        latest_proactive_seq,
+                        latest_proactive_text,
+                    });
+                });
+            }
+            Effect::SendCocoMessage { text } => {
+                if app.is_demo {
+                    continue;
+                }
+                let tx_c = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let coco_dir = corral_core::paths::ensure_coco_workspace();
+                    let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
+                    let cancel =
+                        corral_core::coco_frontoffice::CocoTurnRegistry::global().begin(tid);
+                    let res = corral_core::coco_frontoffice::run_frontoffice_turn(
+                        &coco_dir,
+                        tid,
+                        &text,
+                        None,
+                        None,
+                        "tui",
+                        std::sync::Arc::clone(&cancel),
+                    );
+                    corral_core::coco_frontoffice::CocoTurnRegistry::global().finish(tid, &cancel);
+                    match res {
+                        Ok(_) => {
+                            let _ = tx_c.send(Action::CocoTurnFinished {
+                                ok: true,
+                                error: None,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx_c.send(Action::CocoTurnFinished {
+                                ok: false,
+                                error: Some(e.to_string()),
+                            });
+                        }
+                    }
+                });
+            }
+            Effect::CancelCocoTurn => {
+                let _ = corral_core::coco_frontoffice::CocoTurnRegistry::global()
+                    .cancel(corral_core::coco_timeline::DEFAULT_THREAD_ID);
+            }
+            Effect::MarkCocoRead => {
+                if app.is_demo || app.read_only {
+                    continue;
+                }
+                tokio::task::spawn_blocking(move || {
+                    let coco_dir = corral_core::paths::coco_workspace_dir();
+                    let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
+                    if let Ok(mut tl) =
+                        corral_core::coco_timeline::CocoTimelineStore::open_in_dir(&coco_dir)
+                    {
+                        if let Ok(Some(t)) = tl.get_thread(tid) {
+                            let _ = tl.mark_thread_read(tid, t.latest_seq);
+                        }
+                    }
+                });
+            }
+            Effect::LoadCocoMemory => {
+                let tx_c = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let coco_dir = corral_core::paths::coco_workspace_dir();
+                    match corral_core::coco_memory::CocoMemoryStore::open_in_dir(&coco_dir)
+                        .and_then(|s| {
+                            s.list(&corral_core::coco_memory::MemoryListFilter::default())
+                        }) {
+                        Ok(records) => {
+                            let _ = tx_c.send(Action::CocoMemoryLoaded {
+                                records,
+                                status: String::new(),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx_c.send(Action::CocoMemoryLoaded {
+                                records: Vec::new(),
+                                status: e.to_string(),
+                            });
+                        }
+                    }
+                });
+            }
+            Effect::DeleteCocoMemory(id) => {
+                let tx_c = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let coco_dir = corral_core::paths::coco_workspace_dir();
+                    let status =
+                        match corral_core::coco_memory::CocoMemoryStore::open_in_dir(&coco_dir)
+                            .and_then(|mut s| s.delete(&id, "tui"))
+                        {
+                            Ok(true) => format!("Removed {id}"),
+                            Ok(false) => format!("Not found: {id}"),
+                            Err(e) => e.to_string(),
+                        };
+                    let records = corral_core::coco_memory::CocoMemoryStore::open_in_dir(&coco_dir)
+                        .and_then(|s| {
+                            s.list(&corral_core::coco_memory::MemoryListFilter::default())
+                        })
+                        .unwrap_or_default();
+                    let _ = tx_c.send(Action::CocoMemoryLoaded { records, status });
+                });
+            }
+            Effect::LoadCocoJobs => {
+                let tx_c = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let coco_dir = corral_core::paths::coco_workspace_dir();
+                    let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
+                    match corral_core::coco_timeline::CocoTimelineStore::open_in_dir(&coco_dir)
+                        .and_then(|tl| tl.list_jobs(tid, false, 50))
+                    {
+                        Ok(jobs) => {
+                            let _ = tx_c.send(Action::CocoJobsLoaded {
+                                jobs,
+                                status: String::new(),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx_c.send(Action::CocoJobsLoaded {
+                                jobs: Vec::new(),
+                                status: e.to_string(),
+                            });
+                        }
+                    }
+                });
+            }
+            Effect::CancelCocoJob(job_id) => {
+                let tx_c = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let coco_dir = corral_core::paths::coco_workspace_dir();
+                    let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
+                    let status =
+                        match corral_core::coco_timeline::CocoTimelineStore::open_in_dir(&coco_dir)
+                            .and_then(|mut tl| {
+                                tl.finish_job(&job_id, "canceled", "Canceled from TUI.", "tui")
+                            }) {
+                            Ok(Some(_)) => format!("Canceled {job_id}"),
+                            Ok(None) => format!("Not found: {job_id}"),
+                            Err(e) => e.to_string(),
+                        };
+                    let jobs =
+                        corral_core::coco_timeline::CocoTimelineStore::open_in_dir(&coco_dir)
+                            .and_then(|tl| tl.list_jobs(tid, false, 50))
+                            .unwrap_or_default();
+                    let _ = tx_c.send(Action::CocoJobsLoaded { jobs, status });
+                });
             }
         }
     }

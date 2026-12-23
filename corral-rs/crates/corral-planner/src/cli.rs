@@ -3,6 +3,9 @@ use crate::schema::{E2eCase, PlanGraph};
 use crate::store::{PlanStore, RunStatus};
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
+use corral_core::model_profiles::{
+    load_effective_profiles, remove_user_profile, resolve_target, upsert_user_profile, ModelProfile,
+};
 use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
@@ -48,7 +51,7 @@ pub enum PlannerCommand {
         #[arg(long)]
         compact: bool,
     },
-    /// Inspect full plan snapshot (graph, spec, E2E cases, node run status)
+    /// Inspect full plan snapshot (graph, spec, E2E cases, node run status, session slots)
     Status {
         plan_id: String,
         #[arg(long)]
@@ -77,6 +80,8 @@ pub enum PlannerCommand {
         plan_id: String,
         node_id: String,
         #[arg(long)]
+        reset_session: bool,
+        #[arg(long)]
         run_now: bool,
         #[arg(long)]
         dry_run: bool,
@@ -87,10 +92,110 @@ pub enum PlannerCommand {
         #[arg(long)]
         compact: bool,
     },
+    /// Approve or reject a HITL gate node
+    Gate {
+        #[command(subcommand)]
+        action: GateAction,
+    },
+    /// Inspect or customize shared multi-dimensional model-specialty profiles
+    Models {
+        #[command(subcommand)]
+        action: ModelsAction,
+    },
     /// Update an E2E acceptance case status (used by independent verification/audit nodes)
     Case {
         #[command(subcommand)]
         action: CaseAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GateAction {
+    /// Approve a waiting HITL gate so downstream nodes unlock
+    Approve {
+        plan_id: String,
+        node_id: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        run_now: bool,
+        #[arg(long, default_value_t = 2)]
+        parallel: usize,
+        #[arg(long)]
+        no_worktree: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Reject a HITL gate with feedback and route back to producer (preserving session slot)
+    Reject {
+        plan_id: String,
+        node_id: String,
+        #[arg(long)]
+        note: String,
+        #[arg(long)]
+        run_now: bool,
+        #[arg(long, default_value_t = 2)]
+        parallel: usize,
+        #[arg(long)]
+        no_worktree: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelsAction {
+    /// List available model-specialty profiles (pass --all to include uninstalled/disabled)
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Create or override a user model-specialty profile
+    Set {
+        id: String,
+        #[arg(long)]
+        runtime: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long, default_value = "medium")]
+        cost_tier: String,
+        #[arg(long, default_value = "medium")]
+        speed_tier: String,
+        #[arg(long)]
+        disabled: bool,
+        #[arg(long, value_delimiter = ',')]
+        strengths: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        avoid_for: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        preconditions: Vec<String>,
+        #[arg(long, default_value = "")]
+        notes: String,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Remove a user override or custom profile by ID
+    Remove {
+        id: String,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Resolve a natural-language capability hint to an installed runtime/model target
+    Resolve {
+        #[arg(long)]
+        hint: String,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        compact: bool,
     },
 }
 
@@ -185,13 +290,14 @@ pub fn execute_command(store: &PlanStore, command: PlannerCommand) -> Result<Str
         PlannerCommand::Rerun {
             plan_id,
             node_id,
+            reset_session,
             run_now,
             dry_run,
             parallel,
             no_worktree,
             compact,
         } => {
-            let reset_nodes = store.reset_from_node(&plan_id, &node_id)?;
+            let reset_nodes = store.reset_from_node(&plan_id, &node_id, reset_session)?;
             if run_now {
                 let outcome = run_plan_sync(
                     store,
@@ -214,6 +320,139 @@ pub fn execute_command(store: &PlanStore, command: PlannerCommand) -> Result<Str
                 )
             }
         }
+        PlannerCommand::Gate { action } => match action {
+            GateAction::Approve {
+                plan_id,
+                node_id,
+                note,
+                run_now,
+                parallel,
+                no_worktree,
+                compact,
+            } => {
+                let gate = store.approve_gate(&plan_id, &node_id, note.as_deref())?;
+                if run_now {
+                    let outcome = run_plan_sync(
+                        store,
+                        &plan_id,
+                        &RunOptions {
+                            max_parallel: parallel.clamp(1, 8),
+                            use_worktree: !no_worktree,
+                            ..RunOptions::default()
+                        },
+                    )?;
+                    render_json(
+                        &json!({ "ok": true, "data": { "gate": gate, "outcome": outcome } }),
+                        compact,
+                    )
+                } else {
+                    render_json(&json!({ "ok": true, "data": { "gate": gate } }), compact)
+                }
+            }
+            GateAction::Reject {
+                plan_id,
+                node_id,
+                note,
+                run_now,
+                parallel,
+                no_worktree,
+                compact,
+            } => {
+                let reset_nodes = store.reject_gate(&plan_id, &node_id, &note)?;
+                if run_now {
+                    let outcome = run_plan_sync(
+                        store,
+                        &plan_id,
+                        &RunOptions {
+                            max_parallel: parallel.clamp(1, 8),
+                            use_worktree: !no_worktree,
+                            ..RunOptions::default()
+                        },
+                    )?;
+                    render_json(
+                        &json!({ "ok": true, "data": { "reset_nodes": reset_nodes, "outcome": outcome } }),
+                        compact,
+                    )
+                } else {
+                    render_json(
+                        &json!({ "ok": true, "data": { "plan_id": plan_id, "node_id": node_id, "reset_nodes": reset_nodes } }),
+                        compact,
+                    )
+                }
+            }
+        },
+        PlannerCommand::Models { action } => match action {
+            ModelsAction::List { all, compact } => {
+                let profiles = load_effective_profiles(None, None, all)?;
+                render_json(
+                    &json!({ "ok": true, "data": { "profiles": profiles } }),
+                    compact,
+                )
+            }
+            ModelsAction::Set {
+                id,
+                runtime,
+                model,
+                effort,
+                cost_tier,
+                speed_tier,
+                disabled,
+                strengths,
+                avoid_for,
+                preconditions,
+                notes,
+                compact,
+            } => {
+                let saved = upsert_user_profile(
+                    None,
+                    ModelProfile {
+                        id,
+                        runtime,
+                        model,
+                        effort,
+                        cost_tier,
+                        speed_tier,
+                        enabled: !disabled,
+                        strengths,
+                        avoid_for,
+                        preconditions,
+                        notes,
+                    },
+                )?;
+                render_json(
+                    &json!({ "ok": true, "data": { "profile": saved } }),
+                    compact,
+                )
+            }
+            ModelsAction::Remove { id, compact } => {
+                let removed = remove_user_profile(None, &id)?;
+                render_json(
+                    &json!({ "ok": true, "data": { "id": id, "removed": removed } }),
+                    compact,
+                )
+            }
+            ModelsAction::Resolve {
+                hint,
+                runtime,
+                model,
+                effort,
+                compact,
+            } => {
+                let profiles = load_effective_profiles(None, None, false)?;
+                let target = resolve_target(
+                    runtime.as_deref(),
+                    model.as_deref(),
+                    effort.as_deref(),
+                    Some(hint.as_str()),
+                    None,
+                    &profiles,
+                );
+                render_json(
+                    &json!({ "ok": true, "data": { "target": target } }),
+                    compact,
+                )
+            }
+        },
         PlannerCommand::Case { action } => match action {
             CaseAction::Pass {
                 plan_id,

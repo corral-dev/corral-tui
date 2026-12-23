@@ -882,7 +882,8 @@ impl SubscriptionHub {
 
     /// Broadcasts an immediate user echo + provisional `working` hint after `input.text(submit=true)`.
     pub fn broadcast_session_input_echo(&self, key: &str, text: &str, command_id: Option<&str>) {
-        let trimmed = text.trim();
+        let normalized = corral_core::chat_projection::normalize_chat_line_endings(text);
+        let trimmed = normalized.trim();
         if trimmed.is_empty() {
             return;
         }

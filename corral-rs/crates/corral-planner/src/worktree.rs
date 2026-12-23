@@ -37,14 +37,32 @@ pub fn is_git_repo(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOutcome {
+    Merged,
+    Conflict {
+        conflicted_files: Vec<String>,
+        stderr: String,
+    },
+}
+
 pub fn create_worktree(
     repo_path: &Path,
     worktrees_root: &Path,
     plan_id: &str,
     node_id: &str,
 ) -> Result<WorktreeHandle> {
+    create_worktree_for_key(repo_path, worktrees_root, plan_id, node_id)
+}
+
+pub fn create_worktree_for_key(
+    repo_path: &Path,
+    worktrees_root: &Path,
+    plan_id: &str,
+    key_slug: &str,
+) -> Result<WorktreeHandle> {
     std::fs::create_dir_all(worktrees_root)?;
-    let safe_node: String = node_id
+    let safe_key: String = key_slug
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' {
@@ -54,8 +72,8 @@ pub fn create_worktree(
             }
         })
         .collect();
-    let branch = format!("corral-plan/{}/{}", plan_id, safe_node);
-    let wt_path = worktrees_root.join(format!("{}-{}", plan_id, safe_node));
+    let branch = format!("corral-plan/{}/{}", plan_id, safe_key);
+    let wt_path = worktrees_root.join(format!("{}-{}", plan_id, safe_key));
     if wt_path.exists() {
         let _ = remove_worktree(repo_path, &wt_path, &branch);
     }
@@ -78,8 +96,9 @@ pub fn create_worktree(
     })
 }
 
-pub fn merge_and_cleanup(handle: &WorktreeHandle) -> Result<()> {
-    // Auto-commit any uncommitted edits left by the isolated node session before merging/cleanup.
+/// Auto-commits any uncommitted edits left in the worktree and returns whether
+/// the branch has commits ahead of `repo_path`'s `HEAD`.
+pub fn commit_worktree_changes(handle: &WorktreeHandle) -> Result<bool> {
     let status = git_cmd(&handle.worktree_path)
         .args(["status", "--porcelain"])
         .output()
@@ -131,7 +150,6 @@ pub fn merge_and_cleanup(handle: &WorktreeHandle) -> Result<()> {
         }
     }
 
-    // Only merge if the worktree branch has commits ahead of HEAD
     let ahead = git_cmd(&handle.repo_path)
         .args(["rev-list", "--count", &format!("HEAD..{}", handle.branch)])
         .output()
@@ -140,24 +158,86 @@ pub fn merge_and_cleanup(handle: &WorktreeHandle) -> Result<()> {
         .trim()
         .parse()
         .unwrap_or(0);
-    if count > 0 {
-        let merge = git_cmd(&handle.repo_path)
-            .args(["merge", "--no-ff", "--no-edit", &handle.branch])
-            .output()
-            .context("failed to merge worktree branch")?;
-        if !merge.status.success() {
-            let _ = git_cmd(&handle.repo_path)
-                .args(["merge", "--abort"])
-                .output();
+    Ok(count > 0)
+}
+
+/// Commits any pending worktree edits and attempts a clean `--no-ff` merge into
+/// `repo_path`'s current `HEAD`. On conflict, aborts ONLY the merge in `repo_path`
+/// and preserves the worktree and branch intact so the initiating agent can fuse them.
+pub fn try_merge_into_main(handle: &WorktreeHandle) -> Result<MergeOutcome> {
+    if !commit_worktree_changes(handle)? {
+        return Ok(MergeOutcome::Merged);
+    }
+
+    let merge = git_cmd(&handle.repo_path)
+        .args(["merge", "--no-ff", "--no-edit", &handle.branch])
+        .output()
+        .context("failed to merge worktree branch")?;
+    if merge.status.success() {
+        return Ok(MergeOutcome::Merged);
+    }
+
+    let conflict_out = git_cmd(&handle.repo_path)
+        .args(["diff", "--name-only", "--diff-filter=U"])
+        .output()
+        .ok();
+    let conflicted_files = conflict_out
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&merge.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&merge.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+
+    // Abort only the incomplete merge in the main repository; never delete the worktree/branch.
+    let _ = git_cmd(&handle.repo_path)
+        .args(["merge", "--abort"])
+        .output();
+
+    Ok(MergeOutcome::Conflict {
+        conflicted_files,
+        stderr: detail,
+    })
+}
+
+pub fn is_branch_merged(repo_path: &Path, branch: &str) -> bool {
+    git_cmd(repo_path)
+        .args(["merge-base", "--is-ancestor", branch, "HEAD"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn merge_and_cleanup(handle: &WorktreeHandle) -> Result<()> {
+    match try_merge_into_main(handle)? {
+        MergeOutcome::Merged => {
+            remove_worktree(&handle.repo_path, &handle.worktree_path, &handle.branch)?;
+            Ok(())
+        }
+        MergeOutcome::Conflict {
+            conflicted_files,
+            stderr,
+        } => {
+            let files = if conflicted_files.is_empty() {
+                "(unknown)".to_string()
+            } else {
+                conflicted_files.join(", ")
+            };
             bail!(
-                "git merge conflict for branch '{}': {}",
+                "git merge conflict for branch '{}' (worktree preserved at '{}', files: {}): {}",
                 handle.branch,
-                String::from_utf8_lossy(&merge.stderr)
+                handle.worktree_path.display(),
+                files,
+                stderr
             );
         }
     }
-    remove_worktree(&handle.repo_path, &handle.worktree_path, &handle.branch)?;
-    Ok(())
 }
 
 pub fn remove_worktree(repo_path: &Path, worktree_path: &Path, branch: &str) -> Result<()> {

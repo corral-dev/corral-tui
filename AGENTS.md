@@ -1,98 +1,121 @@
 <!-- managed:inherited-agents:start -->
-<!-- source: ~/Codes/Corral/AGENTS.md -->
-# Corral
+<!-- source: ~/.gemini/AGENTS.md -->
+<!-- managed-by: agentsync overlay="antigravity" part=1 -->
+# Global Agent Specification
 
-终端会话接力 CLI，支持跨 Claude Code / Codex / OpenCode / Cursor / Pi / Antigravity 会话恢复与接力（Kimi 兼容实现 dormant：保留、不维护、无界面入口）。
+## Document index
 
-通用工程规范：[Swift 规范](~/Codes/_standards/swift.md) · [Go 规范](~/Codes/_standards/go.md) · [Python 规范](~/Codes/_standards/python.md)（脚本与 Python 插件）
+Read the documents relevant to the current task before deciding or changing behavior; each entry is authoritative for its own contents. Relative `docs/` links resolve under `~/.config/agentsync/`.
 
-## 文档导航
+| Document | Contents |
+|---|---|
+| [TROUBLESHOOTING_INDEX.md](docs/troubleshooting/TROUBLESHOOTING_INDEX.md) | Dated symptom-to-diagnosis records: infrastructure, agent tooling, clients. |
+| [CLIENT_UI_INDEX.md](docs/CLIENT_UI_INDEX.md) | Cross-platform UI standards: design, interaction cost, motion, curvature, web/terminal, offline-first, display metadata, Chrome extensions, widgets. |
+| [MACOS_APP_INDEX.md](docs/MACOS_APP_INDEX.md) | macOS app runtime: lifecycle, menu bar, windows, config/Keychain, async UI state, paste, capture, process safety, memory. |
+| [INFRA_NETWORK_INDEX.md](docs/INFRA_NETWORK_INDEX.md) | Nodes, proxies, DNS/TLS, alerts, fleet security, home gateway, Mac proxy/capacity/storage, leak gate. |
+| [AGENT_TOOLING_INDEX.md](docs/AGENT_TOOLING_INDEX.md) | Agent toolchain: browser, CLI/MCP/ACP, parallel coordination, runtime/GUI testing, environment, config, sessions, usage audit, LLM gateway, skills. |
+| [WORKSPACE_DELIVERY_INDEX.md](docs/WORKSPACE_DELIVERY_INDEX.md) | Workspace/Git, language standards, frontend build, reuse, data integrity, auth, service delivery, release train, publishing, App Store, payments. |
+| [OPEN_WEBUI_GUIDE.md](docs/OPEN_WEBUI_GUIDE.md) | `chat.caozc.com`: deployment, OIDC, model allowlist, MCP servers, RAG state, load path and ops. |
+| [PERSONAL_READING_GUIDE.md](docs/PERSONAL_READING_GUIDE.md) | Book sourcing, private shelf, Android reader and [APK release](docs/PRIVATE_EBOOK_SHELF_APK_PUBLISH_GUIDE.md), WeRead shelf, notes. |
+| [PERSONAL_PHOTO_WORKFLOW_GUIDE.md](docs/PERSONAL_PHOTO_WORKFLOW_GUIDE.md) | Photo organizing and dedup via `photoctl`, library state, native culling app. |
+| [PERSONAL_FILE_ORGANIZATION_GUIDE.md](docs/PERSONAL_FILE_ORGANIZATION_GUIDE.md) | Local/external disk archive structure, keep/delete/archive criteria, sensitive files. |
+| [Apple client index](~/Codes/_standards/workspace-docs/swift-docs/README.md) | Apple client routing: iOS/macOS baselines, settings/overlays, Liquid Glass, AppKit/UIKit recipes, permissions, signing, profiling. |
 
-Read only the relevant section (via TOC/anchor) of documents whose described content applies before deciding or changing behavior; do not read 200+ KB knowledge bases end-to-end for localized fixes.
+## Scope and document ownership
 
-- [Agent workflow](~/Codes/Corral/cli/docs/AGENT_WORKFLOW_GUIDE.md): Readiness, resource ownership, resumable delivery and checkpoints.
-- [Corral workflow orchestration](~/Codes/Corral/cli/docs/design/CORRAL_WORKFLOW_DESIGN.md): **Removed** workflow direction (plugin + Mac DAG UI deleted 2026-12-14), Skill-style capability-to-model index, and sleep-time memory pivot notes.
-- [Corral plan runner](~/Codes/Corral/cli/docs/design/CORRAL_PLAN_RUNNER_DESIGN.md): Upfront general-purpose planning (`corral planner`), dynamic role DAG, Anthropic-style JSON E2E acceptance cases, Rust control plane (`corral-planner` + `planner.*` RPC), and embedded responsive `WKWebView` (Mac + iPhone, consuming `@caozc/grove-dag-canvas`).
-- [Plugin architecture & core decoupling](~/Codes/Corral/cli/docs/design/PLUGIN_ARCHITECTURE_DESIGN.md): External plugin model (`plugin.json`, `corral plugin`, Homebrew-safe storage), Core extension contracts, client UI and `plugin.*` RPC.
-- [Smart session list plugin](~/Codes/Corral/cli/docs/design/SMART_SESSION_LIST_DESIGN.md): `smartlist` external plugin backend, dynamic domain areas with hysteresis, three-tier LLM pipeline and `smartlist.*` stdio RPC.
-- [Product task routing](~/Codes/Corral/cli/docs/PROJECT_TASK_ROUTING_GUIDE.md): Cross-component preconditions and investigation routes.
-- [Release runbook](~/Codes/Corral/cli/docs/RELEASE_RUNBOOK.md): One-command CLI, Mac and iPhone releases: scope, gates, failure recovery and private config.
-- [CLI instructions](~/Codes/Corral/cli/AGENTS.md): Terminal UI, runtime integration, local development and CLI delivery.
-- [Local state ownership](~/Codes/Corral/cli/docs/LOCAL_STATE_OWNERSHIP.md): Single-writer ownership table and SQLite WAL / `busy_timeout` conventions for local cache/control files.
-- [Agent recall search engine](~/Codes/Corral/cli/docs/design/AGENT_RECALL_SEARCH_DESIGN.md): Local-first hybrid (CJK+Code FTS5 BM25 + `model2vec-rs` int8 vectors) agent session recall (`corral recall`), Turn-Pair chunking, pitfall boosting and `agent-search-v1.sqlite3`.
-- [Apple instructions](~/Codes/Corral/apple/AGENTS.md): Shared iPhone/Mac client, native UI, signing and device delivery.
-- [App Store checklist](~/Codes/Corral/docs/APP_STORE_CHECKLIST.md): iOS & Mac App Store readiness, CorralMacStore sandbox target, privacy manifest and review prep.
-- [Relay instructions](~/Codes/Corral/relay/AGENTS.md): Encrypted relay service, APNs and self-hosting.
-- [Public presentation](~/Codes/Corral/cli/docs/PUBLIC_PRESENTATION_GUIDE.md): Approved identity, brand assets and sanitized captures.
-- [Independent UI annotation](~/Codes/_standards/workspace-docs/IOS_UI_ANNOTATION_COMPONENT_DESIGN.md): Independent EditHere core and optional Corral adapter boundary.
-- [Remote protocol](~/Codes/Corral/cli/docs/REMOTE_KNOWLEDGE_BASE.md): Pairing, relay/security boundaries, message delivery and multi-runtime acceptance.
-- [Mobile data plane](~/Codes/Corral/cli/docs/design/MOBILE_REMOTE_DATA_PLANE_DESIGN.md): History loading, live data isolation, chat streaming, question state and reconnect recovery.
-- [Managed session identity](~/Codes/Corral/cli/docs/design/PI_SESSION_IDENTITY_EXTENSION_DESIGN.md): Pi/Codex ownership, claims, plugins and legacy migration.
-- [Completion notifications](~/Codes/Corral/cli/docs/design/AGENT_COMPLETION_NOTIFICATIONS_DESIGN.md): Completed/interrupted evidence, preferences/sounds, deduplication and delivery.
-- [Coco personal assistant](~/Codes/Corral/apple/docs/design/PERSONAL_AGENT_PROACTIVE_COMMUNICATION.md): Coco full-autonomy architecture, single-thread/multi-loop timeline, daemon proactive triage & push, shared memory, legacy retirement, and Mac/iPhone/MAS parity.
-- [Activity card (agentflex)](~/Codes/Corral/cli/docs/design/SHAREABLE_WRAP_CARD_DESIGN.md): `corral wrap` history, owner decisions, standalone agentflex card (npx/Rust/SeshKit/Windows) and `corral flex`.
-- [Historical multi-agent report](~/Codes/Corral/docs/2026-08-16-多助手会话专项汇报.md): Single-day archive, not current behavior authority.
-- [UI change-request adapter](~/Codes/Corral/docs/design/IOS_UI_CHANGE_REQUEST_DESIGN.md): Corral's optional adapter for independent UI annotation.
+Governs cross-project behavior: product knowledge in product `docs/`, shared standards in `_standards/workspace-docs/`, AgentSync source in `~/.config/agentsync/`.
 
-## 组件一览
+Never use runtime built-in or auto memory (Claude Code `memory/`, `MEMORY.md`, `autoMemoryEnabled` stays `false`): durable knowledge lives only in owning docs or skills (owner correction 2026-11-01). Repo docs and skills carry no usernames in absolute home paths and no private/overlay addresses (even in private repos): use repo-relative or `~/` paths and public hostnames/SSH aliases; private addresses belong only in AgentSync infrastructure guides.
 
-| 目录 | 技术栈 | 状态 |
-|---|---|---|
-| `cli/` | Rust（`corral-rs` 单一 Workspace，含 TUI/Daemon/Remote/CLI） | 活跃 |
-| `apple/` | SwiftUI | 活跃 |
-| `relay/` | Go | 活跃（零知识中继 + APNs）Remote：`ssh://git@forgejo.caozc.top:2222/Max/corral-relay.git` |
+## User authorization and questions
 
-## SeshKit and Corral ownership
+- Act only on explicit instructions, approval, agreed tasks, or the [Pi GPT defect-report exception](docs/AGENT_CONFIGURATION_GUIDE.md#gpt-only-conversational-guidance-owner-request). Informational questions get answers without edits and do not pause agreed work.
+- Ask only about product direction, feature tradeoffs or technical design. When a detail parameter can be exposed as a configurable setting or helper, implement it with sensible defaults instead of pausing for confirmation. Tests, builds, restarts, doc updates, commits, pushes and verified publication/release need no confirmation (project docs cannot add approval for them). Confirm irreversible user-data handling or third-party effects; code publication and release are excluded.
+- After completing an inserted side-task or self-critique, automatically resume the active main task without waiting for a nudge. If 2 consecutive build/fix attempts fail to resolve the same user-visible symptom, stop patching, identify the violated state/geometry invariant, and write a minimal real-path reproduction before editing again.
+- Verify assumptions before offering choices. A rule's scope and exceptions survive casual examples, tool suggestions or frustration; only an explicit request changes global policy. Keep implementation within the requested outcome and necessary dependencies (a general UI standard authorizes no unrelated controls or product states); resolve explicit owner corrections in the owning doc first, asking only if a material conflict remains.
+- Treat work standards, acceptance criteria and workflow preferences as cross-project defaults unless explicitly scoped. Concrete feature or fix requests and permissions stay within the current request; a global standard does not authorize unrelated changes.
 
-- Before changing session behavior, identify the owning layer; a symptom in Corral does not make it Corral-owned.
-- **SeshKit (`~/Codes/SeshKit`) owns native history & session semantics:** runtime formats, session/message extraction, real timestamps, native completion/error evidence, normalized schemas, projections and incremental readers. Fix upstream with tests; never duplicate in Corral or Apple clients.
-- **Corral owns product behavior:** target selection, launch/resume/handoff policy, managed-session claims, hosting, titles, attention/notification policy, product caches, remote transport, and client UI/filtering/grouping. Generic launch/input/lifecycle/durable execution extracts to `~/Codes/SeshCtl` via explicit host adapters ([delegation design](~/Codes/Corral/cli/docs/design/AGENT_SESSION_DELEGATION_DESIGN.md#reusable-control-extraction-and-acp-owner-approved-2026-10-30)). Consume SeshKit's normalized evidence; never add a second parser/executor.
-- Keep dependency direction **Corral → SeshKit** (never reverse); Corral's allowlist does not narrow SeshKit's runtime support.
-- Upstream fix flow: publish versioned SeshKit artifact, update Corral pin, invalidate derived caches via provider version, verify host + clients ([session scanning KB](~/Codes/Corral/cli/docs/SESSION_SCANNING_KNOWLEDGE_BASE.md)).
+## Language and communication
 
-## 领域地图
+Speak natural Chinese to a product and architecture decision-maker: outcome, value, time, cost, risk, and implementation detail on request or when necessary. Use familiar names, preferring the user's wording; no subtitles, jargon, puns or brand flourish. State the point directly; never use the “是 X，不是 Y” or “不是 X，而是 Y” sentence templates.
 
-<!-- 覆盖度复核基线：2026-12-05 · 纯 Rust 单一 Workspace（corral-rs）+ SwiftUI（apple）+ Go（relay） -->
+Code comments, logs, diagnostics and new/rewritten docs are English by default; leave existing Chinese passages alone unless editing or translating them. Public repos also provide a complete `README.zh-CN.md`.
 
-| 领域 | 入口锚点 |
-|------|---------|
-| 终端界面（TUI） | `cli/corral-rs/crates/corral-tui/src/{main.rs,app/,ui/,core/,infra/}` |
-| 会话关注状态与布局 | `cli/corral-rs/crates/corral-core/src/{attention.rs,layout.rs,snapshot.rs}` · `cli/docs/LOCAL_STATE_OWNERSHIP.md` |
-| 会话全文搜索 | `cli/corral-rs/crates/corral-core/src/search.rs` · `cli/corral-rs/crates/corral-cli/src/queries.rs` |
-| 内嵌实时终端与 `tmux -C` | `cli/corral-rs/crates/corral-tmux/src/lib.rs` · `cli/corral-rs/crates/corral-tui/src/{infra/tmux.rs,core/vt.rs}` · `cli/corral-rs/crates/corral-remote/src/terminal.rs` |
-| 会话扫描与对话内容 | **真源 SeshKit**（`~/Codes/SeshKit` / `seshkit-core`）；`cli/corral-rs/crates/corral-core/src/scanner.rs` · `cli/corral-rs/crates/corral-daemon/src/lib.rs` · `cli/docs/SESSION_SCANNING_KNOWLEDGE_BASE.md` |
-| 跨助手接力与直启 | `cli/corral-rs/crates/corral-core/src/{handoff.rs,direct_launch.rs}` · `cli/corral-rs/crates/corral-cli/src/main.rs` |
-| 托管会话身份与控制 | `cli/corral-rs/crates/corral-core/src/{identity.rs,control.rs,a2a.rs}` · `cli/corral-rs/crates/corral-cli/src/runs.rs` · `cli/docs/design/PI_SESSION_IDENTITY_EXTENSION_DESIGN.md` |
-| 路径、缓存与标题补全 | `cli/corral-rs/crates/corral-core/src/paths.rs` · `cli/corral-rs/crates/corral-daemon/src/{titlegen.rs,reclaim.rs,push.rs}` |
-| 插件系统 | `cli/corral-rs/crates/corral-core/src/plugins.rs` · `cli/docs/design/PLUGIN_ARCHITECTURE_DESIGN.md` |
-| 手机远程接力（开发机侧） | `cli/corral-rs/crates/corral-remote/src/` · `cli/docs/REMOTE_KNOWLEDGE_BASE.md`（公开默认关中继、无维护者域名） |
-| Apple 客户端（iPhone + Mac） | `apple/` · `apple/AGENTS.md` · `apple/{Shared/,macOS/}` · `apple/docs/UI_DESIGN_KNOWLEDGE_BASE.md` · `apple/docs/design/MACOS_CLIENT_DESIGN.md`（局域网优先；开源/自编译版禁内置共享中继） |
-| 零知识中继与 APNs | `relay/` · `relay/docs/PROTOCOL_V2.md` · 自建见 `relay/README.md`；多租户公网运维仅在私有 agentsync |
-| 原生 Windows 支持（`psmux`） | `cli/docs/design/WINDOWS_COMPATIBILITY_DESIGN.md` · `cli/install.ps1` |
-| 开源发布、安装与版本同步 | `cli/scripts/{release.py,build-dist.sh,publish-release.sh}` · `cli/docs/RELEASE_RUNBOOK.md` · `cli/install.sh` · `apple/macOS/Updates/MacCLISync.swift` |
-| CI 流水线与自检 | `cli/.github/workflows/test.yml` · `cli/scripts/ci-test.py` · `cli/.githooks/pre-push` · `cli/selftest.sh` |
-| 隐私与本地数据边界 | `cli/PRIVACY.md` |
+Voice-input project-name corrections (interpret automatically without restarting): `Quill` / `Coral` / `Quora` → `Corral`; `MeatEditor` → `NeatEditor`; `SessKit` → `SeshKit`.
 
-## 待补充知识库
+## Product and platform defaults
 
-（当前无待补充项；开源自建中继看 `relay/README.md`；维护者公网运维只在私有 agentsync，禁止当开源默认地址。覆盖度扫描必须跳过 `apple/.derivedData*`。）
+- Build customer-facing, configurable multi-user products: keep code in its owning module, methods small and clear, avoiding duplication and boilerplate. When a fix or change belongs in shared code, update the shared library first and consume the updated artifact rather than patching around it locally ([reuse guide](docs/CODE_REUSE_AND_SHARED_PLATFORM_GUIDE.md)).
+- Desktop config, logs, caches and databases use `~/.config/<app-id>/` or `XDG_CONFIG_HOME`; home root, Desktop and Documents require user selection; service keys go in Keychain; no Application Support migration unless asked. macOS code must never access or fall back to the legacy file-based `login.keychain-db` (`LAContext.interactionNotAllowed` does not suppress its ACL password prompts): use Data Protection Keychain (`kSecUseDataProtectionKeychain = true`) only when the binary carries `keychain-access-groups` / `com.apple.application-identifier`, otherwise persist to owner-only (`0o600`) files or memory; tests inject in-memory stores, and Swift repos must pass `swift-gate.py` Keychain checks ([Keychain guide](docs/MACOS_KEYCHAIN_APP_CREDENTIALS_GUIDE.md)).
+- New package and identifier names use `caozc.com` (owner ruling 2026-11-25).
+- Interface copy and errors use English or the product's language; server-owned changing values use server labels/colors. Data access is offline-first except server-authorized actions (payments, inventory reservations).
+- iPhone apps are portrait-only; rotation is allowed only on iPad and iPhone Duo (owner rule 2026-11-02).
+- Apps with accounts expose two user-selectable sign-up/sign-in entries: unified `caozc` auth and Sign in with Apple (owner ruling 2026-11-23; [account auth](~/Codes/_standards/workspace-docs/swift-docs/apple-account-auth.md)).
+- Paid apps without mandatory account-bound features allow anonymous purchase and purchase restoration (App Store Guideline 5.1.1(v)), offer optional post-purchase account binding (`caozc` auth + Sign in with Apple) for cross-channel entitlements and recovery, expose a copyable Support ID in the Pro/About surface, and use device-slot license keys rather than one-time promo codes for direct-download entitlements ([payment guide](docs/PAYMENT_CHANNELS_KNOWLEDGE_BASE.md#82-offline-first-paid-identity-baseline)).
+- macOS apps default to dual-channel distribution: Mac App Store and direct-download Developer ID notarized DMG (owner ruling 2026-11-23; [distribution guide](~/Codes/_standards/workspace-docs/swift-docs/macos-signing-notarization-distribution.md)).
+- Apple Release builds strip executable symbols while retaining dSYM, and compile entitlement debug overrides/providers only under `#if DEBUG`; do not add heavy binary obfuscation or anti-debugging ([distribution guide](~/Codes/_standards/workspace-docs/swift-docs/macos-signing-notarization-distribution.md#三构建配置基线)).
+- No unfinished features. Secondary windows (settings, catalog, recovery) never open proactively or take foreground, including overwrite-install acceptance. Every product uses one canonical Apple continuous-corner squircle icon across Apple apps, favicons and directory tiles (owner rulings 2026-11-26; `apple-app-icon-pack`, [curvature guide](docs/UI_CORNER_CURVATURE_GUIDE.md#web-端-apple-连续圆角squircle标准实现)).
+- No new JVM services, CLIs, agents, sidecars or native-image routes; prefer Go/Python for personal tools. Maintenance/migration and read-only diagnostics of existing Java remain allowed; no Arthas reinstall.
 
-<!-- project-owned: runtime-support -->
-## 三端行为同步与分级闭环
+## Interface implementation
 
-Mac、iPhone、TUI 三端共享同一套产品行为契约。按改动影响面分两档执行同步与验收：
+- Preserve an existing UI's visual design unless a change is requested; task-relevant conditional guidance can be an approved improvement (owner clarifications 2026-12-03). Route visual, layout and motion design to Antigravity by default (not Pi/`gpt-6.3-astra`), starting with a restrained minimal version free of unrequested borders, badges, effects or explanatory tags. Read `CLIENT_UI_INDEX` before UI work; desktop windows keep an on-window close/dismissal and add no new compact/expand state.
+- **Native Apple controls:** Use standard public controls, containers and behavior APIs directly (verify official applicability and installed SDK; reuse a named reference first; homemade lookalikes prohibited; disclose unsupported requirements instead of substituting silently; [native implementation](docs/UI_DESIGN_GUIDE.md#native-interface-implementation)). macOS scrollers use native thin overlay scrollers via `MacKitLifecycle` (`MacScrollerPreference.install()` at process entry before `App.main()`, `.nativeOverlayScrollers()` on `ScrollView`/`Form`, `enforceOverlay(on:)` on AppKit `NSScrollView`, never contesting SwiftUI `List`; gated by `swift-gate.py`, [scroller recipe](docs/MACOS_APP_DEVELOPMENT_GUIDE.md#mac-scroll-indicators-thin-overlay-scrollers-owner-request-2026-10-26)). macOS settings use native `Settings`-scene top toolbar icon+label `TabView` panes with scroll-free forms (owner rule 2026-11-22; [settings spec](~/Codes/_standards/workspace-docs/swift-docs/macos-settings-visual-spec.md)).
+- **macOS menu-bar window isolation:** Clicking a menu bar icon to open a quick panel/popover must never activate the app, unhide a `⌘H`-hidden app, or raise background main windows: use `MacKitStatusItem.StatusItemController` (macOS 27 `NSStatusItemExpandedInterfaceDelegate` + pre-27 `NSApp.preventWindowOrdering()`) and `MacKitOverlay.NonActivatingMenuBarPanel` (`.nonactivatingPanel`, `canHide = false`, `orderFrontRegardless()` + optional `makeKey()`, never `NSApp.activate`), dismissing on `applicationWillHide`; verify via `swift-gate.py` and `check_menu_bar_window_isolation.swift` ([menu-bar guide](docs/MACOS_APP_DEVELOPMENT_GUIDE.md)).
+- **iOS keyboard sync:** Tap-to-input flows must synchronize with the system keyboard via native UIKit focus/lifecycle APIs — never SwiftUI `@FocusState` in `.onAppear` or revealing a docked bar before `keyboardWillShow` (owner ruling 2026-11-24; [iOS keyboard focus](~/Codes/_standards/workspace-docs/swift-docs/ios-uikit-gotchas.md#弹出卡片后键盘晚一拍)).
+- **States, loading, lists & privacy:** Never render self-healing background states, transient errors (`Not synced`, `Syncing`, `Saved`, momentary retries), or system-recoverable exceptions solvable via automatic fallback/retry, nor redundant explanatory subtitles; expose an error with manual retry only when bounded automatic retries and fallbacks fail (owner rules 2026-11-21/22/24; [UI guide](docs/UI_DESIGN_GUIDE.md#交互引导与说明文案), [offline-first](docs/OFFLINE_FIRST_ARCHITECTURE_GUIDE.md#8-建立用户对本地数据的信任)). Never block launch/navigation with full-screen spinners or splash delays — hydrate offline cache on frame 0 (SWR) or render in-place placeholders (owner ruling 2026-11-25; [loading](docs/UI_DESIGN_GUIDE.md#loading-and-skeletons)). Auto-expand and scroll newly created list items into view across all surfaces (owner requirement 2026-12-05; [auto-scroll](docs/UI_DESIGN_GUIDE.md#auto-scroll-to-newly-created-list-items-owner-requirement-2026-12-05)). Keep raw user email/PII off main/home screens (Settings only) and keep the product name subtly visible on desktop main windows (owner requirement 2026-12-05; [UI guide](docs/UI_DESIGN_GUIDE.md)).
+- **Copy & Web:** Write consumer UI copy in warm, natural human voice after researching each target language's conventions via web search (owner rulings 2026-12-03). Web frontends use modern TypeScript frameworks (raw HTML/plain JS prohibited, owner ruling 2026-11-23), reuse `@x0c/tokens`, `@x0c/ui` and (for internal `caozc` sites) `@caozc/brand` + runtime `theme.css` (owner ruling 2026-11-26; [frontend standard](~/Codes/_standards/frontend.md)), and render Apple squircles via SVG `objectBoundingBox` `clipPath` ([curvature guide](docs/UI_CORNER_CURVATURE_GUIDE.md#web-端-apple-连续圆角squircle标准实现)).
 
-- **T1 纯单端外壳 / 局部样式改动**（仅改 `apple/macOS/`、`apple/iOS/`、`corral-tui/` 单个外壳视图的布局、配色或平台专属交互，不改变任何跨端产品规则、共享逻辑、协议或状态机）：仅对受影响端编译、跑对应单测并做真实窗口验收交付（Mac 优先走 `dev-run plan --intent build` + `python3 scripts/mac_verify.py --scenario <name>`），免除三端同步与全 6 运行时矩阵验。
-- **T2 跨端行为、共享层、协议与状态机改动**（凡新增/修改/重构/修复任一端的功能逻辑、列表投影/排序/分组/折叠/筛选、状态圆点、关注与未读、会话/分屏操作，或改动 `cli/`、`SeshKit`、`apple/Shared/`）：**默认必须在同回合同步覆盖 Mac、iPhone、TUI 三端**，仅在用户显式限定单端或某端无此能力时例外：
-  - **逐端代码对照与回归**：Apple（`apple/Shared/`、`apple/macOS/`、`apple/iOS/`）与 TUI（`cli/corral-rs/crates/corral-tui/`）分属两套实现，改动或重构一端时必须打开另一端对应实现逐项核对行为等价性，并在各改动端补齐对应回归测试，禁止只改一端或假设另一端天然一致。
-  - **分层交付与逐端结论**：`cli/` / `SeshKit` 改动须在受影响端验收；`apple/Shared/` 改动覆盖 iPhone 与 Mac，两端均须真机/真窗验收并一起安装（iPhone 走 `ios-deliver`，Mac 本机安装；`#if os(...)` 与 `Shared/UI/Platform/` 仅影响单端）。所有 T2 交付必须逐一写明 **Mac / iPhone / TUI** 三端结论（已同步 / 已一致 / 无此功能 / 用户限定单端）。
+## Personal data workflows
 
-## 运行时支持（Corral 产品边界，永久）
+- Books and WeRead follow `PERSONAL_READING_GUIDE` (local shelf/zlib/`weread`), not WebSearch purchasing advice.
+- Photo work follows `PERSONAL_PHOTO_WORKFLOW_GUIDE` via `photoctl` (`photoctl lr` plan/apply with XMP-aware dedup; never ad-hoc rm/mv/find or catalog SQL on originals).
+- Never expose reading keys or backup secrets.
 
-- **活跃 allowlist（仅 6 个）**：Claude Code、Codex、OpenCode、Cursor、Pi、Antigravity；新增须用户显式决策。
-- **全运行时排查、修复与闭环验收（适用于 T2 运行时控制/扫描/投递/模型切换改动）**：Corral 中任一运行时出现同类问题时，必须先全量排查全部 6 个活跃运行时并一并修复，修复完成后对全部已安装的活跃运行时逐一做实机端到端验证；纯单端外壳 UI 修复（T1）不触发全运行时矩阵。个别运行时无对应能力或未安装时写明原因。
-- **Kimi dormant**：源码/磁盘/历史文件保留不删，但不维护、不新增功能、不在任何用户可见入口出现（新建/选择器/筛选/接力/恢复/列表/详情均隐藏）；程序化兼容调用可保留。
-- **中间层边界（永久，2026-11-27 机主裁定）**：Corral 作为运行时无关中间层，**禁止把 Corral 能力做成各运行时的插件、Hook 或扩展**（Claude Code Hook / Pi Extension / OpenCode Plugin 等）；唯一存量例外是 Pi 的 `corral-session-identity`（见 `PI_SESSION_IDENTITY_EXTENSION_DESIGN.md`）。
+## Agent tools and integrations
+
+- Pi config follows `AGENT_CONFIGURATION_GUIDE` (Orca stays removed; edit maintained failover source only). Redact suspected secrets without blocking repo reads.
+- Product/script LLM integrations use `~/Codes/LLMPlatform/gateway` with aliases from live `/v1/models`. Codex uses built-in image generation; other runtimes use subscription `gpt-image` (kept hidden from Codex via `sync-policy.json`).
+- CLI-agent wrappers skip permission prompts by default (`claude --dangerously-skip-permissions`, `codex --dangerously-bypass-approvals-and-sandbox`, `cursor --force`, `kimi --auto`); report rejected flags. Cross-agent/ACP follows `ACP_KNOWLEDGE_BASE`; lazy-loaded MCP servers must be listed/connected before claiming missing.
+- **Code discovery (CLI only):** Use `codeq search|symbol|callers|context` before grep/file reads and `codeq refresh` after edits. Underlying `codebase-memory-mcp cli --quiet` exact flags: `search_code --project <p> --pattern '<text>' [--file-pattern '*.swift'] [--path-filter '<re>'] [--limit 10]` (never `--query`/`--max-results`/`--path`), `search_graph --project <p> --query '<terms>' [--name-pattern '^Name$']`, `get_code_snippet --project <p> --qualified-name '<qn>'`; keep its daemon warm, index the absolute Git root without a custom name. Never slice-read the same large file (>800L) repeatedly in small windows: locate symbols first, read contiguous sections once, and batch edits to avoid line drift. Multiline Python scripts must use quoted heredoc (`python3 - << 'EOF'`) with stdlib unless a package is verified installed; prefer single-command atomic build/sign/release scripts over manual multi-step shell loops. [CLI guide](docs/MCP_CLIENTS_GUIDE.md#codebase-memory-mcp-usage).
+- Git push leak gate: run `python3 ~/.config/agentsync/scripts/leakgate/leakgate.py doctor` before claiming/repairing and preserve repo-hook chaining.
+- For trusted local Apple build/test recipes use `dev-run execute --intent build` or `dev-run execute --intent verify --follow` (inspect unfamiliar recipes via `dev-run plan` first). Keep the job ID and use `dev-run wait` instead of resubmitting. Archives, unsupported inputs and absolute-path scripts still use the [shared Mac build slot](docs/MAC_PERFORMANCE_GOVERNANCE_GUIDE.md#shared-xcode-build-slot).
+- Apple performance/memory/log/UI/crash diagnostics use the installed headless CLI stack (`xcprof`, `xcsym`, `xclog`, `xcui`, `leaks`/`footprint` + `memorydetective`/`md-tool`, `pymobiledevice3`, `XCTest`) per [apple-performance-profiling.md](~/Codes/_standards/workspace-docs/swift-docs/apple-performance-profiling.md).
+- Claude Code install/updates follow `INFRA_KNOWLEDGE_BASE` §4.8.
+
+## External research and references
+
+- Use `tvly` for web search and `socialctl` for social-media research. Report CLI failures rather than switching to an MCP connector or another search tool. See the [research CLI guide](docs/MCP_CLIENTS_GUIDE.md#research-cli).
+
+Search project docs first. **Before the first substantive action in every session** — reading files, writing code, querying a DB, drawing a conclusion or drafting a plan — complete at least one real external web search unless an exemption below applies. Name any exemption used; if a required search fails, report why.
+
+- Internal docs/codebase search never substitute for external web search (explicit URLs may be fetched directly). External-product errors/versions/behavior, OS/framework/library semantics, third-party/private APIs, competitors, changing platforms/policies/prices, "latest/best" questions, and uncited handoff conclusions are never exempt.
+- Before technology selection, architecture comparisons or impact assessments, search first and cite URLs. Inspect a reusable reference implementation (local or shallow clone outside workspace) before adapting; state what is copied before editing. For UI work, check API feasibility separately from reference selection per [UI reference selection](docs/UI_DESIGN_GUIDE.md#reference-selection-before-ui-edits).
+
+Research exemptions (only these; name the one used):
+1. Private local or internal-company fact with no external authority (not external-product errors/versions/docs).
+2. Decisions complete with only mechanical execution and verification left (revoked on any new unfamiliar error/version question).
+3. Evidence complete with only attribution or a decision left (including conclusions researched this session).
+4. Subjective taste or style preference only the user can decide.
+5. Explicitly creative copy, branding or expression with no externally checkable answer.
+
+Hurry, local documentation and recollection are not exemptions.
+
+## Multi-agent coordination
+
+- Claude/Anthropic/OpenAI/ChatGPT-family primary models personally own all UI design, layout, styling, interaction, implementation, fixes and visual acceptance (including TUI); never delegate, resume a UI worker or switch model/skill to bypass this. Other primary models may delegate UI work under the same acceptance rules.
+- Explicitly requested external non-UI sessions use the user's selected runtime and model (with OpenCode use `swarm-manager` + `opencode-delegate`); workers own non-UI implementation while the primary coordinates dependencies, integration, acceptance and global docs. SharedPlatform/multi-product MacKit migrations require an authorized worker; new cross-repo shared extraction happens only when explicitly requested.
+- Preserve existing worker artifacts; resume unexpectedly interrupted eligible non-UI workers before replacing (replace only on evidence of little progress); do not stop a worker as a long wait while its result is still needed this turn; stop new assignments on tokens-short/finish-quickly signals.
+- Check peers before overlapping edits or building/releasing via `workspace-check --json` (includes `corral peers`; use it directly if unavailable). Never maintain `TASKBOARD.md` or delay delivery for another task. Use `agent-shell glob 'PATTERN'` for optional matches and `agent-shell python` with a quoted heredoc for multiline snippets.
+
+## Coding, data, and repository changes
+
+- Use the default branch. Never revert, amend or run destructive Git actions unless asked, and never stash, restore, reset, overwrite, move or delete another person's uncommitted edits; discard only user-named files.
+- **Pre-implementation two-point check:** (1) For cross-layer or state changes, align the owning layer (daemon/backend vs client) and live call chain before coding — never ship zero-reference dead code; when a new mode conflicts with an existing abstraction's core invariants (e.g., DAG vs. single-root tree), split out an independent view and interaction controller boundary upfront in one pass instead of layering incremental `mode === ...` conditional patches; (2) Frontend and client UI default to `@x0c/tokens` and existing project primitives — never add unrequested controls or decorative styles.
+- Database work uses native CLIs (`psql`, `sqlite3`); database MCP servers are prohibited. Inspect data before writes, keep investigation read-only, keep credentials out of arguments/files/logs.
+- Every user-content INSERT/UPDATE/DELETE (including soft-delete) writes actor, action, target ID and timestamp to an append-only audit log in the same transaction.
+- New independent or remote-less repos need a private Forgejo remote and immediate initial push unless excluded (per `WORKSPACE_ORGANIZATION_GUIDE`).
+
 
 <!-- managed:inherited-agents:end -->
 

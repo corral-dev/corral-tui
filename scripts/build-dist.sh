@@ -56,6 +56,40 @@ stage_official_plugins() {
   done
 }
 
+sign_macos_binary() {
+  local target="$1"
+  local path="$2"
+  local identifier="$3"
+  [[ "$target" == *-apple-darwin ]] || return 0
+  if [[ ! -x /usr/bin/codesign || ! -x /usr/bin/security ]]; then
+    echo "error: macOS release archives require /usr/bin/codesign and /usr/bin/security" >&2
+    exit 1
+  fi
+  local requested="${CORRAL_CLI_CODESIGN_IDENTITY:-Developer ID Application}"
+  local identities matches count sign_hash metadata
+  identities="$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null || true)"
+  matches="$(awk -v selection="$requested" '/"Developer ID Application:/ && index($0, selection) {print $2}' <<<"$identities")"
+  count="$(grep -c . <<<"$matches" || true)"
+  if [[ "$count" -ne 1 ]]; then
+    echo "error: macOS release archives require exactly one matching Developer ID Application identity (matched ${count}); set CORRAL_CLI_CODESIGN_IDENTITY" >&2
+    exit 1
+  fi
+  sign_hash="$matches"
+  /usr/bin/codesign --force --options runtime --timestamp --identifier "$identifier" --sign "$sign_hash" "$path"
+  /usr/bin/codesign --verify --strict \
+    -R="identifier \"${identifier}\" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" \
+    "$path"
+  metadata="$(/usr/bin/codesign -dv --verbose=4 "$path" 2>&1 || true)"
+  grep -Fxq "Identifier=${identifier}" <<<"$metadata" || {
+    echo "error: signed binary identifier mismatch for ${path}" >&2
+    exit 1
+  }
+  grep -q '^Authority=Developer ID Application:' <<<"$metadata" || {
+    echo "error: missing Developer ID signature for ${path}" >&2
+    exit 1
+  }
+}
+
 package_target() {
   local target="$1"
   local builder="${2:-cargo}"
@@ -71,12 +105,9 @@ package_target() {
   cp "${target_dir}/${target}/release/corral-rs" "$stage/corral"
   cp "${target_dir}/${target}/release/corral-tui-rs" "$stage/corral-tui-rs"
   chmod 755 "$stage/corral" "$stage/corral-tui-rs"
-  if [[ "$target" == *-apple-darwin ]] && command -v codesign >/dev/null 2>&1; then
-    local sign_id="${CORRAL_CLI_CODESIGN_IDENTITY:-Developer ID Application}"
-    if security find-identity -v -p codesigning 2>/dev/null | grep -q "$sign_id"; then
-      codesign --force --options runtime --timestamp --identifier com.caozc.corral.cli --sign "$sign_id" "$stage/corral"
-      codesign --force --options runtime --timestamp --identifier com.caozc.corral.tui --sign "$sign_id" "$stage/corral-tui-rs"
-    fi
+  if [[ "$target" == *-apple-darwin ]]; then
+    sign_macos_binary "$target" "$stage/corral" "com.caozc.corral.cli"
+    sign_macos_binary "$target" "$stage/corral-tui-rs" "com.caozc.corral.tui"
   fi
   ln -s corral "$stage/corral-rs"
   stage_official_plugins "$stage"

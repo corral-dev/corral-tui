@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::repo_url;
 
 impl AppState {
     pub(in crate::app::state) fn handle_mouse(
@@ -38,6 +39,23 @@ impl AppState {
                             }
                             return true;
                         }
+                    }
+                    if let Some(Modal::ImageViewer { open_path, .. }) = self.modals.last() {
+                        if hit(self.hits.image_viewer_close_rect, x, y) {
+                            self.pop_modal();
+                            return true;
+                        }
+                        if hit(self.hits.image_viewer_open_rect, x, y) {
+                            if let Some(path) = open_path.clone() {
+                                effects.push(Effect::OpenExternalPath(path));
+                            }
+                            return true;
+                        }
+                        if !hit(self.hits.image_viewer_content_rect, x, y) {
+                            self.pop_modal();
+                            return true;
+                        }
+                        return true;
                     }
                     if !hit(self.hits.modal_rect, x, y) {
                         self.pop_modal();
@@ -163,44 +181,130 @@ impl AppState {
                             return true;
                         }
                     }
-                    // Support clicking reasoning effort pills inside ModelPicker without closing modal
-                    for &(r, eff_idx) in &self.hits.model_effort_rects.clone() {
-                        if hit(r, x, y) {
-                            if let Some(Modal::ModelPicker {
-                                models,
-                                model_cursor,
-                                effort_cursor,
-                                ..
-                            }) = self.modals.last_mut()
-                            {
-                                let eff_len =
-                                    models.get(*model_cursor).map_or(0, |m| m.efforts.len());
-                                if eff_idx < eff_len {
-                                    *effort_cursor = eff_idx;
+                    // Two-column ModelPicker clicks (mirrors NewSession: left selects & focuses right;
+                    // right applies immediately; zero-effort model applies on left click).
+                    if matches!(self.modals.last(), Some(Modal::ModelPicker { .. })) {
+                        for &(r, fi) in &self.hits.model_picker_model_rects.clone() {
+                            if hit(r, x, y) {
+                                let immediate_choice = if let Some(Modal::ModelPicker {
+                                    session_key,
+                                    models,
+                                    model_filter,
+                                    model_cursor,
+                                    effort_cursor,
+                                    column,
+                                    current_effort,
+                                    ..
+                                }) = self.modals.last_mut()
+                                {
+                                    let filtered = filtered_model_indices(models, model_filter);
+                                    let prev_eff = filtered
+                                        .get(*model_cursor)
+                                        .and_then(|&mi| models.get(mi))
+                                        .and_then(|m| m.efforts.get(*effort_cursor))
+                                        .cloned();
+                                    if fi < filtered.len() {
+                                        *model_cursor = fi;
+                                        let next_idx = filtered[fi];
+                                        *effort_cursor = sync_effort_cursor(
+                                            models,
+                                            Some(next_idx),
+                                            prev_eff.as_deref(),
+                                            current_effort.as_deref(),
+                                            *effort_cursor,
+                                        );
+                                        if let Some(m) = models.get(next_idx) {
+                                            if m.efforts.is_empty() {
+                                                Some((
+                                                    session_key.clone(),
+                                                    Some(m.id.clone()),
+                                                    None,
+                                                ))
+                                            } else {
+                                                *column = 1;
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some((sk, model_id, effort)) = immediate_choice {
+                                    self.pop_modal();
+                                    self.apply_model_picker_choice(sk, model_id, effort, effects);
+                                }
+                                return true;
+                            }
+                        }
+                        for &(r, eff_idx) in &self.hits.model_effort_rects.clone() {
+                            if hit(r, x, y) {
+                                let chosen = if let Some(Modal::ModelPicker {
+                                    session_key,
+                                    models,
+                                    model_filter,
+                                    model_cursor,
+                                    effort_cursor,
+                                    ..
+                                }) = self.modals.last_mut()
+                                {
+                                    let filtered = filtered_model_indices(models, model_filter);
+                                    if let Some(m) =
+                                        filtered.get(*model_cursor).and_then(|&mi| models.get(mi))
+                                    {
+                                        if eff_idx < m.efforts.len() {
+                                            *effort_cursor = eff_idx;
+                                            Some((
+                                                session_key.clone(),
+                                                Some(m.id.clone()),
+                                                m.efforts.get(eff_idx).cloned(),
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some((sk, model_id, effort)) = chosen {
+                                    self.pop_modal();
+                                    self.apply_model_picker_choice(sk, model_id, effort, effects);
+                                }
+                                return true;
+                            }
+                        }
+                        if let Some(Modal::ModelPicker {
+                            models,
+                            model_filter,
+                            model_cursor,
+                            column,
+                            ..
+                        }) = self.modals.last_mut()
+                        {
+                            if hit(self.hits.model_picker_columns[0], x, y) {
+                                *column = 0;
+                            } else if hit(self.hits.model_picker_columns[1], x, y) {
+                                let filtered = filtered_model_indices(models, model_filter);
+                                let has_efforts = filtered
+                                    .get(*model_cursor)
+                                    .and_then(|&mi| models.get(mi))
+                                    .is_some_and(|m| !m.efforts.is_empty());
+                                if has_efforts {
+                                    *column = 1;
                                 }
                             }
-                            return true;
                         }
+                        return true;
                     }
                     // Support direct mouse click selection inside active modals
                     for &(r, item_idx) in &self.hits.modal_item_rects.clone() {
                         if hit(r, x, y) {
-                            if let Some(Modal::ModelPicker {
-                                models,
-                                model_cursor,
-                                effort_cursor,
-                                ..
-                            }) = self.modals.last_mut()
-                            {
-                                *model_cursor = item_idx;
-                                let eff_len =
-                                    models.get(*model_cursor).map_or(0, |m| m.efforts.len());
-                                if eff_len == 0 {
-                                    *effort_cursor = 0;
-                                } else if *effort_cursor >= eff_len {
-                                    *effort_cursor = eff_len - 1;
-                                }
-                            } else if let Some(
+                            if let Some(
                                 Modal::Search { cursor, .. }
                                 | Modal::Actions { cursor, .. }
                                 | Modal::Plugins { cursor, .. }
@@ -222,6 +326,25 @@ impl AppState {
                         }
                     }
                     return true;
+                }
+                for &(r, id) in &self.hits.notification_toast_close_rects.clone() {
+                    if hit(r, x, y) {
+                        self.notifications
+                            .dismiss_toast(id, std::time::Instant::now());
+                        return true;
+                    }
+                }
+                for &(r, id) in &self.hits.notification_toast_rects.clone() {
+                    if hit(r, x, y) {
+                        if let Some(sk) = self.notifications.take_toast_session_key(id) {
+                            if corral_core::coco_frontoffice::is_coco_main_key(&sk) {
+                                self.open_coco(effects);
+                            } else {
+                                self.jump_to_notification_session(&sk, effects);
+                            }
+                        }
+                        return true;
+                    }
                 }
                 if self.update_toast_visible() {
                     if hit(self.hits.update_toast_close_rect, x, y) {
@@ -255,7 +378,7 @@ impl AppState {
                     }
                 }
                 if hit(self.hits.footer_brand_rect, x, y) {
-                    effects.push(Effect::OpenUrl("https://github.com/x0c/corral".into()));
+                    effects.push(Effect::OpenUrl(repo_url()));
                     return true;
                 }
                 if hit(self.hits.resizer_rect, x, y) {
@@ -285,6 +408,51 @@ impl AppState {
                 if hit(self.hits.new_session_rect, x, y) {
                     self.open_new_session_modal();
                     return true;
+                }
+                if self.coco.active {
+                    if hit(self.hits.coco_memory_btn_rect, x, y) {
+                        self.modals.push(Modal::CocoMemory {
+                            records: Vec::new(),
+                            query: String::new(),
+                            cursor: 0,
+                            status: if self.is_demo {
+                                String::new()
+                            } else {
+                                "Loading…".into()
+                            },
+                        });
+                        if !self.is_demo {
+                            effects.push(Effect::LoadCocoMemory);
+                        }
+                        self.dirty = true;
+                        return true;
+                    }
+                    if hit(self.hits.coco_jobs_btn_rect, x, y) {
+                        self.modals.push(Modal::CocoJobs {
+                            jobs: Vec::new(),
+                            cursor: 0,
+                            status: if self.is_demo {
+                                String::new()
+                            } else {
+                                "Loading…".into()
+                            },
+                        });
+                        if !self.is_demo {
+                            effects.push(Effect::LoadCocoJobs);
+                        }
+                        self.dirty = true;
+                        return true;
+                    }
+                    if hit(self.hits.coco_stop_rect, x, y) {
+                        effects.push(Effect::CancelCocoTurn);
+                        return true;
+                    }
+                    if hit(self.hits.coco_composer_rect, x, y) {
+                        self.base_focus = BaseFocus::Coco;
+                        self.coco.chat_focus = ChatFocus::Composer;
+                        self.dirty = true;
+                        return true;
+                    }
                 }
                 if hit(self.hits.sidebar_toggle_rect, x, y) {
                     self.sidebar_visible = !self.sidebar_visible;
@@ -359,50 +527,6 @@ impl AppState {
                     }
                     return true;
                 }
-                if let Some(hit_geo) = self
-                    .hits
-                    .chat_scrollbar_hits
-                    .iter()
-                    .copied()
-                    .find(|h| hit(h.hot_lane, x, y))
-                {
-                    let rel_y = y.saturating_sub(hit_geo.lane.y) as usize;
-                    let thumb_top = hit_geo.thumb_top.saturating_sub(hit_geo.lane.y) as usize;
-                    let thumb_len = hit_geo.thumb_len as usize;
-                    let pane_idx = hit_geo.pane_idx;
-                    self.active_pane_idx = pane_idx;
-                    self.base_focus = BaseFocus::Pane(pane_idx);
-                    self.hovering_chat_scrollbar = Some(pane_idx);
-                    self.selection = None;
-                    self.mouse_down_in_pane = None;
-                    if rel_y >= thumb_top && rel_y < thumb_top.saturating_add(thumb_len) {
-                        self.dragging_chat_scrollbar = Some(ChatScrollbarDrag {
-                            pane_idx,
-                            grab_offset: (rel_y - thumb_top) as u16,
-                            lane_y: hit_geo.lane.y,
-                            track_h: hit_geo.lane.height,
-                            view_h: hit_geo.view_h,
-                            max_scroll: hit_geo.max_scroll,
-                            thumb_len: hit_geo.thumb_len,
-                        });
-                    } else if let Some(p) = self.panes.get_mut(pane_idx) {
-                        let page = hit_geo.view_h.max(1);
-                        let cur = if p.detail_stick_bottom {
-                            hit_geo.max_scroll
-                        } else {
-                            p.detail_offset.min(hit_geo.max_scroll)
-                        };
-                        let next = if rel_y < thumb_top {
-                            cur.saturating_sub(page)
-                        } else {
-                            cur.saturating_add(page).min(hit_geo.max_scroll)
-                        };
-                        p.detail_offset = next;
-                        p.detail_stick_bottom = next >= hit_geo.max_scroll;
-                    }
-                    return true;
-                }
-
                 for &(r, pane_idx, prompt_idx) in &self.hits.hud_prompt_rects.clone() {
                     if hit(r, x, y) {
                         if let Some(p) = self.panes.get_mut(pane_idx) {
@@ -530,6 +654,49 @@ impl AppState {
                         return true;
                     }
                 }
+                if let Some(hit_geo) = self
+                    .hits
+                    .chat_scrollbar_hits
+                    .iter()
+                    .copied()
+                    .find(|h| hit(h.hot_lane, x, y))
+                {
+                    let rel_y = y.saturating_sub(hit_geo.lane.y) as usize;
+                    let thumb_top = hit_geo.thumb_top.saturating_sub(hit_geo.lane.y) as usize;
+                    let thumb_len = hit_geo.thumb_len as usize;
+                    let pane_idx = hit_geo.pane_idx;
+                    self.active_pane_idx = pane_idx;
+                    self.base_focus = BaseFocus::Pane(pane_idx);
+                    self.hovering_chat_scrollbar = Some(pane_idx);
+                    self.selection = None;
+                    self.mouse_down_in_pane = None;
+                    if rel_y >= thumb_top && rel_y < thumb_top.saturating_add(thumb_len) {
+                        self.dragging_chat_scrollbar = Some(ChatScrollbarDrag {
+                            pane_idx,
+                            grab_offset: (rel_y - thumb_top) as u16,
+                            lane_y: hit_geo.lane.y,
+                            track_h: hit_geo.lane.height,
+                            view_h: hit_geo.view_h,
+                            max_scroll: hit_geo.max_scroll,
+                            thumb_len: hit_geo.thumb_len,
+                        });
+                    } else if let Some(p) = self.panes.get_mut(pane_idx) {
+                        let page = hit_geo.view_h.max(1);
+                        let cur = if p.detail_stick_bottom {
+                            hit_geo.max_scroll
+                        } else {
+                            p.detail_offset.min(hit_geo.max_scroll)
+                        };
+                        let next = if rel_y < thumb_top {
+                            cur.saturating_sub(page)
+                        } else {
+                            cur.saturating_add(page).min(hit_geo.max_scroll)
+                        };
+                        p.detail_offset = next;
+                        p.detail_stick_bottom = next >= hit_geo.max_scroll;
+                    }
+                    return true;
+                }
                 for &(r, pane_idx, item_idx) in &self.hits.chat_completion_rects.clone() {
                     if hit(r, x, y) {
                         self.active_pane_idx = pane_idx;
@@ -574,6 +741,46 @@ impl AppState {
                         }
                         self.active_pane_idx = pane_idx;
                         self.base_focus = BaseFocus::Pane(pane_idx);
+                        return true;
+                    }
+                }
+                for &(r, pane_idx, fold_idx) in &self.hits.chat_turn_fold_rects.clone() {
+                    if hit(r, x, y) {
+                        self.active_pane_idx = pane_idx;
+                        self.base_focus = BaseFocus::Pane(pane_idx);
+                        if let Some(p) = self.panes.get_mut(pane_idx) {
+                            p.chat_focus = ChatFocus::Transcript;
+                            p.chat_selected_tool_group = None;
+                            p.chat_selected_turn_fold = Some(fold_idx);
+                            if let Some(f) = p.chat_turn_folds.get(fold_idx) {
+                                let tk = f.turn_key;
+                                let is_bottom = f.is_bottom;
+                                if p.chat_expanded_turns.contains(&tk) {
+                                    p.chat_expanded_turns.remove(&tk);
+                                    if is_bottom {
+                                        p.chat_selected_turn_fold = p
+                                            .chat_turn_folds
+                                            .iter()
+                                            .position(|tf| tf.turn_key == tk && !tf.is_bottom);
+                                    }
+                                } else {
+                                    p.chat_expanded_turns.insert(tk);
+                                    p.detail_stick_bottom = false;
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                }
+                for (r, target) in self.hits.chat_image_rects.clone() {
+                    if hit(r, x, y) {
+                        self.push_modal(Modal::ImageViewer {
+                            session_key: target.session_key,
+                            session_cwd: target.session_cwd,
+                            raw_ref: target.raw_ref,
+                            display_name: target.display_name,
+                            open_path: target.open_path,
+                        });
                         return true;
                     }
                 }
@@ -676,6 +883,7 @@ impl AppState {
                         self.base_focus = BaseFocus::Pane(pane_idx);
                         self.selection = None;
                         let readonly = self.is_pane_external_readonly(pane_idx);
+                        let sk = self.panes.get(pane_idx).map(|p| p.session_key.clone());
                         if let Some(p) = self.panes.get_mut(pane_idx) {
                             p.chat_focus = if readonly {
                                 ChatFocus::Transcript
@@ -683,7 +891,26 @@ impl AppState {
                                 ChatFocus::Composer
                             };
                             p.chat_selected_tool_group = None;
+                            p.chat_selected_turn_fold = None;
                             p.question_panel.editing_custom = false;
+                        }
+                        if !readonly {
+                            if let Some(target_byte) = self
+                                .hits
+                                .chat_composer_hits
+                                .iter()
+                                .find(|h| h.pane_idx == pane_idx && hit(h.field, x, y))
+                                .and_then(|h| h.byte_offset_at(x, y))
+                            {
+                                if let Some(sk) = sk {
+                                    if let Some(draft) = self.chat_drafts.get_mut(&sk) {
+                                        draft.set_cursor_byte(target_byte);
+                                    }
+                                }
+                            }
+                            if self.composer_completion.is_some() {
+                                self.refresh_composer_completion(pane_idx, effects);
+                            }
                         }
                         return true;
                     }
@@ -772,6 +999,10 @@ impl AppState {
                             }
                             self.selected_row = row_idx;
                             match row {
+                                SidebarRow::CocoPinned => {
+                                    self.open_coco(effects);
+                                    return true;
+                                }
                                 SidebarRow::OlderStack { .. } => {
                                     self.older_expanded = !self.older_expanded;
                                     self.rebuild_rows(None);
@@ -1060,6 +1291,27 @@ impl AppState {
                 }
                 if over_scrollbar != self.hovering_chat_scrollbar {
                     self.hovering_chat_scrollbar = over_scrollbar;
+                    changed = true;
+                }
+                let hovered_toast = if self.modals.is_empty() && !self.update_panel_visible {
+                    self.hits
+                        .notification_toast_close_rects
+                        .iter()
+                        .find(|(r, _)| hit(*r, x, y))
+                        .or_else(|| {
+                            self.hits
+                                .notification_toast_rects
+                                .iter()
+                                .find(|(r, _)| hit(*r, x, y))
+                        })
+                        .map(|(_, id)| *id)
+                } else {
+                    None
+                };
+                if self
+                    .notifications
+                    .update_hover(hovered_toast, std::time::Instant::now())
+                {
                     changed = true;
                 }
                 changed

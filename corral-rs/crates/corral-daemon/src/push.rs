@@ -25,19 +25,14 @@ use corral_core::snapshot::{SidebarSnapshot, SnapshotSession};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub const KIND_COMPLETED: &str = "completed";
-pub const KIND_ABORTED: &str = "aborted";
-pub const KIND_TRANSIENT: &str = "transient";
-pub const KIND_WAITING: &str = "waiting";
-pub const KIND_QUOTA_RECOVERED: &str = "quota_recovered";
-pub const KIND_COCO_PROACTIVE: &str = "coco_proactive";
-
-const STATUS_DONE: &str = "✅已完成";
-const STATUS_ABORTED: &str = "⚠️已中断";
+pub use corral_core::notifications::{
+    build_notification_event_fields, derive_completion_id, plain_text_preview,
+    LocalNotificationEvent, ABORT_SETTLE_SECONDS, KIND_ABORTED, KIND_COCO_PROACTIVE,
+    KIND_COMPLETED, KIND_QUOTA_RECOVERED, KIND_TRANSIENT, KIND_WAITING, NEW_SESSION_FRESHNESS_SECS,
+    STATUS_ABORTED, STATUS_DONE,
+};
 
 const THROTTLE_SECONDS: f64 = 120.0;
-const NEW_SESSION_FRESHNESS_SECS: f64 = 300.0;
-const ABORT_SETTLE_SECONDS: f64 = 75.0;
 const APPLE_5XX_RETRY_SECS: f64 = 900.0;
 const MAX_ATTEMPTS: u32 = 5;
 const MAX_SENT_ENTRIES: usize = 4096;
@@ -131,21 +126,6 @@ pub struct PendingPushEntry {
     pub parked: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plaintext_b64: String,
-}
-
-/// Local notification event emitted whenever a session completes, aborts, hits a
-/// transient error, or starts waiting for user input. Forwarded to connected Mac/iOS
-/// clients over the `sessions` Server Push channel in addition to APNs.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LocalNotificationEvent {
-    pub key: String,
-    pub title: String,
-    pub runtime: String,
-    pub cwd: String,
-    pub body: String,
-    pub kind: String,
-    pub completion_id: String,
-    pub ts: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -244,90 +224,22 @@ fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Returns the restart-stable, native-evidence-only `completion_id` for terminal sessions.
-/// Prefers SeshKit's authoritative `session.completion_id`. Never incorporates `file_mtime`
-/// or `size_bytes`. Returns empty string when native terminal evidence is insufficient
-/// (e.g. Cursor heuristic DONE without an authoritative `completion_id`).
-pub fn derive_completion_id(session: &SnapshotSession) -> String {
-    if session.status_tag != STATUS_DONE && session.status_tag != STATUS_ABORTED {
-        return String::new();
-    }
-    let native = session.completion_id.trim();
-    if !native.is_empty() {
-        return native.to_string();
-    }
-    // Permanent weak-evidence safety gate: Cursor heuristic DONE with empty SeshKit
-    // `completion_id` must never fabricate a completion identity.
-    if session.source == "cursor" && session.status_tag == STATUS_DONE {
-        return String::new();
-    }
-    let last_agent = session.last_agent_msg.trim();
-    if last_agent.is_empty() && session.event_time.is_none() && session.loop_count.is_none() {
-        return String::new();
-    }
-    let mut material = String::new();
-    material.push_str(&session.status_tag);
-    material.push('|');
-    if let Some(et) = session.event_time {
-        if et.is_finite() && et > 0.0 {
-            material.push_str(&format!("{:.3}", et));
-        }
-    }
-    material.push('|');
-    if let Some(lc) = session.loop_count {
-        material.push_str(&lc.to_string());
-    }
-    material.push('|');
-    material.push_str(last_agent);
-    let digest = fnv1a_64(material.as_bytes());
-    format!("{}:{digest:016x}", session.status_tag)
-}
-
-fn plain_text_preview(raw: &str, max_chars: usize) -> String {
-    let cleaned = raw
-        .replace("```", " ")
-        .replace('`', "")
-        .replace("**", "")
-        .replace("__", "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if cleaned.chars().count() <= max_chars {
-        cleaned
-    } else {
-        let mut s: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
-        s.push('…');
-        s
-    }
-}
-
 fn build_notification_event(
     session: &SnapshotSession,
     kind: &str,
     completion_id: &str,
     now: f64,
 ) -> LocalNotificationEvent {
-    let preview = plain_text_preview(&session.last_agent_msg, 160);
-    let body = if !preview.is_empty() {
-        preview
-    } else {
-        match kind {
-            KIND_WAITING => "助手在等你回答".to_string(),
-            KIND_ABORTED => "Session stopped with an error".to_string(),
-            KIND_TRANSIENT => "Session hit a retryable error".to_string(),
-            _ => "Session finished".to_string(),
-        }
-    };
-    LocalNotificationEvent {
-        key: session.key(),
-        title: session.display_title(),
-        runtime: session.source.clone(),
-        cwd: session.cwd_display.clone(),
-        body,
-        kind: kind.to_string(),
-        completion_id: completion_id.to_string(),
-        ts: now,
-    }
+    build_notification_event_fields(
+        &session.key(),
+        &session.display_title(),
+        &session.source,
+        &session.cwd_display,
+        &session.last_agent_msg,
+        kind,
+        completion_id,
+        now,
+    )
 }
 
 fn render_notification_plaintext(session: &SnapshotSession, kind: &str, now: f64) -> Vec<u8> {

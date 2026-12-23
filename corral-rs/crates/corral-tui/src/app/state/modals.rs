@@ -809,3 +809,98 @@ pub fn filtered_projects(ns: &NewSessionModalState) -> Vec<(String, String)> {
         .cloned()
         .collect()
 }
+
+pub fn filtered_model_indices(
+    models: &[corral_core::model_switch::ModelOption],
+    filter: &str,
+) -> Vec<usize> {
+    let q = filter.trim();
+    if q.is_empty() {
+        return (0..models.len()).collect();
+    }
+    let fq = FuzzyQuery::new(q);
+    models
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            let short = crate::app::chat_features::shorten_model_label(&m.label);
+            let provider = m.provider.as_deref().unwrap_or("");
+            fq.score_only(&m.label).is_some()
+                || fq.score_only(&m.id).is_some()
+                || fq.score_only(&short).is_some()
+                || (!provider.is_empty() && fq.score_only(provider).is_some())
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+pub fn sync_effort_cursor(
+    models: &[corral_core::model_switch::ModelOption],
+    model_idx: Option<usize>,
+    preferred_effort: Option<&str>,
+    current_effort: Option<&str>,
+    prev_cursor: usize,
+) -> usize {
+    let Some(model) = model_idx.and_then(|i| models.get(i)) else {
+        return 0;
+    };
+    if model.efforts.is_empty() {
+        return 0;
+    }
+    for candidate in [
+        preferred_effort,
+        current_effort,
+        model.default_effort.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(pos) = model
+            .efforts
+            .iter()
+            .position(|e| e.eq_ignore_ascii_case(candidate))
+        {
+            return pos;
+        }
+    }
+    prev_cursor.min(model.efforts.len() - 1)
+}
+
+impl AppState {
+    pub(in crate::app::state) fn apply_model_picker_choice(
+        &mut self,
+        session_key: String,
+        model_id: Option<String>,
+        effort: Option<String>,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.is_demo {
+            if let Some(info) = self.session_models.get_mut(&session_key) {
+                info.model = model_id;
+                info.effort = effort;
+                if let Some(lbl) = info.format_badge(false) {
+                    self.status_toast = Some(format!("Model: {lbl} (demo)"));
+                }
+            }
+        } else if let Some(session) = self.lookup_session(&session_key).cloned() {
+            let tmux_name = self
+                .panes
+                .iter()
+                .find(|p| p.session_key == session_key)
+                .and_then(|p| p.tmux_name.clone())
+                .or_else(|| session.hosted_tmux_name.clone());
+            if let Some(info) = self.session_models.get_mut(&session_key) {
+                info.switching = true;
+            }
+            let (width, height) = self.default_pane_size();
+            effects.push(Effect::SwitchSessionModel {
+                session,
+                tmux_name,
+                model: model_id,
+                effort,
+                width,
+                height,
+            });
+        }
+    }
+}

@@ -120,6 +120,9 @@ impl AppState {
         }
 
         match self.base_focus {
+            BaseFocus::Coco => {
+                self.handle_coco_key(key, effects);
+            }
             BaseFocus::Pane(idx) => {
                 if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
                     if let Some(selected) = self.extract_selected_text() {
@@ -331,6 +334,9 @@ impl AppState {
                     }
                     self.multi_selected.clear();
                     match self.rows.get(self.selected_row).cloned() {
+                        Some(SidebarRow::CocoPinned) => {
+                            self.open_coco(effects);
+                        }
                         Some(SidebarRow::OlderStack { .. }) => {
                             self.older_expanded = !self.older_expanded;
                             self.rebuild_rows(None);
@@ -390,6 +396,128 @@ impl AppState {
                 _ => {}
             },
         }
+    }
+
+    fn handle_coco_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match self.coco.chat_focus {
+            ChatFocus::Composer => match key.code {
+                KeyCode::Esc => {
+                    self.coco.chat_focus = ChatFocus::Transcript;
+                }
+                KeyCode::Char('c') if ctrl && self.coco.summary.working => {
+                    effects.push(Effect::CancelCocoTurn);
+                }
+                KeyCode::Enter if shift || alt => {
+                    self.coco.draft.insert_char('\n');
+                }
+                KeyCode::Char('j') if ctrl => {
+                    self.coco.draft.insert_char('\n');
+                }
+                KeyCode::Enter => {
+                    let msg = self.coco.draft.text.trim().to_string();
+                    if !msg.is_empty() && !self.coco.summary.working {
+                        self.coco.draft.text.clear();
+                        self.coco.draft.cursor_byte = 0;
+                        self.coco.pending_user_text = Some(msg.clone());
+                        self.coco.summary.working = true;
+                        self.coco.error = None;
+                        self.coco.stick_bottom = true;
+                        self.coco.scroll_offset = usize::MAX;
+                        if !self.is_demo {
+                            effects.push(Effect::SendCocoMessage { text: msg });
+                        } else {
+                            self.coco.summary.working = false;
+                            self.coco
+                                .messages
+                                .push(ConversationMessage::text_only("user", msg, None));
+                            self.coco.pending_user_text = None;
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.coco.draft.backspace();
+                }
+                KeyCode::Delete => {
+                    self.coco.draft.delete();
+                }
+                KeyCode::Left => {
+                    self.coco.draft.move_left();
+                }
+                KeyCode::Right => {
+                    self.coco.draft.move_right();
+                }
+                KeyCode::Home => {
+                    self.coco.draft.cursor_byte = 0;
+                }
+                KeyCode::End => {
+                    self.coco.draft.cursor_byte = self.coco.draft.text.len();
+                }
+                KeyCode::PageUp => {
+                    self.coco.stick_bottom = false;
+                    self.coco.scroll_offset = self.coco.scroll_offset.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    let next = self.coco.scroll_offset.saturating_add(8);
+                    if next >= self.coco.max_scroll {
+                        self.coco.scroll_offset = self.coco.max_scroll;
+                        self.coco.stick_bottom = true;
+                    } else {
+                        self.coco.scroll_offset = next;
+                    }
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.coco.draft.insert_char(c);
+                }
+                _ => {}
+            },
+            ChatFocus::Transcript => match key.code {
+                KeyCode::Esc => {
+                    self.base_focus = BaseFocus::Sidebar;
+                }
+                KeyCode::Char('i') | KeyCode::Enter => {
+                    self.coco.chat_focus = ChatFocus::Composer;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.coco.stick_bottom = false;
+                    self.coco.scroll_offset = self.coco.scroll_offset.saturating_sub(2);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let next = self.coco.scroll_offset.saturating_add(2);
+                    if next >= self.coco.max_scroll {
+                        self.coco.scroll_offset = self.coco.max_scroll;
+                        self.coco.stick_bottom = true;
+                    } else {
+                        self.coco.scroll_offset = next;
+                    }
+                }
+                KeyCode::PageUp => {
+                    self.coco.stick_bottom = false;
+                    self.coco.scroll_offset = self.coco.scroll_offset.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    let next = self.coco.scroll_offset.saturating_add(10);
+                    if next >= self.coco.max_scroll {
+                        self.coco.scroll_offset = self.coco.max_scroll;
+                        self.coco.stick_bottom = true;
+                    } else {
+                        self.coco.scroll_offset = next;
+                    }
+                }
+                KeyCode::Home => {
+                    self.coco.stick_bottom = false;
+                    self.coco.scroll_offset = 0;
+                }
+                KeyCode::End => {
+                    self.coco.scroll_offset = self.coco.max_scroll;
+                    self.coco.stick_bottom = true;
+                }
+                _ => {}
+            },
+        }
+        self.dirty = true;
     }
 
     fn handle_chat_pane_key(&mut self, idx: usize, key: KeyEvent, effects: &mut Vec<Effect>) {
@@ -600,6 +728,7 @@ impl AppState {
                 KeyCode::Esc => {
                     if let Some(p) = self.panes.get_mut(idx) {
                         p.chat_selected_tool_group = None;
+                        p.chat_selected_turn_fold = None;
                     }
                     self.base_focus = BaseFocus::Sidebar;
                 }
@@ -607,6 +736,7 @@ impl AppState {
                     if let Some(p) = self.panes.get_mut(idx) {
                         p.chat_focus = ChatFocus::Composer;
                         p.chat_selected_tool_group = None;
+                        p.chat_selected_turn_fold = None;
                     }
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -664,34 +794,78 @@ impl AppState {
                         p.detail_offset = max_scroll;
                     }
                 }
-                KeyCode::Tab if group_count > 0 => {
+                KeyCode::Tab | KeyCode::BackTab => {
+                    let forward = matches!(key.code, KeyCode::Tab);
                     if let Some(p) = self.panes.get_mut(idx) {
-                        let next = match p.chat_selected_tool_group {
-                            None => 0,
-                            Some(cur) => (cur + 1) % group_count,
-                        };
-                        p.chat_selected_tool_group = Some(next);
-                        if let Some(g) = p.chat_tool_groups.get(next) {
-                            p.detail_stick_bottom = false;
-                            p.detail_offset = g.line_start.saturating_sub(2);
+                        #[derive(Clone, Copy, PartialEq, Eq)]
+                        enum Target {
+                            Fold(usize),
+                            Tool(usize),
                         }
-                    }
-                }
-                KeyCode::BackTab if group_count > 0 => {
-                    if let Some(p) = self.panes.get_mut(idx) {
-                        let next = match p.chat_selected_tool_group {
-                            None => group_count - 1,
-                            Some(0) => group_count - 1,
-                            Some(cur) => cur - 1,
-                        };
-                        p.chat_selected_tool_group = Some(next);
-                        if let Some(g) = p.chat_tool_groups.get(next) {
+                        let mut targets: Vec<(usize, Target)> = p
+                            .chat_turn_folds
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| (f.line_start, Target::Fold(i)))
+                            .chain(
+                                p.chat_tool_groups
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, g)| (g.line_start, Target::Tool(i))),
+                            )
+                            .collect();
+                        if !targets.is_empty() {
+                            targets.sort_by_key(|(line, _)| *line);
+                            let cur = p
+                                .chat_selected_turn_fold
+                                .map(Target::Fold)
+                                .or_else(|| p.chat_selected_tool_group.map(Target::Tool));
+                            let next_pos =
+                                match cur.and_then(|c| targets.iter().position(|(_, t)| *t == c)) {
+                                    Some(pos) if forward => (pos + 1) % targets.len(),
+                                    Some(0) => targets.len() - 1,
+                                    Some(pos) => pos - 1,
+                                    None if forward => 0,
+                                    None => targets.len() - 1,
+                                };
+                            let (line_start, chosen) = targets[next_pos];
+                            match chosen {
+                                Target::Fold(fi) => {
+                                    p.chat_selected_turn_fold = Some(fi);
+                                    p.chat_selected_tool_group = None;
+                                }
+                                Target::Tool(gi) => {
+                                    p.chat_selected_tool_group = Some(gi);
+                                    p.chat_selected_turn_fold = None;
+                                }
+                            }
                             p.detail_stick_bottom = false;
-                            p.detail_offset = g.line_start.saturating_sub(2);
+                            p.detail_offset = line_start.saturating_sub(2);
                         }
                     }
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => {
+                    if let Some(p) = self.panes.get_mut(idx) {
+                        if let Some(fi) = p.chat_selected_turn_fold {
+                            if let Some(f) = p.chat_turn_folds.get(fi) {
+                                let tk = f.turn_key;
+                                let is_bottom = f.is_bottom;
+                                if p.chat_expanded_turns.contains(&tk) {
+                                    p.chat_expanded_turns.remove(&tk);
+                                    if is_bottom {
+                                        p.chat_selected_turn_fold = p
+                                            .chat_turn_folds
+                                            .iter()
+                                            .position(|tf| tf.turn_key == tk && !tf.is_bottom);
+                                    }
+                                } else {
+                                    p.chat_expanded_turns.insert(tk);
+                                    p.detail_stick_bottom = false;
+                                }
+                                return;
+                            }
+                        }
+                    }
                     let tools = self.panes.get(idx).and_then(|p| {
                         let gi = p.chat_selected_tool_group?;
                         p.chat_tool_groups.get(gi).map(|g| g.tools.clone())
@@ -712,6 +886,7 @@ impl AppState {
                         if let Some(p) = self.panes.get_mut(idx) {
                             p.chat_focus = ChatFocus::Composer;
                             p.chat_selected_tool_group = None;
+                            p.chat_selected_turn_fold = None;
                         }
                     }
                 }

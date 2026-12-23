@@ -1003,7 +1003,82 @@ pub(crate) enum Commands {
         #[arg(long)]
         compact: bool,
     },
+    /// Manage shared multi-dimensional model-specialty metadata profiles
+    Models {
+        #[command(subcommand)]
+        sub: ModelsCommands,
+    },
     /// Dynamic routing for installed external plugins (e.g. smartlist, sl, quotas)
     #[command(external_subcommand)]
     External(Vec<String>),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ModelsCommands {
+    /// List effective model-specialty profiles (installed runtimes by default)
+    List {
+        /// Include profiles for runtimes that are not installed or disabled
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Create or override a user model-specialty profile
+    Set {
+        /// Profile ID (e.g. pi-cost-impl or my-3d-specialist)
+        id: String,
+        /// Target runtime (claude, codex, opencode, cursor, pi, antigravity)
+        #[arg(long)]
+        runtime: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long, default_value = "medium")]
+        cost_tier: String,
+        #[arg(long, default_value = "medium")]
+        speed_tier: String,
+        #[arg(long)]
+        disabled: bool,
+        /// Comma-separated strengths (e.g. code-review,3d,geometry)
+        #[arg(long, value_delimiter = ',')]
+        strengths: Vec<String>,
+        /// Comma-separated anti-patterns (e.g. ui-design,user-facing-chat)
+        #[arg(long, value_delimiter = ',')]
+        avoid_for: Vec<String>,
+        /// Comma-separated preconditions
+        #[arg(long, value_delimiter = ',')]
+        preconditions: Vec<String>,
+        #[arg(long, default_value = "")]
+        notes: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Remove a user override or custom profile by ID
+    Remove {
+        id: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Resolve a natural-language capability hint to an installed runtime/model target
+    Resolve {
+        #[arg(long)]
+        hint: String,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
 }
