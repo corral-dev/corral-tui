@@ -119,7 +119,7 @@ Stay on top of parallel work without touching a mouse: toggle **Focus** to surfa
 <td width="56%">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/triage-dark.gif">
-    <img src="docs/screenshots/triage-light.gif" alt="Animated demo of Focus mode, / quick filter typing nexus, and Ctrl+F full-text search typing refresh across 1,009 sessions" width="100%">
+    <img src="docs/screenshots/triage-light.gif" alt="Animated demo of Focus mode, / quick filter typing nexus, and Ctrl+F full-text search typing refresh across 1,000+ sessions" width="100%">
   </picture>
 </td>
 </tr>

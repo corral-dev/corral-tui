@@ -46,7 +46,7 @@ Do not commit unused SVG rasterizers or embed the 1024 master in an SVG. Do not 
 
 ## Terminal README tour
 
-[FACT] The approved 30-second tour uses the real v1.1.3 TUI. Both READMEs pair `docs/screenshots/demo-dark.gif` and `demo-light.gif` (800×450, 20 fps, Light fallback) with a separate link to `corral-tour.mp4` (1920×1080, 60 fps, H.264/AAC). See `README.md:32` and `README.zh-CN.md:26`. Do not substitute the older `demo.gif` or `demo-*.mp4`, or restore `demo-list.gif` with its exposed paths.
+[FACT] The approved 30-second tour uses the real v1.1.5 TUI (re-recorded 2026-12-24 with the 2026-12-22 cut, captions and soundtrack timing unchanged). Both READMEs pair `docs/screenshots/demo-dark.gif` and `demo-light.gif` (800×450, 20 fps, Light fallback) with a separate link to `corral-tour.mp4` (1920×1080, 60 fps, H.264/AAC). See `README.md:32` and `README.zh-CN.md:26`. Do not substitute the older `demo.gif` or `demo-*.mp4`, or restore `demo-list.gif` with its exposed paths.
 
 Record separate takes in a disposable home with isolated runtime histories, config, cache and terminal sessions. Use fictional projects and conversations. Keep the terminal grid fixed and verify each result before cutting:
 
@@ -56,6 +56,10 @@ Record separate takes in a disposable home with isolated runtime histories, conf
 4. **Chat / TUI:** keep the same session selected across the view change.
 5. **Handoff:** open **Session actions** (Ctrl+T), choose Codex and verify the generated handoff packet privately. The tour stops at preparation; it does not show Codex starting or executing work.
 6. **Split:** start from a clean list, select two same-project sessions with Space, then Enter. Verify both panes. If prior search state interferes, retake the split independently.
+
+To refresh the tour on a new UI, keep every clip duration and transition fixed and swap only frames: VHS takes of `--demo` for search, handoff and split, plus `tmux capture-pane -epN` snapshots (prompt jump, Chat/TUI, Smart in a staged home) replayed through VHS. Re-check crop rectangles against modal geometry; since v1.1.5 the **Your prompts** list stays open after a jump, so the beat collapses it to reveal the destination.
+
+[FACT] The triage and handoff-flow GIFs (1280 px, 18 fps) come from the same fictional 1,008-session `nexus-api` workspace, recorded headlessly: the TUI runs in a detached tmux server, states are captured as ANSI, rendered by VHS, framed with a title bar over the system wallpaper and composed with cursor, click ripple and caption. Give every staged session a runtime-native transcript and warm the full-text index first, otherwise search shows a stuck `indexing n/total` counter; check that the Focus chip has cycled back to off before filtering.
 
 [FACT] `python3 docs/screenshots/capture.py --theme light` (repeat with `dark`) checks a nonempty Rust headless render and the presence of listed files only (`docs/screenshots/capture.py:18`, `:55`, `:68`). The TUI step in `scripts/regen_readme_screenshots.py:33` calls that checker. Neither generates this cut nor checks its audio. Decode all three exports, inspect both loops, and play the linked MP4 with sound.
 
