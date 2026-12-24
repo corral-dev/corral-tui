@@ -63,7 +63,8 @@ impl LlmGatewayConfig {
     }
 
     /// Resolves the model alias for Coco's fast front-office loop.
-    /// Priority: `CORRAL_COCO_MODEL` env -> configured `cfg.model` -> cached `/models` entry.
+    /// Priority: `CORRAL_COCO_MODEL` env -> `coco.json` `model` -> explicitly configured
+    /// `cfg.model` (unless empty or `"budget-chat"`) -> preferred gateway alias from `/models`.
     pub fn resolve_coco_model(&self, timeout_secs: u64) -> String {
         if let Some(explicit) = corral_env("COCO_MODEL") {
             let trimmed = explicit.trim();
@@ -71,11 +72,58 @@ impl LlmGatewayConfig {
                 return trimmed.to_string();
             }
         }
+        if let Some(settings_model) = crate::coco_frontoffice::load_coco_settings()
+            .model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return settings_model;
+        }
         let configured = self.model.trim();
-        if !configured.is_empty() && configured != "budget-chat" {
+        if !configured.is_empty() && !configured.eq_ignore_ascii_case("budget-chat") {
             return configured.to_string();
         }
-        resolve_gateway_model_cached(self, timeout_secs)
+        let available = resolve_gateway_models_cached(self, timeout_secs);
+        select_best_coco_model(&available, configured)
+    }
+}
+
+/// Preferred deterministic, fast tool-calling aliases for Coco front-office in priority order.
+pub const COCO_PREFERRED_MODEL_ALIASES: &[&str] = &[
+    "chat-fast",
+    "chat",
+    "default-chat",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "claude-chat",
+];
+
+/// Selects the best front-office model from the gateway's live `/models` list,
+/// strictly avoiding `openrouter-chat` (`openrouter/auto`) and `budget-chat` when better
+/// aliases exist.
+pub fn select_best_coco_model(available: &[String], fallback: &str) -> String {
+    for preferred in COCO_PREFERRED_MODEL_ALIASES {
+        if let Some(found) = available
+            .iter()
+            .find(|id| id.trim().eq_ignore_ascii_case(preferred))
+        {
+            return found.trim().to_string();
+        }
+    }
+    if let Some(non_openrouter) = available.iter().find(|id| {
+        let t = id.trim();
+        !t.is_empty()
+            && !t.eq_ignore_ascii_case("openrouter-chat")
+            && !t.eq_ignore_ascii_case("budget-chat")
+            && !t.to_ascii_lowercase().starts_with("openrouter/")
+            && !t.eq_ignore_ascii_case("speech")
+    }) {
+        return non_openrouter.trim().to_string();
+    }
+    if !fallback.trim().is_empty() {
+        fallback.trim().to_string()
+    } else {
+        "chat-fast".to_string()
     }
 }
 
@@ -95,36 +143,41 @@ pub struct GatewayChatResult {
 
 struct ModelCacheEntry {
     base_url: String,
-    model: String,
+    models: Vec<String>,
     fetched_at: Instant,
 }
 
 static MODEL_CACHE: OnceLock<Mutex<Option<ModelCacheEntry>>> = OnceLock::new();
 
-pub fn resolve_gateway_model_cached(cfg: &LlmGatewayConfig, timeout_secs: u64) -> String {
-    if cfg.model != "budget-chat" && !cfg.model.trim().is_empty() {
-        return cfg.model.clone();
-    }
+pub fn resolve_gateway_models_cached(cfg: &LlmGatewayConfig, timeout_secs: u64) -> Vec<String> {
     let cache = MODEL_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         if let Some(entry) = guard.as_ref() {
             if entry.base_url == cfg.base_url && entry.fetched_at.elapsed() < MODEL_CACHE_TTL {
-                return entry.model.clone();
+                return entry.models.clone();
             }
         }
     }
-    let probed = probe_gateway_model(cfg, timeout_secs);
+    let models = probe_gateway_models(cfg, timeout_secs);
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(ModelCacheEntry {
             base_url: cfg.base_url.clone(),
-            model: probed.clone(),
+            models: models.clone(),
             fetched_at: Instant::now(),
         });
     }
-    probed
+    models
 }
 
-fn probe_gateway_model(cfg: &LlmGatewayConfig, timeout_secs: u64) -> String {
+pub fn resolve_gateway_model_cached(cfg: &LlmGatewayConfig, timeout_secs: u64) -> String {
+    if cfg.model != "budget-chat" && !cfg.model.trim().is_empty() {
+        return cfg.model.clone();
+    }
+    let models = resolve_gateway_models_cached(cfg, timeout_secs);
+    models.first().cloned().unwrap_or_else(|| cfg.model.clone())
+}
+
+fn probe_gateway_models(cfg: &LlmGatewayConfig, timeout_secs: u64) -> Vec<String> {
     let url = format!("{}/models", cfg.base_url);
     let mut child = match Command::new("/usr/bin/curl")
         .args([
@@ -143,7 +196,7 @@ fn probe_gateway_model(cfg: &LlmGatewayConfig, timeout_secs: u64) -> String {
         .spawn()
     {
         Ok(c) => c,
-        Err(_) => return cfg.model.clone(),
+        Err(_) => return Vec::new(),
     };
     if let Some(mut stdin) = child.stdin.take() {
         let escaped_key = cfg.api_key.replace('\\', "\\\\").replace('"', "\\\"");
@@ -153,18 +206,18 @@ fn probe_gateway_model(cfg: &LlmGatewayConfig, timeout_secs: u64) -> String {
         if out.status.success() {
             if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
                 if let Some(data) = val.get("data").and_then(Value::as_array) {
-                    if let Some(id) = data
+                    return data
                         .iter()
                         .filter_map(|m| m.get("id").and_then(Value::as_str))
-                        .find(|id| !id.trim().is_empty())
-                    {
-                        return id.to_string();
-                    }
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(ToString::to_string)
+                        .collect();
                 }
             }
         }
     }
-    cfg.model.clone()
+    Vec::new()
 }
 
 /// Simple single-turn chat completion helper returning text content.
@@ -385,5 +438,33 @@ mod tests {
         let parsed = parse_chat_completion_json(raw).unwrap();
         assert_eq!(parsed.content.as_deref(), Some("Hi Max"));
         assert!(parsed.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn select_best_coco_model_skips_openrouter_and_budget() {
+        let models = vec![
+            "openrouter-chat".to_string(),
+            "openrouter/auto".to_string(),
+            "budget-chat".to_string(),
+            "chat".to_string(),
+            "chat-fast".to_string(),
+        ];
+        assert_eq!(
+            select_best_coco_model(&models, "openrouter-chat"),
+            "chat-fast"
+        );
+
+        let without_fast = vec!["openrouter-chat".to_string(), "chat".to_string()];
+        assert_eq!(select_best_coco_model(&without_fast, "budget-chat"), "chat");
+    }
+
+    #[test]
+    fn resolve_coco_model_respects_explicitly_configured_gateway_model() {
+        let cfg = LlmGatewayConfig {
+            base_url: "http://127.0.0.1:9999/v1".to_string(),
+            api_key: "test".to_string(),
+            model: "openrouter-chat".to_string(),
+        };
+        assert_eq!(cfg.resolve_coco_model(1), "openrouter-chat");
     }
 }

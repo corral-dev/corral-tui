@@ -786,7 +786,7 @@ class DynamicDomainAreaStateMachineTests(unittest.TestCase):
         )
         self.assertEqual([item["key"] for item in snap["pinned_active"]], ["pi:a1"])
 
-    def test_sections_other_slot_stays_stable_until_rebase(self) -> None:
+    def test_sections_other_slot_stays_stable_within_debounce_and_promotes_after_jump(self) -> None:
         now = self.clock.now
         state = self.store.load()
         state["groups"]["grp_a"] = state_machine.make_group_record(name="Alpha", desc="A", now=now - 500)
@@ -810,6 +810,7 @@ class DynamicDomainAreaStateMachineTests(unittest.TestCase):
             ]
             return ingest.normalize_and_filter_sessions(raw, now=now)
 
+        # Initial sync lacks order_member_ts so it seats all timestamps by recency.
         active, pinned = sessions(now - 200, now - 300)
         state_machine.sync_stable_order(state, active, now=now, pinned_active=pinned)
         self.assertEqual(state["section_order"], ["grp_a", state_machine.OTHER_SECTION_ID, "grp_b"])
@@ -819,26 +820,31 @@ class DynamicDomainAreaStateMachineTests(unittest.TestCase):
             ["grp_a", state_machine.OTHER_SECTION_ID, "grp_b"],
         )
 
-        # Ordinary background activity changes relative recency; Other keeps its established slot.
+        # Minor live ticks (< 60s) keep established relative slots stable.
+        active_small, pinned_small = sessions(now - 170, now - 260)
+        state_machine.sync_stable_order(state, active_small, now=now, pinned_active=pinned_small)
+        self.assertEqual(state["group_order"], ["grp_a", "grp_b"])
+        self.assertEqual(state["section_order"], ["grp_a", state_machine.OTHER_SECTION_ID, "grp_b"])
+
+        # Activity advancing >= 60s (e.g. resumed session) promotes both topic and Other by recency.
         active2, pinned2 = sessions(now - 5, now - 20)
         state_machine.sync_stable_order(state, active2, now=now, pinned_active=pinned2)
-        self.assertEqual(state["section_order"], ["grp_a", state_machine.OTHER_SECTION_ID, "grp_b"])
-        snap2 = state_machine.project_snapshot(state, active2, pinned2, now=now)
-        self.assertEqual(
-            [section["id"] for section in snap2["sections"]],
-            ["grp_a", state_machine.OTHER_SECTION_ID, "grp_b"],
-        )
-
-        # Explicit rebase reseeds topic and Other ordering by current recency.
-        state_machine.sync_stable_order(state, active2, now=now, pinned_active=pinned2, rebase=True)
         self.assertEqual(state["group_order"], ["grp_b", "grp_a"])
         self.assertEqual(
             state["section_order"],
             [state_machine.OTHER_SECTION_ID, "grp_b", "grp_a"],
         )
-        snap3 = state_machine.project_snapshot(state, active2, pinned2, now=now)
+        snap2 = state_machine.project_snapshot(state, active2, pinned2, now=now)
         self.assertEqual(
-            [section["id"] for section in snap3["sections"]],
+            [section["id"] for section in snap2["sections"]],
+            [state_machine.OTHER_SECTION_ID, "grp_b", "grp_a"],
+        )
+
+        # Explicit rebase also orders by current recency.
+        state_machine.sync_stable_order(state, active2, now=now, pinned_active=pinned2, rebase=True)
+        self.assertEqual(state["group_order"], ["grp_b", "grp_a"])
+        self.assertEqual(
+            state["section_order"],
             [state_machine.OTHER_SECTION_ID, "grp_b", "grp_a"],
         )
 
@@ -1901,23 +1907,66 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
         self.assertEqual([s["key"] for s in r1["snapshot"]["groups"][0]["sessions"]], ["pi:a1", "pi:a2"])
         rev1 = r1["revision"]
 
-        # Live mtime tick: grp_b's b1 and grp_a's a2 become newer and live/working ->
-        # host-persisted order MUST stay locked AND revision MUST NOT churn.
+        # Minor live mtime tick (< 60s): order MUST stay locked AND revision MUST NOT churn.
         self.clock.advance(10.0)
         sessions_box[0] = [
             _sess("pi:a1", title="A1", mtime=now - 100, project="Alpha"),
-            _sess("pi:a2", title="A2", mtime=now + 5, project="Alpha", live=True, attention="working"),
-            _sess("pi:b1", title="B1", mtime=now + 9, project="Beta", live=True, attention="working"),
+            _sess("pi:a2", title="A2", mtime=now - 170, project="Alpha", live=True, attention="working"),
+            _sess("pi:b1", title="B1", mtime=now - 260, project="Beta", live=True, attention="working"),
         ]
         r2 = engine.refresh(force=False)
         self.assertEqual([g["id"] for g in r2["snapshot"]["groups"]], ["grp_a", "grp_b"])
         self.assertEqual([s["key"] for s in r2["snapshot"]["groups"][0]["sessions"]], ["pi:a1", "pi:a2"])
         self.assertEqual(r2["revision"], rev1)
 
-        # Explicit user refresh (force=True) rebases order to current recency.
-        r3 = engine.refresh(force=True)
+        # Resumed session jumping >= 60s ahead promotes naturally without needing force=True.
+        self.clock.advance(10.0)
+        sessions_box[0] = [
+            _sess("pi:a1", title="A1", mtime=now - 100, project="Alpha"),
+            _sess("pi:a2", title="A2", mtime=now + 5, project="Alpha", live=True, attention="working"),
+            _sess("pi:b1", title="B1", mtime=now + 9, project="Beta", live=True, attention="working"),
+        ]
+        r3 = engine.refresh(force=False)
         self.assertEqual([g["id"] for g in r3["snapshot"]["groups"]], ["grp_b", "grp_a"])
         self.assertEqual([s["key"] for s in r3["snapshot"]["groups"][1]["sessions"]], ["pi:a2", "pi:a1"])
+
+        # Explicit user refresh (force=True) also rebases order to current recency.
+        r4 = engine.refresh(force=True)
+        self.assertEqual([g["id"] for g in r4["snapshot"]["groups"]], ["grp_b", "grp_a"])
+        self.assertEqual([s["key"] for s in r4["snapshot"]["groups"][1]["sessions"]], ["pi:a2", "pi:a1"])
+
+    def test_legacy_frozen_state_without_seated_timestamps_auto_rebases(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_old"] = state_machine.make_group_record(name="Old", desc="O", now=now - 900)
+        state["groups"]["grp_new"] = state_machine.make_group_record(name="New", desc="N", now=now - 900)
+        # Simulate legacy frozen state: grp_old was stuck at index 0 despite grp_new being more recent.
+        state["group_order"] = ["grp_old", "grp_new"]
+        state["member_order"] = {"grp_old": ["pi:old_1", "pi:old_2"], "grp_new": ["pi:new_1"]}
+        state.pop("order_group_ts", None)
+        state.pop("order_member_ts", None)
+        for key, gid in (("pi:old_1", "grp_old"), ("pi:old_2", "grp_old"), ("pi:new_1", "grp_new")):
+            state["assignments"][key] = {
+                "group_id": gid,
+                "input_fp": f"v1:{key}",
+                "title_state": "stable",
+                "source": "llm",
+                "pinned": False,
+                "assigned_at": now - 900,
+            }
+        active, pinned = ingest.normalize_and_filter_sessions(
+            [
+                _sess("pi:old_1", title="Old 1", mtime=now - 500, project="Old"),
+                _sess("pi:old_2", title="Old 2 (resumed)", mtime=now - 60, project="Old"),
+                _sess("pi:new_1", title="New 1", mtime=now - 10, project="New"),
+            ],
+            now=now,
+        )
+        state_machine.sync_stable_order(state, active, now=now, pinned_active=pinned)
+        self.assertEqual(state["group_order"], ["grp_new", "grp_old"])
+        self.assertEqual(state["member_order"]["grp_old"], ["pi:old_2", "pi:old_1"])
+        self.assertIn("pi:old_2", state["order_member_ts"])
+        self.assertIn("grp_new", state["order_group_ts"])
 
     def test_cooldown_split_streak_does_not_churn_revision_or_disable_fast_path(self) -> None:
         now = self.clock.now

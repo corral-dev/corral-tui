@@ -63,21 +63,46 @@ impl AppState {
                     }
                     // NewSession mouse clicks (Quick Start chips, Open Folder, dir tree, projects, runtimes)
                     if matches!(self.modals.last(), Some(Modal::NewSession(_))) {
-                        for &(r, di) in &self.hits.ns_dir_tree_rects.clone() {
-                            if hit(r, x, y) {
+                        let custom_dir = matches!(
+                            self.modals.last(),
+                            Some(Modal::NewSession(ns)) if ns.custom_dir_mode
+                        );
+                        if custom_dir {
+                            // Clicking the `← Open Folder` title row exits Open Folder sub-view.
+                            if y == self.hits.modal_rect.y + 1 {
+                                if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
+                                    ns.custom_dir_mode = false;
+                                    ns.custom_dir_error = None;
+                                }
+                                return true;
+                            }
+                            // Clicking the `Path` input row returns focus from the directory tree.
+                            if y == self.hits.modal_rect.y + 3 {
                                 if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
                                     if let Some(ref mut tree) = ns.dir_tree {
-                                        tree.cursor = di;
-                                        tree.focus_in_tree = true;
-                                        tree.toggle_selected();
-                                        if let Some(p) = tree.selected_path() {
-                                            ns.custom_dir_input = p.to_string_lossy().into_owned();
-                                            ns.custom_dir_error = None;
-                                        }
+                                        tree.focus_in_tree = false;
                                     }
                                 }
                                 return true;
                             }
+                            for &(r, di) in &self.hits.ns_dir_tree_rects.clone() {
+                                if hit(r, x, y) {
+                                    if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
+                                        if let Some(ref mut tree) = ns.dir_tree {
+                                            tree.cursor = di;
+                                            tree.focus_in_tree = true;
+                                            tree.toggle_selected();
+                                            if let Some(p) = tree.selected_path() {
+                                                ns.custom_dir_input =
+                                                    p.to_string_lossy().into_owned();
+                                                ns.custom_dir_error = None;
+                                            }
+                                        }
+                                    }
+                                    return true;
+                                }
+                            }
+                            return true;
                         }
                         for &(r, qi) in &self.hits.ns_qs_rects.clone() {
                             if hit(r, x, y) {
@@ -165,6 +190,17 @@ impl AppState {
                                     }
                                 }
                                 return true;
+                            }
+                        }
+                        if hit(self.hits.ns_columns[0], x, y) {
+                            if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
+                                ns.column = 0;
+                                ns.quick_cursor = None;
+                            }
+                        } else if hit(self.hits.ns_columns[1], x, y) {
+                            if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
+                                ns.column = 1;
+                                ns.quick_cursor = None;
                             }
                         }
                         return true;
@@ -772,6 +808,13 @@ impl AppState {
                         return true;
                     }
                 }
+                // Inline "Open original" chip on image caption opens the system viewer directly.
+                for (r, path) in self.hits.chat_image_open_rects.clone() {
+                    if hit(r, x, y) {
+                        effects.push(Effect::OpenExternalPath(path));
+                        return true;
+                    }
+                }
                 for (r, target) in self.hits.chat_image_rects.clone() {
                     if hit(r, x, y) {
                         self.push_modal(Modal::ImageViewer {
@@ -1018,18 +1061,6 @@ impl AppState {
                                     }
                                     self.smart_section_collapsed
                                         .insert(section_id, next_collapsed);
-                                    self.rebuild_rows(None);
-                                }
-                                SidebarRow::SmartShowMore {
-                                    section_id,
-                                    expanded,
-                                    ..
-                                } => {
-                                    if expanded {
-                                        self.smart_expanded_full_groups.remove(&section_id);
-                                    } else {
-                                        self.smart_expanded_full_groups.insert(section_id);
-                                    }
                                     self.rebuild_rows(None);
                                 }
                                 SidebarRow::GroupCard {
@@ -1293,6 +1324,21 @@ impl AppState {
                     self.hovering_chat_scrollbar = over_scrollbar;
                     changed = true;
                 }
+                let top_modal = self.modals.last();
+                let previous_hover = if self.update_panel_visible {
+                    HoverTarget::None
+                } else {
+                    hover_target(&self.hits, self.hovered_cell, top_modal)
+                };
+                let next_hover = if self.update_panel_visible {
+                    HoverTarget::None
+                } else {
+                    hover_target(&self.hits, Some((x, y)), top_modal)
+                };
+                self.hovered_cell = Some((x, y));
+                if previous_hover != next_hover {
+                    changed = true;
+                }
                 let hovered_toast = if self.modals.is_empty() && !self.update_panel_visible {
                     self.hits
                         .notification_toast_close_rects
@@ -1319,4 +1365,83 @@ impl AppState {
             _ => false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverTarget {
+    None,
+    Stop(usize),
+    Close(usize),
+    HudPrompt(usize, usize),
+    ModalItem(usize),
+    NsQuickStart(usize),
+    NsProject(usize),
+    NsOpenFolder,
+    NsRuntime(usize),
+    NsDirTree(usize),
+}
+
+fn hover_target(
+    hits: &HitRegions,
+    cell: Option<(u16, u16)>,
+    top_modal: Option<&Modal>,
+) -> HoverTarget {
+    let Some((x, y)) = cell else {
+        return HoverTarget::None;
+    };
+    if let Some(modal) = top_modal {
+        match modal {
+            Modal::Search { .. } => {
+                if let Some((_, idx)) = hits.modal_item_rects.iter().find(|(r, _)| hit(*r, x, y)) {
+                    return HoverTarget::ModalItem(*idx);
+                }
+            }
+            Modal::NewSession(ns) => {
+                if ns.custom_dir_mode {
+                    if let Some((_, idx)) =
+                        hits.ns_dir_tree_rects.iter().find(|(r, _)| hit(*r, x, y))
+                    {
+                        return HoverTarget::NsDirTree(*idx);
+                    }
+                } else {
+                    if let Some((_, idx)) = hits.ns_qs_rects.iter().find(|(r, _)| hit(*r, x, y)) {
+                        return HoverTarget::NsQuickStart(*idx);
+                    }
+                    if hit(hits.ns_open_folder_rect, x, y) {
+                        return HoverTarget::NsOpenFolder;
+                    }
+                    if let Some((_, idx)) = hits.ns_proj_rects.iter().find(|(r, _)| hit(*r, x, y)) {
+                        return HoverTarget::NsProject(*idx);
+                    }
+                    if let Some((_, idx)) = hits.ns_rt_rects.iter().find(|(r, _)| hit(*r, x, y)) {
+                        return HoverTarget::NsRuntime(*idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return HoverTarget::None;
+    }
+    if let Some((_, pane_idx)) = hits
+        .chat_stop_rects
+        .iter()
+        .find(|(rect, _)| hit(*rect, x, y))
+    {
+        return HoverTarget::Stop(*pane_idx);
+    }
+    if let Some((_, pane_idx)) = hits
+        .pane_close_rects
+        .iter()
+        .find(|(rect, _)| hit(*rect, x, y))
+    {
+        return HoverTarget::Close(*pane_idx);
+    }
+    if let Some((_, pane_idx, prompt_idx)) = hits
+        .hud_prompt_rects
+        .iter()
+        .find(|(rect, _, _)| hit(*rect, x, y))
+    {
+        return HoverTarget::HudPrompt(*pane_idx, *prompt_idx);
+    }
+    HoverTarget::None
 }

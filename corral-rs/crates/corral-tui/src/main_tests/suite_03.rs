@@ -258,8 +258,8 @@ fn markdown_preview_preserves_tags_renders_italics_and_attention_header() {
     assert!(full.contains("_word_bar_"));
     assert!(full.contains("1. First bold step"));
     assert!(
-        full.contains("Chat") && full.contains("Terminal"),
-        "footer should display Chat/Terminal view toggle"
+        full.contains(" Chat ") && full.contains(" TUI "),
+        "footer should display the text-only Chat/TUI view toggle"
     );
 }
 
@@ -652,30 +652,25 @@ fn smartlist_toggle_renders_sections_collapse_show_more_and_refresh() {
     });
     assert!(!app.smart_loading);
 
-    // Ghost staging member must NOT appear; Show 2 more row must exist for grp_corral
+    // Ghost staging member must NOT appear; all 5 grp_corral members must render directly
+    // without any Show more / SmartShowMore truncation row.
     assert!(
         !app.rows.iter().any(
             |r| matches!(r, SidebarRow::SessionCard { session_key, .. } if session_key == "codex:deleted-ghost-session")
         ),
         "staging_new must never synthesize absent fallback sessions"
     );
-    let show_more_idx = app
-        .rows
-        .iter()
-        .position(|r| {
-            matches!(
-                r,
-                SidebarRow::SmartShowMore {
-                    hidden_count: 2,
-                    expanded: false,
-                    ..
-                }
-            )
-        })
-        .expect("expected SmartShowMore(2) row for 5-member group");
+    for k in &keys[..5] {
+        assert!(
+            app.rows.iter().any(
+                |r| matches!(r, SidebarRow::SessionCard { session_key, .. } if session_key == k)
+            ),
+            "all members of an expanded smart group must render directly: missing {k}"
+        );
+    }
 
-    // Render and verify SmartShowMore expands on Space, breathing spacers exist,
-    // and every smart group header renders with green (`pal.primary`) foreground
+    // Render and verify breathing spacers exist,
+    // and every smart group header renders with calm Design A foreground
     term.draw(|f| {
         ui::render(f, &mut app);
     })
@@ -734,16 +729,7 @@ fn smartlist_toggle_renders_sections_collapse_show_more_and_refresh() {
             _ => {}
         }
     }
-    app.selected_row = show_more_idx;
     app.base_focus = BaseFocus::Sidebar;
-    app.update(Action::Key(KeyEvent::new(
-        KeyCode::Char(' '),
-        KeyModifiers::NONE,
-    )));
-    assert!(app
-        .rows
-        .iter()
-        .any(|r| matches!(r, SidebarRow::SmartShowMore { expanded: true, .. })));
 
     // Collapse grp_corral header hides its cards
     let hdr_idx = app
@@ -888,7 +874,7 @@ fn smartlist_optimistic_staging_and_default_four_groups_expanded() {
     assert!(app.rows.iter().any(
         |r| matches!(r, SidebarRow::SessionCard { session_key, .. } if session_key == &fresh_key)
     ));
-    // Among the 5 domain groups, first 4 expanded and 5th collapsed by default.
+    // Among all 5 domain groups, every section expands by default.
     let domain_headers: Vec<bool> = app
         .rows
         .iter()
@@ -901,7 +887,7 @@ fn smartlist_optimistic_staging_and_default_four_groups_expanded() {
             _ => None,
         })
         .collect();
-    assert_eq!(domain_headers, vec![false, false, false, false, true]);
+    assert_eq!(domain_headers, vec![false, false, false, false, false]);
 }
 
 #[test]
@@ -1173,14 +1159,10 @@ fn smartlist_new_session_survives_promotion_lag_and_auto_expands_collapsed_group
         refreshing: false,
     });
     assert!(
-        app.smart_expanded_full_groups.contains("smart.group.grp_4"),
-        "group preview must auto-expand when newly created session is past preview limit"
-    );
-    assert!(
         app.rows.iter().any(
             |r| matches!(r, SidebarRow::SessionCard { session_key, .. } if session_key == &late_key)
         ),
-        "late newly created session must be visible after preview auto-expand"
+        "late newly created session must be visible directly with no preview truncation"
     );
 }
 

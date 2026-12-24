@@ -64,6 +64,27 @@ pub enum CocoCommands {
         #[arg(long)]
         compact: bool,
     },
+    /// Enable Coco in host settings (`~/.config/corral/coco.json`)
+    Enable {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Disable Coco in host settings (`~/.config/corral/coco.json`)
+    Disable {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Show Coco feature toggle, front-office availability, and resolved model
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
     /// Ask Coco's fast front-office directly (non-blocking dispatch to background jobs)
     Ask {
         prompt: String,
@@ -99,6 +120,10 @@ pub enum CocoMatterCommands {
         session_key: Option<String>,
         #[arg(long)]
         cwd_match: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        runtime: Option<String>,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -351,6 +376,78 @@ pub fn run_coco_command(sub: CocoCommands) -> Result<()> {
                 println!(
                     "Rotated Coco loop to `{}` (runtime={}).",
                     new_loop.loop_id, new_loop.runtime
+                );
+            }
+            Ok(())
+        }
+        CocoCommands::Enable {
+            json: as_json,
+            compact,
+        } => {
+            let settings = corral_core::coco_frontoffice::set_coco_enabled(true)?;
+            let model =
+                corral_core::llm_gateway::LlmGatewayConfig::load().map(|c| c.resolve_coco_model(5));
+            if as_json || compact {
+                emit_json(
+                    &json!({
+                        "ok": true,
+                        "enabled": settings.enabled,
+                        "frontoffice_available": corral_core::coco_frontoffice::frontoffice_available(),
+                        "resolved_model": model,
+                    }),
+                    compact,
+                );
+            } else {
+                println!("Coco enabled.");
+            }
+            Ok(())
+        }
+        CocoCommands::Disable {
+            json: as_json,
+            compact,
+        } => {
+            let settings = corral_core::coco_frontoffice::set_coco_enabled(false)?;
+            if as_json || compact {
+                emit_json(
+                    &json!({
+                        "ok": true,
+                        "enabled": settings.enabled,
+                        "frontoffice_available": corral_core::coco_frontoffice::frontoffice_available(),
+                    }),
+                    compact,
+                );
+            } else {
+                println!("Coco disabled.");
+            }
+            Ok(())
+        }
+        CocoCommands::Status {
+            json: as_json,
+            compact,
+        } => {
+            let enabled = corral_core::coco_frontoffice::coco_enabled();
+            let fo_avail = corral_core::coco_frontoffice::frontoffice_available();
+            let model =
+                corral_core::llm_gateway::LlmGatewayConfig::load().map(|c| c.resolve_coco_model(5));
+            let settings = corral_core::coco_frontoffice::load_coco_settings();
+            if as_json || compact {
+                emit_json(
+                    &json!({
+                        "ok": true,
+                        "enabled": enabled,
+                        "frontoffice_available": fo_avail,
+                        "configured_model": settings.model,
+                        "resolved_model": model,
+                        "settings_path": corral_core::coco_frontoffice::coco_settings_path().display().to_string(),
+                    }),
+                    compact,
+                );
+            } else {
+                println!(
+                    "Coco: {} (front-office: {}, model: {})",
+                    if enabled { "enabled" } else { "disabled" },
+                    if fo_avail { "available" } else { "unavailable" },
+                    model.as_deref().unwrap_or("none")
                 );
             }
             Ok(())
@@ -732,6 +829,8 @@ fn run_matter_command(sub: CocoMatterCommands) -> Result<()> {
             window_minutes,
             session_key,
             cwd_match,
+            cwd,
+            runtime,
             json: as_json,
             compact,
         } => {
@@ -747,6 +846,8 @@ fn run_matter_command(sub: CocoMatterCommands) -> Result<()> {
                 window_minutes,
                 watch_session_key: session_key.as_deref(),
                 watch_cwd_contains: cwd_match.as_deref(),
+                action_cwd: cwd.as_deref(),
+                action_runtime: runtime.as_deref(),
                 dedupe_key: None,
                 actor: "coco-cli",
             })?;

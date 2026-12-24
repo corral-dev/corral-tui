@@ -186,6 +186,10 @@ pub struct CocoMatter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watch_cwd_contains: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_runtime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dedupe_key: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -203,6 +207,8 @@ pub struct NewCocoMatter<'a> {
     pub window_minutes: Option<i64>,
     pub watch_session_key: Option<&'a str>,
     pub watch_cwd_contains: Option<&'a str>,
+    pub action_cwd: Option<&'a str>,
+    pub action_runtime: Option<&'a str>,
     pub dedupe_key: Option<&'a str>,
     pub actor: &'a str,
 }
@@ -574,6 +580,32 @@ impl CocoTimelineStore {
                     payload_json, source_loop_id, source_job_id, source_turn_id, created_at_ms
              FROM coco_events
              WHERE thread_id = ?1 AND visibility = 'user'
+             ORDER BY seq DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![tid, cap], row_to_event)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Returns recent internal system/lifecycle events (never shown in UI bubbles or unread state)
+    /// in chronological order for front-office situational awareness.
+    pub fn list_recent_internal_events(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CocoEvent>> {
+        let tid = normalize_thread_id(thread_id);
+        let cap = limit.clamp(1, 50) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, thread_id, event_id, command_id, kind, visibility, role, text,
+                    payload_json, source_loop_id, source_job_id, source_turn_id, created_at_ms
+             FROM coco_events
+             WHERE thread_id = ?1 AND visibility = 'internal'
              ORDER BY seq DESC
              LIMIT ?2",
         )?;
@@ -1814,8 +1846,13 @@ impl CocoTimelineStore {
 
     pub fn add_matter_at(&mut self, req: NewCocoMatter<'_>, now_ms: i64) -> Result<CocoMatter> {
         let kind = req.kind.trim().to_ascii_lowercase();
-        if !matches!(kind.as_str(), "reminder" | "commitment" | "session_watch") {
-            bail!("invalid matter kind '{kind}' (expected reminder, commitment, or session_watch)");
+        if !matches!(
+            kind.as_str(),
+            "reminder" | "commitment" | "session_watch" | "scheduled_job"
+        ) {
+            bail!(
+                "invalid matter kind '{kind}' (expected reminder, commitment, session_watch, or scheduled_job)"
+            );
         }
         let title = req.title.trim();
         if title.is_empty() {
@@ -1829,6 +1866,16 @@ impl CocoTimelineStore {
             .map(ToString::to_string);
         let watch_cwd = req
             .watch_cwd_contains
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let action_cwd = req
+            .action_cwd
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let action_runtime = req
+            .action_runtime
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
@@ -1847,8 +1894,13 @@ impl CocoTimelineStore {
                 }
             }
         }
-        if matches!(kind.as_str(), "reminder" | "commitment") && req.due_at_ms.is_none() {
+        if matches!(kind.as_str(), "reminder" | "commitment" | "scheduled_job")
+            && req.due_at_ms.is_none()
+        {
             bail!("{kind} requires due_at_ms");
+        }
+        if kind == "scheduled_job" && body.is_empty() {
+            bail!("scheduled_job requires a non-empty prompt body");
         }
         let tid = normalize_thread_id(req.thread_id);
         let window_minutes = req.window_minutes.unwrap_or(30).clamp(1, 24 * 60);
@@ -1866,9 +1918,9 @@ impl CocoTimelineStore {
         tx.execute(
             "INSERT INTO coco_matters (
                 matter_id, thread_id, kind, title, body, status, due_at_ms, next_nudge_at_ms,
-                window_minutes, watch_session_key, watch_cwd_contains, dedupe_key,
-                created_at_ms, updated_at_ms, completed_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?6, ?7, ?8, ?9, ?10, ?11, ?11, NULL)",
+                window_minutes, watch_session_key, watch_cwd_contains, action_cwd, action_runtime,
+                dedupe_key, created_at_ms, updated_at_ms, completed_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL)",
             params![
                 matter_id,
                 tid,
@@ -1879,6 +1931,8 @@ impl CocoTimelineStore {
                 window_minutes,
                 watch_key,
                 watch_cwd,
+                action_cwd,
+                action_runtime,
                 dedupe_key,
                 now_ms,
             ],
@@ -1909,6 +1963,8 @@ impl CocoTimelineStore {
             window_minutes,
             watch_session_key: watch_key,
             watch_cwd_contains: watch_cwd,
+            action_cwd,
+            action_runtime,
             dedupe_key,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -1921,7 +1977,8 @@ impl CocoTimelineStore {
             .query_row(
                 "SELECT matter_id, thread_id, kind, title, body, status, due_at_ms,
                         next_nudge_at_ms, window_minutes, watch_session_key, watch_cwd_contains,
-                        dedupe_key, created_at_ms, updated_at_ms, completed_at_ms
+                        action_cwd, action_runtime, dedupe_key, created_at_ms, updated_at_ms,
+                        completed_at_ms
                  FROM coco_matters WHERE matter_id = ?1",
                 params![matter_id],
                 row_to_matter,
@@ -1943,7 +2000,8 @@ impl CocoTimelineStore {
             let mut stmt = self.conn.prepare(
                 "SELECT matter_id, thread_id, kind, title, body, status, due_at_ms,
                         next_nudge_at_ms, window_minutes, watch_session_key, watch_cwd_contains,
-                        dedupe_key, created_at_ms, updated_at_ms, completed_at_ms
+                        action_cwd, action_runtime, dedupe_key, created_at_ms, updated_at_ms,
+                        completed_at_ms
                  FROM coco_matters
                  WHERE thread_id = ?1 AND status = ?2
                  ORDER BY COALESCE(next_nudge_at_ms, due_at_ms, created_at_ms) ASC
@@ -1957,7 +2015,8 @@ impl CocoTimelineStore {
             let mut stmt = self.conn.prepare(
                 "SELECT matter_id, thread_id, kind, title, body, status, due_at_ms,
                         next_nudge_at_ms, window_minutes, watch_session_key, watch_cwd_contains,
-                        dedupe_key, created_at_ms, updated_at_ms, completed_at_ms
+                        action_cwd, action_runtime, dedupe_key, created_at_ms, updated_at_ms,
+                        completed_at_ms
                  FROM coco_matters
                  WHERE thread_id = ?1
                  ORDER BY CASE WHEN status IN ('open', 'snoozed') THEN 0 ELSE 1 END,
@@ -1996,7 +2055,8 @@ impl CocoTimelineStore {
             .query_row(
                 "SELECT matter_id, thread_id, kind, title, body, status, due_at_ms,
                         next_nudge_at_ms, window_minutes, watch_session_key, watch_cwd_contains,
-                        dedupe_key, created_at_ms, updated_at_ms, completed_at_ms
+                        action_cwd, action_runtime, dedupe_key, created_at_ms, updated_at_ms,
+                        completed_at_ms
                  FROM coco_matters WHERE matter_id = ?1",
                 params![matter_id],
                 row_to_matter,
@@ -2046,7 +2106,7 @@ impl CocoTimelineStore {
         now_ms: i64,
     ) -> Result<Option<CocoMatter>> {
         let norm_status = match status {
-            "done" | "dismissed" => status,
+            "done" | "dismissed" | "expired" => status,
             other => bail!("invalid matter completion status '{other}'"),
         };
         let tx = self
@@ -2056,7 +2116,8 @@ impl CocoTimelineStore {
             .query_row(
                 "SELECT matter_id, thread_id, kind, title, body, status, due_at_ms,
                         next_nudge_at_ms, window_minutes, watch_session_key, watch_cwd_contains,
-                        dedupe_key, created_at_ms, updated_at_ms, completed_at_ms
+                        action_cwd, action_runtime, dedupe_key, created_at_ms, updated_at_ms,
+                        completed_at_ms
                  FROM coco_matters WHERE matter_id = ?1",
                 params![matter_id],
                 row_to_matter,
@@ -2074,10 +2135,10 @@ impl CocoTimelineStore {
         write_audit_tx(
             &tx,
             actor,
-            if norm_status == "done" {
-                "complete_matter"
-            } else {
-                "dismiss_matter"
+            match norm_status {
+                "done" => "complete_matter",
+                "expired" => "expire_matter",
+                _ => "dismiss_matter",
             },
             "coco_matters",
             matter_id,
@@ -2332,9 +2393,103 @@ impl CocoTimelineStore {
         Ok(out)
     }
 
+    /// Silently expires overdue `reminder`, `commitment`, and `scheduled_job` matters whose
+    /// `window_minutes` validity window has elapsed (`now_ms > due_ref + window_minutes * 60_000`).
+    /// Prevents stale catch-up blasts after sleep or re-enabling Coco.
+    pub fn expire_stale_matters_at(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+        actor: &str,
+    ) -> Result<usize> {
+        let tid = normalize_thread_id(thread_id);
+        let stale: Vec<CocoMatter> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT matter_id, thread_id, kind, title, body, status, due_at_ms,
+                        next_nudge_at_ms, window_minutes, watch_session_key, watch_cwd_contains,
+                        action_cwd, action_runtime, dedupe_key, created_at_ms, updated_at_ms,
+                        completed_at_ms
+                 FROM coco_matters
+                 WHERE thread_id = ?1
+                   AND kind IN ('reminder', 'commitment', 'scheduled_job')
+                   AND status IN ('open', 'snoozed')
+                   AND COALESCE(next_nudge_at_ms, due_at_ms) IS NOT NULL
+                   AND (COALESCE(next_nudge_at_ms, due_at_ms) + window_minutes * 60000) < ?2
+                 ORDER BY COALESCE(next_nudge_at_ms, due_at_ms) ASC
+                 LIMIT 100",
+            )?;
+            let rows = stmt.query_map(params![tid, now_ms], row_to_matter)?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let mut count = 0usize;
+        for m in stale {
+            let due_ref = m.next_nudge_at_ms.or(m.due_at_ms).unwrap_or(now_ms);
+            let _ = self.complete_matter_at(
+                &m.matter_id,
+                "expired",
+                Some("window_elapsed"),
+                actor,
+                now_ms,
+            )?;
+            let cand = ProactiveCandidate {
+                source_kind: if m.kind == "scheduled_job" {
+                    "scheduled_job".to_string()
+                } else {
+                    "matter_due".to_string()
+                },
+                source_id: m.matter_id.clone(),
+                dedupe_key: format!("expired:{}:{}", m.matter_id, due_ref),
+                title: m.title.clone(),
+                body: m.body.clone(),
+                session_key: None,
+                matter_ids: vec![m.matter_id.clone()],
+                tier: 0,
+                decision: "suppressed_expired".to_string(),
+            };
+            let _ = self.record_outreach_and_event(&tid, &cand, now_ms, actor);
+            let kind_label = match m.kind.as_str() {
+                "scheduled_job" => "定时任务",
+                "commitment" => "待办承诺",
+                _ => "提醒",
+            };
+            let text = format!(
+                "原定 {} 的{}「{}」已超过 {} 分钟有效窗口，已静默过期未补发。",
+                format_local_hm(due_ref),
+                kind_label,
+                m.title,
+                m.window_minutes
+            );
+            let _ = self.append_event_at(
+                NewCocoEvent {
+                    thread_id: &tid,
+                    command_id: None,
+                    kind: "matter_expired",
+                    visibility: "internal",
+                    role: "system",
+                    text: &text,
+                    payload_json: None,
+                    source_loop_id: None,
+                    source_job_id: None,
+                    source_turn_id: None,
+                    actor,
+                },
+                now_ms,
+            );
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// Evaluates due reminders and commitments (Tier-0 deterministic).
-    /// Handles mutes, optional quiet hours (`"HH:MM-HH:MM"` local time), and
-    /// sleep/catch-up coalescing (`>= 2` due matters → 1 `sleep_digest`).
+    /// Enforces `window_minutes` expiry, handles mutes, optional quiet hours (`"HH:MM-HH:MM"`
+    /// local time), and sleep/catch-up coalescing (`>= 2` due matters → 1 `sleep_digest`).
     pub fn evaluate_due_matters_at(
         &mut self,
         thread_id: &str,
@@ -2343,11 +2498,13 @@ impl CocoTimelineStore {
         actor: &str,
     ) -> Result<Vec<ProactiveCandidate>> {
         let tid = normalize_thread_id(thread_id);
+        let _ = self.expire_stale_matters_at(&tid, now_ms, actor);
         let due_rows: Vec<CocoMatter> = {
             let mut stmt = self.conn.prepare(
                 "SELECT matter_id, thread_id, kind, title, body, status, due_at_ms,
                         next_nudge_at_ms, window_minutes, watch_session_key, watch_cwd_contains,
-                        dedupe_key, created_at_ms, updated_at_ms, completed_at_ms
+                        action_cwd, action_runtime, dedupe_key, created_at_ms, updated_at_ms,
+                        completed_at_ms
                  FROM coco_matters
                  WHERE thread_id = ?1
                    AND kind IN ('reminder', 'commitment')
@@ -2446,11 +2603,7 @@ impl CocoTimelineStore {
             emitted.push(digest);
         } else {
             let m = ready.remove(0);
-            let body = if m.body.is_empty() {
-                m.title.clone()
-            } else {
-                format!("{}\n{}", m.title, m.body)
-            };
+            let body = format_reminder_text(&m.kind, &m.title, &m.body);
             let dedupe = m.dedupe_key.clone().unwrap_or_else(|| {
                 format!(
                     "matter_due:{}:{}",
@@ -2475,6 +2628,77 @@ impl CocoTimelineStore {
         Ok(emitted)
     }
 
+    /// Atomically claims due `scheduled_job` matters, creates matching `coco_jobs` rows,
+    /// and marks each matter `done` (`dispatched:<job_id>`) so it can never double-fire.
+    pub fn claim_due_scheduled_jobs_at(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+        actor: &str,
+    ) -> Result<Vec<(CocoMatter, CocoJob)>> {
+        let tid = normalize_thread_id(thread_id);
+        let _ = self.expire_stale_matters_at(&tid, now_ms, actor);
+        let due_rows: Vec<CocoMatter> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT matter_id, thread_id, kind, title, body, status, due_at_ms,
+                        next_nudge_at_ms, window_minutes, watch_session_key, watch_cwd_contains,
+                        action_cwd, action_runtime, dedupe_key, created_at_ms, updated_at_ms,
+                        completed_at_ms
+                 FROM coco_matters
+                 WHERE thread_id = ?1
+                   AND kind = 'scheduled_job'
+                   AND status IN ('open', 'snoozed')
+                   AND COALESCE(next_nudge_at_ms, due_at_ms) IS NOT NULL
+                   AND COALESCE(next_nudge_at_ms, due_at_ms) <= ?2
+                 ORDER BY COALESCE(next_nudge_at_ms, due_at_ms) ASC
+                 LIMIT 20",
+            )?;
+            let rows = stmt.query_map(params![tid, now_ms], row_to_matter)?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        if due_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let default_cwd = crate::paths::coco_workspace_dir().display().to_string();
+        let mut claimed = Vec::new();
+        for m in due_rows {
+            let text_probe = format!("{} {}", m.title, m.body);
+            if self.is_muted(&tid, &text_probe, now_ms)? {
+                let _ = self.complete_matter_at(
+                    &m.matter_id,
+                    "dismissed",
+                    Some("muted"),
+                    actor,
+                    now_ms,
+                );
+                continue;
+            }
+            let cwd = m
+                .action_cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_cwd);
+            let runtime = m
+                .action_runtime
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let job = self.create_job_at(&tid, &m.title, &m.body, runtime, cwd, actor, now_ms)?;
+            let note = format!("dispatched:{}", job.job_id);
+            let updated_matter = self
+                .complete_matter_at(&m.matter_id, "done", Some(&note), actor, now_ms)?
+                .unwrap_or(m);
+            claimed.push((updated_matter, job));
+        }
+        Ok(claimed)
+    }
+
     /// Evaluates open `session_watch` matters against the live sidebar snapshot.
     /// Strictly skips Coco's own sessions to prevent self-trigger feedback loops.
     pub fn evaluate_session_watches_at(
@@ -2490,7 +2714,8 @@ impl CocoTimelineStore {
             let mut stmt = self.conn.prepare(
                 "SELECT matter_id, thread_id, kind, title, body, status, due_at_ms,
                         next_nudge_at_ms, window_minutes, watch_session_key, watch_cwd_contains,
-                        dedupe_key, created_at_ms, updated_at_ms, completed_at_ms
+                        action_cwd, action_runtime, dedupe_key, created_at_ms, updated_at_ms,
+                        completed_at_ms
                  FROM coco_matters
                  WHERE thread_id = ?1 AND kind = 'session_watch' AND status = 'open'
                  ORDER BY created_at_ms ASC LIMIT 50",
@@ -3285,6 +3510,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
             window_minutes INTEGER NOT NULL DEFAULT 30,
             watch_session_key TEXT NULL,
             watch_cwd_contains TEXT NULL,
+            action_cwd TEXT NULL,
+            action_runtime TEXT NULL,
             dedupe_key TEXT NULL,
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL,
@@ -3328,6 +3555,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
     )?;
 
     ensure_column(conn, "coco_jobs", "notified_at_ms", "INTEGER NULL")?;
+    ensure_column(conn, "coco_matters", "action_cwd", "TEXT NULL")?;
+    ensure_column(conn, "coco_matters", "action_runtime", "TEXT NULL")?;
     ensure_column(
         conn,
         "coco_loops",
@@ -3568,15 +3797,17 @@ fn insert_event_tx(
         ],
     )?;
     let seq = tx.last_insert_rowid();
-    let fts_body = build_event_fts_body(req.text);
-    tx.execute(
-        "INSERT INTO coco_events_fts (event_id, thread_id, body) VALUES (?1, ?2, ?3)",
-        params![event_id, tid, fts_body],
-    )?;
-    tx.execute(
-        "UPDATE coco_threads SET latest_seq = MAX(latest_seq, ?2), updated_at_ms = ?3 WHERE thread_id = ?1",
-        params![tid, seq, now_ms],
-    )?;
+    if req.visibility == "user" {
+        let fts_body = build_event_fts_body(req.text);
+        tx.execute(
+            "INSERT INTO coco_events_fts (event_id, thread_id, body) VALUES (?1, ?2, ?3)",
+            params![event_id, tid, fts_body],
+        )?;
+        tx.execute(
+            "UPDATE coco_threads SET latest_seq = MAX(latest_seq, ?2), updated_at_ms = ?3 WHERE thread_id = ?1",
+            params![tid, seq, now_ms],
+        )?;
+    }
     write_audit_tx(
         tx,
         req.actor,
@@ -3744,6 +3975,34 @@ fn row_to_handoff(r: &rusqlite::Row<'_>) -> rusqlite::Result<CocoHandoff> {
     })
 }
 
+fn format_reminder_text(kind: &str, title: &str, body: &str) -> String {
+    let t = title.trim();
+    let lower = t.to_ascii_lowercase();
+    let already_prefixed =
+        t.starts_with("提醒") || t.starts_with("待办提醒") || lower.starts_with("reminder");
+    let header = if already_prefixed {
+        t.to_string()
+    } else if kind == "commitment" {
+        format!("待办提醒：{t}")
+    } else {
+        format!("提醒：{t}")
+    };
+    let b = body.trim();
+    if b.is_empty() {
+        header
+    } else {
+        format!("{header}\n{b}")
+    }
+}
+
+fn format_local_hm(ts_ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(ts_ms)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| ts_ms.to_string())
+}
+
 fn row_to_matter(r: &rusqlite::Row<'_>) -> rusqlite::Result<CocoMatter> {
     Ok(CocoMatter {
         matter_id: r.get(0)?,
@@ -3757,10 +4016,12 @@ fn row_to_matter(r: &rusqlite::Row<'_>) -> rusqlite::Result<CocoMatter> {
         window_minutes: r.get(8)?,
         watch_session_key: r.get(9)?,
         watch_cwd_contains: r.get(10)?,
-        dedupe_key: r.get(11)?,
-        created_at_ms: r.get(12)?,
-        updated_at_ms: r.get(13)?,
-        completed_at_ms: r.get(14)?,
+        action_cwd: r.get(11)?,
+        action_runtime: r.get(12)?,
+        dedupe_key: r.get(13)?,
+        created_at_ms: r.get(14)?,
+        updated_at_ms: r.get(15)?,
+        completed_at_ms: r.get(16)?,
     })
 }
 
@@ -4164,6 +4425,8 @@ mod tests {
                     window_minutes: Some(30),
                     watch_session_key: None,
                     watch_cwd_contains: None,
+                    action_cwd: None,
+                    action_runtime: None,
                     dedupe_key: None,
                     actor: "coco",
                 },
@@ -4197,6 +4460,8 @@ mod tests {
                 window_minutes: None,
                 watch_session_key: None,
                 watch_cwd_contains: None,
+                action_cwd: None,
+                action_runtime: None,
                 dedupe_key: None,
                 actor: "coco",
             },
@@ -4213,6 +4478,8 @@ mod tests {
                 window_minutes: None,
                 watch_session_key: None,
                 watch_cwd_contains: None,
+                action_cwd: None,
+                action_runtime: None,
                 dedupe_key: None,
                 actor: "coco",
             },
@@ -4229,6 +4496,8 @@ mod tests {
                 window_minutes: None,
                 watch_session_key: None,
                 watch_cwd_contains: None,
+                action_cwd: None,
+                action_runtime: None,
                 dedupe_key: None,
                 actor: "coco",
             },
@@ -4273,6 +4542,8 @@ mod tests {
                 window_minutes: None,
                 watch_session_key: Some("coco:main"),
                 watch_cwd_contains: None,
+                action_cwd: None,
+                action_runtime: None,
                 dedupe_key: None,
                 actor: "coco",
             },
@@ -4291,6 +4562,8 @@ mod tests {
                     window_minutes: None,
                     watch_session_key: Some("codex:sess-1"),
                     watch_cwd_contains: None,
+                    action_cwd: None,
+                    action_runtime: None,
                     dedupe_key: None,
                     actor: "coco",
                 },
@@ -4435,6 +4708,8 @@ mod tests {
                 window_minutes: None,
                 watch_session_key: Some("pi:build-seen"),
                 watch_cwd_contains: None,
+                action_cwd: None,
+                action_runtime: None,
                 dedupe_key: None,
                 actor: "coco",
             },
@@ -4827,6 +5102,169 @@ mod tests {
         assert_eq!(g_done.blocked_reason.as_deref(), Some("no_new_events"));
         assert_eq!(g_done.last_consolidated_event_seq, ev1.seq);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduled_job_claims_atomically_and_never_leaks_into_reminders() {
+        let dir = temp_dir("scheduled-job");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let m = tl
+            .add_matter_at(
+                NewCocoMatter {
+                    thread_id: DEFAULT_THREAD_ID,
+                    kind: "scheduled_job",
+                    title: "Send continue after reset",
+                    body: "corral quotas --json && corral run submit pi:abc --prompt 继续",
+                    due_at_ms: Some(100_000),
+                    window_minutes: None,
+                    watch_session_key: None,
+                    watch_cwd_contains: None,
+                    action_cwd: Some("/tmp"),
+                    action_runtime: Some("pi"),
+                    dedupe_key: None,
+                    actor: "coco",
+                },
+                50_000,
+            )
+            .unwrap();
+        // Never leaks as raw text reminder.
+        let due_reminders = tl
+            .evaluate_due_matters_at(DEFAULT_THREAD_ID, 120_000, None, "daemon")
+            .unwrap();
+        assert!(due_reminders.is_empty());
+        // Claiming creates a coco_jobs row and marks matter done (idempotent).
+        let claimed = tl
+            .claim_due_scheduled_jobs_at(DEFAULT_THREAD_ID, 120_000, "daemon")
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].0.matter_id, m.matter_id);
+        assert_eq!(claimed[0].0.status, "done");
+        assert_eq!(claimed[0].1.title, "Send continue after reset");
+        assert_eq!(claimed[0].1.runtime.as_deref(), Some("pi"));
+        assert_eq!(claimed[0].1.cwd, "/tmp");
+        let claimed_again = tl
+            .claim_due_scheduled_jobs_at(DEFAULT_THREAD_ID, 130_000, "daemon")
+            .unwrap();
+        assert!(claimed_again.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overdue_reminder_and_scheduled_job_expire_silently_past_window() {
+        let dir = temp_dir("expire-stale");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let due_ms = 1_798_034_400_000_i64;
+        let rem = tl
+            .add_matter_at(
+                NewCocoMatter {
+                    thread_id: DEFAULT_THREAD_ID,
+                    kind: "reminder",
+                    title: "去拍路由器照片",
+                    body: "",
+                    due_at_ms: Some(due_ms),
+                    window_minutes: Some(30),
+                    watch_session_key: None,
+                    watch_cwd_contains: None,
+                    action_cwd: None,
+                    action_runtime: None,
+                    dedupe_key: None,
+                    actor: "coco",
+                },
+                due_ms - 60_000,
+            )
+            .unwrap();
+        let sched = tl
+            .add_matter_at(
+                NewCocoMatter {
+                    thread_id: DEFAULT_THREAD_ID,
+                    kind: "scheduled_job",
+                    title: "Old scheduled job",
+                    body: "echo hi",
+                    due_at_ms: Some(due_ms),
+                    window_minutes: Some(30),
+                    watch_session_key: None,
+                    watch_cwd_contains: None,
+                    action_cwd: None,
+                    action_runtime: None,
+                    dedupe_key: None,
+                    actor: "coco",
+                },
+                due_ms - 60_000,
+            )
+            .unwrap();
+
+        let later_ms = due_ms + 3 * 3_600_000;
+        let emitted = tl
+            .evaluate_due_matters_at(DEFAULT_THREAD_ID, later_ms, None, "daemon")
+            .unwrap();
+        assert!(emitted.is_empty());
+        let claimed = tl
+            .claim_due_scheduled_jobs_at(DEFAULT_THREAD_ID, later_ms, "daemon")
+            .unwrap();
+        assert!(claimed.is_empty());
+
+        assert_eq!(
+            tl.get_matter(&rem.matter_id).unwrap().unwrap().status,
+            "expired"
+        );
+        assert_eq!(
+            tl.get_matter(&sched.matter_id).unwrap().unwrap().status,
+            "expired"
+        );
+        let thread = tl.get_thread(DEFAULT_THREAD_ID).unwrap().unwrap();
+        assert_eq!(
+            thread.latest_seq, 0,
+            "internal expiry events must not bump latest_seq or unread"
+        );
+        let internal = tl
+            .list_recent_internal_events(DEFAULT_THREAD_ID, 10)
+            .unwrap();
+        assert_eq!(internal.len(), 2);
+        assert!(internal.iter().all(|e| e.kind == "matter_expired"));
+        let ledger = tl.list_outreach(DEFAULT_THREAD_ID, 10).unwrap();
+        assert_eq!(ledger.len(), 2);
+        assert!(ledger.iter().all(|o| o.decision == "suppressed_expired"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_reminder_uses_natural_prefix() {
+        let dir = temp_dir("reminder-prefix");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let due_ms = 1_798_034_400_000_i64;
+        tl.add_matter_at(
+            NewCocoMatter {
+                thread_id: DEFAULT_THREAD_ID,
+                kind: "reminder",
+                title: "去拍路由器照片",
+                body: "",
+                due_at_ms: Some(due_ms),
+                window_minutes: Some(30),
+                watch_session_key: None,
+                watch_cwd_contains: None,
+                action_cwd: None,
+                action_runtime: None,
+                dedupe_key: None,
+                actor: "coco",
+            },
+            due_ms - 60_000,
+        )
+        .unwrap();
+        let emitted = tl
+            .evaluate_due_matters_at(DEFAULT_THREAD_ID, due_ms + 5_000, None, "daemon")
+            .unwrap();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].body, "提醒：去拍路由器照片");
+        assert_eq!(
+            format_reminder_text("reminder", "提醒：喝水", ""),
+            "提醒：喝水"
+        );
+        assert_eq!(
+            format_reminder_text("commitment", "回邮件", "给 Alex"),
+            "待办提醒：回邮件\n给 Alex"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

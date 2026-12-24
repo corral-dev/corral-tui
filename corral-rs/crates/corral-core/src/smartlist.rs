@@ -8,8 +8,6 @@ use serde::{Deserialize, Serialize};
 
 pub const OPTIMISTIC_STAGING_RECENCY_SECS: f64 = 300.0;
 pub const FRESH_NEW_STAGING_RECENCY_SECS: f64 = 120.0;
-pub const SMART_GROUP_PREVIEW_LIMIT: usize = 3;
-pub const SMART_DEFAULT_EXPANDED_GROUP_COUNT: usize = 4;
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -310,8 +308,6 @@ pub struct ProjectedSmartSection {
     pub is_smart_group: bool,
     pub keys: Vec<String>,
     pub collapsed: bool,
-    pub show_all: bool,
-    pub display_count: usize,
 }
 
 /// Mutable ordering & expansion state persisted across rebuilds.
@@ -319,7 +315,6 @@ pub struct SmartProjectionState<'a> {
     pub group_order: &'a mut Vec<(String, f64)>,
     pub member_order: &'a mut Vec<(String, f64)>,
     pub section_collapsed: &'a mut HashMap<String, bool>,
-    pub expanded_full_groups: &'a mut HashSet<String>,
 }
 
 /// Registers an unseen entry in a first-seen stable order vector.
@@ -855,46 +850,17 @@ where
     }
 
     let sole_other = sections.len() == 1 && sections[0].id == "smart.fallback";
-    let is_counted_group_section = |sec: &RawSection| {
-        !sec.is_pinned_active && !(!sec.is_smart_group && sec.contains_local_new)
-    };
-    let group_section_count = sections
-        .iter()
-        .filter(|s| is_counted_group_section(s))
-        .count();
-    let mut group_ord = 0usize;
     let mut projected = Vec::with_capacity(sections.len());
 
     for sec in sections {
-        let count = sec.keys.len();
-        let default_collapsed =
-            if has_scope || sec.is_pinned_active || !is_counted_group_section(&sec) {
-                false
-            } else {
-                let ord = group_ord;
-                group_ord += 1;
-                if group_section_count <= 1 {
-                    false
-                } else {
-                    ord >= SMART_DEFAULT_EXPANDED_GROUP_COUNT
-                }
-            };
-
-        let recent_pos = sec
-            .keys
-            .iter()
-            .rposition(|k| recent_created_keys.contains(k));
-        let has_recent_created = recent_pos.is_some();
+        let has_recent_created = sec.keys.iter().any(|k| recent_created_keys.contains(k));
         if has_recent_created {
             state.section_collapsed.insert(sec.id.clone(), false);
-            if let Some(pos) = recent_pos {
-                if sec.is_smart_group && pos >= SMART_GROUP_PREVIEW_LIMIT {
-                    state.expanded_full_groups.insert(sec.id.clone());
-                }
-            }
         }
         let is_sole_other = sole_other && sec.id == "smart.fallback";
         let reveal_local_new = !sec.is_smart_group && sec.contains_local_new;
+        // All active Smart List sections expand by default; manual collapse remains honored
+        // unless overridden by sole-Other, an active filter scope, or a newly created row.
         let collapsed = if is_sole_other || has_scope || has_recent_created || reveal_local_new {
             false
         } else {
@@ -902,16 +868,7 @@ where
                 .section_collapsed
                 .get(&sec.id)
                 .copied()
-                .unwrap_or(default_collapsed)
-        };
-        let show_all = has_scope
-            || !sec.is_smart_group
-            || state.expanded_full_groups.contains(&sec.id)
-            || count <= SMART_GROUP_PREVIEW_LIMIT;
-        let display_count = if show_all {
-            count
-        } else {
-            SMART_GROUP_PREVIEW_LIMIT
+                .unwrap_or(false)
         };
 
         projected.push(ProjectedSmartSection {
@@ -922,8 +879,6 @@ where
             is_smart_group: sec.is_smart_group,
             keys: sec.keys,
             collapsed,
-            show_all,
-            display_count,
         });
     }
 
@@ -1061,12 +1016,10 @@ mod tests {
         let mut member_order = Vec::new();
         let mut collapsed = HashMap::new();
         collapsed.insert("smart.group.g0".into(), true);
-        let mut expanded = HashSet::new();
         let mut state = SmartProjectionState {
             group_order: &mut group_order,
             member_order: &mut member_order,
             section_collapsed: &mut collapsed,
-            expanded_full_groups: &mut expanded,
         };
 
         let sections = project_smart_sections(
@@ -1090,11 +1043,11 @@ mod tests {
         assert_eq!(sections[0].title, "Other");
         assert_eq!(sections[0].keys, vec!["antigravity:new", "pi:fresh_other"]);
         assert!(!sections.iter().any(|s| s.id == "smart.staging"));
-        // g0 auto-expanded both section and full preview because `codex:m3` is at index 3.
+        // Manually collapsed g0 auto-expands because `codex:m3` is newly created,
+        // and all 4 members are exposed directly without preview truncation.
         let g0 = sections.iter().find(|s| s.id == "smart.group.g0").unwrap();
         assert!(!g0.collapsed);
-        assert!(g0.show_all);
-        assert_eq!(g0.display_count, 4);
+        assert_eq!(g0.keys.len(), 4);
         // Other (now - 30) interleaved before older groups.
         let fb_idx = sections
             .iter()
@@ -1138,12 +1091,10 @@ mod tests {
         let mut group_order = Vec::new();
         let mut member_order = Vec::new();
         let mut collapsed = HashMap::new();
-        let mut expanded = HashSet::new();
         let mut state = SmartProjectionState {
             group_order: &mut group_order,
             member_order: &mut member_order,
             section_collapsed: &mut collapsed,
-            expanded_full_groups: &mut expanded,
         };
         let sections = project_smart_sections(
             Some(&snap),
@@ -1294,12 +1245,10 @@ mod tests {
             ("codex:topic_b".into(), now - 20.0),
         ];
         let mut collapsed = HashMap::new();
-        let mut expanded = HashSet::new();
         let mut state = SmartProjectionState {
             group_order: &mut group_order,
             member_order: &mut member_order,
             section_collapsed: &mut collapsed,
-            expanded_full_groups: &mut expanded,
         };
         let sections = project_smart_sections(
             Some(&snap),
@@ -1366,12 +1315,10 @@ mod tests {
         let mut group_order = Vec::new();
         let mut member_order = Vec::new();
         let mut collapsed = HashMap::new();
-        let mut expanded = HashSet::new();
         let mut state = SmartProjectionState {
             group_order: &mut group_order,
             member_order: &mut member_order,
             section_collapsed: &mut collapsed,
-            expanded_full_groups: &mut expanded,
         };
         let sections = project_smart_sections(
             Some(&snap),
@@ -1419,12 +1366,10 @@ mod tests {
         let mut group_order = Vec::new();
         let mut member_order = Vec::new();
         let mut collapsed = HashMap::new();
-        let mut expanded = HashSet::new();
         let mut state = SmartProjectionState {
             group_order: &mut group_order,
             member_order: &mut member_order,
             section_collapsed: &mut collapsed,
-            expanded_full_groups: &mut expanded,
         };
         let empty = project_smart_sections(
             Some(&snap),
@@ -1534,12 +1479,10 @@ mod tests {
         let mut member_order = Vec::new();
         let mut collapsed = HashMap::new();
         collapsed.insert("smart.fallback".to_string(), true);
-        let mut expanded = HashSet::new();
         let mut state = SmartProjectionState {
             group_order: &mut group_order,
             member_order: &mut member_order,
             section_collapsed: &mut collapsed,
-            expanded_full_groups: &mut expanded,
         };
         let sections = project_smart_sections(
             Some(&snap),
@@ -1598,12 +1541,10 @@ mod tests {
         let mut group_order = Vec::new();
         let mut member_order = Vec::new();
         let mut collapsed = HashMap::new();
-        let mut expanded = HashSet::new();
         let mut state = SmartProjectionState {
             group_order: &mut group_order,
             member_order: &mut member_order,
             section_collapsed: &mut collapsed,
-            expanded_full_groups: &mut expanded,
         };
         let labels = SmartSectionLabels {
             staging: "Other",

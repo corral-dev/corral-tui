@@ -157,6 +157,7 @@ pub enum Action {
     },
     QuotasLoaded(QuotaFetchResult),
     CocoSnapshotLoaded {
+        coco_enabled: bool,
         summary: corral_core::coco_frontoffice::CocoSummarySnapshot,
         messages: Vec<ConversationMessage>,
         latest_proactive_seq: Option<i64>,
@@ -412,6 +413,7 @@ pub enum Effect {
     SetDefaultPaneMode(PaneViewMode),
     SetShowAgentActivity(bool),
     SetAutoCollapseCompletedTurns(bool),
+    SetCocoEnabled(bool),
     SetUiLang(crate::core::i18n::UiLangPref),
     ActivateSmartList,
     DeactivateSmartList,

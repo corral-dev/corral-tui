@@ -259,18 +259,6 @@ impl AppState {
                             .insert(section_id, next_collapsed);
                         self.rebuild_rows(None);
                     }
-                    Some(SidebarRow::SmartShowMore {
-                        section_id,
-                        expanded,
-                        ..
-                    }) => {
-                        if expanded {
-                            self.smart_expanded_full_groups.remove(&section_id);
-                        } else {
-                            self.smart_expanded_full_groups.insert(section_id);
-                        }
-                        self.rebuild_rows(None);
-                    }
                     Some(SidebarRow::GroupCard { group_id, .. }) => {
                         let mut new_val = false;
                         if let Some(g) =
@@ -352,18 +340,6 @@ impl AppState {
                             }
                             self.smart_section_collapsed
                                 .insert(section_id, next_collapsed);
-                            self.rebuild_rows(None);
-                        }
-                        Some(SidebarRow::SmartShowMore {
-                            section_id,
-                            expanded,
-                            ..
-                        }) => {
-                            if expanded {
-                                self.smart_expanded_full_groups.remove(&section_id);
-                            } else {
-                                self.smart_expanded_full_groups.insert(section_id);
-                            }
                             self.rebuild_rows(None);
                         }
                         Some(SidebarRow::SessionCard { session_key, .. }) => {

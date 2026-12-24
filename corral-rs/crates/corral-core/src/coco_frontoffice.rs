@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use chrono::Local;
+use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -29,15 +29,119 @@ use crate::coco_timeline::{
     now_unix_ms, CocoEvent, CocoTimelineStore, NewCocoEvent, NewCocoMatter, DEFAULT_THREAD_ID,
 };
 use crate::llm_gateway::{call_gateway_chat_tools, GatewayChatResult, LlmGatewayConfig};
-use crate::paths::{cache_dir, coco_workspace_dir, corral_env, sidebar_snapshot_path, titles_path};
+use crate::paths::{
+    cache_dir, coco_workspace_dir, config_dir, corral_env, sidebar_snapshot_path, titles_path,
+};
 use crate::snapshot::{load_titles, SidebarSnapshot};
 
 pub const COCO_MAIN_SESSION_KEY: &str = "coco:main";
 pub const COCO_RUNTIME_ID: &str = "coco";
-const MAX_TOOL_ROUNDS: usize = 2;
+const MAX_TOOL_ROUNDS: usize = 4;
 const FRONTOFFICE_TIMEOUT_SECS: u64 = 12;
 const FRONTOFFICE_MAX_TOKENS: u32 = 1024;
 const CONTEXT_EVENT_LIMIT: usize = 24;
+const HONEST_UNEXECUTED_FALLBACK: &str = "我刚才未能成功派发后台执行任务，目前还没有对任何会话或外部状态做出操作。请再说一次具体要执行的内容，或直接指定需要执行的命令。";
+
+/// Host-authoritative Coco feature toggle and optional model override, persisted at
+/// `~/.config/corral/coco.json`. Default is OFF (`enabled: false`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CocoSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+pub fn coco_settings_path() -> PathBuf {
+    config_dir().join("coco.json")
+}
+
+pub fn load_coco_settings() -> CocoSettings {
+    load_coco_settings_from(&coco_settings_path())
+}
+
+pub fn load_coco_settings_from(path: &Path) -> CocoSettings {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<CocoSettings>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_coco_settings(settings: &CocoSettings) -> Result<()> {
+    save_coco_settings_to(&coco_settings_path(), settings)
+}
+
+pub fn save_coco_settings_to(path: &Path, settings: &CocoSettings) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let body = serde_json::to_string_pretty(settings)?;
+    fs::write(&tmp, format!("{body}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Returns true when Coco is explicitly enabled via `CORRAL_COCO_ENABLED` or `~/.config/corral/coco.json`.
+/// Defaults to `false` (OFF).
+pub fn coco_enabled() -> bool {
+    if let Some(flag) = corral_env("COCO_ENABLED") {
+        let lower = flag.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "1" | "true" | "on" | "yes") {
+            return true;
+        }
+        if matches!(lower.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+    }
+    load_coco_settings().enabled
+}
+
+/// Persists the host-authoritative Coco toggle, records an internal lifecycle event,
+/// expires stale overdue matters before waking the daemon on re-enable (`false -> true`),
+/// and wakes the daemon.
+pub fn set_coco_enabled(enabled: bool) -> Result<CocoSettings> {
+    let mut settings = load_coco_settings();
+    let changed = settings.enabled != enabled;
+    settings.enabled = enabled;
+    save_coco_settings(&settings)?;
+    if changed {
+        if let Ok(mut tl) = CocoTimelineStore::open_default() {
+            let now_ms = now_unix_ms();
+            if enabled {
+                let _ = tl.expire_stale_matters_at(DEFAULT_THREAD_ID, now_ms, "coco-settings");
+            }
+            let text = if enabled {
+                "Coco 开关已重新开启。"
+            } else {
+                "Coco 开关已关闭（关闭期间暂停主动提醒与后台定时触发）。"
+            };
+            let _ = tl.append_event_at(
+                NewCocoEvent {
+                    thread_id: DEFAULT_THREAD_ID,
+                    command_id: None,
+                    kind: "lifecycle",
+                    visibility: "internal",
+                    role: "system",
+                    text,
+                    payload_json: None,
+                    source_loop_id: None,
+                    source_job_id: None,
+                    source_turn_id: None,
+                    actor: "coco-settings",
+                },
+                now_ms,
+            );
+        }
+    }
+    crate::attention::notify_daemon_wake();
+    Ok(settings)
+}
 
 /// Returns true when `key` identifies the canonical virtual Coco session (`coco:main`).
 #[inline]
@@ -45,7 +149,7 @@ pub fn is_coco_main_key(key: &str) -> bool {
     key.trim().eq_ignore_ascii_case(COCO_MAIN_SESSION_KEY)
 }
 
-/// Returns true when Coco's fast front-office LLM loop is enabled and configured.
+/// Returns true when Coco's fast front-office LLM loop is available (gateway configured).
 /// Set `CORRAL_COCO_FRONTOFFICE=0` to force fallback to legacy runtime-hosted loops.
 pub fn frontoffice_available() -> bool {
     if let Some(flag) = corral_env("COCO_FRONTOFFICE") {
@@ -55,6 +159,52 @@ pub fn frontoffice_available() -> bool {
         }
     }
     LlmGatewayConfig::load().is_some()
+}
+
+/// Returns true when Coco is BOTH enabled in Settings AND front-office mode is available.
+#[inline]
+pub fn coco_frontoffice_active() -> bool {
+    coco_enabled() && frontoffice_available()
+}
+
+/// Detects replies that promise or claim execution/scheduling of an external action
+/// when zero tools actually executed in the turn.
+pub fn claims_unexecuted_action(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    let zh_markers = [
+        "我现在就",
+        "马上帮你",
+        "我来补发",
+        "正在帮你",
+        "发完把结果告诉你",
+        "发完告诉你",
+        "已安排",
+        "已经安排",
+        "已在后台",
+        "已经在后台",
+        "到点我会",
+        "先确认",
+        "这就去发",
+        "马上发给",
+    ];
+    if zh_markers.iter().any(|m| reply.contains(m)) {
+        return true;
+    }
+    let en_markers = [
+        "i'll send",
+        "i will send",
+        "i've started",
+        "i have started",
+        "i'm dispatching",
+        "i am dispatching",
+        "i am checking",
+        "i'm checking",
+        "let me send",
+        "will run",
+        "i've scheduled",
+        "i have scheduled",
+    ];
+    en_markers.iter().any(|m| lower.contains(m))
 }
 
 /// Summary snapshot for the pinned first-row Coco entry across Mac, iPhone, and TUI.
@@ -342,8 +492,9 @@ pub fn run_frontoffice_turn(
 ) -> Result<FrontOfficeTurnOutcome> {
     let cfg = LlmGatewayConfig::load()
         .ok_or_else(|| anyhow::anyhow!("LLM gateway not configured for Coco front-office"))?;
-    let model = cfg.resolve_coco_model(FRONTOFFICE_TIMEOUT_SECS);
-    run_frontoffice_turn_with_llm(
+    let mut model = cfg.resolve_coco_model(FRONTOFFICE_TIMEOUT_SECS);
+    let mut active_model = model.clone();
+    let outcome = run_frontoffice_turn_with_llm(
         coco_dir,
         thread_id,
         user_text,
@@ -352,18 +503,37 @@ pub fn run_frontoffice_turn(
         actor,
         &model,
         cancel,
-        |messages, tools| {
-            call_gateway_chat_tools(
-                &cfg,
-                &model,
-                messages,
-                tools,
-                FRONTOFFICE_MAX_TOKENS,
-                FRONTOFFICE_TIMEOUT_SECS,
-            )
+        |messages, tools| match call_gateway_chat_tools(
+            &cfg,
+            &active_model,
+            messages,
+            tools,
+            FRONTOFFICE_MAX_TOKENS,
+            FRONTOFFICE_TIMEOUT_SECS,
+        ) {
+            Err(err)
+                if err.contains("HTTP 403")
+                    && !cfg.model.trim().is_empty()
+                    && !active_model.eq_ignore_ascii_case(cfg.model.trim()) =>
+            {
+                active_model = cfg.model.trim().to_string();
+                call_gateway_chat_tools(
+                    &cfg,
+                    &active_model,
+                    messages,
+                    tools,
+                    FRONTOFFICE_MAX_TOKENS,
+                    FRONTOFFICE_TIMEOUT_SECS,
+                )
+            }
+            other => other,
         },
         spawn_detached_coco_worker,
-    )
+    )?;
+    model = active_model;
+    let mut out = outcome;
+    out.model = model;
+    Ok(out)
 }
 
 /// Core front-office loop with injectable LLM caller and worker spawner for deterministic tests.
@@ -406,75 +576,102 @@ where
     let mut messages = build_frontoffice_messages(coco_dir, thread_id, user_seq, user_text)?;
     let tools = frontoffice_tools_schema();
     let mut spawned_job_ids = Vec::new();
+    let mut spawned_job_keys: HashMap<(String, String), String> = HashMap::new();
     let mut tool_calls_executed = Vec::new();
     let mut final_reply = String::new();
+    let mut correction_attempted = false;
 
-    for round in 0..=MAX_TOOL_ROUNDS {
-        if cancel.load(Ordering::SeqCst) {
-            return Ok(FrontOfficeTurnOutcome {
-                reply: String::new(),
-                user_event_seq: user_seq,
-                assistant_event_seq: 0,
-                spawned_job_ids,
-                tool_calls_executed,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                model: model_name.to_string(),
-                canceled: true,
-            });
-        }
-        let active_tools: &[Value] = if round < MAX_TOOL_ROUNDS { &tools } else { &[] };
-        let res = llm_call(&messages, active_tools)
-            .map_err(|e| anyhow::anyhow!("Coco front-office LLM call failed: {e}"))?;
+    loop {
+        for round in 0..=MAX_TOOL_ROUNDS {
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(FrontOfficeTurnOutcome {
+                    reply: String::new(),
+                    user_event_seq: user_seq,
+                    assistant_event_seq: 0,
+                    spawned_job_ids,
+                    tool_calls_executed,
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                    model: model_name.to_string(),
+                    canceled: true,
+                });
+            }
+            let active_tools: &[Value] = if round < MAX_TOOL_ROUNDS { &tools } else { &[] };
+            let res = llm_call(&messages, active_tools)
+                .map_err(|e| anyhow::anyhow!("Coco front-office LLM call failed: {e}"))?;
 
-        if res.tool_calls.is_empty() || round >= MAX_TOOL_ROUNDS {
-            final_reply = res.content.unwrap_or_default().trim().to_string();
-            break;
-        }
+            if res.tool_calls.is_empty() || round >= MAX_TOOL_ROUNDS {
+                final_reply = res.content.unwrap_or_default().trim().to_string();
+                break;
+            }
 
-        // Preserve assistant tool_calls turn in message history for follow-up round.
-        let tc_json: Vec<Value> = res
-            .tool_calls
-            .iter()
-            .map(|tc| {
-                json!({
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                    }
+            // Preserve assistant tool_calls turn in message history for follow-up round.
+            let tc_json: Vec<Value> = res
+                .tool_calls
+                .iter()
+                .map(|tc| {
+                    json!({
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                        }
+                    })
                 })
-            })
-            .collect();
-        let mut assistant_msg = json!({
-            "role": "assistant",
-            "tool_calls": tc_json,
-        });
-        if let Some(ref c) = res.content {
-            if !c.trim().is_empty() {
-                assistant_msg["content"] = Value::String(c.clone());
+                .collect();
+            let mut assistant_msg = json!({
+                "role": "assistant",
+                "tool_calls": tc_json,
+            });
+            if let Some(ref c) = res.content {
+                if !c.trim().is_empty() {
+                    assistant_msg["content"] = Value::String(c.clone());
+                }
+            }
+            messages.push(assistant_msg);
+
+            for tc in &res.tool_calls {
+                tool_calls_executed.push(tc.name.clone());
+                let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                let tool_output = execute_frontoffice_tool(
+                    coco_dir,
+                    thread_id,
+                    &tc.name,
+                    &args,
+                    actor,
+                    &mut spawn_job,
+                    &mut spawned_job_ids,
+                    &mut spawned_job_keys,
+                );
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": tool_output,
+                }));
             }
         }
-        messages.push(assistant_msg);
 
-        for tc in &res.tool_calls {
-            tool_calls_executed.push(tc.name.clone());
-            let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-            let tool_output = execute_frontoffice_tool(
-                coco_dir,
-                thread_id,
-                &tc.name,
-                &args,
-                actor,
-                &mut spawn_job,
-                &mut spawned_job_ids,
-            );
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": tc.id,
-                "content": tool_output,
-            }));
+        // Deterministic anti-hallucination verification pass: if the model promised
+        // or claimed an action without executing a single tool, trigger one corrective round.
+        if tool_calls_executed.is_empty()
+            && spawned_job_ids.is_empty()
+            && claims_unexecuted_action(&final_reply)
+        {
+            if !correction_attempted {
+                correction_attempted = true;
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": final_reply,
+                }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": "VERIFICATION FAILED: Your draft claimed you are executing, scheduling, or sending an action, yet you called ZERO tools. You MUST either call spawn_background_job / schedule_background_job / add_matter right now, OR reply honestly explaining what could not be done without promising unexecuted work.",
+                }));
+                continue;
+            }
+            final_reply = HONEST_UNEXECUTED_FALLBACK.to_string();
         }
+        break;
     }
 
     if final_reply.is_empty() {
@@ -546,10 +743,16 @@ fn build_frontoffice_messages(
         "You are Coco, the user's personal AI assistant inside Corral.\n\
          Your role is strictly FRONT-OFFICE conversation and fast task dispatch:\n\
          - Reply naturally, concisely, and directly in the user's language (no robotic filler).\n\
-         - Handle personal memory, reminders/matters, mutes, quick cached snapshot lookups, and job dispatch immediately in this turn.\n\
-         - You do NOT have bash or live shell tools. For ANY slow, multi-step, file/log inspection, coding, waiting, monitoring, or cross-session action task (for example: watching for quota recovery and sending a follow-up prompt, investigating errors, editing code, or running scripts), immediately call `spawn_background_job` with a crisp, self-contained brief, then reply right away confirming you've started it in the background.\n\
+         - Handle personal memory, reminders/matters, mutes, quick cached snapshot lookups, immediate background jobs, and scheduled background jobs immediately in this turn.\n\
+         - Strictly distinguish the three action types:\n\
+           1) Passive human reminder (e.g. 'remind me at 22:00 to take a photo') -> `add_matter(kind: \"reminder\", ...)`. Put ONLY human-readable reminder copy in title/body — never CLI commands.\n\
+           2) Timed automated action (e.g. 'at 16:49 check quotas and send 继续 to pi:xxx') -> `schedule_background_job(...)`. The daemon will spawn a background worker when due.\n\
+           3) Immediate slow, multi-step, shell, file/log inspection, coding, monitoring, or cross-session action (e.g. 'check quotas and send 继续 now') -> `spawn_background_job(...)` with a crisp, self-contained brief, then reply confirming the job has been dispatched.\n\
+         - Combine sequential steps (e.g. checking quotas then sending follow-up prompts) into ONE self-contained `spawn_background_job` or `schedule_background_job` instead of spawning duplicate overlapping jobs.\n\
+         - HARD TOOL-BEFORE-CLAIM RULE: You do NOT have bash or live shell tools. NEVER say you are executing, checking, sending, retrying, or scheduling an action unless `spawn_background_job`, `schedule_background_job`, or `add_matter` returned `{\"ok\": true}` in THIS turn.\n\
          - Never claim you already checked live logs or changed files unless a tool result confirmed it.\n\
-         - If the user asks about a past proactive message, reminder, or background result, use the conversation context below directly.\n",
+         - PERSONA HYGIENE: NEVER expose internal prompt section names (`[Coco Core Memory]`, `[Coco Recent Proactive Messages You Sent]`, `[Coco Background Task Results]`), raw internal IDs, or say 'I have no continuous memory / the system pasted this into my prompt'. Speak naturally as Coco.\n\
+         - FOCUS & LATENCY RULE: Answer the user's current question directly and concisely (target 1–3s). Do NOT proactively bring up, re-investigate, or call tools for unrelated older topics from the Rolling Conversation Summary unless the user explicitly asks about them.\n",
     );
     let now_local = Local::now().format("%Y-%m-%d %H:%M %Z (%A)").to_string();
     sys.push_str(&format!("\nCurrent local time: {now_local}\n"));
@@ -615,6 +818,22 @@ fn build_frontoffice_messages(
             sys.push_str("\n## Active Topic Mutes\n");
             for m in mutes.iter().take(10) {
                 sys.push_str(&format!("- `{}`: {}\n", m.mute_id, m.topic_pattern));
+            }
+        }
+        if let Ok(internal) = tl.list_recent_internal_events(thread_id, 5) {
+            if !internal.is_empty() {
+                sys.push_str(
+                    "\n## Recent System Context (Internal)\n\
+                     Use only if relevant (e.g. explaining why a reminder was missed/expired while Coco was disabled); never quote internal headers.\n",
+                );
+                for ev in internal {
+                    let ts = Local
+                        .timestamp_millis_opt(ev.created_at_ms)
+                        .single()
+                        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_else(|| ev.created_at_ms.to_string());
+                    sys.push_str(&format!("- [{ts}] {}\n", ev.text.replace('\n', " ")));
+                }
             }
         }
         if let Ok(recent) = tl.list_recent_events(thread_id, CONTEXT_EVENT_LIMIT) {
@@ -732,19 +951,40 @@ fn frontoffice_tools_schema() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "add_matter",
-                "description": "Create a reminder, commitment, or session watch.",
+                "description": "Create a passive human reminder, commitment, session watch, or scheduled background job.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["reminder", "commitment", "session_watch"] },
+                        "kind": { "type": "string", "enum": ["reminder", "commitment", "session_watch", "scheduled_job"] },
                         "title": { "type": "string" },
                         "body": { "type": "string" },
                         "in_minutes": { "type": "integer", "description": "Relative delay in minutes from now" },
                         "due_at_iso": { "type": "string", "description": "Optional ISO-8601 timestamp" },
                         "watch_session_key": { "type": "string" },
-                        "watch_cwd_match": { "type": "string" }
+                        "watch_cwd_match": { "type": "string" },
+                        "cwd": { "type": "string", "description": "Optional working directory for scheduled_job" },
+                        "runtime": { "type": "string", "description": "Optional runtime preference for scheduled_job: pi, claude, codex, opencode" }
                     },
                     "required": ["kind", "title"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "schedule_background_job",
+                "description": "Schedule an automated background worker task to execute automatically at a future time (never use a passive reminder for actions you must execute later).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short human-readable task title" },
+                        "prompt": { "type": "string", "description": "Complete self-contained instructions for the background worker to execute when due" },
+                        "in_minutes": { "type": "integer", "description": "Relative delay in minutes from now" },
+                        "due_at_iso": { "type": "string", "description": "ISO-8601 timestamp when the worker should start" },
+                        "cwd": { "type": "string", "description": "Optional working directory" },
+                        "runtime": { "type": "string", "description": "Optional runtime preference: pi, claude, codex, opencode" }
+                    },
+                    "required": ["title", "prompt"]
                 }
             }
         }),
@@ -822,6 +1062,7 @@ fn frontoffice_tools_schema() -> Vec<Value> {
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_frontoffice_tool<S>(
     coco_dir: &Path,
     thread_id: &str,
@@ -830,6 +1071,7 @@ fn execute_frontoffice_tool<S>(
     actor: &str,
     spawn_job: &mut S,
     spawned_job_ids: &mut Vec<String>,
+    spawned_job_keys: &mut HashMap<(String, String), String>,
 ) -> String
 where
     S: FnMut(&str) -> Result<()>,
@@ -933,6 +1175,16 @@ where
             };
             let watch_key = args.get("watch_session_key").and_then(Value::as_str);
             let watch_cwd = args.get("watch_cwd_match").and_then(Value::as_str);
+            let action_cwd = args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let action_runtime = args
+                .get("runtime")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let mut tl = CocoTimelineStore::open_in_dir(coco_dir)?;
             let matter = tl.add_matter(NewCocoMatter {
                 thread_id,
@@ -943,9 +1195,71 @@ where
                 window_minutes: None,
                 watch_session_key: watch_key,
                 watch_cwd_contains: watch_cwd,
+                action_cwd,
+                action_runtime,
                 dedupe_key: None,
                 actor,
             })?;
+            Ok(json!({
+                "ok": true,
+                "matter_id": matter.matter_id,
+                "kind": matter.kind,
+                "title": matter.title,
+                "due_at_ms": matter.due_at_ms,
+            }))
+        }
+        "schedule_background_job" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let prompt = args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if prompt.is_empty() {
+                return Ok(json!({ "ok": false, "error": "prompt is required" }));
+            }
+            let due_at_ms = if let Some(mins) = args.get("in_minutes").and_then(Value::as_i64) {
+                Some(now_unix_ms() + mins.max(1) * 60_000)
+            } else if let Some(iso) = args.get("due_at_iso").and_then(Value::as_str) {
+                chrono::DateTime::parse_from_rfc3339(iso.trim())
+                    .ok()
+                    .map(|dt| dt.timestamp_millis())
+            } else {
+                None
+            };
+            let Some(due_ms) = due_at_ms else {
+                return Ok(json!({ "ok": false, "error": "in_minutes or due_at_iso is required" }));
+            };
+            let action_cwd = args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let action_runtime = args
+                .get("runtime")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut tl = CocoTimelineStore::open_in_dir(coco_dir)?;
+            let matter = tl.add_matter(NewCocoMatter {
+                thread_id,
+                kind: "scheduled_job",
+                title,
+                body: prompt,
+                due_at_ms: Some(due_ms),
+                window_minutes: None,
+                watch_session_key: None,
+                watch_cwd_contains: None,
+                action_cwd,
+                action_runtime,
+                dedupe_key: None,
+                actor,
+            })?;
+            crate::attention::notify_daemon_wake();
             Ok(json!({
                 "ok": true,
                 "matter_id": matter.matter_id,
@@ -1013,6 +1327,19 @@ where
             if prompt.is_empty() {
                 return Ok(json!({ "ok": false, "error": "prompt is required" }));
             }
+            let dedupe_key = (
+                collapse_single_line(title).to_ascii_lowercase(),
+                collapse_single_line(prompt).to_ascii_lowercase(),
+            );
+            if let Some(existing_id) = spawned_job_keys.get(&dedupe_key) {
+                return Ok(json!({
+                    "ok": true,
+                    "job_id": existing_id,
+                    "title": title,
+                    "status": "queued",
+                    "deduplicated": true,
+                }));
+            }
             let runtime = args
                 .get("runtime")
                 .and_then(Value::as_str)
@@ -1037,6 +1364,7 @@ where
                 return Ok(json!({ "ok": false, "error": err.to_string() }));
             }
             spawned_job_ids.push(job.job_id.clone());
+            spawned_job_keys.insert(dedupe_key, job.job_id.clone());
             crate::attention::notify_daemon_wake();
             Ok(json!({
                 "ok": true,
@@ -1118,7 +1446,11 @@ fn read_cached_sessions_snapshot(args: &Value) -> Value {
         if let Some(ref st) = status_filter {
             let matches = match st.as_str() {
                 "live" => s.live,
-                "aborted" => s.status_tag.eq_ignore_ascii_case("aborted"),
+                "aborted" => {
+                    s.terminal_error_kind.is_some()
+                        || s.status_tag.contains("中断")
+                        || s.status_tag.eq_ignore_ascii_case("aborted")
+                }
                 "working" => s.live && attention_state.eq_ignore_ascii_case("working"),
                 "waiting" => s.live && attention_state.eq_ignore_ascii_case("waiting"),
                 "unread" => attention_state.eq_ignore_ascii_case("unread"),
@@ -1325,6 +1657,7 @@ mod tests {
     fn memory_matter_and_mute_tools_execute_locally() {
         let dir = temp_dir("tools");
         let mut spawned = Vec::new();
+        let mut spawned_keys = HashMap::new();
         let mut noop = |_id: &str| Ok(());
         let r1 = execute_frontoffice_tool(
             &dir,
@@ -1334,6 +1667,7 @@ mod tests {
             "test",
             &mut noop,
             &mut spawned,
+            &mut spawned_keys,
         );
         assert!(r1.contains("\"ok\":true"));
 
@@ -1345,6 +1679,7 @@ mod tests {
             "test",
             &mut noop,
             &mut spawned,
+            &mut spawned_keys,
         );
         assert!(r2.contains("\"ok\":true"));
 
@@ -1356,8 +1691,35 @@ mod tests {
             "test",
             &mut noop,
             &mut spawned,
+            &mut spawned_keys,
         );
         assert!(r3.contains("\"ok\":true"));
+
+        // Duplicate spawn_background_job in the same turn must deduplicate.
+        let job_args = json!({"title":"Check quotas","prompt":"Run corral quotas --json"});
+        let j1 = execute_frontoffice_tool(
+            &dir,
+            DEFAULT_THREAD_ID,
+            "spawn_background_job",
+            &job_args,
+            "test",
+            &mut noop,
+            &mut spawned,
+            &mut spawned_keys,
+        );
+        let j2 = execute_frontoffice_tool(
+            &dir,
+            DEFAULT_THREAD_ID,
+            "spawn_background_job",
+            &job_args,
+            "test",
+            &mut noop,
+            &mut spawned,
+            &mut spawned_keys,
+        );
+        assert!(j1.contains("\"ok\":true"));
+        assert!(j2.contains("\"deduplicated\":true"));
+        assert_eq!(spawned.len(), 1);
 
         let mem = CocoMemoryStore::open_in_dir(&dir).unwrap();
         assert_eq!(mem.search("Max", None, 5).unwrap().len(), 1);
@@ -1403,6 +1765,206 @@ mod tests {
         let (items, _, _) = project_coco_conversation(&dir, DEFAULT_THREAD_ID, 20).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].role, "user");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coco_settings_default_off_and_roundtrip() {
+        let dir = temp_dir("settings");
+        let path = dir.join("coco.json");
+        assert!(!load_coco_settings_from(&path).enabled);
+        let cfg = CocoSettings {
+            enabled: true,
+            model: Some("chat-fast".to_string()),
+        };
+        save_coco_settings_to(&path, &cfg).unwrap();
+        let loaded = load_coco_settings_from(&path);
+        assert!(loaded.enabled);
+        assert_eq!(loaded.model.as_deref(), Some("chat-fast"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anti_hallucination_triggers_correction_and_honest_fallback() {
+        let dir = temp_dir("anti-hallucination");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = Arc::clone(&calls);
+
+        // 1) Model lies twice -> replaced with honest fallback.
+        let outcome = run_frontoffice_turn_with_llm(
+            &dir,
+            DEFAULT_THREAD_ID,
+            "帮我给 pi:abc 发一句继续",
+            Some("cmd-lie"),
+            None,
+            "test",
+            "mock-fast",
+            cancel,
+            move |msgs, _tools| {
+                let n = calls_in.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    assert!(msgs.last().unwrap()["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("VERIFICATION FAILED"));
+                }
+                Ok(GatewayChatResult {
+                    content: Some("我现在就补发，发完把结果告诉你。".into()),
+                    tool_calls: Vec::new(),
+                    model: Some("mock-fast".into()),
+                })
+            },
+            |_job_id| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(outcome.reply, HONEST_UNEXECUTED_FALLBACK);
+        assert!(outcome.spawned_job_ids.is_empty());
+
+        // 2) Model lies on draft 1, then calls spawn_background_job on corrective retry.
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let calls2_in = Arc::clone(&calls2);
+        let spawned = Arc::new(Mutex::new(Vec::<String>::new()));
+        let spawned_in = Arc::clone(&spawned);
+        let outcome2 = run_frontoffice_turn_with_llm(
+            &dir,
+            DEFAULT_THREAD_ID,
+            "帮我补发",
+            Some("cmd-retry"),
+            None,
+            "test",
+            "mock-fast",
+            cancel2,
+            move |_msgs, _tools| {
+                let n = calls2_in.fetch_add(1, Ordering::SeqCst);
+                match n {
+                    0 => Ok(GatewayChatResult {
+                        content: Some("我现在就发。".into()),
+                        tool_calls: Vec::new(),
+                        model: Some("mock-fast".into()),
+                    }),
+                    1 => Ok(GatewayChatResult {
+                        content: None,
+                        tool_calls: vec![ToolCall {
+                            id: "call_fix".into(),
+                            name: "spawn_background_job".into(),
+                            arguments:
+                                json!({"title":"Send continue","prompt":"Send 继续 to pi:abc"})
+                                    .to_string(),
+                        }],
+                        model: Some("mock-fast".into()),
+                    }),
+                    _ => Ok(GatewayChatResult {
+                        content: Some("已在后台启动补发任务。".into()),
+                        tool_calls: Vec::new(),
+                        model: Some("mock-fast".into()),
+                    }),
+                }
+            },
+            move |job_id| {
+                spawned_in.lock().unwrap().push(job_id.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome2.spawned_job_ids.len(), 1);
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        assert_eq!(outcome2.reply, "已在后台启动补发任务。");
+        assert!(claims_unexecuted_action("我现在就补发"));
+        assert!(claims_unexecuted_action("I'll send that right away"));
+        assert!(!claims_unexecuted_action("你好，有什么可以帮你的？"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_background_job_tool_creates_scheduled_job_matter() {
+        let dir = temp_dir("schedule-tool");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_in = Arc::clone(&step);
+        let outcome = run_frontoffice_turn_with_llm(
+            &dir,
+            DEFAULT_THREAD_ID,
+            "10分钟后帮我检查额度并发送继续",
+            Some("cmd-sched"),
+            None,
+            "test",
+            "mock-fast",
+            cancel,
+            move |_msgs, _tools| {
+                let n = step_in.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(GatewayChatResult {
+                        content: None,
+                        tool_calls: vec![ToolCall {
+                            id: "call_sched".into(),
+                            name: "schedule_background_job".into(),
+                            arguments: json!({
+                                "title": "Quota recovery continue",
+                                "prompt": "Check corral quotas --json and submit 继续",
+                                "in_minutes": 10
+                            })
+                            .to_string(),
+                        }],
+                        model: Some("mock-fast".into()),
+                    })
+                } else {
+                    Ok(GatewayChatResult {
+                        content: Some("已安排 10 分钟后的后台执行任务。".into()),
+                        tool_calls: Vec::new(),
+                        model: Some("mock-fast".into()),
+                    })
+                }
+            },
+            |_job_id| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(outcome.tool_calls_executed, vec!["schedule_background_job"]);
+        let tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let matters = tl
+            .list_matters(DEFAULT_THREAD_ID, Some("open"), 10)
+            .unwrap();
+        assert_eq!(matters.len(), 1);
+        assert_eq!(matters[0].kind, "scheduled_job");
+        assert!(matters[0].body.contains("corral quotas"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn internal_lifecycle_events_stay_hidden_from_ui_and_unread_but_reach_system_prompt() {
+        let dir = temp_dir("internal-ctx");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        tl.append_event_at(
+            NewCocoEvent {
+                thread_id: DEFAULT_THREAD_ID,
+                command_id: None,
+                kind: "lifecycle",
+                visibility: "internal",
+                role: "system",
+                text: "Coco 开关已关闭（关闭期间暂停主动提醒与后台定时触发）。",
+                payload_json: None,
+                source_loop_id: None,
+                source_job_id: None,
+                source_turn_id: None,
+                actor: "coco-settings",
+            },
+            1_798_019_100_000,
+        )
+        .unwrap();
+
+        let (items, latest_seq, _) =
+            project_coco_conversation(&dir, DEFAULT_THREAD_ID, 20).unwrap();
+        assert!(items.is_empty());
+        assert_eq!(latest_seq, 0);
+        assert!(!coco_summary_snapshot(&dir, false).unread);
+
+        let msgs = build_frontoffice_messages(&dir, DEFAULT_THREAD_ID, 1, "为什么晚了？").unwrap();
+        let sys_prompt = msgs[0]["content"].as_str().unwrap();
+        assert!(sys_prompt.contains("Recent System Context (Internal)"));
+        assert!(sys_prompt.contains("Coco 开关已关闭"));
+        assert!(sys_prompt.contains("FOCUS & LATENCY RULE"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

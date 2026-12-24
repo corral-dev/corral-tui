@@ -580,11 +580,15 @@ def find_pane_coords(screen: str, marker: str) -> tuple[int, int] | None:
 
 
 def find_mode_toggle(screen: str) -> tuple[tuple[int, int], tuple[int, int]] | None:
-    # The installed footer now says Chat │ Terminal; older builds say Chat │ TUI.
-    # The adjacent labelled segments identify the real control, not a string in an
-    # arbitrary menu. Calculate terminal columns, not Python character offsets.
+    # New footers render text-only `Chat   TUI` / `Chat   Terminal` immediately
+    # left of the close `×`; older builds use framed `Chat │ TUI` / `Chat │ Terminal`
+    # (optionally with `>_`). Anchor the new form to the close glyph at the pane
+    # footer's right edge so body text cannot match. Calculate terminal columns,
+    # not Python character offsets.
     for y, line in reversed(list(enumerate(screen.splitlines()))):
-        match = re.search(r"\b(Chat) +│ +(?:>_ +)?(Terminal|TUI)(?=\s|\]|$)", line)
+        match = re.search(r"\b(Chat) {3}(Terminal|TUI)(?= {2,}×\s*$)", line)
+        if match is None:
+            match = re.search(r"\b(Chat) +│ +(?:>_ +)?(Terminal|TUI)(?=\s|\]|$)", line)
         if match:
             return ((display_width(line[:match.start(1)]), y),
                     (display_width(line[:match.start(2)]), y))

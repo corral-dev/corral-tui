@@ -70,6 +70,20 @@ pub fn handle_session_action_rpc(
                 }
             }
             if corral_core::coco_frontoffice::is_coco_main_key(key) {
+                if !corral_core::coco_frontoffice::coco_enabled() {
+                    if !cmd_id.is_empty() {
+                        crate::command_receipts::global_receipts().fail(
+                            cmd_id,
+                            "feature_disabled",
+                            "Coco is disabled in Settings.",
+                        );
+                    }
+                    return err_response(
+                        req_id,
+                        "feature_disabled",
+                        "Coco is disabled in Settings.",
+                    );
+                }
                 let submit = params
                     .get("submit")
                     .and_then(Value::as_bool)
@@ -691,6 +705,20 @@ pub fn handle_session_action_rpc(
             }
 
             if corral_core::coco_frontoffice::is_coco_main_key(key) {
+                if !corral_core::coco_frontoffice::coco_enabled() {
+                    if !cmd_id.is_empty() {
+                        crate::command_receipts::global_receipts().fail(
+                            cmd_id,
+                            "feature_disabled",
+                            "Coco is disabled in Settings.",
+                        );
+                    }
+                    return err_response(
+                        req_id,
+                        "feature_disabled",
+                        "Coco is disabled in Settings.",
+                    );
+                }
                 let saved = match stage_uploaded_file(filename, &bytes) {
                     Ok(p) => p,
                     Err(e) => {
@@ -802,6 +830,13 @@ pub fn handle_session_action_rpc(
                 return err_response(req_id, "usage_error", "missing required param: key");
             };
             if corral_core::coco_frontoffice::is_coco_main_key(key) {
+                if !corral_core::coco_frontoffice::coco_enabled() {
+                    return err_response(
+                        req_id,
+                        "feature_disabled",
+                        "Coco is disabled in Settings.",
+                    );
+                }
                 let canceled = corral_core::coco_frontoffice::CocoTurnRegistry::global()
                     .cancel(corral_core::coco_timeline::DEFAULT_THREAD_ID);
                 crate::push::notify_global_session_activity(
@@ -889,6 +924,16 @@ pub fn handle_session_action_rpc(
                 .map(str::trim)
                 .unwrap_or("");
             let is_coco_scope = scope.eq_ignore_ascii_case("coco");
+            if is_coco_scope && !corral_core::coco_frontoffice::coco_enabled() {
+                if !client_req_id.is_empty() {
+                    crate::command_receipts::global_receipts().fail(
+                        client_req_id,
+                        "feature_disabled",
+                        "Coco is disabled in Settings.",
+                    );
+                }
+                return err_response(req_id, "feature_disabled", "Coco is disabled in Settings.");
+            }
             if is_coco_scope && corral_core::coco_frontoffice::frontoffice_available() {
                 let payload = json!({
                     "ok": true,

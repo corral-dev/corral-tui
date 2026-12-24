@@ -349,20 +349,19 @@ impl UiLang {
         }
     }
 
-    pub fn your_prompts(self, count: usize) -> String {
+    pub fn prompts_label(self) -> &'static str {
         match self {
-            Self::En => format!("Your prompts ({count})"),
-            Self::Zh => format!("本会话提示词（{count}）"),
-            Self::Ja => format!("このセッションのプロンプト（{count}）"),
+            Self::En => "prompts",
+            Self::Zh => "提示词",
+            Self::Ja => "プロンプト",
         }
     }
 
-    pub fn prompts_short(self, count: usize) -> String {
+    pub fn your_prompts_label(self) -> &'static str {
         match self {
-            Self::En if count == 1 => "1 prompt".to_string(),
-            Self::En => format!("{count} prompts"),
-            Self::Zh => format!("{count} 条提示词"),
-            Self::Ja => format!("プロンプト {count} 件"),
+            Self::En => "Your prompts",
+            Self::Zh => "本会话提示词",
+            Self::Ja => "このセッションのプロンプト",
         }
     }
 
@@ -808,22 +807,6 @@ impl UiLang {
         }
     }
 
-    pub fn smart_show_more(self, hidden: usize) -> String {
-        match self {
-            Self::En => format!("Show {hidden} more"),
-            Self::Zh => format!("展开其余 {hidden} 条"),
-            Self::Ja => format!("ほか {hidden} 件を表示"),
-        }
-    }
-
-    pub fn smart_show_less(self) -> &'static str {
-        match self {
-            Self::En => "Show less",
-            Self::Zh => "收起部分",
-            Self::Ja => "表示を減らす",
-        }
-    }
-
     pub fn plugins_hints_with_open(self) -> &'static str {
         match self {
             Self::En => {
@@ -1103,6 +1086,14 @@ impl UiLang {
             Self::En => "Auto-collapse steps",
             Self::Zh => "自动折叠已完成步骤",
             Self::Ja => "完了手順を自動折りたたみ",
+        }
+    }
+
+    pub fn settings_coco_label(self) -> &'static str {
+        match self {
+            Self::En => "Coco assistant",
+            Self::Zh => "Coco 个人助手",
+            Self::Ja => "Coco アシスタント",
         }
     }
 
@@ -1421,6 +1412,253 @@ impl UiLang {
             Self::En => "That session is no longer in the list",
             Self::Zh => "该会话已不在列表中",
             Self::Ja => "そのセッションはリストにありません",
+        }
+    }
+
+    pub fn chat_image_fullscreen_btn(self, compact: bool) -> &'static str {
+        match (self, compact) {
+            (Self::En, false) => "Full screen",
+            (Self::En, true) => "Full",
+            (Self::Zh, false) => "全屏查看",
+            (Self::Zh, true) => "全屏",
+            (Self::Ja, _) => "全画面",
+        }
+    }
+
+    pub fn chat_image_open_system_btn(self, compact: bool) -> &'static str {
+        match (self, compact) {
+            (Self::En, false) => "Open original",
+            (Self::En, true) => "Open",
+            (Self::Zh, false) => "打开原图",
+            (Self::Zh, true) => "原图",
+            (Self::Ja, false) => "元の画像",
+            (Self::Ja, true) => "開く",
+        }
+    }
+
+    pub fn search_placeholder(self) -> &'static str {
+        match self {
+            Self::En => "Search sessions & messages…",
+            Self::Zh => "搜索会话标题与历史消息…",
+            Self::Ja => "セッションと履歴を検索…",
+        }
+    }
+
+    pub fn search_indexing_label(self) -> &'static str {
+        match self {
+            Self::En => "indexing",
+            Self::Zh => "索引中",
+            Self::Ja => "索引中",
+        }
+    }
+
+    pub fn search_searching_label(self) -> &'static str {
+        match self {
+            Self::En => "searching…",
+            Self::Zh => "检索中…",
+            Self::Ja => "検索中…",
+        }
+    }
+
+    pub fn search_matches_badge(self, count_str: &str, total: usize) -> String {
+        match self {
+            Self::En if total == 1 => format!("{count_str} session"),
+            Self::En => format!("{count_str} sessions"),
+            Self::Zh => format!("{count_str} 个会话"),
+            Self::Ja => format!("{count_str} 件"),
+        }
+    }
+
+    pub fn search_hit_count(self, n: usize) -> String {
+        match self {
+            Self::En if n == 1 => "1 hit".to_string(),
+            Self::En => format!("{n} hits"),
+            Self::Zh => format!("{n} 处"),
+            Self::Ja => format!("{n} 件"),
+        }
+    }
+
+    pub fn search_searching_empty(self) -> &'static str {
+        match self {
+            Self::En => "Searching full history…",
+            Self::Zh => "正在检索完整历史…",
+            Self::Ja => "履歴を検索中…",
+        }
+    }
+
+    pub fn search_no_results(self) -> &'static str {
+        match self {
+            Self::En => "No matching sessions",
+            Self::Zh => "未找到匹配的会话",
+            Self::Ja => "一致するセッションがありません",
+        }
+    }
+
+    pub fn search_no_results_hint(self) -> &'static str {
+        match self {
+            Self::En => "Try another keyword or press Esc to close",
+            Self::Zh => "换个关键词试试，或按 Esc 关闭",
+            Self::Ja => "別のキーワードを試すか Esc で閉じます",
+        }
+    }
+
+    pub fn search_no_sessions(self) -> &'static str {
+        match self {
+            Self::En => "No sessions yet",
+            Self::Zh => "暂无会话",
+            Self::Ja => "セッションはまだありません",
+        }
+    }
+
+    pub fn modal_hint_select(self) -> &'static str {
+        match self {
+            Self::En => "Select",
+            Self::Zh => "选择",
+            Self::Ja => "選択",
+        }
+    }
+
+    pub fn modal_hint_open(self) -> &'static str {
+        match self {
+            Self::En => "Open",
+            Self::Zh => "打开",
+            Self::Ja => "開く",
+        }
+    }
+
+    pub fn modal_hint_close(self) -> &'static str {
+        match self {
+            Self::En => "Close",
+            Self::Zh => "关闭",
+            Self::Ja => "閉じる",
+        }
+    }
+
+    pub fn new_session_quick_start_header(self) -> &'static str {
+        match self {
+            Self::En => "QUICK START",
+            Self::Zh => "快速启动",
+            Self::Ja => "クイック起動",
+        }
+    }
+
+    pub fn new_session_quick_start_hint(self) -> &'static str {
+        match self {
+            Self::En => "Tab · Right-click remove",
+            Self::Zh => "Tab 切换 · 右键移除",
+            Self::Ja => "Tab 切替 · 右クリック削除",
+        }
+    }
+
+    pub fn new_session_filter_placeholder(self) -> &'static str {
+        match self {
+            Self::En => "Filter projects…",
+            Self::Zh => "筛选项目…",
+            Self::Ja => "プロジェクトを絞り込み…",
+        }
+    }
+
+    pub fn new_session_assistant_header(self) -> &'static str {
+        match self {
+            Self::En => "ASSISTANT",
+            Self::Zh => "选择助手",
+            Self::Ja => "アシスタント",
+        }
+    }
+
+    pub fn new_session_no_projects(self) -> &'static str {
+        match self {
+            Self::En => "No matching projects",
+            Self::Zh => "无匹配项目",
+            Self::Ja => "一致するプロジェクトなし",
+        }
+    }
+
+    pub fn new_session_open_folder_label(self) -> &'static str {
+        match self {
+            Self::En => "+ Open Folder…",
+            Self::Zh => "+ 打开目录…",
+            Self::Ja => "+ フォルダを開く…",
+        }
+    }
+
+    pub fn new_session_hint_column(self) -> &'static str {
+        match self {
+            Self::En => "Column",
+            Self::Zh => "切换栏",
+            Self::Ja => "列切替",
+        }
+    }
+
+    pub fn new_session_hint_folder(self) -> &'static str {
+        match self {
+            Self::En => "Folder",
+            Self::Zh => "目录",
+            Self::Ja => "フォルダ",
+        }
+    }
+
+    pub fn new_session_hint_launch(self) -> &'static str {
+        match self {
+            Self::En => "Launch",
+            Self::Zh => "启动",
+            Self::Ja => "起動",
+        }
+    }
+
+    pub fn new_session_hint_cancel(self) -> &'static str {
+        match self {
+            Self::En => "Cancel",
+            Self::Zh => "取消",
+            Self::Ja => "キャンセル",
+        }
+    }
+
+    pub fn open_folder_path_label(self) -> &'static str {
+        match self {
+            Self::En => "Path",
+            Self::Zh => "路径",
+            Self::Ja => "パス",
+        }
+    }
+
+    pub fn open_folder_tilde_hint(self) -> &'static str {
+        match self {
+            Self::En => "supports ~",
+            Self::Zh => "支持 ~",
+            Self::Ja => "~ 対応",
+        }
+    }
+
+    pub fn open_folder_hint_switch(self) -> &'static str {
+        match self {
+            Self::En => "Input/Tree",
+            Self::Zh => "输入/目录",
+            Self::Ja => "入力/一覧",
+        }
+    }
+
+    pub fn open_folder_hint_fold(self) -> &'static str {
+        match self {
+            Self::En => "Fold",
+            Self::Zh => "折叠",
+            Self::Ja => "開閉",
+        }
+    }
+
+    pub fn open_folder_hint_select(self) -> &'static str {
+        match self {
+            Self::En => "Select",
+            Self::Zh => "确认",
+            Self::Ja => "選択",
+        }
+    }
+
+    pub fn open_folder_hint_back(self) -> &'static str {
+        match self {
+            Self::En => "Back",
+            Self::Zh => "返回",
+            Self::Ja => "戻る",
         }
     }
 }

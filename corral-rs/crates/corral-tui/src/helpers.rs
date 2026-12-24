@@ -619,6 +619,11 @@ pub(crate) fn resolve_pointer_shape(app: &AppState, x: u16, y: u16) -> PointerSh
             .chat_question_submit_rects
             .iter()
             .any(|(r, _)| hit(*r, x, y))
+        || app
+            .hits
+            .chat_image_open_rects
+            .iter()
+            .any(|(r, _)| hit(*r, x, y))
         || app.hits.chat_image_rects.iter().any(|(r, _)| hit(*r, x, y))
         || app
             .hits

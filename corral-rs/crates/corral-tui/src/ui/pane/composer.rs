@@ -84,17 +84,25 @@ pub(super) fn render_chat_composer(
     if let Some(label) = &layout.stop_label {
         let width = label.width() as u16;
         last_right -= width;
+        let stop_rect = Rect::new(last_right, last_y, width, 1);
+        let hovered = app.modals.is_empty()
+            && app
+                .hovered_cell
+                .is_some_and(|(hx, hy)| hit(stop_rect, hx, hy));
+        let bg = if hovered {
+            error_tint_bg(&pal)
+        } else {
+            pal.background
+        };
         draw_str(
             buf,
             last_right,
             last_y,
             full_right,
             label,
-            CellStyle::bold(pal.error, pal.background),
+            CellStyle::plain(pal.error, bg),
         );
-        app.hits
-            .chat_stop_rects
-            .push((Rect::new(last_right, last_y, width, 1), idx));
+        app.hits.chat_stop_rects.push((stop_rect, idx));
     }
 
     let prompt_x = draw_str(
@@ -186,6 +194,18 @@ pub(super) fn render_chat_composer(
             let cx = (prompt_x + layout.cursor_col as u16).min(right.saturating_sub(1));
             app.hits.chat_composer_cursor = Some((cx, cy));
         }
+    }
+}
+
+fn error_tint_bg(pal: &Palette) -> Color {
+    match (pal.error, pal.background) {
+        (Color::Rgb(er, eg, eb), Color::Rgb(br, bg, bb)) => {
+            let mix = |error: u8, base: u8| -> u8 {
+                ((u16::from(error) * 16 + u16::from(base) * 84 + 50) / 100) as u8
+            };
+            Color::Rgb(mix(er, br), mix(eg, bg), mix(eb, bb))
+        }
+        _ => pal.background,
     }
 }
 

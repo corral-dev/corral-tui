@@ -15,6 +15,7 @@ SPLIT_PERSIST_CHECKS = 2
 SPLIT_PERSIST_SECONDS = 30 * 60.0
 SPLIT_COOLDOWN_BYPASS_DELTA = 4
 COLLAPSE_TRIGGER_COUNT = 4
+ORDER_DEBOUNCE_SECONDS = 60.0
 FALLBACK_ORDER_BUCKET = "__fallback__"
 OTHER_SECTION_ID = "__other__"
 PINNED_ACTIVE_SECTION_ID = "__pinned_active__"
@@ -543,6 +544,57 @@ def sync_dormant_statuses(
     return {"demoted": demoted, "gc_removed": gc_removed}
 
 
+def _merge_debounced_order(
+    prev_ids: list[str],
+    items_ts: dict[str, float],
+    prev_seated_ts: dict[str, float],
+    *,
+    rebase: bool,
+) -> tuple[list[str], dict[str, float], bool]:
+    """Keep relative order for minor ticks (< ORDER_DEBOUNCE_SECONDS) and promote new or resumed items."""
+    if not items_ts:
+        return [], {}, False
+    if rebase or not prev_ids:
+        ordered = sorted(items_ts.keys(), key=lambda k: (-items_ts[k], k))
+        return ordered, {k: items_ts[k] for k in ordered}, True
+
+    kept: list[str] = []
+    promoted: list[str] = []
+    seen: set[str] = set()
+    for item_id in prev_ids:
+        if item_id not in items_ts or item_id in seen:
+            continue
+        seen.add(item_id)
+        prev_ts = prev_seated_ts.get(item_id)
+        if prev_ts is not None and (items_ts[item_id] - float(prev_ts)) < ORDER_DEBOUNCE_SECONDS:
+            kept.append(item_id)
+        else:
+            promoted.append(item_id)
+    for item_id in items_ts:
+        if item_id not in seen:
+            promoted.append(item_id)
+
+    if not promoted:
+        return kept, {k: float(prev_seated_ts[k]) for k in kept}, False
+
+    promoted.sort(key=lambda k: (-items_ts[k], k))
+    promoted_set = set(promoted)
+    merged = list(kept)
+    for pk in promoted:
+        pts = items_ts[pk]
+        insert_at = len(merged)
+        for idx, existing in enumerate(merged):
+            if items_ts[existing] < pts:
+                insert_at = idx
+                break
+        merged.insert(insert_at, pk)
+    next_seated = {
+        k: (items_ts[k] if k in promoted_set else float(prev_seated_ts[k]))
+        for k in merged
+    }
+    return merged, next_seated, True
+
+
 def sync_stable_order(
     state: dict[str, Any],
     active_sessions: list[dict[str, Any]],
@@ -552,16 +604,19 @@ def sync_stable_order(
     pinned_active: list[dict[str, Any]] | None = None,
     session_ttl: float = DEFAULT_SESSION_TTL_SECONDS,
 ) -> None:
-    """Persist host-authoritative spatial-constancy ordering in ``group_order`` & ``member_order``.
+    """Persist recency-first host ordering with a lightweight anti-thrash debounce window.
 
-    Existing active groups and members keep their exact relative slots across polls and reconnects.
-    Genuinely new groups and newly assigned members insert at index 0 (newest first).
-    Pass ``rebase=True`` (explicit manual refresh or cold-start bootstrap) to re-sort by recency.
+    Existing active groups and members keep their relative slot across minor live mtime ticks
+    (< ``ORDER_DEBOUNCE_SECONDS``). Newly seen items and items whose activity advances by
+    >= ``ORDER_DEBOUNCE_SECONDS`` since last seating promote immediately to their recency rank.
+    Legacy states lacking ``order_member_ts`` auto-rebase once so frozen orders refresh cleanly.
     """
     groups_map = state.get("groups") or {}
     pinned = list(pinned_active or [])
     if not active_sessions and not groups_map and not pinned:
         state["section_order"] = []
+        state["order_group_ts"] = {}
+        state["order_member_ts"] = {}
         return
     redirects = state.get("group_redirects") or {}
     assignments = state.get("assignments") or {}
@@ -588,49 +643,93 @@ def sync_stable_order(
         else:
             bucket_members.setdefault(FALLBACK_ORDER_BUCKET, []).append(sess)
 
+    prev_group_ts = (
+        {str(k): float(v) for k, v in (state.get("order_group_ts") or {}).items() if isinstance(v, (int, float))}
+        if isinstance(state.get("order_group_ts"), dict)
+        else {}
+    )
+    prev_member_ts = (
+        {str(k): float(v) for k, v in (state.get("order_member_ts") or {}).items() if isinstance(v, (int, float))}
+        if isinstance(state.get("order_member_ts"), dict)
+        else {}
+    )
+    effective_rebase = bool(rebase or (bucket_members and not prev_member_ts))
+
     active_gids = [gid for gid in bucket_members if gid != FALLBACK_ORDER_BUCKET]
     group_last_active = {
         gid: max(float(s.get("effective_active_at", s.get("mtime", 0.0))) for s in bucket_members[gid])
         for gid in active_gids
     }
-    prev_group_order = list(state.get("group_order") or [])
-    if rebase or not prev_group_order:
-        state["group_order"] = sorted(active_gids, key=lambda gid: (-group_last_active[gid], gid))
-    else:
-        active_set = set(active_gids)
-        kept: list[str] = []
-        seen_g: set[str] = set()
-        for raw_gid in prev_group_order:
-            resolved = resolve_redirect(raw_gid, redirects)
-            if resolved in active_set and resolved not in seen_g:
-                seen_g.add(resolved)
-                kept.append(resolved)
-        new_gids = sorted(
-            (gid for gid in active_gids if gid not in seen_g),
-            key=lambda gid: (-group_last_active[gid], gid),
-        )
-        state["group_order"] = new_gids + kept
+    prev_group_order: list[str] = []
+    seen_prev_g: set[str] = set()
+    for raw_gid in list(state.get("group_order") or []):
+        resolved = resolve_redirect(raw_gid, redirects)
+        if resolved and resolved not in seen_prev_g:
+            seen_prev_g.add(resolved)
+            prev_group_order.append(resolved)
+    # Also resolve redirect entries in prev_group_ts so collapsed children carry seated timestamps to parent.
+    resolved_prev_group_ts: dict[str, float] = {}
+    for raw_gid, ts in prev_group_ts.items():
+        if raw_gid == OTHER_SECTION_ID:
+            resolved_prev_group_ts[raw_gid] = ts
+            continue
+        resolved = resolve_redirect(raw_gid, redirects)
+        if resolved:
+            resolved_prev_group_ts[resolved] = max(resolved_prev_group_ts.get(resolved, ts), ts)
+
+    next_group_order, next_group_ts, groups_promoted = _merge_debounced_order(
+        prev_group_order,
+        group_last_active,
+        resolved_prev_group_ts,
+        rebase=effective_rebase,
+    )
+    state["group_order"] = next_group_order
 
     prev_member_order = state.get("member_order") if isinstance(state.get("member_order"), dict) else {}
     next_member_order: dict[str, list[str]] = {}
+    next_member_ts: dict[str, float] = {}
     for bucket, members in bucket_members.items():
-        by_key = {s["key"]: s for s in members}
+        by_key = {
+            s["key"]: float(s.get("effective_active_at", s.get("mtime", 0.0)))
+            for s in members
+        }
         prev_keys = list(prev_member_order.get(bucket) or [])
-        if rebase or not prev_keys:
-            next_member_order[bucket] = sorted(
-                by_key.keys(),
-                key=lambda k: (-float(by_key[k].get("effective_active_at", by_key[k].get("mtime", 0.0))), k),
-            )
-        else:
-            kept_keys = [k for k in prev_keys if k in by_key]
-            kept_set = set(kept_keys)
-            new_keys = sorted(
-                (k for k in by_key if k not in kept_set),
-                key=lambda k: (-float(by_key[k].get("effective_active_at", by_key[k].get("mtime", 0.0))), k),
-            )
-            next_member_order[bucket] = new_keys + kept_keys
+        merged_keys, bucket_seated, _ = _merge_debounced_order(
+            prev_keys,
+            by_key,
+            prev_member_ts,
+            rebase=effective_rebase,
+        )
+        next_member_order[bucket] = merged_keys
+        next_member_ts.update(bucket_seated)
     state["member_order"] = next_member_order
-    if rebase and now is not None:
+    state["order_member_ts"] = next_member_ts
+
+    # Check whether the unified Other section is new or promoted by >= ORDER_DEBOUNCE_SECONDS.
+    buckets = _project_buckets(
+        state,
+        active_sessions,
+        pinned,
+        now=now,
+        session_ttl=session_ttl,
+    )
+    other_items = list(buckets["staging_sorted"]) + list(buckets["fallback_sorted"])
+    other_promoted = False
+    if other_items:
+        other_last_active = max(_session_effective_at(item) for item in other_items)
+        prev_other_ts = resolved_prev_group_ts.get(OTHER_SECTION_ID)
+        if (
+            effective_rebase
+            or prev_other_ts is None
+            or (other_last_active - float(prev_other_ts)) >= ORDER_DEBOUNCE_SECONDS
+        ):
+            other_promoted = True
+            next_group_ts[OTHER_SECTION_ID] = other_last_active
+        else:
+            next_group_ts[OTHER_SECTION_ID] = float(prev_other_ts)
+    state["order_group_ts"] = next_group_ts
+
+    if effective_rebase and now is not None:
         state["order_rebased_at"] = float(now)
     sync_section_order(
         state,
@@ -638,7 +737,7 @@ def sync_stable_order(
         pinned,
         now=now,
         session_ttl=session_ttl,
-        rebase=rebase,
+        rebase=(effective_rebase or groups_promoted or other_promoted),
     )
 
 

@@ -683,7 +683,7 @@ fn workspace_reloaded_refreshes_cached_open_pane_and_updates_your_prompts_hud() 
     );
     app.panes[0].hud_expanded = true;
 
-    // Before update: Your prompts (6) renders 6 items, and no reload is queued when unchanged.
+    // Before update: Your prompts renders 6 items, and no reload is queued when unchanged.
     assert!(
         app.initial_effects()
             .iter()
@@ -703,7 +703,7 @@ fn workspace_reloaded_refreshes_cached_open_pane_and_updates_your_prompts_hud() 
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(before_text.contains("Your prompts (6)"));
+    assert!(before_text.contains("Your prompts"));
 
     // WorkspaceReloaded arrives with newer mtime / loop_count / last_user_msg (prompts 7 & 8).
     let mut updated_ws = ws.clone();
@@ -726,7 +726,7 @@ fn workspace_reloaded_refreshes_cached_open_pane_and_updates_your_prompts_hud() 
     // Stale-while-revalidate: existing 6 prompts remain visible while reload is in flight.
     assert_eq!(app.conversations.get(&key).map(Vec::len), Some(6));
 
-    // Background reload finishes with 8 prompts -> HUD updates immediately to Your prompts (8).
+    // Background reload finishes with 8 prompts -> HUD updates immediately to Your prompts.
     let mut refreshed_msgs = app.conversations.get(&key).cloned().unwrap();
     refreshed_msgs.push(data::ConversationMessage {
         role: "user".into(),
@@ -771,8 +771,8 @@ fn workspace_reloaded_refreshes_cached_open_pane_and_updates_your_prompts_hud() 
         after_text.push('\n');
     }
     assert!(
-        after_text.contains("Your prompts (8)"),
-        "HUD must update to Your prompts (8) after live reload"
+        after_text.contains("Your prompts"),
+        "HUD must update to Your prompts after live reload"
     );
     assert!(
         after_text.contains("这个地方制表每一列对齐"),

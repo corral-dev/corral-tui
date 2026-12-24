@@ -161,12 +161,6 @@ pub enum SidebarRow {
         is_staging: bool,
         status_dot: AttentionDot,
     },
-    SmartShowMore {
-        section_id: String,
-        hidden_count: usize,
-        expanded: bool,
-        status_dot: AttentionDot,
-    },
     Divider,
     Spacer,
 }
@@ -176,7 +170,6 @@ impl SidebarRow {
         match self {
             Self::Separator { .. }
             | Self::SmartSectionHeader { .. }
-            | Self::SmartShowMore { .. }
             | Self::Divider
             | Self::Spacer => 1,
             Self::CocoPinned
@@ -434,6 +427,9 @@ pub struct ChatToolGroup {
     pub tools: Vec<ToolCallItem>,
     pub line_start: usize,
     pub line_end: usize,
+    /// Column offset within the rendered chat line where an active Braille spinner
+    /// is animated in place on each frame without invalidating the Markdown cache.
+    pub spinner_col: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -449,6 +445,9 @@ pub struct ChatImageBlock {
     pub line_start: usize,
     pub line_end: usize,
     pub caption_line: usize,
+    /// Column range `[start, end)` within `caption_line` (including leading indent)
+    /// occupied by the inline system-viewer action chip, when rendered.
+    pub system_open_col_range: Option<(usize, usize)>,
     pub target: crate::ui::pane::chat_image::ChatImageViewerTarget,
 }
 
@@ -634,6 +633,7 @@ pub struct OpenPane {
     pub chat_cache_expanded_sig: u64,
     pub chat_cache_selected_fold: Option<usize>,
     pub chat_cache_is_working: bool,
+    pub chat_cache_is_tool_working: bool,
     pub chat_cache_optimistic_sig: u64,
     pub chat_cache_streaming_hash: u64,
     pub preview_cached_lines: Vec<ratatui::text::Line<'static>>,
@@ -994,6 +994,7 @@ pub struct HitRegions {
     pub chat_tool_capsule_rects: Vec<(Rect, usize, usize)>,
     pub chat_turn_fold_rects: Vec<(Rect, usize, usize)>,
     pub chat_image_rects: Vec<(Rect, crate::ui::pane::chat_image::ChatImageViewerTarget)>,
+    pub chat_image_open_rects: Vec<(Rect, std::path::PathBuf)>,
     pub image_viewer_close_rect: Rect,
     pub image_viewer_content_rect: Rect,
     pub image_viewer_open_rect: Rect,
@@ -1011,6 +1012,7 @@ pub struct HitRegions {
     pub chat_composer_cursor: Option<(u16, u16)>,
     pub tool_modal_back_rect: Rect,
     pub hud_rects: Vec<(Rect, usize)>,
+    pub hud_scroll_limits: Vec<(usize, usize)>,
     pub hud_prompt_rects: Vec<(Rect, usize, usize)>,
     pub hud_latest_rects: Vec<(Rect, usize)>,
     pub modal_rect: Rect,
@@ -1049,6 +1051,7 @@ pub struct AppState {
     pub sidebar_width: u16,
     pub hovering_resizer: bool,
     pub hovering_chat_scrollbar: Option<usize>,
+    pub hovered_cell: Option<(u16, u16)>,
     pub dragging_resizer: bool,
     pub drag_start_x: u16,
     pub drag_start_width: u16,
@@ -1080,7 +1083,6 @@ pub struct AppState {
     pub smart_cache_enabled: bool,
     pub smart_fallback_sessions: HashMap<String, SessionItem>,
     pub smart_section_collapsed: HashMap<String, bool>,
-    pub smart_expanded_full_groups: HashSet<String>,
     /// First-seen `(section_id, initial_last_active_at)` order so live mtime ticks never jump groups.
     pub smart_group_order: Vec<(String, f64)>,
     /// First-seen `(session_key, initial_mtime)` order so live mtime ticks never jump members within a group.
@@ -1171,6 +1173,7 @@ pub struct AppState {
     pub startup_ms: f64,
     pub status_toast: Option<String>,
     pub notifications: crate::app::notifications::NotificationCenter,
+    pub coco_enabled: bool,
     pub coco: CocoUiState,
     pub chat_images: crate::ui::pane::chat_image::ChatImageCache,
     pub hits: HitRegions,
@@ -1229,6 +1232,7 @@ impl AppState {
             sidebar_width,
             hovering_resizer: false,
             hovering_chat_scrollbar: None,
+            hovered_cell: None,
             dragging_resizer: false,
             drag_start_x: 0,
             drag_start_width: sidebar_width,
@@ -1256,7 +1260,6 @@ impl AppState {
             smart_cache_enabled: false,
             smart_fallback_sessions: HashMap::new(),
             smart_section_collapsed: HashMap::new(),
-            smart_expanded_full_groups: HashSet::new(),
             smart_group_order: Vec::new(),
             smart_member_order: Vec::new(),
             recent_created_keys: HashSet::new(),
@@ -1322,6 +1325,11 @@ impl AppState {
             startup_ms,
             status_toast: None,
             notifications: crate::app::notifications::NotificationCenter::new(),
+            coco_enabled: if is_demo {
+                true
+            } else {
+                corral_core::coco_frontoffice::coco_enabled()
+            },
             coco: if is_demo {
                 CocoUiState::demo()
             } else {
@@ -1688,6 +1696,7 @@ impl AppState {
                 // a resized scrollbar never renders expanded from stale coordinates.
                 self.hovering_chat_scrollbar = None;
                 self.dragging_chat_scrollbar = None;
+                self.hovered_cell = None;
                 // Defer tmux resize + capture until 90ms debounce completes in main loop
                 self.dirty = true;
             }
@@ -2707,11 +2716,19 @@ impl AppState {
                 self.dirty = true;
             }
             Action::CocoSnapshotLoaded {
+                coco_enabled,
                 summary,
                 messages,
                 latest_proactive_seq,
                 latest_proactive_text,
             } => {
+                if self.coco_enabled != coco_enabled {
+                    self.coco_enabled = coco_enabled;
+                    if !coco_enabled && self.coco.active {
+                        self.close_coco_surface();
+                    }
+                    self.rebuild_rows(None);
+                }
                 let prev_seq = self.coco.summary.latest_seq;
                 let was_working = self.coco.summary.working;
                 let was_loaded = self.coco.loaded;
@@ -2735,7 +2752,7 @@ impl AppState {
                 } else if let Some(pseq) = latest_proactive_seq {
                     if pseq > self.coco.last_notified_seq {
                         self.coco.last_notified_seq = pseq;
-                        if !self.coco.active {
+                        if self.coco_enabled && !self.coco.active {
                             if let Some(ptext) = latest_proactive_text {
                                 self.notifications
                                     .push_coco_proactive(ptext, self.lang.is_zh());
@@ -2855,17 +2872,7 @@ impl AppState {
                         self.scroll_to_selected = true;
                         if let Some(snap) = self.smart_snapshot.as_ref() {
                             if let Some(section_id) = snap.section_id_for_key(pk) {
-                                self.smart_section_collapsed
-                                    .insert(section_id.clone(), false);
-                                let position = snap
-                                    .section_members_for_id(&section_id)
-                                    .iter()
-                                    .position(|m| m.key == pk);
-                                if position.is_some_and(|pos| {
-                                    pos >= corral_core::smartlist::SMART_GROUP_PREVIEW_LIMIT
-                                }) {
-                                    self.smart_expanded_full_groups.insert(section_id);
-                                }
+                                self.smart_section_collapsed.insert(section_id, false);
                             }
                         }
                     }
@@ -3250,9 +3257,7 @@ impl AppState {
                 .as_ref()
                 .and_then(|snap| snap.section_id_for_key(session_key))
             {
-                self.smart_section_collapsed
-                    .insert(section_id.clone(), false);
-                self.smart_expanded_full_groups.insert(section_id);
+                self.smart_section_collapsed.insert(section_id, false);
             }
         }
         if let Some(g) = self

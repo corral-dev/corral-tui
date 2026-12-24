@@ -6,6 +6,24 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.1.5
+
+### English
+
+- Redesigned Coco front-office, scheduled job, and guardrail surfaces, added a host-authoritative Coco Settings toggle (off by default), and gated timeline, jobs, matters, mutes, and memory RPCs behind the enabled state. Enforced matter window expiry, lifecycle events, reminder formatting, and focused prompts.
+- Smart Session List sections now expand by default, recency ordering is debounced at 60 seconds, and scrolling to the bottom in the TUI no longer bounces.
+- Terminal Chat now renders inline Markdown images with pure-Rust Unicode mosaics, opens them in a full-screen image viewer with a large close button, replaces inline dimension controls with fullscreen and open-original action chips, and bundles Markdown render styles.
+- Compact Chat splits reuse the split divider as a scrollbar track, the active chat step capsule animates its Working spinner without a warning-glyph prefix, and Search and New Session modals, prompt navigation, pane controls, notification spacing, banner palette, and compact footer follow Design A, including cleared modal Paragraph surfaces for correct CJK spacing and overflow.
+- Added OpenCode v2.4.1+ `session_part` support and unified `LiveStreamBroker` in `corral-core`, added a non-Unix `live_stream` fallback for Windows builds, and limited `APP_BUNDLE_IDENTIFIER` to macOS and test builds.
+
+### 简体中文
+
+- 重新设计 Coco 前台、计划任务与护栏界面，新增由宿主机统一下发的 Coco 设置开关（默认关闭），并将时间线、任务、事项、静音与记忆 RPC 统一受启用状态控制。同时补全事项窗口过期、生命周期事件、提醒格式与聚焦提示。
+- 智能会话列表分组全部默认展开，最近活跃排序增加 60 秒防抖，并修复 TUI 滚动到底部时的回弹。
+- 终端 Chat 支持使用纯 Rust Unicode 马赛克渲染内联 Markdown 图片，新增带大号关闭按钮的全屏图片查看器，以内联图片的全屏与打开原图操作胶囊取代尺寸提示，并打包 Markdown 渲染样式。
+- 紧凑 Chat 分屏复用分隔线作为滚动条轨道，当前聊天步骤胶囊的 Working 指示器改为动画并移除警告符号前缀。搜索与新建会话弹窗、提示词导航、窗格控制、通知间距、通知横幅配色与紧凑底部栏统一采用 Design A 风格，同时修复弹窗 Paragraph 表面清除后的中文字距与溢出问题。
+- 支持 OpenCode v2.4.1+ 的 `session_part`，在 `corral-core` 中统一 `LiveStreamBroker`。为 Windows 构建补充非 Unix 的 `live_stream` 回退实现，并将 `APP_BUNDLE_IDENTIFIER` 限定于 macOS 与测试构建。
+
 ## 1.1.4
 
 ### English

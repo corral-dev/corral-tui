@@ -36,6 +36,12 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
         .unwrap_or(false);
 
     if corral_core::coco_frontoffice::is_coco_main_key(key) {
+        if !corral_core::coco_frontoffice::coco_enabled() {
+            return Err((
+                "feature_disabled",
+                "Coco is disabled in Settings.".to_string(),
+            ));
+        }
         return build_coco_main_messages_page(limit, before_seq, after_seq, client_generation);
     }
 
@@ -570,6 +576,13 @@ pub fn handle_sessions_rpc(
                 return err_response(req_id, "usage_error", "missing required param: key");
             };
             if corral_core::coco_frontoffice::is_coco_main_key(raw_key) {
+                if !corral_core::coco_frontoffice::coco_enabled() {
+                    return err_response(
+                        req_id,
+                        "feature_disabled",
+                        "Coco is disabled in Settings.",
+                    );
+                }
                 if !corral_core::coco_frontoffice::frontoffice_available() {
                     return err_response(
                         req_id,
@@ -857,6 +870,13 @@ pub fn handle_sessions_rpc(
                 return err_response(req_id, "usage_error", "missing required param: key");
             };
             if corral_core::coco_frontoffice::is_coco_main_key(raw_key) {
+                if !corral_core::coco_frontoffice::coco_enabled() {
+                    return err_response(
+                        req_id,
+                        "feature_disabled",
+                        "Coco is disabled in Settings.",
+                    );
+                }
                 let coco_dir = corral_core::paths::coco_workspace_dir();
                 let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
                 if let Ok(mut tl) =

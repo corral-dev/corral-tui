@@ -72,6 +72,8 @@ def empty_state(now: float | None = None) -> dict[str, Any]:
         "group_order": [],
         "section_order": [],
         "member_order": {},
+        "order_group_ts": {},
+        "order_member_ts": {},
         "order_rebased_at": 0.0,
         "assignments": {},
         "unassigned_since": {},
@@ -131,6 +133,16 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
             for item in raw_section_order
             if isinstance(item, str) and (sid := item.strip()) and not (sid in seen_s or seen_s.add(sid))
         ]
+    out["order_group_ts"] = (
+        {str(k): float(v) for k, v in raw.get("order_group_ts", {}).items() if isinstance(v, (int, float))}
+        if isinstance(raw.get("order_group_ts"), dict)
+        else {}
+    )
+    out["order_member_ts"] = (
+        {str(k): float(v) for k, v in raw.get("order_member_ts", {}).items() if isinstance(v, (int, float))}
+        if isinstance(raw.get("order_member_ts"), dict)
+        else {}
+    )
     out["order_rebased_at"] = float(raw.get("order_rebased_at") or 0.0)
     out["assignments"] = dict(raw.get("assignments") or {}) if isinstance(raw.get("assignments"), dict) else {}
     out["unassigned_since"] = (

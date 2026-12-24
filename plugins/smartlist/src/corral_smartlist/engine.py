@@ -102,7 +102,7 @@ def _semantic_state_digest(state: dict[str, Any]) -> str:
     stable = {
         k: v
         for k, v in state.items()
-        if k not in {"revision", "updated_at", "source_signature", "order_rebased_at"}
+        if k not in {"revision", "updated_at", "source_signature", "order_rebased_at", "order_group_ts", "order_member_ts"}
     }
     raw_groups = stable.get("groups")
     if isinstance(raw_groups, dict):

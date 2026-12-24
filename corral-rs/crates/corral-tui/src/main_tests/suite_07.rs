@@ -165,7 +165,7 @@ fn chat_mode_hides_stop_button_after_turn_or_session_ends() {
 
     let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
 
-    // While working, [■ Stop] must be visible
+    // While working, the padded text-only Stop button must be visible
     term.draw(|f| {
         ui::render(f, &mut app);
     })
@@ -175,7 +175,7 @@ fn chat_mode_hides_stop_button_after_turn_or_session_ends() {
         "Stop button must be visible while session is working"
     );
 
-    // Turn completes via ConversationLoaded -> [■ Stop] must immediately hide
+    // Turn completes via ConversationLoaded -> Stop button must immediately hide
     let mut msgs = app.conversations.get(&sk).cloned().unwrap_or_default();
     msgs.push(data::ConversationMessage::text_only("user", "ping", None));
     msgs.push(data::ConversationMessage::text_only(
@@ -372,8 +372,12 @@ fn chat_bottom_bar_and_model_picker_dedup_effort_and_spacing() {
         "bottom bar must never duplicate effort; got:\n{screen}"
     );
     assert!(
-        !screen.contains("]  ×"),
-        "bottom bar must not have double space between mode toggle and close button; got:\n{screen}"
+        !screen.contains("]  ×") && !screen.contains("[ Chat") && !screen.contains("Chat │"),
+        "bottom bar must use text-only mode switch without brackets/separator or double space before close; got:\n{screen}"
+    );
+    assert!(
+        screen.contains("Chat   TUI    ×"),
+        "bottom bar should render active/inactive text-only mode switch separated from close; got:\n{screen}"
     );
 
     let mut effects = Vec::new();

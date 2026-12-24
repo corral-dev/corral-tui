@@ -773,7 +773,8 @@ impl AppState {
                 }
             }
             Modal::Settings { ref mut cursor } => {
-                let settings_count = if self.quotas_available { 7 } else { 6 };
+                let coco_idx = self.settings_coco_row_index();
+                let settings_count = coco_idx + 1;
                 match key.code {
                     KeyCode::Up => *cursor = cursor.saturating_sub(1),
                     KeyCode::Down if *cursor + 1 < settings_count => {
@@ -796,6 +797,9 @@ impl AppState {
                     KeyCode::Left | KeyCode::Right if *cursor == 4 => {
                         self.toggle_auto_collapse_completed_turns(effects);
                     }
+                    KeyCode::Left | KeyCode::Right if *cursor == coco_idx => {
+                        self.toggle_coco_enabled(effects);
+                    }
                     KeyCode::Enter | KeyCode::Char(' ') => match *cursor {
                         0 => self.toggle_theme(effects),
                         1 => {
@@ -813,6 +817,9 @@ impl AppState {
                         6 if self.quotas_available => {
                             keep_modal = false;
                             self.open_quotas_modal(effects);
+                        }
+                        idx if idx == coco_idx => {
+                            self.toggle_coco_enabled(effects);
                         }
                         _ => {}
                     },

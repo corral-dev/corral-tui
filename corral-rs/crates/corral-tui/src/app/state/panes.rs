@@ -307,6 +307,7 @@ impl AppState {
             chat_cache_expanded_sig: 0,
             chat_cache_selected_fold: None,
             chat_cache_is_working: false,
+            chat_cache_is_tool_working: false,
             chat_cache_optimistic_sig: 0,
             chat_cache_streaming_hash: 0,
             preview_cached_lines: Vec::new(),
@@ -873,6 +874,34 @@ Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
             "{}: {lbl}",
             self.lang.settings_auto_collapse_turns_label()
         ));
+    }
+
+    pub fn settings_coco_row_index(&self) -> usize {
+        if self.quotas_available {
+            7
+        } else {
+            6
+        }
+    }
+
+    pub fn toggle_coco_enabled(&mut self, effects: &mut Vec<Effect>) {
+        self.coco_enabled = !self.coco_enabled;
+        if !self.read_only && !self.is_demo {
+            effects.push(Effect::SetCocoEnabled(self.coco_enabled));
+        }
+        if !self.coco_enabled {
+            self.close_coco_surface();
+        } else {
+            effects.push(Effect::LoadCocoState);
+        }
+        self.rebuild_rows(None);
+        let lbl = if self.coco_enabled {
+            self.lang.toggle_collapse_on_label()
+        } else {
+            self.lang.toggle_collapse_off_label()
+        };
+        self.status_toast = Some(format!("{}: {lbl}", self.lang.settings_coco_label()));
+        self.dirty = true;
     }
 
     pub fn default_pane_size(&self) -> (u16, u16) {

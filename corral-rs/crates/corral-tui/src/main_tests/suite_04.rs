@@ -747,7 +747,7 @@ fn normal_workspace_reload_preserves_first_seen_order_and_migrates_alias_in_plac
 }
 
 #[test]
-fn smart_show_more_rolls_up_hidden_member_status_dot() {
+fn smart_group_shows_all_members_and_rolls_up_status_dot_when_manually_collapsed() {
     use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
     let mut app = make_demo_app();
     app.is_demo = false;
@@ -799,26 +799,34 @@ fn smart_show_more_rolls_up_hidden_member_status_dot() {
         refreshing: false,
     });
 
-    let show_more_dot = app.rows.iter().find_map(|r| match r {
-        crate::app::state::SidebarRow::SmartShowMore {
+    for k in &keys {
+        assert!(
+            app.rows.iter().any(|r| matches!(
+                r,
+                crate::app::state::SidebarRow::SessionCard { session_key, .. } if session_key == k
+            )),
+            "expanded smart group must show all members without truncation: missing {k}"
+        );
+    }
+
+    // Manual collapse rolls up the highest-priority status dot onto the section header.
+    app.smart_section_collapsed
+        .insert("smart.group.grp_hidden".into(), true);
+    app.rebuild_rows(None);
+    let collapsed_dot = app.rows.iter().find_map(|r| match r {
+        crate::app::state::SidebarRow::SmartSectionHeader {
             section_id,
-            hidden_count,
-            expanded,
+            collapsed,
             status_dot,
-        } if section_id == "smart.group.grp_hidden" => {
-            Some((*hidden_count, *expanded, *status_dot))
-        }
+            ..
+        } if section_id == "smart.group.grp_hidden" => Some((*collapsed, *status_dot)),
         _ => None,
     });
-    assert_eq!(
-        show_more_dot,
-        Some((2, false, data::AttentionDot::Waiting)),
-        "collapsed SmartShowMore must roll up hidden member status dots without popping rows out"
-    );
+    assert_eq!(collapsed_dot, Some((true, data::AttentionDot::Waiting)));
 }
 
 #[test]
-fn smart_group_with_dotted_session_stays_calmly_collapsed_beyond_top_four() {
+fn smart_groups_all_default_expanded_and_manual_collapse_rolls_up_dot() {
     use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
 
     let mut app = make_demo_app();
@@ -864,7 +872,7 @@ fn smart_group_with_dotted_session_stays_calmly_collapsed_beyond_top_four() {
         refreshing: false,
     });
 
-    let header_of = |id: &str| {
+    let header_of = |app: &AppState, id: &str| {
         app.rows.iter().find_map(|r| match r {
             crate::app::state::SidebarRow::SmartSectionHeader {
                 section_id,
@@ -875,19 +883,22 @@ fn smart_group_with_dotted_session_stays_calmly_collapsed_beyond_top_four() {
             _ => None,
         })
     };
+    for idx in 0..6 {
+        assert_eq!(
+            header_of(&app, &format!("smart.group.grp_{idx}")),
+            Some((false, data::AttentionDot::None)),
+            "all 6 smart groups default expanded with no inline dot when expanded"
+        );
+    }
+
+    // Manual collapse stays calmly collapsed and rolls up red unread dot on header.
+    app.smart_section_collapsed
+        .insert("smart.group.grp_5".into(), true);
+    app.rebuild_rows(None);
     assert_eq!(
-        header_of("smart.group.grp_3"),
-        Some((false, data::AttentionDot::None))
-    );
-    assert_eq!(
-        header_of("smart.group.grp_4"),
-        Some((true, data::AttentionDot::None)),
-        "5th undotted group defaults collapsed"
-    );
-    assert_eq!(
-        header_of("smart.group.grp_5"),
+        header_of(&app, "smart.group.grp_5"),
         Some((true, data::AttentionDot::Unread)),
-        "6th group with red unread dot stays calmly collapsed with rolled-up header dot (Mac parity)"
+        "manually collapsed group with red unread dot surfaces rolled-up header dot"
     );
 }
 
@@ -975,11 +986,11 @@ fn smart_fallback_interleaves_by_recency_and_matches_apple_expansion_order() {
             ("smart.group.grp_0".into(), false),
             ("smart.group.grp_1".into(), false),
             ("smart.group.grp_2".into(), false),
-            ("smart.group.grp_3".into(), true),
-            ("smart.group.grp_4".into(), true),
-            ("smart.group.grp_5".into(), true),
+            ("smart.group.grp_3".into(), false),
+            ("smart.group.grp_4".into(), false),
+            ("smart.group.grp_5".into(), false),
         ],
-        "Recent Other newer than the first group must interleave at index 0 and default expanded"
+        "Recent Other newer than the first group must interleave at index 0 and all sections default expanded"
     );
 
     // Case 2: Middle interleaving (newer than grp_2..grp_4, older than grp_0..grp_1) places
@@ -1020,10 +1031,10 @@ fn smart_fallback_interleaves_by_recency_and_matches_apple_expansion_order() {
             ("smart.group.grp_1".into(), false),
             ("smart.fallback".into(), false),
             ("smart.group.grp_2".into(), false),
-            ("smart.group.grp_3".into(), true),
-            ("smart.group.grp_4".into(), true),
+            ("smart.group.grp_3".into(), false),
+            ("smart.group.grp_4".into(), false),
         ],
-        "Recent Other between newer and older groups must interleave at index 2 and default expanded"
+        "Recent Other between newer and older groups must interleave at index 2 and all sections default expanded"
     );
 
     // Subsequent snapshot with newer mtime on fallback must NOT jump while locked.
@@ -1096,9 +1107,140 @@ fn smart_fallback_interleaves_by_recency_and_matches_apple_expansion_order() {
     });
     assert_eq!(
         headers(&app_tail).last().cloned(),
-        Some(("smart.fallback".into(), true)),
-        "Recent Other older than all 5 groups must append at the tail and default collapsed"
+        Some(("smart.fallback".into(), false)),
+        "Recent Other older than all 5 groups must append at the tail and default expanded"
     );
+}
+
+#[test]
+fn sidebar_scroll_to_bottom_converges_without_bounce_and_renders_last_row() {
+    use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
+
+    let now = data::now_epoch();
+    let mk = |k: &str, t: f64| SmartListMember {
+        key: k.to_string(),
+        ref_id: k.to_string(),
+        title: format!("Session {k}"),
+        runtime: "codex".into(),
+        mtime: t,
+        effective_active_at: t,
+        live: false,
+        attention_kind: "none".into(),
+        project: "Corral".into(),
+    };
+    let groups = vec![
+        SmartListGroup {
+            id: "g0".into(),
+            name: "Alpha".into(),
+            sessions: (0..2)
+                .map(|i| mk(&format!("codex:a{i}"), now - i as f64))
+                .collect(),
+            ..Default::default()
+        },
+        SmartListGroup {
+            id: "g1".into(),
+            name: "Beta".into(),
+            sessions: (0..3)
+                .map(|i| mk(&format!("codex:b{i}"), now - 10.0 - i as f64))
+                .collect(),
+            ..Default::default()
+        },
+        SmartListGroup {
+            id: "g2".into(),
+            name: "Gamma".into(),
+            sessions: (0..4)
+                .map(|i| mk(&format!("codex:c{i}"), now - 20.0 - i as f64))
+                .collect(),
+            ..Default::default()
+        },
+        SmartListGroup {
+            id: "g3".into(),
+            name: "Delta".into(),
+            sessions: (0..5)
+                .map(|i| mk(&format!("codex:d{i}"), now - 30.0 - i as f64))
+                .collect(),
+            ..Default::default()
+        },
+        SmartListGroup {
+            id: "g4".into(),
+            name: "Epsilon".into(),
+            sessions: (0..6)
+                .map(|i| mk(&format!("codex:e{i}"), now - 40.0 - i as f64))
+                .collect(),
+            ..Default::default()
+        },
+    ];
+
+    for term_h in 20u16..=60u16 {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.smart_available = true;
+        app.smart_enabled = true;
+        app.update(Action::SmartListSnapshot {
+            snapshot: SmartListSnapshot {
+                schema_version: 1,
+                revision: 1,
+                generated_at: now,
+                session_ttl_seconds: 129600.0,
+                groups: groups.clone(),
+                ..Default::default()
+            },
+            refreshing: false,
+        });
+        let total = app.row_line_offsets.last().copied().unwrap_or(0);
+        let last_idx = app.rows.len() - 1;
+        let mut term = Terminal::new(TestBackend::new(110, term_h)).unwrap();
+
+        app.list_scroll_lines = total;
+        app.scroll_to_selected = false;
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let scroll_frame1 = app.list_scroll_lines;
+        let last_rect1 = app
+            .hits
+            .list_row_rects
+            .iter()
+            .find(|&&(_, idx)| idx == last_idx)
+            .map(|&(r, _)| r);
+
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        let scroll_frame2 = app.list_scroll_lines;
+        let last_rect2 = app
+            .hits
+            .list_row_rects
+            .iter()
+            .find(|&&(_, idx)| idx == last_idx)
+            .map(|&(r, _)| r);
+
+        assert_eq!(
+            scroll_frame1, scroll_frame2,
+            "term_h={term_h}: bottom scroll bounced from {scroll_frame1} to {scroll_frame2}"
+        );
+        let r1 = last_rect1.unwrap_or_else(|| {
+            panic!("term_h={term_h}: last row missing on frame 1 (scroll={scroll_frame1})")
+        });
+        let r2 = last_rect2.unwrap_or_else(|| {
+            panic!("term_h={term_h}: last row missing on frame 2 (scroll={scroll_frame2})")
+        });
+        assert_eq!(
+            r1.height, 3,
+            "term_h={term_h}: last session card must render all 3 lines"
+        );
+        assert_eq!(
+            r2.height, 3,
+            "term_h={term_h}: last session card must remain fully visible on frame 2"
+        );
+        let list_bottom = app.hits.list_rect.y + app.hits.list_rect.height;
+        assert!(
+            r2.y + r2.height <= list_bottom,
+            "term_h={term_h}: last row overflowed list bottom"
+        );
+    }
 }
 
 #[test]

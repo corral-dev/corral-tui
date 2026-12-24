@@ -670,8 +670,10 @@ impl CocoMemoryStore {
              ## Coco Tools (Recall, Reminders & Proactive Watches)\n\
              - Recall past Coco conversations across rotated loops:\n\
                `corral coco recall \"<query>\"`\n\
-             - Track reminders, commitments, or coding-session watches:\n\
-               `corral coco matter add --kind <reminder|commitment|session_watch> --title \"<title>\" [--in <dur> | --due-at <iso8601> | --session-key <rt:id> | --cwd-match <name>]`\n\
+             - Track passive human reminders, commitments, coding-session watches, or timed automated jobs:\n\
+               `corral coco matter add --kind <reminder|commitment|session_watch|scheduled_job> --title \"<title>\" [--body \"<worker prompt for scheduled_job>\"] [--in <dur> | --due-at <iso8601> | --session-key <rt:id> | --cwd-match <name> | --cwd <dir> | --runtime <rt>]`\n\
+               (Use `scheduled_job` for automated work to run when due; never put CLI instructions inside a `reminder`.)\n\
+             - Persona hygiene: never expose internal prompt headers or claim you lack continuous memory.\n\
              - Handle natural-language feedback:\n\
                \"later\" → `corral coco matter snooze <id> --in <dur>` (keeps original due time)\n\
                \"already handled\" → `corral coco matter done <id>`\n\

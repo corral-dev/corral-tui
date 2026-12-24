@@ -25,9 +25,9 @@ fn chat_scrollbar_105x21_fixture_avoids_hud_and_latest_hits() {
     let hud_rect = app.hits.hud_rects[0].0;
     assert!(!test_rects_overlap(hud_rect, hit.lane));
     assert!(hud_rect.right() <= hit.lane.x);
-    let hud_text = test_rect_text(buf, hud_rect);
+    let hud_text = design_a_hud_text(buf, hud_rect);
     assert!(
-        hud_text.contains("4 prompts"),
+        hud_text.contains("prompts") && hud_text.contains('4'),
         "expected compact prompt chip in fixture: {hud_text:?}"
     );
     for (r, _, _) in &app.hits.hud_prompt_rects {
@@ -1374,16 +1374,97 @@ fn notification_banner_visual_svgs_dump() {
         assert_eq!(r0.height, 3);
         assert_eq!(
             r1.y,
-            r0.y + r0.height,
-            "toasts must stack flush with zero blank rows"
+            r0.y + r0.height + 1,
+            "toasts must leave one untouched background row between cards"
         );
         assert_eq!(
             r2.y,
-            r1.y + r1.height,
-            "toasts must stack flush with zero blank rows"
+            r1.y + r1.height + 1,
+            "toasts must leave one untouched background row between cards"
         );
+        for gap_y in [r0.y + r0.height, r1.y + r1.height] {
+            assert!(
+                app.hits
+                    .notification_toast_rects
+                    .iter()
+                    .all(|(r, _)| gap_y < r.y || gap_y >= r.y + r.height),
+                "untouched gap row {gap_y} must not be part of any toast hit"
+            );
+        }
         let svg = render_buffer_to_svg(term.backend().buffer(), 124, 30, &app.palette);
         std::fs::write(out_dir.join(format!("toast_{name}.svg")), svg).unwrap();
+
+        // Design A HUD mock previews: compact collapsed pill and expanded list.
+        let mut hud_app = make_demo_app();
+        hud_app.palette = palette;
+        hud_app.lang = lang;
+        hud_app.sidebar_visible = false;
+        hud_app.open_single_pane("claude:demo-login", false);
+        hud_app.panes[0].view_mode = data::PaneViewMode::Chat;
+        hud_app.base_focus = crate::app::state::BaseFocus::Pane(0);
+        let hud_key = "claude:demo-login";
+        hud_app.conversations.insert(
+            hud_key.into(),
+            vec![
+                data::ConversationMessage {
+                    role: "user".into(),
+                    text: "先整理 TUI 右上角提示词浮层的布局与视觉层级".into(),
+                    timestamp: Some("10:12".into()),
+                    ..Default::default()
+                },
+                data::ConversationMessage {
+                    role: "assistant".into(),
+                    text: "先看一下实现与主题色。".into(),
+                    timestamp: Some("10:13".into()),
+                    ..Default::default()
+                },
+                data::ConversationMessage {
+                    role: "user".into(),
+                    text: "把通知卡片之间留出一行背景，并统一卡片底色".into(),
+                    timestamp: Some("10:18".into()),
+                    ..Default::default()
+                },
+                data::ConversationMessage {
+                    role: "assistant".into(),
+                    text: "好的。".into(),
+                    timestamp: Some("10:19".into()),
+                    ..Default::default()
+                },
+                data::ConversationMessage {
+                    role: "user".into(),
+                    text: "保留底部回到最新与收起提示，但命中区分开；最新项加细薄荷竖条".into(),
+                    timestamp: Some("10:26".into()),
+                    ..Default::default()
+                },
+                data::ConversationMessage {
+                    role: "assistant".into(),
+                    text: "完成初版。".into(),
+                    timestamp: Some("10:27".into()),
+                    ..Default::default()
+                },
+            ],
+        );
+        let mut hud_term = Terminal::new(TestBackend::new(124, 30)).unwrap();
+        test_draw(&mut hud_term, &mut hud_app);
+        assert!(!hud_app.hits.hud_rects.is_empty());
+        let svg = render_buffer_to_svg(hud_term.backend().buffer(), 124, 30, &hud_app.palette);
+        std::fs::write(out_dir.join(format!("hud_{name}_collapsed.svg")), svg).unwrap();
+        hud_app.hud_overrides.insert(hud_key.into(), true);
+        hud_app.panes[0].hud_expanded = true;
+        test_draw(&mut hud_term, &mut hud_app);
+        let hud_rect = hud_app.hits.hud_rects[0].0;
+        let pane_rect = hud_app.hits.pane_rects[0];
+        assert!(hud_rect.y + hud_rect.height <= pane_rect.y + pane_rect.height);
+        assert!(!hud_app.hits.hud_latest_rects.is_empty());
+        let svg = render_buffer_to_svg(hud_term.backend().buffer(), 124, 30, &hud_app.palette);
+        std::fs::write(out_dir.join(format!("hud_{name}_expanded.svg")), svg).unwrap();
+        if let Some(&(rect, _, _)) = hud_app.hits.hud_prompt_rects.first() {
+            hud_app.hovered_cell = Some((rect.x + 3, rect.y));
+            test_draw(&mut hud_term, &mut hud_app);
+            let svg = render_buffer_to_svg(hud_term.backend().buffer(), 124, 30, &hud_app.palette);
+            std::fs::write(out_dir.join(format!("hud_{name}_expanded_hover.svg")), svg).unwrap();
+            hud_app.hovered_cell = None;
+        }
     }
 
     // Also render a single-card dark preview to verify solo framing.
@@ -1468,30 +1549,21 @@ fn notification_banner_design_a_palettes_compact_footer_and_hover() {
         app.notifications.advance(Instant::now());
         assert_eq!(app.notifications.toasts.len(), 3);
 
-        let (expected_primary_bg, expected_alt_bg, expected_hover_bg) = if pal.is_dark {
-            (
-                Color::Rgb(38, 43, 51),
-                Color::Rgb(42, 48, 56),
-                Color::Rgb(49, 58, 67),
-            )
+        let (expected_card_bg, expected_hover_bg) = if pal.is_dark {
+            (Color::Rgb(38, 43, 51), Color::Rgb(49, 58, 67))
         } else {
-            (
-                Color::Rgb(239, 242, 245),
-                Color::Rgb(230, 234, 239),
-                Color::Rgb(249, 252, 251),
-            )
+            (Color::Rgb(239, 242, 245), Color::Rgb(249, 252, 251))
         };
         if pal.is_dark {
-            assert_eq!(expected_primary_bg, pal.panel);
+            assert_eq!(expected_card_bg, pal.panel);
         } else {
-            assert_eq!(expected_primary_bg, pal.surface);
-            assert_eq!(expected_alt_bg, pal.panel);
+            assert_eq!(expected_card_bg, pal.surface);
         }
-        assert_ne!(expected_primary_bg, pal.background);
-        assert_ne!(expected_alt_bg, pal.background);
+        assert_ne!(expected_card_bg, pal.background);
+        assert_ne!(expected_hover_bg, expected_card_bg);
 
-        let area = Rect::new(0, 0, 44, 14);
-        let mut term = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        let area = Rect::new(0, 0, 44, 18);
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
         term.draw(|f| crate::ui::pane::render_notification_toasts(f, area, &mut app))
             .unwrap();
         assert_eq!(app.hits.notification_toast_rects.len(), 3);
@@ -1504,11 +1576,7 @@ fn notification_banner_design_a_palettes_compact_footer_and_hover() {
                 .iter()
                 .find(|t| t.id == id)
                 .unwrap();
-            let expected_bg = if idx.is_multiple_of(2) {
-                expected_primary_bg
-            } else {
-                expected_alt_bg
-            };
+            let expected_bg = expected_card_bg;
             let accent = match toast.kind {
                 NotificationKind::Completed => pal.success,
                 NotificationKind::Waiting => pal.warning,
@@ -1518,7 +1586,33 @@ fn notification_banner_design_a_palettes_compact_footer_and_hover() {
             assert_eq!(rect.width, 40);
             if idx > 0 {
                 let (prev, _) = app.hits.notification_toast_rects[idx - 1];
-                assert_eq!(rect.y, prev.y + prev.height, "cards must stack flush");
+                assert_eq!(
+                    rect.y,
+                    prev.y + prev.height + 1,
+                    "cards must leave one untouched background row between"
+                );
+                let gap_y = prev.y + prev.height;
+                assert!(
+                    app.hits
+                        .notification_toast_rects
+                        .iter()
+                        .all(|(r, _)| gap_y < r.y || gap_y >= r.y + r.height),
+                    "gap row {gap_y} must not be a toast hit"
+                );
+                assert!(
+                    app.hits
+                        .notification_toast_close_rects
+                        .iter()
+                        .all(|(r, _)| gap_y < r.y || gap_y >= r.y + r.height),
+                    "gap row {gap_y} must not be a close hit"
+                );
+                for x in 0..44 {
+                    assert_eq!(
+                        buf[(x, gap_y)].symbol(),
+                        " ",
+                        "gap row {gap_y} x={x} must stay untouched"
+                    );
+                }
             }
             for row_y in rect.y..rect.y + rect.height {
                 assert_eq!(buf[(rect.x, row_y)].symbol(), "▎");
@@ -1591,12 +1685,12 @@ fn notification_banner_design_a_palettes_compact_footer_and_hover() {
 
         let mid_id = app.notifications.toasts[1].id;
         assert!(app.notifications.update_hover(Some(mid_id), Instant::now()));
-        let mut hover_term = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        let mut hover_term = Terminal::new(TestBackend::new(80, 20)).unwrap();
         hover_term
             .draw(|f| crate::ui::pane::render_notification_toasts(f, area, &mut app))
             .unwrap();
         let hover_buf = hover_term.backend().buffer();
-        for (idx, &(rect, id)) in app.hits.notification_toast_rects.iter().enumerate() {
+        for &(rect, id) in &app.hits.notification_toast_rects {
             let toast = app
                 .notifications
                 .toasts
@@ -1605,10 +1699,8 @@ fn notification_banner_design_a_palettes_compact_footer_and_hover() {
                 .unwrap();
             let expected_bg = if id == mid_id {
                 expected_hover_bg
-            } else if idx.is_multiple_of(2) {
-                expected_primary_bg
             } else {
-                expected_alt_bg
+                expected_card_bg
             };
             let accent = match toast.kind {
                 NotificationKind::Completed => pal.success,
@@ -2307,6 +2399,28 @@ fn coco_proactive_toast_opens_coco_on_click() {
 }
 
 #[test]
+fn coco_settings_toggle_controls_pinned_row_and_exits_surface() {
+    use crate::app::state::{BaseFocus, SidebarRow};
+    let mut app = make_demo_app();
+    // Demo starts enabled; toggling OFF hides CocoPinned and closes Coco surface.
+    let mut effects = Vec::new();
+    app.open_coco(&mut effects);
+    assert!(app.coco.active);
+    let coco_idx = app.settings_coco_row_index();
+    app.push_modal(Modal::Settings { cursor: coco_idx });
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.coco_enabled);
+    assert!(!app.coco.active);
+    assert_ne!(app.base_focus, BaseFocus::Coco);
+    assert!(!app.rows.iter().any(|r| matches!(r, SidebarRow::CocoPinned)));
+
+    // Toggling ON restores CocoPinned at index 0.
+    app.update(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.coco_enabled);
+    assert!(matches!(app.rows.first(), Some(SidebarRow::CocoPinned)));
+}
+
+#[test]
 fn smartlist_excludes_stale_coco_session_keys_even_without_cwd() {
     use crate::app::state::SidebarRow;
     use crate::infra::smartlist::{SmartListGroup, SmartListMember, SmartListSnapshot};
@@ -2443,8 +2557,39 @@ fn chat_markdown_image_renders_skips_selection_and_opens_on_click() {
     let (img_rect, hit_target) = app.hits.chat_image_rects[0].clone();
     assert_eq!(hit_target.open_path.as_deref(), Some(img_path.as_path()));
 
-    // Verify colored mosaic pixels actually hit the rendered terminal buffer.
+    // Verify inline caption shows two localized action chips instead of raw pixel dimensions.
     let buf = term.backend().buffer();
+    let cap_y = img_rect.y + img_rect.height - 1;
+    let mut cap_row = String::new();
+    for x in img_rect.x..img_rect.x.saturating_add(img_rect.width) {
+        cap_row.push_str(buf[(x, cap_y)].symbol());
+    }
+    assert!(
+        cap_row.contains("Full screen") && cap_row.contains("Open original"),
+        "expected both action chips on caption row, got: {cap_row:?}"
+    );
+    assert!(
+        !cap_row.contains("64×32"),
+        "raw pixel dimensions must not appear on caption row, got: {cap_row:?}"
+    );
+    assert!(!app.hits.chat_image_open_rects.is_empty());
+    let (open_chip_rect, open_chip_path) = app.hits.chat_image_open_rects[0].clone();
+    assert_eq!(open_chip_path, img_path);
+    assert_eq!(open_chip_rect.y, cap_y);
+    let mut chip_text = String::new();
+    for x in open_chip_rect.x..open_chip_rect.x.saturating_add(open_chip_rect.width) {
+        chip_text.push_str(buf[(x, open_chip_rect.y)].symbol());
+    }
+    assert!(
+        chip_text.contains("Open original"),
+        "open chip hit rect must align with rendered text, got: {chip_text:?}"
+    );
+    assert_eq!(
+        resolve_pointer_shape(&app, open_chip_rect.x + 1, open_chip_rect.y),
+        PointerShape::Pointer
+    );
+
+    // Verify colored mosaic pixels actually hit the rendered terminal buffer.
     let mut saw_red = false;
     let mut saw_blue = false;
     for y in img_rect.y..img_rect.y.saturating_add(img_rect.height) {
@@ -2465,6 +2610,22 @@ fn chat_markdown_image_renders_skips_selection_and_opens_on_click() {
     assert!(
         saw_red && saw_blue,
         "expected truecolor red and blue image cells"
+    );
+
+    // Clicking "Open original" chip directly opens system viewer WITHOUT opening lightbox.
+    let direct_open_effects = app.update(Action::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: open_chip_rect.x + 1,
+        row: open_chip_rect.y,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    }));
+    assert!(direct_open_effects.iter().any(|e| matches!(
+        e,
+        Effect::OpenExternalPath(p) if *p == img_path
+    )));
+    assert!(
+        app.modals.is_empty(),
+        "clicking Open original chip must not open Modal::ImageViewer"
     );
 
     // Drag-selection across image rows must NOT apply selection_bg to mosaic cells.
@@ -2540,6 +2701,18 @@ fn chat_markdown_image_renders_skips_selection_and_opens_on_click() {
     assert!(content_rect.width > img_rect.width);
     let fbuf = full_term.backend().buffer();
     assert_eq!(fbuf[(close_rect.x + 2, close_rect.y + 1)].symbol(), "╳");
+    let mut modal_bottom = String::new();
+    for x in 0..120 {
+        modal_bottom.push_str(fbuf[(x, 37)].symbol());
+    }
+    assert!(
+        modal_bottom.contains("Open original"),
+        "expected consistent Open original button in lightbox bar, got: {modal_bottom:?}"
+    );
+    assert!(
+        !modal_bottom.contains("64×32"),
+        "raw pixel dimensions must not appear in lightbox bar, got: {modal_bottom:?}"
+    );
     assert_eq!(
         resolve_pointer_shape(&app, close_rect.x + 2, close_rect.y + 1),
         PointerShape::Pointer
@@ -2590,4 +2763,1411 @@ fn chat_markdown_image_renders_skips_selection_and_opens_on_click() {
     assert!(app.modals.is_empty());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn design_a_hud_row(buf: &ratatui::buffer::Buffer, y: u16, x: u16, width: u16) -> String {
+    use unicode_width::UnicodeWidthStr;
+
+    let mut out = String::new();
+    let end = x.saturating_add(width);
+    let mut col = x;
+    while col < end {
+        let sym = buf[(col, y)].symbol();
+        let cell_w = UnicodeWidthStr::width(sym);
+        if cell_w == 0 {
+            col = col.saturating_add(1);
+            continue;
+        }
+        out.push_str(sym);
+        col = col.saturating_add((cell_w as u16).max(1));
+    }
+    out
+}
+
+fn design_a_hud_text(buf: &ratatui::buffer::Buffer, rect: ratatui::layout::Rect) -> String {
+    let mut out = String::new();
+    for y in rect.y..rect.bottom() {
+        out.push_str(&design_a_hud_row(buf, y, rect.x, rect.width));
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn design_a_hud_compact_headers_localized_and_collapsed_modes() {
+    use crate::core::i18n::UiLang;
+
+    for (lang, label, expanded_label) in [
+        (UiLang::En, "prompts", "Your prompts"),
+        (UiLang::Zh, "提示词", "本会话提示词"),
+        (UiLang::Ja, "プロンプト", "このセッションのプロンプト"),
+    ] {
+        let mut app = make_demo_app();
+        app.lang = lang;
+        app.sidebar_visible = false;
+        app.open_single_pane("claude:demo-login", false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.base_focus = crate::app::state::BaseFocus::Pane(0);
+        let key = "claude:demo-login";
+        let mut msgs = Vec::new();
+        for i in 0..12 {
+            msgs.push(data::ConversationMessage::text_only(
+                "user",
+                format!("Prompt {i:02} concise"),
+                Some(format!("10:{i:02}")),
+            ));
+            msgs.push(data::ConversationMessage::text_only(
+                "assistant",
+                format!("Reply {i:02}"),
+                Some(format!("10:{i:02}")),
+            ));
+        }
+        app.conversations.insert(key.into(), msgs);
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+
+        test_draw(&mut term, &mut app);
+        let hud_rect = app.hits.hud_rects[0].0;
+        assert_eq!(hud_rect.height, 1, "Chat collapsed HUD keeps one-row size");
+        let buf = term.backend().buffer();
+        let row = design_a_hud_row(buf, hud_rect.y, hud_rect.x, hud_rect.width);
+        assert_eq!(
+            row,
+            format!("▸ {label}  12"),
+            "collapsed compact header must be calm with muted right count ({lang:?})"
+        );
+        assert_eq!(buf[(hud_rect.x, hud_rect.y)].fg, app.palette.primary);
+        assert_eq!(
+            buf[(hud_rect.x + hud_rect.width - 1, hud_rect.y)].fg,
+            app.palette.muted
+        );
+        assert!(!row.contains('(') && !row.contains('（'));
+
+        app.hud_overrides.insert(key.into(), true);
+        app.panes[0].hud_expanded = true;
+        test_draw(&mut term, &mut app);
+        let hud_rect = app.hits.hud_rects[0].0;
+        let buf = term.backend().buffer();
+        let header = design_a_hud_row(buf, hud_rect.y, hud_rect.x, hud_rect.width);
+        assert!(
+            header.starts_with(&format!("▾ {expanded_label}")),
+            "expanded header must use calm disclosure and localized title: {header:?}"
+        );
+        assert!(
+            header.ends_with("12"),
+            "count must sit flush right: {header:?}"
+        );
+        assert!(!header.contains('(') && !header.contains('（'));
+        assert_eq!(buf[(hud_rect.x, hud_rect.y)].fg, app.palette.primary);
+        assert_eq!(
+            buf[(hud_rect.x + hud_rect.width - 1, hud_rect.y)].fg,
+            app.palette.muted
+        );
+    }
+
+    // Wide TUI (non-Chat) keeps the compact First / Latest summary and uniform surfaces.
+    let mut app = make_demo_app();
+    app.lang = UiLang::En;
+    app.sidebar_visible = false;
+    app.open_single_pane("claude:demo-login", false);
+    app.panes[0].view_mode = data::PaneViewMode::Terminal;
+    app.panes[0].hud_expanded = false;
+    app.hud_overrides.clear();
+    app.base_focus = crate::app::state::BaseFocus::Pane(0);
+    let key = "claude:demo-login";
+    let mut msgs = Vec::new();
+    for i in 0..12 {
+        msgs.push(data::ConversationMessage::text_only(
+            "user",
+            format!("Prompt {i:02} concise"),
+            Some(format!("10:{i:02}")),
+        ));
+        msgs.push(data::ConversationMessage::text_only(
+            "assistant",
+            format!("Reply {i:02}"),
+            Some(format!("10:{i:02}")),
+        ));
+    }
+    app.conversations.insert(key.into(), msgs);
+    let mut term = Terminal::new(TestBackend::new(120, 26)).unwrap();
+    test_draw(&mut term, &mut app);
+    let hud_rect = app.hits.hud_rects[0].0;
+    assert_eq!(hud_rect.height, 3, "wide TUI keeps First/Latest summary");
+    let buf = term.backend().buffer();
+    let header = design_a_hud_row(buf, hud_rect.y, hud_rect.x, hud_rect.width);
+    assert!(header.starts_with("▸ prompts"), "header: {header:?}");
+    assert!(header.ends_with("12"), "header: {header:?}");
+    let hud_text = design_a_hud_text(buf, hud_rect);
+    assert!(hud_text.contains("Prompt 00 concise"), "hud: {hud_text:?}");
+    assert!(hud_text.contains("Prompt 11 concise"), "hud: {hud_text:?}");
+    assert!(!hud_text.contains("Your prompts"));
+    assert_ne!(
+        buf[(hud_rect.x + 1, hud_rect.y + 1)].bg,
+        buf[(hud_rect.x + 1, hud_rect.y + 2)].bg,
+        "only the latest summary row carries the subtle lift"
+    );
+}
+
+#[test]
+fn design_a_expanded_hud_latest_rail_footer_hits_hover_and_scroll() {
+    use crate::core::i18n::UiLang;
+
+    let mut app = make_demo_app();
+    app.lang = UiLang::Zh;
+    app.sidebar_visible = false;
+    app.open_single_pane("claude:demo-login", false);
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.base_focus = crate::app::state::BaseFocus::Pane(0);
+    let key = "claude:demo-login";
+    let mut msgs = Vec::new();
+    for i in 0..16 {
+        msgs.push(data::ConversationMessage::text_only(
+            "user",
+            format!("提示词 {i} 简短内容"),
+            Some(format!("10:{i:02}")),
+        ));
+        msgs.push(data::ConversationMessage::text_only(
+            "assistant",
+            "收到",
+            Some(format!("10:{i:02}")),
+        ));
+    }
+    app.conversations.insert(key.into(), msgs);
+    app.panes[0].hud_expanded = true;
+    app.hud_overrides.insert(key.into(), true);
+    let mut term = Terminal::new(TestBackend::new(120, 26)).unwrap();
+
+    test_draw(&mut term, &mut app);
+    let pane_rect = app.hits.pane_rects[0];
+    let hud_rect = app.hits.hud_rects[0].0;
+    assert!(hud_rect.x >= pane_rect.x);
+    assert!(hud_rect.y >= pane_rect.y);
+    assert!(hud_rect.right() <= pane_rect.right());
+    assert!(hud_rect.bottom() <= pane_rect.bottom());
+    assert!(hud_rect.height >= 3 && hud_rect.height <= pane_rect.height);
+    let footer_y = hud_rect.bottom() - 1;
+    let buf = term.backend().buffer();
+    let header = design_a_hud_row(buf, hud_rect.y, hud_rect.x, hud_rect.width);
+    assert!(header.starts_with("▾ 本会话提示词"), "header: {header:?}");
+    assert!(header.ends_with("16"), "header: {header:?}");
+    let footer = design_a_hud_row(buf, footer_y, hud_rect.x, hud_rect.width);
+    assert!(
+        footer.contains(app.lang.back_to_latest()),
+        "footer: {footer:?}"
+    );
+    assert!(
+        footer.contains(app.lang.hud_collapse_hint()),
+        "footer: {footer:?}"
+    );
+
+    assert_eq!(app.hits.hud_rects.len(), 1);
+    assert_eq!(hud_rect.height, 12, "body budget stays capped at 10 lines");
+    let visible_indices: Vec<usize> = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .map(|(_, _, idx)| *idx)
+        .collect();
+    assert_eq!(
+        visible_indices,
+        (6..16).collect::<Vec<_>>(),
+        "bottom viewport shows the latest 10 prompts"
+    );
+    let mut latest_rect = None;
+    for &(r, pane_idx, prompt_idx) in &app.hits.hud_prompt_rects {
+        assert_eq!(pane_idx, 0);
+        assert_eq!(r.x, hud_rect.x);
+        assert_eq!(r.width, hud_rect.width);
+        assert!(r.y > hud_rect.y);
+        assert!(r.height > 0);
+        assert!(r.bottom() <= footer_y);
+        assert!(r.right() <= hud_rect.right());
+        if prompt_idx == 15 {
+            latest_rect = Some(r);
+        }
+    }
+    let latest_rect = latest_rect.expect("latest prompt must be visible on open");
+    assert_eq!(latest_rect.bottom(), footer_y, "latest must pin to footer");
+    let latest_hit = app.hits.hud_latest_rects[0].0;
+    assert_eq!(latest_hit.y, footer_y);
+    assert_eq!(latest_hit.x, hud_rect.x);
+    assert_eq!(latest_hit.height, 1);
+    assert!(latest_hit.width < hud_rect.width);
+    assert!(latest_hit.right() < hud_rect.right());
+
+    let base_bg = buf[(hud_rect.x + 1, hud_rect.y)].bg;
+    let latest_bg = buf[(latest_rect.x, latest_rect.y)].bg;
+    assert_ne!(base_bg, latest_bg, "latest carries a subtle lift");
+    assert_eq!(buf[(latest_rect.x, latest_rect.y)].symbol(), "▎");
+    assert_eq!(buf[(latest_rect.x, latest_rect.y)].fg, app.palette.primary);
+    for &(r, _, prompt_idx) in &app.hits.hud_prompt_rects {
+        if prompt_idx != 15 {
+            assert_eq!(buf[(r.x, r.y)].symbol(), " ");
+            assert_eq!(buf[(r.x, r.y)].bg, base_bg, "uniform subtle surface");
+        }
+    }
+    let first_rect = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .find(|(_, _, idx)| *idx == 6)
+        .expect("oldest visible prompt")
+        .0;
+    assert_eq!(
+        buf[(first_rect.x + 1, first_rect.y)].fg,
+        app.palette.muted,
+        "timestamp must be muted"
+    );
+    assert_eq!(buf[(first_rect.x + 1, first_rect.y)].symbol(), "1");
+    assert_eq!(
+        buf[(first_rect.x + 7, first_rect.y)].fg,
+        app.palette.foreground
+    );
+
+    // Hover a non-latest clickable prompt: its rows lift, others stay calm.
+    let hover_target = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .find(|(_, _, idx)| *idx == 8)
+        .expect("prompt 8 visible")
+        .0;
+    app.hovered_cell = Some((hover_target.x + 8, hover_target.y));
+    test_draw(&mut term, &mut app);
+    let buf = term.backend().buffer();
+    let hovered_bg = buf[(hover_target.x, hover_target.y)].bg;
+    assert_ne!(hovered_bg, base_bg);
+    assert_ne!(hovered_bg, latest_bg);
+    let other_rect = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .find(|(_, _, idx)| *idx == 9)
+        .expect("prompt 9 visible")
+        .0;
+    assert_eq!(buf[(other_rect.x, other_rect.y)].bg, base_bg);
+    let latest_rect_hovered_check = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .find(|(_, _, idx)| *idx == 15)
+        .expect("latest visible")
+        .0;
+    assert_eq!(
+        buf[(latest_rect_hovered_check.x, latest_rect_hovered_check.y)].symbol(),
+        "▎"
+    );
+    assert_eq!(
+        buf[(latest_rect_hovered_check.x, latest_rect_hovered_check.y)].bg,
+        latest_bg
+    );
+    app.hovered_cell = Some((latest_rect_hovered_check.x + 8, latest_rect_hovered_check.y));
+    test_draw(&mut term, &mut app);
+    let buf = term.backend().buffer();
+    assert_ne!(
+        buf[(latest_rect_hovered_check.x, latest_rect_hovered_check.y)].bg,
+        latest_bg,
+        "hovering latest still lifts the clickable prompt"
+    );
+    assert_eq!(
+        buf[(latest_rect_hovered_check.x, latest_rect_hovered_check.y)].symbol(),
+        "▎"
+    );
+    app.hovered_cell = None;
+    test_draw(&mut term, &mut app);
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(first_rect.x, first_rect.y)].bg, base_bg);
+
+    // Footer hit regions stay separate: right hint collapses, left jumps to latest.
+    app.panes[0].detail_stick_bottom = false;
+    app.panes[0].detail_offset = 0;
+    let hint_x = hud_rect.right() - 3;
+    assert!(hint_x >= latest_hit.right());
+    app.update(test_mouse_action(
+        MouseEventKind::Down(MouseButton::Left),
+        hint_x,
+        footer_y,
+    ));
+    assert!(
+        !app.panes[0].hud_expanded,
+        "right footer hint must collapse the HUD"
+    );
+    assert!(
+        !app.panes[0].detail_stick_bottom,
+        "collapse hint must not trigger back-to-latest"
+    );
+
+    app.panes[0].hud_expanded = true;
+    app.hud_overrides.insert(key.into(), true);
+    app.panes[0].detail_stick_bottom = false;
+    app.panes[0].detail_offset = 0;
+    test_draw(&mut term, &mut app);
+    let restored_hud = app.hits.hud_rects[0].0;
+    let latest_hit = app.hits.hud_latest_rects[0].0;
+    assert!(design_a_hud_row(
+        term.backend().buffer(),
+        restored_hud.bottom() - 1,
+        restored_hud.x,
+        restored_hud.width,
+    )
+    .contains(app.lang.back_to_latest()));
+    app.update(test_mouse_action(
+        MouseEventKind::Down(MouseButton::Left),
+        latest_hit.x + 2,
+        latest_hit.y,
+    ));
+    assert!(
+        app.panes[0].hud_expanded,
+        "back-to-latest hit must not collapse the HUD"
+    );
+    assert!(
+        app.panes[0].detail_stick_bottom,
+        "back-to-latest hit must jump preview to latest"
+    );
+
+    // Prompt rows have independent hits that jump preview.
+    app.panes[0].detail_stick_bottom = false;
+    app.panes[0].detail_offset = 0;
+    let prompt_rect = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .find(|(_, _, idx)| *idx == 8)
+        .expect("prompt 8 hit")
+        .0;
+    app.update(test_mouse_action(
+        MouseEventKind::Down(MouseButton::Left),
+        prompt_rect.x + 8,
+        prompt_rect.y,
+    ));
+    assert!(!app.panes[0].detail_stick_bottom);
+    assert_eq!(
+        app.panes[0].detail_offset,
+        app.panes[0].preview_prompt_anchors[8]
+    );
+
+    // Scrolling by prompt hides latest, remains clamped, and keeps footer in bounds.
+    let hud_rect = app.hits.hud_rects[0].0;
+    app.update(test_mouse_action(
+        MouseEventKind::ScrollUp,
+        hud_rect.x + 2,
+        hud_rect.y + 2,
+    ));
+    assert_eq!(app.panes[0].hud_scroll, 1);
+    test_draw(&mut term, &mut app);
+    let scrolled_hud = app.hits.hud_rects[0].0;
+    let scrolled: Vec<usize> = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .map(|(_, _, idx)| *idx)
+        .collect();
+    assert_eq!(
+        scrolled,
+        (5..15).collect::<Vec<_>>(),
+        "one wheel-up step shifts the filled viewport by one prompt"
+    );
+    assert_eq!(scrolled_hud.height, 12);
+    assert!(!app.hits.hud_latest_rects.is_empty());
+    assert!(scrolled_hud.y + scrolled_hud.height <= pane_rect.bottom());
+    for &(r, _, _) in &app.hits.hud_prompt_rects {
+        assert!(r.y >= scrolled_hud.y && r.bottom() <= scrolled_hud.bottom());
+    }
+
+    app.update(test_mouse_action(
+        MouseEventKind::ScrollDown,
+        scrolled_hud.x + 2,
+        scrolled_hud.y + 2,
+    ));
+    assert_eq!(app.panes[0].hud_scroll, 0);
+    test_draw(&mut term, &mut app);
+    let back_to_latest: Vec<usize> = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .map(|(_, _, idx)| *idx)
+        .collect();
+    assert_eq!(back_to_latest, (6..16).collect::<Vec<_>>());
+    assert!(back_to_latest.contains(&15));
+
+    let wheel_hud = app.hits.hud_rects[0].0;
+    for _ in 0..32 {
+        app.update(test_mouse_action(
+            MouseEventKind::ScrollUp,
+            wheel_hud.x + 2,
+            wheel_hud.y + 2,
+        ));
+    }
+    assert_eq!(
+        app.panes[0].hud_scroll, 6,
+        "repeated wheel-up clamps at the filled top viewport"
+    );
+    test_draw(&mut term, &mut app);
+    let oldest_hud = app.hits.hud_rects[0].0;
+    let oldest: Vec<usize> = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .map(|(_, _, idx)| *idx)
+        .collect();
+    assert_eq!(
+        oldest,
+        (0..10).collect::<Vec<_>>(),
+        "top viewport stays filled with the oldest prompts"
+    );
+    assert_eq!(oldest_hud.height, 12, "top viewport stays full height");
+    assert!(oldest_hud.bottom() <= pane_rect.bottom());
+
+    app.update(test_mouse_action(
+        MouseEventKind::ScrollDown,
+        oldest_hud.x + 2,
+        oldest_hud.y + 2,
+    ));
+    assert_eq!(
+        app.panes[0].hud_scroll, 5,
+        "wheel-down moves immediately after repeated wheel-up"
+    );
+    test_draw(&mut term, &mut app);
+    let after_top_down: Vec<usize> = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .map(|(_, _, idx)| *idx)
+        .collect();
+    assert_eq!(after_top_down, (1..11).collect::<Vec<_>>());
+    assert_eq!(app.hits.hud_rects[0].0.height, 12);
+    app.panes[0].hud_scroll = 0;
+    test_draw(&mut term, &mut app);
+
+    // Locate/error status is inline within the HUD and still fits above footer.
+    app.panes[0].hud_locate_error = Some((15, "Not in terminal".into(), std::time::Instant::now()));
+    test_draw(&mut term, &mut app);
+    let error_hud = app.hits.hud_rects[0].0;
+    let error_footer_y = error_hud.bottom() - 1;
+    let buf = term.backend().buffer();
+    assert!(design_a_hud_text(buf, error_hud).contains("✕ Not in terminal"));
+    let latest_hit = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .find(|(_, _, idx)| *idx == 15)
+        .expect("latest prompt with inline error")
+        .0;
+    assert!(latest_hit.height >= 2);
+    assert_eq!(latest_hit.bottom(), error_footer_y);
+    assert!(latest_hit.right() <= error_hud.right());
+    assert!(latest_hit.bottom() <= error_hud.bottom());
+    app.panes[0].hud_locate_error = None;
+    app.panes[0].hud_locating = Some((15, std::time::Instant::now()));
+    test_draw(&mut term, &mut app);
+    let locating_hud = app.hits.hud_rects[0].0;
+    let locating_footer_y = locating_hud.bottom() - 1;
+    let buf = term.backend().buffer();
+    let locating_text = design_a_hud_text(buf, locating_hud);
+    assert!(locating_text.contains(app.lang.locating_prompt()));
+    let latest_hit = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .find(|(_, _, idx)| *idx == 15)
+        .expect("latest prompt with inline locating")
+        .0;
+    assert!(latest_hit.height >= 2);
+    assert_eq!(latest_hit.bottom(), locating_footer_y);
+    assert!(latest_hit.right() <= locating_hud.right());
+    app.panes[0].hud_locating = None;
+}
+
+#[test]
+fn design_a_expanded_hud_cjk_small_pane_clips_visible_lines_and_footer_bounds() {
+    use crate::core::i18n::UiLang;
+
+    let mut app = make_demo_app();
+    app.lang = UiLang::Zh;
+    app.sidebar_visible = false;
+    app.open_single_pane("claude:demo-login", false);
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.base_focus = crate::app::state::BaseFocus::Pane(0);
+    let key = "claude:demo-login";
+    let long = "这是很长的中文提示词内容用于验证窄分格下的换行与页脚边界".repeat(3);
+    let mut msgs = Vec::new();
+    for i in 0..4 {
+        msgs.push(data::ConversationMessage::text_only(
+            "user",
+            format!("这是第{i}条{long}"),
+            None,
+        ));
+    }
+    app.conversations.insert(key.into(), msgs);
+    app.panes[0].hud_expanded = true;
+    app.hud_overrides.insert(key.into(), true);
+    let mut term = Terminal::new(TestBackend::new(48, 12)).unwrap();
+
+    test_draw(&mut term, &mut app);
+    assert!(
+        !app.hits.hud_rects.is_empty(),
+        "expanded HUD must render in the small pane"
+    );
+    let pane_rect = app.hits.pane_rects[0];
+    let hud_rect = app.hits.hud_rects[0].0;
+    assert!(hud_rect.x >= pane_rect.x);
+    assert!(hud_rect.x + hud_rect.width <= pane_rect.x + pane_rect.width);
+    assert!(hud_rect.y >= pane_rect.y);
+    assert!(hud_rect.y + hud_rect.height <= pane_rect.y + pane_rect.height);
+    assert!(hud_rect.height <= pane_rect.height);
+    let footer_y = hud_rect.bottom() - 1;
+    let buf = term.backend().buffer();
+    let footer = design_a_hud_row(buf, footer_y, hud_rect.x, hud_rect.width);
+    assert!(
+        footer.contains(app.lang.back_to_latest()),
+        "footer: {footer:?}"
+    );
+    assert!(
+        footer.contains(app.lang.hud_collapse_hint()),
+        "footer: {footer:?}"
+    );
+
+    let visible: Vec<usize> = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .map(|(_, _, idx)| *idx)
+        .collect();
+    assert_eq!(
+        visible,
+        vec![3],
+        "only latest clipped block fits small body"
+    );
+    let latest = app.hits.hud_prompt_rects[0].0;
+    assert!(
+        latest.height < 4,
+        "long latest prompt clips to visible lines"
+    );
+    assert_eq!(latest.bottom(), footer_y, "latest pins above footer");
+    assert_eq!(latest.x, hud_rect.x);
+    assert_eq!(latest.width, hud_rect.width);
+    let hud_text = design_a_hud_text(buf, hud_rect);
+    assert!(hud_text.contains("这是第3条"), "hud: {hud_text:?}");
+    assert!(hud_text.contains('…'), "clipped block shows ellipsis");
+    for &(r, pane_idx, _) in &app.hits.hud_prompt_rects {
+        assert_eq!(pane_idx, 0);
+        assert!(r.x >= hud_rect.x && r.right() <= hud_rect.right());
+        assert!(r.y >= hud_rect.y && r.bottom() <= footer_y);
+        assert!(r.height > 0 && r.width > 0);
+    }
+    let latest_hit = app.hits.hud_latest_rects[0].0;
+    assert_eq!(latest_hit.y, footer_y);
+    assert!(latest_hit.right() <= hud_rect.right());
+    assert!(latest_hit.width > 0);
+
+    // Wide CJK cells must not leave empty continuation cells across HUD edges.
+    for y in hud_rect.y..hud_rect.bottom() {
+        if hud_rect.right() < 48 {
+            assert!(
+                !buf[(hud_rect.right(), y)].symbol().is_empty(),
+                "right edge continuation leak at y={y}"
+            );
+        }
+        if hud_rect.x > 0 {
+            assert!(
+                !buf[(hud_rect.x - 1, y)].symbol().is_empty(),
+                "left edge continuation leak at y={y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn design_a_expanded_hud_caps_budget_and_skips_scroll_when_everything_fits() {
+    use crate::core::i18n::UiLang;
+
+    // Five short prompts fit inside the capped 10-line body budget: wheel events must not scroll.
+    let mut fit_app = make_demo_app();
+    fit_app.lang = UiLang::En;
+    fit_app.sidebar_visible = false;
+    fit_app.open_single_pane("claude:demo-login", false);
+    fit_app.panes[0].view_mode = data::PaneViewMode::Chat;
+    fit_app.base_focus = crate::app::state::BaseFocus::Pane(0);
+    let key = "claude:demo-login";
+    fit_app.conversations.insert(
+        key.into(),
+        (0..5)
+            .map(|i| data::ConversationMessage::text_only("user", format!("Prompt {i:02}"), None))
+            .collect(),
+    );
+    fit_app.panes[0].hud_expanded = true;
+    fit_app.hud_overrides.insert(key.into(), true);
+    let mut fit_term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    test_draw(&mut fit_term, &mut fit_app);
+    let fit_hud = fit_app.hits.hud_rects[0].0;
+    assert_eq!(fit_hud.height, 7, "five body rows plus header and footer");
+    let fit_initial: Vec<usize> = fit_app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .map(|(_, _, idx)| *idx)
+        .collect();
+    assert_eq!(fit_initial, (0..5).collect::<Vec<_>>());
+    for _ in 0..12 {
+        fit_app.update(test_mouse_action(
+            MouseEventKind::ScrollUp,
+            fit_hud.x + 2,
+            fit_hud.y + 2,
+        ));
+    }
+    assert_eq!(
+        fit_app.panes[0].hud_scroll, 0,
+        "wheel-up must not accumulate when everything fits"
+    );
+    test_draw(&mut fit_term, &mut fit_app);
+    let fit_after_up: Vec<usize> = fit_app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .map(|(_, _, idx)| *idx)
+        .collect();
+    assert_eq!(fit_after_up, (0..5).collect::<Vec<_>>());
+    assert_eq!(
+        fit_app.hits.hud_rects[0].0.height, 7,
+        "fit HUD must not shrink to a single row"
+    );
+    fit_app.update(test_mouse_action(
+        MouseEventKind::ScrollDown,
+        fit_hud.x + 2,
+        fit_hud.y + 2,
+    ));
+    assert_eq!(fit_app.panes[0].hud_scroll, 0);
+
+    // Thirty short prompts cap at 10 body lines instead of filling the whole pane.
+    let mut app = make_demo_app();
+    app.lang = UiLang::En;
+    app.sidebar_visible = false;
+    app.open_single_pane("claude:demo-login", false);
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.base_focus = crate::app::state::BaseFocus::Pane(0);
+    app.conversations.insert(
+        key.into(),
+        (0..30)
+            .map(|i| data::ConversationMessage::text_only("user", format!("Prompt {i:02}"), None))
+            .collect(),
+    );
+    app.panes[0].hud_expanded = true;
+    app.hud_overrides.insert(key.into(), true);
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    test_draw(&mut term, &mut app);
+    let pane_rect = app.hits.pane_rects[0];
+    let hud_rect = app.hits.hud_rects[0].0;
+    assert_eq!(
+        hud_rect.height, 12,
+        "expanded HUD body budget caps at 10 rendered lines"
+    );
+    assert!(
+        hud_rect.height < pane_rect.height,
+        "capped HUD must not fill the entire pane height"
+    );
+    assert!(hud_rect.bottom() <= pane_rect.bottom());
+    let initial: Vec<usize> = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .map(|(_, _, idx)| *idx)
+        .collect();
+    assert_eq!(initial, (20..30).collect::<Vec<_>>());
+
+    for _ in 0..80 {
+        app.update(test_mouse_action(
+            MouseEventKind::ScrollUp,
+            hud_rect.x + 2,
+            hud_rect.y + 2,
+        ));
+    }
+    assert_eq!(
+        app.panes[0].hud_scroll, 20,
+        "repeated wheel-up clamps instead of accumulating without bound"
+    );
+    test_draw(&mut term, &mut app);
+    let top_hud = app.hits.hud_rects[0].0;
+    let oldest: Vec<usize> = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .map(|(_, _, idx)| *idx)
+        .collect();
+    assert_eq!(oldest, (0..10).collect::<Vec<_>>());
+    assert_eq!(top_hud.height, 12, "top viewport stays filled");
+
+    app.update(test_mouse_action(
+        MouseEventKind::ScrollDown,
+        top_hud.x + 2,
+        top_hud.y + 2,
+    ));
+    assert_eq!(
+        app.panes[0].hud_scroll, 19,
+        "one wheel-down must shift immediately after repeated wheel-up"
+    );
+    test_draw(&mut term, &mut app);
+    let after_down: Vec<usize> = app
+        .hits
+        .hud_prompt_rects
+        .iter()
+        .map(|(_, _, idx)| *idx)
+        .collect();
+    assert_eq!(after_down, (1..11).collect::<Vec<_>>());
+    assert_eq!(app.hits.hud_rects[0].0.height, 12);
+}
+
+/// Simulates a real terminal receiving Ratatui's `Buffer::diff` output for `rect`.
+/// Fails if any double-width CJK/emoji cell has `ForcedWidth(1)`, if any continuation cell
+/// immediately following a wide glyph is emitted in the diff, or if rendered rows drop/add
+/// spaces between wide glyphs or break the rounded modal borders.
+fn assert_buffer_diff_preserves_wide_glyphs(
+    buf: &ratatui::buffer::Buffer,
+    rect: ratatui::layout::Rect,
+) -> String {
+    use ratatui::buffer::{Buffer, CellDiffOption};
+    use unicode_width::UnicodeWidthStr;
+
+    let mut bad_cells = Vec::new();
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            let cell = &buf[(x, y)];
+            let sym = cell.symbol();
+            let w = sym.width();
+            if w >= 2 && matches!(cell.diff_option, CellDiffOption::ForcedWidth(n) if n.get() == 1)
+            {
+                bad_cells.push((x, y, sym.to_string(), cell.diff_option));
+            }
+        }
+    }
+    assert!(
+        bad_cells.is_empty(),
+        "double-width glyphs must not carry ForcedWidth(1) inside Paragraph modal: {bad_cells:?}"
+    );
+
+    let empty = Buffer::empty(buf.area);
+    let diff = empty.diff(buf);
+    let mut leaked_cont = Vec::new();
+    let mut diff_map = std::collections::HashMap::new();
+    for (x, y, cell) in diff {
+        if x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom() {
+            diff_map.insert((x, y), cell.symbol().to_string());
+        }
+    }
+    for y in rect.y..rect.bottom() {
+        let mut x = rect.x;
+        while x < rect.right() {
+            if let Some(sym) = diff_map.get(&(x, y)) {
+                let w = sym.width();
+                if w >= 2 {
+                    if let Some(cont) = diff_map.get(&(x + 1, y)) {
+                        leaked_cont.push((x + 1, y, sym.clone(), cont.clone()));
+                    }
+                    x += w as u16;
+                    continue;
+                }
+            }
+            x += 1;
+        }
+    }
+    assert!(
+        leaked_cont.is_empty(),
+        "Buffer::diff must skip continuation cells after double-width glyphs: {leaked_cont:?}"
+    );
+
+    // Reconstruct every modal row strictly as a terminal emulator would advance the cursor.
+    let mut rows = Vec::new();
+    for y in rect.y..rect.bottom() {
+        let mut row = String::new();
+        let mut x = rect.x;
+        while x < rect.right() {
+            let sym = diff_map.get(&(x, y)).map_or(" ", String::as_str);
+            row.push_str(sym);
+            let adv = sym.width().max(1) as u16;
+            x += adv;
+        }
+        let inner_row = y > rect.y && y + 1 < rect.bottom();
+        if inner_row {
+            assert_eq!(
+                row.chars().next(),
+                Some('│'),
+                "modal left border misaligned on row {y}: {row:?}"
+            );
+            assert_eq!(
+                row.chars().last(),
+                Some('│'),
+                "modal right border misaligned/overflowed on row {y}: {row:?}"
+            );
+        }
+        rows.push(row);
+    }
+    rows.join("\n")
+}
+
+#[test]
+fn design_a_search_modal_layout_i18n_hover_and_cjk_edges() {
+    use crate::app::modal::{SearchHit, SearchMatchLine};
+    use crate::core::i18n::UiLang;
+
+    let expected_hover_bg = |pal: &Palette| {
+        if pal.is_dark {
+            ratatui::style::Color::Rgb(41, 47, 56)
+        } else {
+            ratatui::style::Color::Rgb(230, 236, 240)
+        }
+    };
+
+    for (pal, lang) in [
+        (Palette::dark(), UiLang::Zh),
+        (Palette::light(), UiLang::En),
+    ] {
+        // 1. Empty query browsing mode: compact 2-line cards with spacer + placeholder + footer
+        let mut app = make_demo_app();
+        app.palette = pal;
+        app.lang = lang;
+        app.open_single_pane("claude:demo-login", false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        let mut effects = Vec::new();
+        app.open_search_modal(&mut effects);
+
+        let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        test_draw(&mut term, &mut app);
+        let modal_rect = app.hits.modal_rect;
+        assert!(app.hits.modal_cursor.is_some());
+        assert!(app.hits.modal_item_rects.len() >= 2);
+        let (r0, i0) = app.hits.modal_item_rects[0];
+        let (r1, i1) = app.hits.modal_item_rects[1];
+        assert_eq!(i0, 0);
+        assert_eq!(i1, 1);
+        assert_eq!(r0.height, 2, "browsing mode uses compact 2-line cards");
+        assert_eq!(r1.y, r0.bottom() + 1, "cards separated by 1 blank spacer");
+
+        // CJK edge sanitization around modal boundaries
+        let buf = term.backend().buffer();
+        for y in modal_rect.y..modal_rect.bottom() {
+            if modal_rect.x > 0 {
+                assert!(
+                    !buf[(modal_rect.x - 1, y)].symbol().is_empty(),
+                    "left modal edge CJK continuation leak at y={y}"
+                );
+            }
+            if modal_rect.right() < 140 {
+                assert!(
+                    !buf[(modal_rect.right(), y)].symbol().is_empty(),
+                    "right modal edge CJK continuation leak at y={y}"
+                );
+            }
+        }
+        assert_eq!(buf[(r0.x, r0.y)].symbol(), "▎");
+        assert_eq!(buf[(r0.x + 2, r0.y)].bg, pal.selection_bg);
+        assert_eq!(buf[(r1.x + 2, r1.y)].bg, pal.surface);
+
+        // Hovering second card applies subtle hover lift without stealing selection
+        app.update(test_mouse_action(MouseEventKind::Moved, r1.x + 3, r1.y));
+        test_draw(&mut term, &mut app);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(r0.x, r0.y)].symbol(), "▎");
+        assert_eq!(buf[(r0.x + 2, r0.y)].bg, pal.selection_bg);
+        assert_eq!(buf[(r1.x + 2, r1.y)].bg, expected_hover_bg(&pal));
+
+        // Text checks for E2E selector compatibility + i18n + real Buffer::diff wide-glyph fidelity
+        let diff_screen = assert_buffer_diff_preserves_wide_glyphs(buf, modal_rect);
+        if lang == UiLang::Zh {
+            assert!(
+                diff_screen.contains("搜索会话标题与历史消息"),
+                "Zh search placeholder must render contiguously with zero spaces: {diff_screen}"
+            );
+            assert!(
+                !diff_screen.contains("搜 索"),
+                "Zh search placeholder must never insert spaces between CJK glyphs: {diff_screen}"
+            );
+        } else {
+            assert!(
+                diff_screen.contains("Search"),
+                "En search placeholder must show Search: {diff_screen}"
+            );
+        }
+        assert!(diff_screen.contains("Esc"));
+
+        // 2. Rich content-match mode with query + emoji/CJK title + highlighted match lines
+        let k0 = app.data.order[0].clone();
+        if let Some(s) = app.data.sessions.get_mut(&k0) {
+            s.title = "🔍 排查会话列表缺失原因".into();
+            s.project_label = "Corral".into();
+        }
+        if let Some(Modal::Search {
+            query,
+            hits,
+            cursor,
+            total_matched,
+            searching_disk,
+            ..
+        }) = app.modals.last_mut()
+        {
+            *query = "token".into();
+            *cursor = 0;
+            *total_matched = 1;
+            *searching_disk = false;
+            *hits = vec![SearchHit {
+                key: k0,
+                score: 260,
+                title_indices: vec![],
+                snippet: "Refresh token expires cleanly".into(),
+                lines: vec![
+                    SearchMatchLine {
+                        role: "user".into(),
+                        text: "Why did token refresh retry twice?".into(),
+                        spans: vec![[8, 13]],
+                    },
+                    SearchMatchLine {
+                        role: "assistant".into(),
+                        text: "We guarded token rotation behind a mutex.".into(),
+                        spans: vec![[11, 16]],
+                    },
+                ],
+                total_hits: 2,
+            }];
+        }
+        test_draw(&mut term, &mut app);
+        let rich_r = app.hits.modal_item_rects[0].0;
+        assert_eq!(rich_r.height, 4, "rich hit = title + meta + 2 match lines");
+        let buf = term.backend().buffer();
+        let rich_diff = assert_buffer_diff_preserves_wide_glyphs(buf, modal_rect);
+        assert!(
+            rich_diff.contains("排查会话列表缺失原因"),
+            "emoji + CJK title must render contiguously without spaces: {rich_diff}"
+        );
+        let line_u: String = (rich_r.x..rich_r.right())
+            .map(|x| buf[(x, rich_r.y + 2)].symbol())
+            .collect();
+        let line_a: String = (rich_r.x..rich_r.right())
+            .map(|x| buf[(x, rich_r.y + 3)].symbol())
+            .collect();
+        assert!(line_u.contains('›'), "user match line uses › marker");
+        assert!(line_a.contains('·'), "assistant match line uses · marker");
+
+        // 3. Empty query results state
+        if let Some(Modal::Search {
+            query,
+            hits,
+            total_matched,
+            searching_disk,
+            ..
+        }) = app.modals.last_mut()
+        {
+            *query = "zzzz-no-such-session".into();
+            hits.clear();
+            *total_matched = 0;
+            *searching_disk = false;
+        }
+        test_draw(&mut term, &mut app);
+        let buf = term.backend().buffer();
+        let empty_screen = assert_buffer_diff_preserves_wide_glyphs(buf, modal_rect);
+        assert!(
+            empty_screen.contains(lang.search_no_results()),
+            "missing empty title in: {empty_screen}"
+        );
+        assert!(
+            empty_screen.contains(lang.search_no_results_hint()),
+            "missing empty hint in: {empty_screen}"
+        );
+
+        // 4. Narrow terminal degradation (64x18) does not panic or leave out-of-bounds hits
+        let mut narrow_term = Terminal::new(TestBackend::new(64, 18)).unwrap();
+        test_draw(&mut narrow_term, &mut app);
+        assert!(app.hits.modal_rect.right() <= 64);
+        assert!(app.hits.modal_rect.bottom() <= 18);
+    }
+}
+
+#[test]
+fn design_a_new_session_modal_layout_i18n_hover_and_open_folder() {
+    use crate::core::i18n::UiLang;
+
+    let expected_hover_bg = |pal: &Palette| {
+        if pal.is_dark {
+            ratatui::style::Color::Rgb(41, 47, 56)
+        } else {
+            ratatui::style::Color::Rgb(230, 236, 240)
+        }
+    };
+
+    for (pal, lang) in [
+        (Palette::dark(), UiLang::Zh),
+        (Palette::light(), UiLang::En),
+    ] {
+        let mut app = make_demo_app();
+        app.palette = pal;
+        app.lang = lang;
+        app.open_single_pane("claude:demo-login", false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.open_new_session_modal();
+        if let Some(Modal::NewSession(ns)) = app.modals.last_mut() {
+            ns.quick_starts = vec![("claude", "Corral"), ("codex", "Codes"), ("pi", "SeshKit")]
+                .into_iter()
+                .map(|(rt, lbl)| data::RecentCombo {
+                    runtime_id: rt.into(),
+                    cwd: format!("/tmp/{lbl}"),
+                    project_label: lbl.into(),
+                })
+                .collect();
+            ns.project_cursor = 0;
+            ns.column = 0;
+        }
+        let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        test_draw(&mut term, &mut app);
+
+        let modal_rect = app.hits.modal_rect;
+        let qs0 = app.hits.ns_qs_rects[0].0;
+        let qs1 = app.hits.ns_qs_rects[1].0;
+        let p0 = app.hits.ns_proj_rects[0].0;
+        let p1 = app.hits.ns_proj_rects[1].0;
+        let rt0 = app.hits.ns_rt_rects[0].0;
+        let rt1 = app.hits.ns_rt_rects[1].0;
+        let open_r = app.hits.ns_open_folder_rect;
+        assert!(open_r.width > 0);
+
+        // Dual-column highlight contract + default Open Folder on `pal.surface` + Buffer::diff CJK integrity
+        {
+            let buf = term.backend().buffer();
+            let ns_diff = assert_buffer_diff_preserves_wide_glyphs(buf, modal_rect);
+            if lang == UiLang::Zh {
+                for expected in ["新建会话", "快速启动", "筛选项目", "选择助手"] {
+                    assert!(
+                        ns_diff.contains(expected),
+                        "NewSession Zh must contain contiguous {expected}: {ns_diff}"
+                    );
+                }
+            }
+            assert_eq!(buf[(p0.x, p0.y)].symbol(), "▎");
+            assert_eq!(buf[(p0.x + 2, p0.y)].bg, pal.selection_bg);
+            assert_eq!(buf[(rt0.x + 1, rt0.y)].symbol(), "✓");
+            assert_eq!(buf[(rt0.x + 3, rt0.y)].bg, pal.split_active);
+            assert_eq!(buf[(open_r.x + 2, open_r.y)].bg, pal.surface);
+            // CJK border edge sanity
+            for y in modal_rect.y..modal_rect.bottom() {
+                if modal_rect.x > 0 {
+                    assert!(!buf[(modal_rect.x - 1, y)].symbol().is_empty());
+                }
+                if modal_rect.right() < 140 {
+                    assert!(!buf[(modal_rect.right(), y)].symbol().is_empty());
+                }
+            }
+        }
+
+        // Hover Quick Start chip, project row, runtime row
+        app.update(test_mouse_action(MouseEventKind::Moved, qs1.x + 2, qs1.y));
+        test_draw(&mut term, &mut app);
+        assert_eq!(
+            term.backend().buffer()[(qs1.x + 2, qs1.y)].bg,
+            expected_hover_bg(&pal)
+        );
+        app.update(test_mouse_action(MouseEventKind::Moved, p1.x + 2, p1.y));
+        test_draw(&mut term, &mut app);
+        assert_eq!(
+            term.backend().buffer()[(p1.x + 2, p1.y)].bg,
+            expected_hover_bg(&pal)
+        );
+        app.update(test_mouse_action(MouseEventKind::Moved, rt1.x + 3, rt1.y));
+        test_draw(&mut term, &mut app);
+        assert_eq!(
+            term.backend().buffer()[(rt1.x + 3, rt1.y)].bg,
+            expected_hover_bg(&pal)
+        );
+
+        // Tab focuses Quick Start chip 0 with `▎` and `selection_bg`
+        app.update(key(KeyCode::Tab, KeyModifiers::NONE));
+        test_draw(&mut term, &mut app);
+        assert_eq!(term.backend().buffer()[(qs0.x, qs0.y)].symbol(), "▎");
+        assert_eq!(
+            term.backend().buffer()[(qs0.x + 2, qs0.y)].bg,
+            pal.selection_bg
+        );
+
+        // Clicking right column header focuses Assistant column
+        let rcol = app.hits.ns_columns[1];
+        app.update(test_mouse_action(
+            MouseEventKind::Down(MouseButton::Left),
+            rcol.x + 4,
+            rcol.y,
+        ));
+        assert!(matches!(app.top_modal(), Some(Modal::NewSession(ns)) if ns.column == 1));
+
+        // Open Folder sub-view: click Path row returns focus from tree; click header returns back
+        app.update(test_mouse_action(
+            MouseEventKind::Down(MouseButton::Left),
+            open_r.x + 3,
+            open_r.y,
+        ));
+        test_draw(&mut term, &mut app);
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::NewSession(ns)) if ns.custom_dir_mode
+        ));
+        assert!(app.hits.modal_cursor.is_some());
+        if let Some(Modal::NewSession(ns)) = app.modals.last_mut() {
+            if let Some(ref mut tree) = ns.dir_tree {
+                tree.focus_in_tree = true;
+            }
+        }
+        test_draw(&mut term, &mut app);
+        assert!(app.hits.modal_cursor.is_none());
+        // Click Path input row (modal_rect.y + 3)
+        app.update(test_mouse_action(
+            MouseEventKind::Down(MouseButton::Left),
+            modal_rect.x + 8,
+            modal_rect.y + 3,
+        ));
+        test_draw(&mut term, &mut app);
+        assert!(app.hits.modal_cursor.is_some());
+        // Click `←` header row (modal_rect.y + 1) exits custom_dir_mode
+        app.update(test_mouse_action(
+            MouseEventKind::Down(MouseButton::Left),
+            modal_rect.x + 4,
+            modal_rect.y + 1,
+        ));
+        assert!(matches!(
+            app.top_modal(),
+            Some(Modal::NewSession(ns)) if !ns.custom_dir_mode
+        ));
+        // Verify ModelPicker modal under Chinese UI also passes Buffer::diff wide-glyph checks.
+        let mut mp_app = make_demo_app();
+        mp_app.palette = pal;
+        mp_app.lang = UiLang::Zh;
+        mp_app.open_single_pane("claude:demo-login", false);
+        mp_app.panes[0].view_mode = data::PaneViewMode::Chat;
+        mp_app.push_modal(Modal::ModelPicker {
+            session_key: "claude:demo-login".into(),
+            runtime: "claude".into(),
+            models: vec![corral_core::model_switch::ModelOption {
+                id: "claude-opus-4-6".into(),
+                label: "Opus 4.6 中文说明".into(),
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+                default_effort: Some("high".into()),
+                ..Default::default()
+            }],
+            model_filter: String::new(),
+            model_cursor: 0,
+            effort_cursor: 2,
+            column: 0,
+            current_model: Some("claude-opus-4-6".into()),
+            current_effort: Some("high".into()),
+        });
+        test_draw(&mut term, &mut mp_app);
+        let mp_diff = assert_buffer_diff_preserves_wide_glyphs(
+            term.backend().buffer(),
+            mp_app.hits.modal_rect,
+        );
+        assert!(
+            mp_diff.contains("Opus 4.6 中文说明"),
+            "ModelPicker Zh label must render contiguously: {mp_diff}"
+        );
+    }
+}
+
+#[test]
+fn design_a_modals_visual_svgs_dump() {
+    use crate::app::modal::{SearchHit, SearchMatchLine};
+    use crate::core::i18n::UiLang;
+
+    let out_dir = match std::env::var("CORRAL_MODAL_PREVIEW_DIR") {
+        Ok(d) if !d.is_empty() => std::path::PathBuf::from(d),
+        _ => return,
+    };
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. Search modal: Dark Zh & Light En browsing
+    for (name, pal, lang) in [
+        ("search_dark_zh", Palette::dark(), UiLang::Zh),
+        ("search_light_en", Palette::light(), UiLang::En),
+    ] {
+        let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        let mut app = make_demo_app();
+        app.palette = pal;
+        app.lang = lang;
+        app.open_single_pane("claude:demo-login", false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        let mut effects = Vec::new();
+        app.open_search_modal(&mut effects);
+        test_draw(&mut term, &mut app);
+        let svg = render_buffer_to_svg(term.backend().buffer(), 140, 36, &app.palette);
+        std::fs::write(out_dir.join(format!("{name}.svg")), svg).unwrap();
+    }
+
+    // 2. Search modal: Dark Zh active query with multi-line matches + hover on second item
+    {
+        let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        let mut app = make_demo_app();
+        app.palette = Palette::dark();
+        app.lang = UiLang::Zh;
+        app.open_single_pane("claude:demo-login", false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        let mut effects = Vec::new();
+        app.open_search_modal(&mut effects);
+        let k0 = app.data.order[0].clone();
+        let k1 = app.data.order[1].clone();
+        let k2 = app.data.order[2].clone();
+        if let Some(s) = app.data.sessions.get_mut(&k0) {
+            s.title = "🔍 排查会话列表缺失原因".into();
+        }
+        if let Some(Modal::Search {
+            query,
+            hits,
+            cursor,
+            total_matched,
+            searching_disk,
+            ..
+        }) = app.modals.last_mut()
+        {
+            *query = "并发".into();
+            *cursor = 0;
+            *total_matched = 3;
+            *searching_disk = false;
+            *hits = vec![
+                SearchHit {
+                    key: k0,
+                    score: 300,
+                    title_indices: vec![],
+                    snippet: "修复登录并发问题".into(),
+                    lines: vec![
+                        SearchMatchLine {
+                            role: "user".into(),
+                            text: "请排查并发刷新 token 时的竞态条件".into(),
+                            spans: vec![[3, 5]],
+                        },
+                        SearchMatchLine {
+                            role: "assistant".into(),
+                            text: "已将并发刷新收口到单飞锁，24 项测试全部通过。".into(),
+                            spans: vec![[2, 4]],
+                        },
+                    ],
+                    total_hits: 3,
+                },
+                SearchHit {
+                    key: k1,
+                    score: 210,
+                    title_indices: vec![],
+                    snippet: "侧栏排序并发更新保护".into(),
+                    lines: vec![SearchMatchLine {
+                        role: "user".into(),
+                        text: "检查并发重扫时列表是否会闪烁".into(),
+                        spans: vec![[2, 4]],
+                    }],
+                    total_hits: 1,
+                },
+                SearchHit {
+                    key: k2,
+                    score: 120,
+                    title_indices: vec![],
+                    snippet: "无正文命中测试标题".into(),
+                    lines: vec![],
+                    total_hits: 1,
+                },
+            ];
+        }
+        test_draw(&mut term, &mut app);
+        if let Some((r1, _)) = app.hits.modal_item_rects.get(1).copied() {
+            app.hovered_cell = Some((r1.x + 4, r1.y));
+            test_draw(&mut term, &mut app);
+        }
+        let svg = render_buffer_to_svg(term.backend().buffer(), 140, 36, &app.palette);
+        std::fs::write(out_dir.join("search_query_matches_dark_zh.svg"), svg).unwrap();
+    }
+
+    // 3. Search modal: Dark Zh empty state
+    {
+        let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        let mut app = make_demo_app();
+        app.palette = Palette::dark();
+        app.lang = UiLang::Zh;
+        app.open_single_pane("claude:demo-login", false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        let mut effects = Vec::new();
+        app.open_search_modal(&mut effects);
+        if let Some(Modal::Search {
+            query,
+            hits,
+            total_matched,
+            searching_disk,
+            ..
+        }) = app.modals.last_mut()
+        {
+            *query = "不存在的关键词".into();
+            hits.clear();
+            *total_matched = 0;
+            *searching_disk = false;
+        }
+        test_draw(&mut term, &mut app);
+        let svg = render_buffer_to_svg(term.backend().buffer(), 140, 36, &app.palette);
+        std::fs::write(out_dir.join("search_empty_dark_zh.svg"), svg).unwrap();
+    }
+
+    // 4. New Session modal: Dark Zh & Light En with Quick Start + hover
+    for (name, pal, lang) in [
+        ("new_session_dark_zh", Palette::dark(), UiLang::Zh),
+        ("new_session_light_en", Palette::light(), UiLang::En),
+    ] {
+        let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        let mut app = make_demo_app();
+        app.palette = pal;
+        app.lang = lang;
+        app.open_single_pane("claude:demo-login", false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.open_new_session_modal();
+        if let Some(Modal::NewSession(ns)) = app.modals.last_mut() {
+            ns.quick_starts = vec![
+                ("antigravity", "Codes"),
+                ("antigravity", "Corral"),
+                ("pi", "Corral"),
+                ("pi", "SeshKit"),
+                ("claude", "NeatMark"),
+                ("codex", "Codes"),
+            ]
+            .into_iter()
+            .map(|(rt, lbl)| data::RecentCombo {
+                runtime_id: rt.into(),
+                cwd: format!("/Users/dev/Codes/{lbl}"),
+                project_label: lbl.into(),
+            })
+            .collect();
+            ns.projects = vec![
+                ("Corral", "/Users/dev/Codes/Corral"),
+                ("SeshKit", "/Users/dev/Codes/SeshKit"),
+                ("NeatMark", "/Users/dev/Codes/NeatMark"),
+                ("Codes", "/Users/dev/Codes"),
+                ("Bookshelf", "/Users/dev/Codes/Bookshelf"),
+            ]
+            .into_iter()
+            .map(|(l, p)| (l.into(), p.into()))
+            .collect();
+            ns.project_cursor = 0;
+            ns.runtime_cursor = 0;
+            ns.column = 0;
+        }
+        test_draw(&mut term, &mut app);
+        if let Some((p2, _)) = app.hits.ns_proj_rects.get(2).copied() {
+            app.hovered_cell = Some((p2.x + 4, p2.y));
+            test_draw(&mut term, &mut app);
+        }
+        let svg = render_buffer_to_svg(term.backend().buffer(), 140, 36, &app.palette);
+        std::fs::write(out_dir.join(format!("{name}.svg")), svg).unwrap();
+    }
+
+    // 5. New Session Open Folder sub-view: Dark Zh
+    {
+        let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        let mut app = make_demo_app();
+        app.palette = Palette::dark();
+        app.lang = UiLang::Zh;
+        app.open_single_pane("claude:demo-login", false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.open_new_session_modal();
+        if let Some(Modal::NewSession(ns)) = app.modals.last_mut() {
+            let init = std::path::PathBuf::from("/tmp");
+            ns.custom_dir_input = "/Users/dev/Codes/Corral".into();
+            ns.dir_tree = Some(crate::app::modal::DirTreeState::new(init));
+            ns.custom_dir_mode = true;
+        }
+        test_draw(&mut term, &mut app);
+        let svg = render_buffer_to_svg(term.backend().buffer(), 140, 36, &app.palette);
+        std::fs::write(out_dir.join("new_session_open_folder_dark_zh.svg"), svg).unwrap();
+    }
 }

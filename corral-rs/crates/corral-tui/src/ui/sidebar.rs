@@ -347,32 +347,13 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
         .unwrap_or_else(|| app.rows.iter().map(|r| r.height() as usize).sum());
     let view_h = list_area.height as usize;
     let was_scroll_to_selected = app.scroll_to_selected;
-    if app.scroll_to_selected {
-        let selected_top = app
-            .row_line_offsets
-            .get(app.selected_row)
-            .copied()
-            .unwrap_or(0);
-        let selected_h = app
-            .rows
-            .get(app.selected_row)
-            .map_or(3usize, |r| r.height() as usize);
-        if selected_top < app.list_scroll_lines {
-            app.list_scroll_lines = selected_top;
-        } else if selected_top + selected_h > app.list_scroll_lines + view_h {
-            app.list_scroll_lines = (selected_top + selected_h).saturating_sub(view_h);
-        }
-        app.scroll_to_selected = false;
-    }
-    let rough_max = total_lines.saturating_sub(1);
-    app.list_scroll_lines = app.list_scroll_lines.min(rough_max);
-
+    app.scroll_to_selected = false;
+    let mut scroll = app.list_scroll_lines.min(total_lines.saturating_sub(1));
     let (mut top_anchors, mut bot_anchors) =
-        compute_sticky_sections(&app.section_anchors, app.list_scroll_lines, view_h);
+        compute_sticky_sections(&app.section_anchors, scroll, view_h);
     let mut inner_view_h = view_h.saturating_sub(top_anchors.len() + bot_anchors.len());
 
-    // Keep keyboard-selected row completely visible above the bottom sticky dock,
-    // snapping scroll_lines to a row boundary so cards never clip by partial lines.
+    // Keep keyboard-selected row completely visible between top and bottom sticky docks.
     if was_scroll_to_selected && inner_view_h > 0 {
         let selected_top = app
             .row_line_offsets
@@ -384,29 +365,32 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
             .get(app.selected_row)
             .map_or(3usize, |r| r.height() as usize);
         let target_end = selected_top + selected_h;
-        if target_end > app.list_scroll_lines + inner_view_h {
+        if selected_top < scroll {
+            scroll = selected_top;
+        } else if target_end > scroll + inner_view_h {
             let needed = target_end.saturating_sub(inner_view_h);
-            let snapped = app
+            scroll = app
                 .row_line_offsets
                 .iter()
                 .copied()
                 .find(|&off| off >= needed)
                 .unwrap_or(needed);
-            let max_inner_scroll = total_lines.saturating_sub(inner_view_h);
-            app.list_scroll_lines = snapped.min(max_inner_scroll);
-            let next = compute_sticky_sections(&app.section_anchors, app.list_scroll_lines, view_h);
-            top_anchors = next.0;
-            bot_anchors = next.1;
-            inner_view_h = view_h.saturating_sub(top_anchors.len() + bot_anchors.len());
         }
     }
-    let max_scroll = total_lines.saturating_sub(inner_view_h.max(1));
-    if app.list_scroll_lines > max_scroll {
-        app.list_scroll_lines = max_scroll;
-        let next = compute_sticky_sections(&app.section_anchors, app.list_scroll_lines, view_h);
+    // Bounded fixed-point convergence ensures `(scroll, top_anchors, bot_anchors)` is
+    // strictly idempotent across frames (no bottom-scroll bounce-back).
+    for _ in 0..4 {
+        let next = compute_sticky_sections(&app.section_anchors, scroll, view_h);
         top_anchors = next.0;
         bot_anchors = next.1;
+        inner_view_h = view_h.saturating_sub(top_anchors.len() + bot_anchors.len());
+        let max_scroll = total_lines.saturating_sub(inner_view_h.max(1));
+        if scroll <= max_scroll {
+            break;
+        }
+        scroll = max_scroll;
     }
+    app.list_scroll_lines = scroll;
 
     let top_h = top_anchors.len() as u16;
     let bot_h = bot_anchors.len() as u16;
@@ -606,9 +590,13 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
             if render_y >= bottom_y {
                 break;
             }
-            let avail_h = (bottom_y - render_y).min(row.height());
-            let row_rect = Rect::new(x0, render_y, w, avail_h);
-            app.hits.list_row_rects.push((row_rect, idx));
+            let full_h = row.height();
+            let skip = if idx == start_idx && app.row_line_offsets.len() == app.rows.len() + 1 {
+                let row_start = app.row_line_offsets.get(idx).copied().unwrap_or(0);
+                app.list_scroll_lines.saturating_sub(row_start) as u16
+            } else {
+                0
+            };
 
             let is_selected = idx == app.selected_row;
             let ctx = SidebarRowDrawCtx {
@@ -620,6 +608,48 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 active_pane_key,
                 selected_group_members,
             };
+            if skip > 0 && skip < full_h {
+                let mut scratch = ratatui::buffer::Buffer::empty(Rect::new(0, 0, w, full_h));
+                fill_rect(
+                    &mut scratch,
+                    Rect::new(0, 0, w, full_h),
+                    pal.foreground,
+                    pal.background,
+                );
+                draw_sidebar_row(
+                    &mut scratch,
+                    0,
+                    w,
+                    w,
+                    0,
+                    Rect::new(0, 0, w, full_h),
+                    full_h,
+                    row,
+                    is_selected,
+                    &ctx,
+                );
+                blit_scratch(
+                    buf,
+                    &scratch,
+                    x0,
+                    w,
+                    body_top as i32 - skip as i32,
+                    full_h,
+                    body_top,
+                    bottom_y,
+                );
+                let vis_h = (full_h - skip).min(bottom_y - render_y);
+                if vis_h > 0 {
+                    app.hits
+                        .list_row_rects
+                        .push((Rect::new(x0, render_y, w, vis_h), idx));
+                }
+                render_y = render_y.saturating_add(vis_h);
+                continue;
+            }
+
+            let avail_h = (bottom_y - render_y).min(full_h);
+            let row_rect = Rect::new(x0, render_y, w, avail_h);
             draw_sidebar_row(
                 buf,
                 x0,
@@ -632,6 +662,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 is_selected,
                 &ctx,
             );
+            app.hits.list_row_rects.push((row_rect, idx));
 
             render_y = render_y.saturating_add(avail_h);
         }
@@ -818,70 +849,6 @@ fn draw_sidebar_row(
                 &count_txt,
                 CellStyle::plain(count_fg, bg),
             );
-        }
-        SidebarRow::SmartShowMore {
-            hidden_count,
-            expanded,
-            status_dot,
-            ..
-        } => {
-            let bg = if is_selected {
-                pal.block_cursor
-            } else {
-                pal.background
-            };
-            fill_row(buf, x0, render_y, w, pal.muted, bg);
-            let rail = if is_selected { "▎ " } else { "  " };
-            let rail_st = CellStyle::plain(if is_selected { pal.primary } else { pal.muted }, bg);
-            let mut mx = draw_str(buf, x0, render_y, right_edge, rail, rail_st);
-            mx = draw_str(buf, mx, render_y, right_edge, "  ", rail_st);
-            let glyph = if *expanded { "▴ " } else { "▾ " };
-            let glyph_fg = if is_selected { pal.primary } else { pal.dim };
-            let text_fg = if is_selected {
-                pal.foreground
-            } else {
-                pal.soft
-            };
-            let label = if *expanded {
-                lang.smart_show_less().to_string()
-            } else {
-                lang.smart_show_more(*hidden_count)
-            };
-            let dot_col = (!*expanded).then_some(*status_dot).and_then(|d| match d {
-                AttentionDot::Unread => Some(pal.error),
-                AttentionDot::Waiting => Some(pal.warning),
-                AttentionDot::Working => Some(pal.success),
-                AttentionDot::None => None,
-            });
-            let dot_reserve: u16 = if dot_col.is_some() { 4 } else { 2 };
-            let label_right = right_edge.saturating_sub(dot_reserve);
-            mx = draw_str(
-                buf,
-                mx,
-                render_y,
-                label_right,
-                glyph,
-                CellStyle::plain(glyph_fg, bg),
-            );
-            draw_str(
-                buf,
-                mx,
-                render_y,
-                label_right,
-                &truncate_ellipsis(&label, label_right.saturating_sub(mx) as usize),
-                CellStyle::plain(text_fg, bg),
-            );
-            if let Some(col) = dot_col {
-                let dx = right_edge.saturating_sub(3);
-                let _ = draw_str(
-                    buf,
-                    dx,
-                    render_y,
-                    right_edge,
-                    "●",
-                    CellStyle::plain(col, bg),
-                );
-            }
         }
         SidebarRow::OlderStack { count, expanded } => {
             let bg = if is_selected {

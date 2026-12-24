@@ -29,12 +29,16 @@ const AUTONOMOUS_TOPIC_DEDUPE_MS: i64 = 12 * 3_600_000;
 const AUTONOMOUS_DEDUPE_BUCKET_MS: i64 = 12 * 3_600_000;
 
 /// Runs a single proactive pass against the default Coco workspace directory.
+/// Immediately returns empty when Coco is disabled in Settings (`coco.json`).
 /// Errors are logged and swallowed so the host daemon tick never crashes.
 pub fn run_coco_proactive_tick(
     snapshot: &SidebarSnapshot,
     attention_map: &HashMap<String, AttentionRow>,
     now_ms: i64,
 ) -> Vec<LocalNotificationEvent> {
+    if !corral_core::coco_frontoffice::coco_enabled() {
+        return Vec::new();
+    }
     let dir = corral_core::paths::coco_workspace_dir();
     run_coco_proactive_tick_in_dir(&dir, snapshot, attention_map, now_ms, true)
 }
@@ -84,6 +88,7 @@ pub fn run_coco_proactive_tick_in_dir(
                 .as_ref()
                 .and_then(|g| titlegen::call_gateway_chat(g, prompt, 12))
         },
+        corral_core::coco_frontoffice::spawn_detached_coco_worker,
     )
 }
 
@@ -113,11 +118,43 @@ where
         false,
         cfg,
         triage_fn,
+        |_job_id| Ok(()),
+    )
+}
+
+/// Runs a proactive pass with injectable triage AND scheduled-job worker spawner (for tests).
+#[allow(clippy::too_many_arguments)]
+pub fn run_coco_proactive_tick_with_handlers<F, S>(
+    workspace_dir: &Path,
+    snapshot: &SidebarSnapshot,
+    attention_map: &HashMap<String, AttentionRow>,
+    now_ms: i64,
+    allow_tier1_llm: bool,
+    cfg: &AutonomousPolicyConfig,
+    triage_fn: F,
+    spawn_fn: S,
+) -> Vec<LocalNotificationEvent>
+where
+    F: FnMut(&str) -> Option<String>,
+    S: FnMut(&str) -> anyhow::Result<()>,
+{
+    run_coco_proactive_tick_inner(
+        workspace_dir,
+        snapshot,
+        attention_map,
+        now_ms,
+        None,
+        None,
+        allow_tier1_llm,
+        false,
+        cfg,
+        triage_fn,
+        spawn_fn,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_coco_proactive_tick_inner<F>(
+fn run_coco_proactive_tick_inner<F, S>(
     workspace_dir: &Path,
     snapshot: &SidebarSnapshot,
     attention_map: &HashMap<String, AttentionRow>,
@@ -128,26 +165,55 @@ fn run_coco_proactive_tick_inner<F>(
     run_sleep_consolidation: bool,
     cfg: &AutonomousPolicyConfig,
     mut triage_fn: F,
+    mut spawn_job_fn: S,
 ) -> Vec<LocalNotificationEvent>
 where
     F: FnMut(&str) -> Option<String>,
+    S: FnMut(&str) -> anyhow::Result<()>,
 {
     let Ok(mut tl) = CocoTimelineStore::open_in_dir(workspace_dir) else {
         return Vec::new();
     };
     let mut events = Vec::new();
 
-    // Step A: Ingest completed Coco assistant replies into canonical events for UC-14 recall.
+    // Step A: Ingest completed legacy foreground Coco assistant replies into canonical events.
+    // Skip detached workers in front-office mode (job_finished already reports their output),
+    // skip transient/aborted/in-progress turns, and load full assistant text rather than the
+    // truncated sidebar preview `last_agent_msg`.
+    let frontoffice_on = corral_core::coco_frontoffice::frontoffice_available();
+    let active_loop_key = tl
+        .active_loop(DEFAULT_THREAD_ID)
+        .ok()
+        .flatten()
+        .and_then(|l| l.session_key);
     for sess in snapshot.sessions.values().flatten() {
         if !corral_core::paths::is_coco_workspace_cwd(&sess.cwd) {
             continue;
         }
-        let reply = sess.last_agent_msg.trim();
-        let completion = sess.completion_id.trim();
-        if reply.is_empty() || completion.is_empty() {
+        let key = sess.key();
+        if frontoffice_on
+            && active_loop_key
+                .as_deref()
+                .is_none_or(|ak| !ak.eq_ignore_ascii_case(&key))
+        {
             continue;
         }
-        let key = sess.key();
+        let completion = sess.completion_id.trim();
+        if completion.is_empty() {
+            continue;
+        }
+        let att_phase = attention_map
+            .get(&key)
+            .map(|r| r.phase.as_str())
+            .unwrap_or("none");
+        if is_transient_or_incomplete_turn(sess, att_phase) {
+            continue;
+        }
+        let full_reply = load_full_assistant_reply(sess);
+        let reply = full_reply.trim();
+        if reply.is_empty() {
+            continue;
+        }
         let _ = tl.append_event_at(
             NewCocoEvent {
                 thread_id: DEFAULT_THREAD_ID,
@@ -224,6 +290,22 @@ where
         tl.evaluate_due_matters_at(DEFAULT_THREAD_ID, now_ms, explicit_quiet_hours, "daemon")
     {
         candidates.extend(due);
+    }
+
+    // Step C2: Atomically claim and execute due `scheduled_job` matters in detached workers.
+    // Never dump their prompt text into chat; Step B delivers the real outcome once finished.
+    if let Ok(scheduled) = tl.claim_due_scheduled_jobs_at(DEFAULT_THREAD_ID, now_ms, "daemon") {
+        for (_matter, job) in scheduled {
+            if let Err(err) = spawn_job_fn(&job.job_id) {
+                let _ = tl.finish_job_at(
+                    &job.job_id,
+                    "failed",
+                    &format!("Failed to launch scheduled worker: {err}"),
+                    "daemon",
+                    now_ms,
+                );
+            }
+        }
     }
 
     // Step D: Optional Tier-1 budget-chat polish for coalesced sleep digests only.
@@ -378,7 +460,17 @@ where
             topic_key,
             message,
             session_key,
-        } => commit_autonomous_speak(tl, now_ms, cfg, 1, topic_key, message, session_key),
+        } => commit_autonomous_speak(
+            tl,
+            snapshot,
+            attention_map,
+            now_ms,
+            cfg,
+            1,
+            topic_key,
+            message,
+            session_key,
+        ),
         TriageDecision::Verify {
             reason,
             topic_key,
@@ -405,6 +497,8 @@ where
                     session_key: t2_session,
                 } => commit_autonomous_speak(
                     tl,
+                    snapshot,
+                    attention_map,
                     now_ms,
                     cfg,
                     2,
@@ -458,9 +552,55 @@ where
     }
 }
 
+/// Returns true when a snapshot session turn is transient/aborted or still running,
+/// so `daemon-ingest` never pollutes `coco_events` with ECONNRESET errors or partial text.
+fn is_transient_or_incomplete_turn(
+    sess: &corral_core::snapshot::SnapshotSession,
+    attention_phase: &str,
+) -> bool {
+    if sess.terminal_error_kind.is_some() {
+        return true;
+    }
+    let completion = sess.completion_id.trim();
+    if completion.starts_with("⚠️") {
+        return true;
+    }
+    let tag = sess.status_tag.trim();
+    if tag.contains("中断") || tag.eq_ignore_ascii_case("aborted") {
+        return true;
+    }
+    sess.live && attention_phase.eq_ignore_ascii_case("working")
+}
+
+/// Loads the full text of the latest assistant message via `chat_projection`,
+/// falling back to `sess.last_agent_msg` only when transcript loading fails.
+fn load_full_assistant_reply(sess: &corral_core::snapshot::SnapshotSession) -> String {
+    if !sess.path.trim().is_empty() {
+        if let Some(conv) = corral_core::chat_projection::load_session_conversation(
+            &sess.source,
+            &sess.id,
+            &sess.path,
+            50,
+        ) {
+            if let Some(msg) = conv
+                .messages
+                .into_iter()
+                .rev()
+                .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
+            {
+                return msg.text;
+            }
+        }
+    }
+    sess.last_agent_msg.clone()
+}
+
 /// Shared replan-before-send verification and atomic commit helper for both Tier-1 and Tier-2 outreach.
+#[allow(clippy::too_many_arguments)]
 fn commit_autonomous_speak(
     tl: &mut CocoTimelineStore,
+    snapshot: &SidebarSnapshot,
+    attention_map: &HashMap<String, AttentionRow>,
     now_ms: i64,
     cfg: &AutonomousPolicyConfig,
     tier: i64,
@@ -473,6 +613,32 @@ fn commit_autonomous_speak(
     } else {
         "daemon-auto"
     };
+    // Deterministic guard: never break silence to narrate a healthy in-progress session.
+    if let Some(ref sk) = session_key {
+        let is_still_working = snapshot.sessions.values().flatten().any(|s| {
+            s.key().eq_ignore_ascii_case(sk)
+                && s.live
+                && s.terminal_error_kind.is_none()
+                && attention_map
+                    .get(&s.key())
+                    .is_some_and(|r| r.phase.eq_ignore_ascii_case("working"))
+        });
+        if is_still_working {
+            let suppressed = ProactiveCandidate {
+                source_kind: "autonomous_heartbeat".to_string(),
+                source_id: topic_key.clone(),
+                dedupe_key: format!("auto:working:{}:{}", topic_key, now_ms / 60_000),
+                title: "Coco".to_string(),
+                body: truncate_utf8(&message, MAX_NOTIFICATION_BODY_BYTES),
+                session_key,
+                matter_ids: Vec::new(),
+                tier,
+                decision: "suppressed_still_working".to_string(),
+            };
+            let _ = tl.record_outreach_and_event(DEFAULT_THREAD_ID, &suppressed, now_ms, actor);
+            return None;
+        }
+    }
     if let Ok(Some(latest_user_ms)) = tl.latest_user_message_at_ms(DEFAULT_THREAD_ID) {
         if latest_user_ms > 0
             && (latest_user_ms >= now_ms || now_ms - latest_user_ms < cfg.active_chat_grace_ms)
@@ -781,6 +947,7 @@ fn build_tier2_verification_prompt(
          \n\
          Rules:\n\
          - If the issue already recovered, a sibling session handled it, or the evidence shows it is routine/low-value, stay silent (`HEARTBEAT_OK` or `{{\"action\":\"silent\",\"reason\":\"...\"}}`).\n\
+         - NEVER report on tasks that are still actively running, waiting on a build/CI/gate/poll, or progressing normally without a blocker or final outcome. Always return `HEARTBEAT_OK` for healthy in-progress work.\n\
          - Otherwise speak concisely (1-2 sentences, <= 160 chars, grounded ONLY in verified evidence above, matching user's language, default Chinese).\n\
          - Do NOT request another verification step.\n\
          Output ONLY `HEARTBEAT_OK` or valid JSON:\n\
@@ -808,6 +975,7 @@ fn build_autonomous_triage_prompt(
          Speak ONLY when an unseen signal below is genuinely helpful or actionable right now (e.g., an important coding task finished or stalled waiting for user input, a failure/interruption needs attention, or an upcoming commitment needs a gentle heads-up) AND the value outweighs interrupting the user.\n\
          Strict rules:\n\
          - Never narrate routine or trivial status updates.\n\
+         - NEVER report on tasks that are still actively running, waiting on a build/CI/gate/poll, or progressing normally without a blocker or final outcome. Always return `HEARTBEAT_OK` for healthy in-progress work.\n\
          - Never repeat anything already covered in Recent Chat.\n\
          - Never touch any Muted Topics.\n\
          - Never invent facts outside the provided context.\n\
@@ -1165,6 +1333,8 @@ mod tests {
                 window_minutes: None,
                 watch_session_key: None,
                 watch_cwd_contains: None,
+                action_cwd: None,
+                action_runtime: None,
                 dedupe_key: None,
                 actor: "coco",
             },
@@ -1181,6 +1351,8 @@ mod tests {
                 window_minutes: None,
                 watch_session_key: Some("pi:build-1"),
                 watch_cwd_contains: None,
+                action_cwd: None,
+                action_runtime: None,
                 dedupe_key: None,
                 actor: "coco",
             },
@@ -1191,6 +1363,8 @@ mod tests {
         let coco_cwd = corral_core::paths::coco_workspace_dir()
             .display()
             .to_string();
+        tl.touch_foreground_loop_at(DEFAULT_THREAD_ID, "pi:coco-1", "pi", &coco_cwd, 1000)
+            .unwrap();
         let mut sessions = BTreeMap::new();
         sessions.insert(
             "pi".to_string(),
@@ -1609,5 +1783,104 @@ mod tests {
         assert_eq!(ledger[0].decision, "suppressed_tier2_silent");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduled_job_dispatches_worker_and_still_working_session_is_suppressed() {
+        let dir = temp_dir("sched-and-working");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let t0: i64 = 1_750_000_000_000;
+        tl.add_matter_at(
+            NewCocoMatter {
+                thread_id: DEFAULT_THREAD_ID,
+                kind: "scheduled_job",
+                title: "Resume Pi tasks",
+                body: "Check quotas and send 继续",
+                due_at_ms: Some(t0 - 1_000),
+                window_minutes: None,
+                watch_session_key: None,
+                watch_cwd_contains: None,
+                action_cwd: None,
+                action_runtime: Some("pi"),
+                dedupe_key: None,
+                actor: "coco",
+            },
+            t0 - 60_000,
+        )
+        .unwrap();
+
+        let mut sessions = BTreeMap::new();
+        let mut working_sess = mk_session(
+            "rel-1",
+            "/tmp/corral",
+            "🟢运行中",
+            "waiting on cli.gate",
+            "working-turn-1",
+        );
+        working_sess.source = "opencode".to_string();
+        working_sess.live = true;
+        working_sess.mtime = (t0 / 1000) as f64;
+        working_sess.event_time = Some((t0 / 1000) as f64);
+        working_sess.file_mtime = (t0 / 1000) as f64;
+        sessions.insert("opencode".to_string(), vec![working_sess]);
+        let snap = SidebarSnapshot {
+            version: 1,
+            order: vec!["opencode".to_string()],
+            sessions,
+        };
+        let mut att = HashMap::new();
+        att.insert(
+            "opencode:rel-1".to_string(),
+            AttentionRow {
+                phase: "working".to_string(),
+                ..Default::default()
+            },
+        );
+        let cfg = AutonomousPolicyConfig {
+            quiet_hours: None,
+            ..Default::default()
+        };
+        let mut spawned = Vec::new();
+        let out = run_coco_proactive_tick_with_handlers(
+            &dir,
+            &snap,
+            &att,
+            t0,
+            true,
+            &cfg,
+            |_prompt| {
+                Some(r#"{"action":"speak","topic_key":"rel-gate","urgency":"medium","message":"仍在等待","session_key":"opencode:rel-1"}"#.to_string())
+            },
+            |job_id| {
+                spawned.push(job_id.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(spawned.len(), 1);
+        assert!(
+            out.is_empty(),
+            "must not emit raw scheduled prompt or still-working noise"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_aborted_turn_is_skipped_by_ingest() {
+        let mut sess = mk_session(
+            "coco-1",
+            "/tmp/coco",
+            "⚠️已中断",
+            "Connection error ECONNRESET",
+            "⚠️已中断:abc",
+        );
+        sess.terminal_error_kind = Some("network_error".to_string());
+        assert!(is_transient_or_incomplete_turn(&sess, "none"));
+        sess.terminal_error_kind = None;
+        assert!(is_transient_or_incomplete_turn(&sess, "none"));
+        sess.completion_id = "✅已完成:ok".to_string();
+        sess.status_tag = "✅已完成".to_string();
+        sess.live = true;
+        assert!(is_transient_or_incomplete_turn(&sess, "working"));
+        assert!(!is_transient_or_incomplete_turn(&sess, "idle"));
     }
 }

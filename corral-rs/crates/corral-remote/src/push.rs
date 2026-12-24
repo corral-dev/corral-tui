@@ -709,18 +709,20 @@ impl SubscriptionHub {
         }
     }
 
-    /// Broadcasts `capabilities.changed` to all connected channels when plugins toggle/install/remove.
+    /// Broadcasts `capabilities.changed` to all connected channels when plugins or Coco toggle.
     pub fn broadcast_capabilities_changed(&self, plugins_caps: Value) {
         let has_quotas = plugins_caps
             .as_object()
             .and_then(|m| m.get("quotas"))
             .is_some();
+        let coco_enabled = corral_core::coco_frontoffice::coco_enabled();
         let evt = json!({
             "t": "evt",
             "c": "capabilities",
             "d": {
                 "capabilities": {
                     "quotas": has_quotas,
+                    "coco_enabled": coco_enabled,
                     "plugins": plugins_caps,
                 }
             },

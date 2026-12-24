@@ -1,5 +1,16 @@
 use super::*;
 
+fn display_cells(buf: &ratatui::buffer::Buffer, x0: u16, x1: u16, y: u16) -> String {
+    let mut text = String::new();
+    let mut x = x0;
+    while x < x1 {
+        let sym = buf[(x, y)].symbol();
+        text.push_str(sym);
+        x = x.saturating_add(unicode_width::UnicodeWidthStr::width(sym).max(1) as u16);
+    }
+    text
+}
+
 #[test]
 fn subswap_quotas_modal_entry_points_scrolling_refresh_and_swr_work() {
     use crate::app::modal::{PluginRow, PluginRowKind};
@@ -322,13 +333,12 @@ fn chat_mode_renders_tool_capsule_and_opens_two_level_tool_activity_modal() {
         .map(|x| buf[(x, capsule_rect.y)].symbol())
         .collect();
     assert!(
-        capsule_row.contains("step") && capsule_row.contains('▸') && !capsule_row.contains('·'),
-        "tool capsule should show only minimal 'N steps ▸' without tool breakdown: {capsule_row:?}"
+        capsule_row.contains("step")
+            && capsule_row.contains('▸')
+            && !capsule_row.contains('·')
+            && !capsule_row.contains('⚠'),
+        "tool capsule should show only minimal 'N steps ▸' without tool breakdown or warning glyph: {capsule_row:?}"
     );
-    let glyph_x = (capsule_rect.x..capsule_rect.right())
-        .find(|&x| buf[(x, capsule_rect.y)].symbol() == "⚠")
-        .expect("warning glyph");
-    assert_eq!(buf[(glyph_x, capsule_rect.y)].fg, app.palette.muted);
 
     // Clicking a tool capsule opens Modal::ToolActivity at Level 1 (list)
     let (cap_rect, pane_idx, _group_idx) = app.hits.chat_tool_capsule_rects[0];
@@ -407,6 +417,283 @@ fn chat_mode_renders_tool_capsule_and_opens_two_level_tool_activity_modal() {
 }
 
 #[test]
+fn chat_tool_capsule_animates_working_spinner_while_active_and_clears_when_done() {
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    for (i, expected) in frames.iter().enumerate() {
+        assert_eq!(
+            ui::pane::chat_spinner_frame_at((i as u128) * ui::pane::CHAT_SPINNER_FRAME_MS),
+            *expected
+        );
+    }
+
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    app.show_agent_activity = true;
+    app.auto_collapse_completed_turns = false;
+    let sk = "claude:demo-login";
+    app.open_single_pane(sk, false);
+    assert_eq!(app.panes[0].session_key, sk);
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.panes[0].tmux_name = Some("corral-claude-spinner".into());
+    app.panes[0].chat_working_status = Some("Working… (6s)".into());
+    if let Some(s) = app.data.sessions.get_mut(sk) {
+        s.live = true;
+        s.hosted_tmux_name = Some("corral-claude-spinner".into());
+        s.dot = data::AttentionDot::Working;
+    }
+
+    let mk_tool = |id: &str, name: &str, status: &str| data::ToolCallItem {
+        id: id.into(),
+        name: name.into(),
+        kind: name.into(),
+        summary: String::new(),
+        detail: String::new(),
+        status: status.into(),
+        output: String::new(),
+    };
+
+    // Earlier step group followed by assistant text + trailing active step group (all "ok"
+    // between fast tool calls while the agent is still Working).
+    app.conversations.insert(
+        sk.into(),
+        vec![
+            data::ConversationMessage {
+                role: "user".into(),
+                text: "Fix the bug".into(),
+                ..Default::default()
+            },
+            data::ConversationMessage {
+                role: "assistant".into(),
+                text: String::new(),
+                tools: vec![mk_tool("t1", "read", "ok"), mk_tool("t2", "grep", "ok")],
+                ..Default::default()
+            },
+            data::ConversationMessage {
+                role: "assistant".into(),
+                text: "Checking the remaining call sites.".into(),
+                tools: vec![
+                    mk_tool("t3", "read", "ok"),
+                    mk_tool("t4", "edit", "ok"),
+                    mk_tool("t5", "bash", "ok"),
+                ],
+                ..Default::default()
+            },
+        ],
+    );
+    *app.conv_generations.entry(sk.into()).or_insert(0) += 1;
+
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+
+    assert_eq!(app.panes[0].chat_tool_groups.len(), 2);
+    assert!(
+        app.panes[0].chat_tool_groups[0].spinner_col.is_none(),
+        "earlier completed tool group followed by assistant text must not show a spinner"
+    );
+    let active_sp_col = app.panes[0].chat_tool_groups[1]
+        .spinner_col
+        .expect("trailing active tool group while Working must reserve a live spinner column");
+
+    let buf = term.backend().buffer();
+    let pane_rect = app.hits.pane_rects[0];
+    let (early_rect, _, _) = app.hits.chat_tool_capsule_rects[0];
+    let (active_rect, _, _) = app.hits.chat_tool_capsule_rects[1];
+    let early_row: String = (early_rect.x..early_rect.right())
+        .map(|x| buf[(x, early_rect.y)].symbol())
+        .collect();
+    assert!(
+        early_row.contains("2 steps ▸") && !frames.iter().any(|f| early_row.contains(f)),
+        "earlier completed group should stay clean without spinner: {early_row:?}"
+    );
+
+    let sp_x = pane_rect.x + active_sp_col as u16;
+    let capsule_sp = buf[(sp_x, active_rect.y)].symbol().to_string();
+    assert!(
+        frames.contains(&capsule_sp.as_str()),
+        "active capsule spinner cell should render a Braille spinner frame, got {capsule_sp:?}"
+    );
+    assert_eq!(buf[(sp_x, active_rect.y)].fg, app.palette.success);
+    assert!(buf[(sp_x, active_rect.y)]
+        .modifier
+        .contains(ratatui::style::Modifier::BOLD));
+
+    // Confirm exact frame + column sync with the Working… footer spinner on the same render.
+    let working_y = (0..30u16)
+        .find(|&y| {
+            let row: String = (pane_rect.x..pane_rect.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect();
+            row.contains("Working… (6s)")
+        })
+        .expect("Working… status row should be visible");
+    assert_eq!(
+        buf[(sp_x, working_y)].symbol(),
+        capsule_sp,
+        "N steps spinner and Working… spinner must align on the same column and frame"
+    );
+    let active_row: String = (active_rect.x..active_rect.right())
+        .map(|x| buf[(x, active_rect.y)].symbol())
+        .collect();
+    assert!(
+        active_row.contains("3 steps ▸") && !active_row.contains('·') && !active_row.contains('⚠'),
+        "active capsule must keep minimal '3 steps ▸' label: {active_row:?}"
+    );
+
+    // Keyboard selecting the active capsule keeps the spinner in active primary style.
+    app.panes[0].chat_selected_tool_group = Some(1);
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(sp_x, active_rect.y)].fg, app.palette.primary);
+    assert_eq!(
+        buf[(sp_x, active_rect.y)].bg,
+        app.palette.chat_capsule_active_bg
+    );
+    app.panes[0].chat_selected_tool_group = None;
+
+    // Once assistant reply text appears after the trailing tools, the spinner clears even while working.
+    app.conversations
+        .get_mut(sk)
+        .unwrap()
+        .push(data::ConversationMessage {
+            role: "assistant".into(),
+            text: "Patch applied.".into(),
+            ..Default::default()
+        });
+    *app.conv_generations.entry(sk.into()).or_insert(0) += 1;
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    assert!(
+        app.panes[0].chat_tool_groups[1].spinner_col.is_none(),
+        "spinner must clear once assistant prose follows the tool group"
+    );
+
+    // Ended historical sessions never spin even if a crashed tool retained status == "running".
+    app.conversations.insert(
+        sk.into(),
+        vec![
+            data::ConversationMessage {
+                role: "user".into(),
+                text: "Run tests".into(),
+                ..Default::default()
+            },
+            data::ConversationMessage {
+                role: "assistant".into(),
+                text: String::new(),
+                tools: vec![mk_tool("t6", "bash", "running")],
+                ..Default::default()
+            },
+        ],
+    );
+    app.panes[0].chat_working_status = None;
+    if let Some(s) = app.data.sessions.get_mut(sk) {
+        s.live = false;
+        s.dot = data::AttentionDot::None;
+    }
+    *app.conv_generations.entry(sk.into()).or_insert(0) += 1;
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    assert!(
+        app.panes[0].chat_tool_groups[0].spinner_col.is_none(),
+        "ended session with dangling running tool must not show a phantom spinner"
+    );
+
+    if let Ok(out_dir) = std::env::var("CORRAL_SPINNER_PREVIEW_DIR") {
+        if !out_dir.is_empty() {
+            let out_dir = std::path::PathBuf::from(out_dir);
+            std::fs::create_dir_all(&out_dir).unwrap();
+            for (theme_name, pal) in [("light", Palette::light()), ("dark", Palette::dark())] {
+                let mut p_app = make_demo_app();
+                p_app.is_demo = false;
+                p_app.show_agent_activity = true;
+                p_app.auto_collapse_completed_turns = false;
+                p_app.palette = pal;
+                p_app.lang = crate::core::i18n::UiLang::Zh;
+                p_app.open_single_pane(sk, false);
+                p_app.panes[0].view_mode = data::PaneViewMode::Chat;
+                p_app.panes[0].tmux_name = Some("corral-claude-spinner-preview".into());
+                p_app.panes[0].chat_working_status = Some("Working… (12s)".into());
+                if let Some(s) = p_app.data.sessions.get_mut(sk) {
+                    s.title = "优化工具步数胶囊转圈动画".into();
+                    s.live = true;
+                    s.hosted_tmux_name = Some("corral-claude-spinner-preview".into());
+                    s.dot = data::AttentionDot::Working;
+                }
+                p_app.conversations.insert(
+                    sk.into(),
+                    vec![
+                        data::ConversationMessage {
+                            role: "user".into(),
+                            text: "请排查并修复当前测试回归".into(),
+                            ..Default::default()
+                        },
+                        data::ConversationMessage {
+                            role: "assistant".into(),
+                            text: String::new(),
+                            tools: vec![mk_tool("p1", "read", "ok"), mk_tool("p2", "grep", "ok")],
+                            ..Default::default()
+                        },
+                        data::ConversationMessage {
+                            role: "assistant".into(),
+                            text: "已定位到渲染缓存，正在更新并复测。".into(),
+                            tools: vec![
+                                mk_tool("p3", "read", "ok"),
+                                mk_tool("p4", "edit", "ok"),
+                                mk_tool("p5", "bash", "ok"),
+                                mk_tool("p6", "bash", "running"),
+                            ],
+                            ..Default::default()
+                        },
+                    ],
+                );
+                *p_app.conv_generations.entry(sk.into()).or_insert(0) += 1;
+                let mut p_term = Terminal::new(TestBackend::new(116, 26)).unwrap();
+                p_term
+                    .draw(|f| {
+                        ui::render(f, &mut p_app);
+                    })
+                    .unwrap();
+                let pane_r = p_app.hits.pane_rects[0];
+                let sp_col = p_app.panes[0].chat_tool_groups[1].spinner_col.unwrap();
+                let (_, _, _) = p_app.hits.chat_tool_capsule_rects[1];
+                let cap_y = p_app.hits.chat_tool_capsule_rects[1].0.y;
+                let frame1 = p_term.backend().buffer()[(pane_r.x + sp_col as u16, cap_y)]
+                    .symbol()
+                    .to_string();
+                let svg = render_buffer_to_svg(p_term.backend().buffer(), 116, 26, &p_app.palette);
+                std::fs::write(
+                    out_dir.join(format!("tui-nsteps-spinner-{theme_name}.svg")),
+                    svg,
+                )
+                .unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(140));
+                p_term
+                    .draw(|f| {
+                        ui::render(f, &mut p_app);
+                    })
+                    .unwrap();
+                let frame2 = p_term.backend().buffer()[(pane_r.x + sp_col as u16, cap_y)]
+                    .symbol()
+                    .to_string();
+                assert_ne!(
+                    frame1, frame2,
+                    "spinner glyph must advance across frames without cache invalidation"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn chat_and_tui_toggle_via_footer_click_and_settings_persistence() {
     let mut app = make_demo_app();
     app.is_demo = false;
@@ -419,7 +706,7 @@ fn chat_and_tui_toggle_via_footer_click_and_settings_persistence() {
     })
     .unwrap();
 
-    // Wide pane renders segmented [ Chat │ >_ TUI ] toggle with 2 clickable rects
+    // Wide pane renders text-only ` Chat   TUI ` toggle with 2 clickable rects
     assert_eq!(app.hits.pane_mode_toggle_rects.len(), 2);
     let tui_rect = app
         .hits
@@ -428,6 +715,21 @@ fn chat_and_tui_toggle_via_footer_click_and_settings_persistence() {
         .find(|(_, _, m)| *m == data::PaneViewMode::Terminal)
         .unwrap()
         .0;
+    let bar_y = app.hits.pane_close_rects[0].0.y;
+    let bar_text: String = (0..120)
+        .map(|x| term.backend().buffer()[(x, bar_y)].symbol())
+        .collect();
+    assert!(
+        bar_text.contains(" Chat   TUI    ×"),
+        "footer should render text-only mode switch and separated close: {bar_text:?}"
+    );
+    assert!(
+        !bar_text.contains("[ Chat")
+            && !bar_text.contains("TUI ]")
+            && !bar_text.contains("Chat │")
+            && !bar_text.contains("│ TUI"),
+        "footer mode switch must not use brackets or separator: {bar_text:?}"
+    );
     app.update(Action::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: tui_rect.x + 1,
@@ -462,6 +764,469 @@ fn chat_and_tui_toggle_via_footer_click_and_settings_persistence() {
     assert!(eff_fold
         .iter()
         .any(|e| matches!(e, Effect::SetAutoCollapseCompletedTurns(false))));
+}
+
+#[test]
+fn design_a_composer_stop_hover_click_and_text_only_footer_bar() {
+    use crate::app::state::{BaseFocus, ChatFocus};
+    use crate::core::i18n::UiLang;
+    use ratatui::style::Modifier;
+    use unicode_width::UnicodeWidthStr;
+
+    let move_to = |app: &mut AppState, x: u16, y: u16| {
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+    };
+    let click = |app: &mut AppState, x: u16, y: u16| {
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }))
+    };
+    let cell_style = |term: &Terminal<TestBackend>, x: u16, y: u16| {
+        let cell = &term.backend().buffer()[(x, y)];
+        (cell.fg, cell.bg, cell.modifier)
+    };
+
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    app.read_only = false;
+    app.lang = UiLang::Zh;
+    let key = "claude:demo-login";
+    app.open_single_pane(key, false);
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.panes[0].tmux_name = Some("corral-claude-preview".into());
+    if let Some(s) = app.data.sessions.get_mut(key) {
+        s.live = true;
+        s.hosted_tmux_name = Some("corral-claude-preview".into());
+        s.dot = data::AttentionDot::Working;
+    }
+    app.panes[0].chat_sending = true;
+    app.panes[0].chat_focus = ChatFocus::Composer;
+    app.base_focus = BaseFocus::Pane(0);
+    app.chat_drafts
+        .entry(key.into())
+        .or_default()
+        .set_text_end("也检查一下退出登录后的缓存清理".into());
+
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let draw = |term: &mut Terminal<TestBackend>, app: &mut AppState| {
+        term.draw(|f| {
+            ui::render(f, app);
+        })
+        .unwrap();
+    };
+    draw(&mut term, &mut app);
+
+    // Padded, bracketless stop button: normal weight soft red on canvas until hovered.
+    let stop = app.hits.chat_stop_rects[0].0;
+    let stop_label = format!(" {} ", app.lang.chat_stop_btn());
+    assert_eq!(stop.width as usize, stop_label.width());
+    assert_eq!(stop.height, 1);
+    let stop_text = display_cells(term.backend().buffer(), stop.x, stop.right(), stop.y);
+    assert_eq!(stop_text, stop_label);
+    assert!(!stop_text.contains('[') && !stop_text.contains(']'));
+    assert_eq!(
+        cell_style(&term, stop.x, stop.y),
+        (app.palette.error, app.palette.background, Modifier::empty())
+    );
+    assert_eq!(
+        cell_style(&term, stop.right() - 1, stop.y),
+        (app.palette.error, app.palette.background, Modifier::empty())
+    );
+
+    // Footer: text-only mode switch, active mint bold, inactive muted, close muted.
+    let bar_y = app.hits.pane_close_rects[0].0.y;
+    let bar_x = app.hits.pane_rects[0].x;
+    let bar_text = display_cells(term.backend().buffer(), bar_x, 120, bar_y);
+    assert!(
+        bar_text.contains(" 聊天   终端    ×"),
+        "wide Chinese footer must use text-only switch: {bar_text:?}"
+    );
+    assert!(!bar_text.contains('[') && !bar_text.contains(']') && !bar_text.contains('│'));
+    let find_mode = |app: &AppState, mode: data::PaneViewMode| {
+        app.hits
+            .pane_mode_toggle_rects
+            .iter()
+            .find(|(_, _, m)| *m == mode)
+            .unwrap()
+            .0
+    };
+    let chat_rect = find_mode(&app, data::PaneViewMode::Chat);
+    let tui_rect = find_mode(&app, data::PaneViewMode::Terminal);
+    assert_eq!(
+        cell_style(&term, chat_rect.x + 1, chat_rect.y),
+        (app.palette.primary, app.palette.pane_active, Modifier::BOLD)
+    );
+    assert_eq!(
+        cell_style(&term, tui_rect.x + 1, tui_rect.y),
+        (
+            app.palette.muted,
+            app.palette.pane_active,
+            Modifier::empty()
+        )
+    );
+    let close = app.hits.pane_close_rects[0].0;
+    assert_eq!(close.width, 3);
+    assert_eq!(
+        cell_style(&term, close.x + 1, close.y),
+        (
+            app.palette.muted,
+            app.palette.pane_active,
+            Modifier::empty()
+        )
+    );
+
+    // Plain cell moves update coordinates without redrawing.
+    let hit = app.hits.chat_composer_hits[0].clone();
+    app.dirty = false;
+    move_to(&mut app, hit.text_x + 1, hit.inner.y);
+    assert_eq!(app.hovered_cell, Some((hit.text_x + 1, hit.inner.y)));
+    assert!(!app.dirty, "plain composer hover must not request a redraw");
+
+    // Entering Stop hover tints only the padded clickable area and requests one redraw.
+    app.dirty = false;
+    move_to(&mut app, stop.x, stop.y);
+    assert_eq!(app.hovered_cell, Some((stop.x, stop.y)));
+    assert!(app.dirty, "entering Stop hover must request a redraw");
+    draw(&mut term, &mut app);
+    let (hover_fg, hover_bg, hover_mod) = cell_style(&term, stop.x + 1, stop.y);
+    assert_ne!(hover_bg, app.palette.background);
+    assert_ne!(hover_bg, app.palette.error);
+    assert_eq!(
+        (hover_fg, hover_mod),
+        (app.palette.error, Modifier::empty())
+    );
+    let mut hx = stop.x;
+    while hx < stop.right() {
+        let sym = term.backend().buffer()[(hx, stop.y)].symbol();
+        assert_eq!(
+            cell_style(&term, hx, stop.y).1,
+            hover_bg,
+            "padded stop cell {hx} should share hover tint"
+        );
+        hx = hx.saturating_add(unicode_width::UnicodeWidthStr::width(sym).max(1) as u16);
+    }
+
+    // Moving within the same hover target does not schedule another redraw.
+    app.dirty = false;
+    move_to(&mut app, stop.right() - 1, stop.y);
+    assert_eq!(app.hovered_cell, Some((stop.right() - 1, stop.y)));
+    assert!(!app.dirty, "intra-target hover movement must not redraw");
+
+    // Leaving Stop is hover-relevant: redraw and restore the canvas background.
+    app.dirty = false;
+    move_to(&mut app, hit.text_x + 1, hit.inner.y);
+    assert!(app.dirty, "leaving Stop hover must request a redraw");
+    draw(&mut term, &mut app);
+    assert_eq!(
+        cell_style(&term, stop.x + 1, stop.y),
+        (app.palette.error, app.palette.background, Modifier::empty())
+    );
+
+    // Clicking the padded left edge of Stop interrupts the running turn.
+    let click_effects = click(&mut app, stop.x, stop.y);
+    assert!(click_effects
+        .iter()
+        .any(|e| matches!(e, Effect::InterruptSession { .. })));
+    assert!(!app.panes[0].chat_sending);
+    draw(&mut term, &mut app);
+
+    // Close is muted red only on hover; its 3-cell hit geometry stays fixed.
+    let close = app.hits.pane_close_rects[0].0;
+    app.dirty = false;
+    move_to(&mut app, close.x + 1, close.y);
+    assert!(app.dirty);
+    draw(&mut term, &mut app);
+    assert_eq!(cell_style(&term, close.x + 1, close.y).0, app.palette.error);
+    app.dirty = false;
+    move_to(&mut app, close.x, close.y);
+    assert!(!app.dirty, "moving within close hit rect must not redraw");
+    app.dirty = false;
+    move_to(&mut app, bar_x + 4, close.y);
+    assert!(
+        app.dirty,
+        "leaving close must restore muted color via redraw"
+    );
+    draw(&mut term, &mut app);
+    assert_eq!(cell_style(&term, close.x + 1, close.y).0, app.palette.muted);
+
+    // Real clicks on both mode rects switch active/inactive styling.
+    let tui_rect = find_mode(&app, data::PaneViewMode::Terminal);
+    click(&mut app, tui_rect.x + 1, tui_rect.y);
+    assert!(app.panes[0].is_terminal_view());
+    draw(&mut term, &mut app);
+    let chat_rect = find_mode(&app, data::PaneViewMode::Chat);
+    let tui_rect = find_mode(&app, data::PaneViewMode::Terminal);
+    assert_eq!(
+        cell_style(&term, tui_rect.x + 1, tui_rect.y),
+        (app.palette.primary, app.palette.pane_active, Modifier::BOLD)
+    );
+    assert_eq!(
+        cell_style(&term, chat_rect.x + 1, chat_rect.y),
+        (
+            app.palette.muted,
+            app.palette.pane_active,
+            Modifier::empty()
+        )
+    );
+    click(&mut app, chat_rect.x + 1, chat_rect.y);
+    assert!(app.panes[0].is_chat_view());
+    draw(&mut term, &mut app);
+
+    // Clicking close still closes the only pane.
+    let close = app.hits.pane_close_rects[0].0;
+    click(&mut app, close.x + 1, close.y);
+    assert!(app.panes.is_empty());
+    draw(&mut term, &mut app);
+    assert!(app.hits.pane_mode_toggle_rects.is_empty());
+    assert!(app.hits.pane_close_rects.is_empty());
+}
+
+#[test]
+fn design_a_narrow_footer_fallback_is_bracketless_and_clickable() {
+    use crate::app::state::BaseFocus;
+    use crate::core::i18n::UiLang;
+    use ratatui::style::Modifier;
+    use unicode_width::UnicodeWidthStr;
+
+    let move_to = |app: &mut AppState, x: u16, y: u16| {
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+    };
+    let click = |app: &mut AppState, x: u16, y: u16| {
+        app.update(Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }))
+    };
+
+    for (lang, target_tui, target_chat) in [
+        (UiLang::Zh, " 终端 ", " 聊天 "),
+        (UiLang::En, " TUI ", " Chat "),
+    ] {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.lang = lang;
+        app.sidebar_visible = false;
+        let key = "claude:demo-login";
+        app.open_single_pane(key, false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.base_focus = BaseFocus::Pane(0);
+        let mut term = Terminal::new(TestBackend::new(25, 12)).unwrap();
+        let draw = |term: &mut Terminal<TestBackend>, app: &mut AppState| {
+            term.draw(|f| {
+                ui::render(f, app);
+            })
+            .unwrap();
+        };
+        draw(&mut term, &mut app);
+
+        assert_eq!(app.hits.pane_mode_toggle_rects.len(), 1);
+        let (single_rect, _, target) = app.hits.pane_mode_toggle_rects[0];
+        assert_eq!(target, data::PaneViewMode::Terminal);
+        assert_eq!(single_rect.width as usize, target_tui.width());
+        assert_eq!(single_rect.height, 1);
+        let bar_y = app.hits.pane_close_rects[0].0.y;
+        let bar_text = display_cells(term.backend().buffer(), 0, 25, bar_y);
+        assert!(
+            bar_text.contains(target_tui),
+            "narrow {lang:?} footer should show target label: {bar_text:?}"
+        );
+        assert!(
+            bar_text.contains(&format!("{target_tui}  ×"))
+                || bar_text.contains(&format!("{target_tui}   ×")),
+            "narrow footer needs separation before close: {bar_text:?}"
+        );
+        assert!(
+            !bar_text.contains('[') && !bar_text.contains(']') && !bar_text.contains('│'),
+            "narrow fallback must be text-only: {bar_text:?}"
+        );
+        let cell = &term.backend().buffer()[(single_rect.x + 1, bar_y)];
+        assert_eq!(cell.fg, app.palette.muted);
+        assert!(!cell.modifier.contains(Modifier::BOLD));
+
+        click(&mut app, single_rect.x + 1, bar_y);
+        assert!(app.panes[0].is_terminal_view());
+        draw(&mut term, &mut app);
+        assert_eq!(app.hits.pane_mode_toggle_rects.len(), 1);
+        let (single_rect, _, target) = app.hits.pane_mode_toggle_rects[0];
+        assert_eq!(target, data::PaneViewMode::Chat);
+        assert_eq!(single_rect.width as usize, target_chat.width());
+        let bar_y = app.hits.pane_close_rects[0].0.y;
+        let bar_text = display_cells(term.backend().buffer(), 0, 25, bar_y);
+        assert!(bar_text.contains(target_chat), "{bar_text:?}");
+        assert!(!bar_text.contains('[') && !bar_text.contains(']') && !bar_text.contains('│'));
+
+        // Narrow close keeps the 3-cell hit area and hover tint behavior.
+        let close = app.hits.pane_close_rects[0].0;
+        assert_eq!(close.width, 3);
+        app.dirty = false;
+        move_to(&mut app, close.x + 1, close.y);
+        assert!(app.dirty);
+        draw(&mut term, &mut app);
+        assert_eq!(
+            term.backend().buffer()[(close.x + 1, close.y)].fg,
+            app.palette.error
+        );
+        click(&mut app, single_rect.x + 1, bar_y);
+        assert!(app.panes[0].is_chat_view());
+    }
+}
+
+#[test]
+fn design_a_mode_footer_preserves_coco_and_shell_exceptions() {
+    use crate::core::i18n::UiLang;
+
+    // Shell panes stay pure terminals: no mode switch, close remains hoverable.
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    app.lang = UiLang::Zh;
+    app.sidebar_visible = false;
+    app.panes.clear();
+    app.active_pane_idx = 0;
+    app.update(Action::HostedCreated {
+        key: "shell:design-a".into(),
+        pending_key: None,
+        tmux_name: "corral-shell-design-a".into(),
+        runtime: "shell".into(),
+        cwd: "/tmp".into(),
+        as_split: true,
+    });
+    let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    assert!(app.panes.iter().any(|p| p.session_key == "shell:design-a"));
+    assert!(app.hits.pane_mode_toggle_rects.is_empty());
+    assert_eq!(app.hits.pane_close_rects.len(), 1);
+    let close = app.hits.pane_close_rects[0].0;
+    app.dirty = false;
+    app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: close.x + 1,
+        row: close.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(app.dirty);
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    assert_eq!(
+        term.backend().buffer()[(close.x + 1, close.y)].fg,
+        app.palette.error
+    );
+
+    // Coco pure chat surface has neither pane footer mode switch nor pane close chrome.
+    let mut coco_app = make_demo_app();
+    coco_app.is_demo = false;
+    coco_app.lang = UiLang::Zh;
+    coco_app.coco = crate::app::state::CocoUiState::demo();
+    coco_app.coco.active = true;
+    let mut coco_term = Terminal::new(TestBackend::new(60, 16)).unwrap();
+    coco_term
+        .draw(|f| {
+            ui::render(f, &mut coco_app);
+        })
+        .unwrap();
+    assert!(coco_app.hits.pane_mode_toggle_rects.is_empty());
+    assert!(coco_app.hits.pane_close_rects.is_empty());
+    assert!(coco_app.hits.chat_stop_rects.is_empty());
+}
+
+#[test]
+fn design_a_chinese_chat_stop_bar_svg_preview_export() {
+    use crate::app::state::{BaseFocus, ChatFocus};
+    use crate::core::i18n::UiLang;
+
+    let out_dir = match std::env::var("CORRAL_TOAST_PREVIEW_DIR") {
+        Ok(d) if !d.is_empty() => std::path::PathBuf::from(d),
+        _ => return,
+    };
+    std::fs::create_dir_all(&out_dir).unwrap();
+    for (theme_name, pal) in [("dark", Palette::dark()), ("light", Palette::light())] {
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.read_only = false;
+        app.palette = pal;
+        app.lang = UiLang::Zh;
+        let key = "claude:demo-login";
+        app.open_single_pane(key, false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.panes[0].tmux_name = Some("corral-claude-preview".into());
+        if let Some(s) = app.data.sessions.get_mut(key) {
+            s.title = "排查登录态并发刷新".into();
+            s.live = true;
+            s.hosted_tmux_name = Some("corral-claude-preview".into());
+            s.dot = data::AttentionDot::Working;
+        }
+        app.conversations.insert(
+            key.into(),
+            vec![
+                data::ConversationMessage {
+                    role: "user".into(),
+                    text: "帮我排查登录页在并发刷新时偶发退回首页的问题，先定位根因，再给修复方案。"
+                        .into(),
+                    timestamp: Some("10:24".into()),
+                    ..Default::default()
+                },
+                data::ConversationMessage {
+                    role: "assistant".into(),
+                    text: "根因是会话恢复与页面初始化会互相覆盖 token。\n\n我准备把初始化收敛为单飞请求，并让并发 refresh 复用同一个 Promise：\n\n- 登录态只初始化一次\n- 并发刷新共享结果\n- 失败时保留手动重试入口\n\n现在正在补齐并发回归测试。"
+                        .into(),
+                    timestamp: Some("10:25".into()),
+                    ..Default::default()
+                },
+                data::ConversationMessage {
+                    role: "user".into(),
+                    text: "好的，补上并发回归测试，也检查一下退出登录后的缓存清理。"
+                        .into(),
+                    timestamp: Some("10:26".into()),
+                    ..Default::default()
+                },
+            ],
+        );
+        app.panes[0].chat_sending = true;
+        app.panes[0].chat_working_status = Some("正在补充并发回归测试…".into());
+        app.panes[0].chat_focus = ChatFocus::Composer;
+        app.base_focus = BaseFocus::Pane(0);
+        app.chat_drafts
+            .entry(key.into())
+            .or_default()
+            .set_text_end("顺便检查退出登录后的缓存清理".into());
+
+        let mut term = Terminal::new(TestBackend::new(124, 30)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        assert!(!app.hits.chat_stop_rects.is_empty());
+        let bar_y = app.hits.pane_close_rects[0].0.y;
+        let bar_x = app.hits.pane_rects[0].x;
+        let bar_text = display_cells(term.backend().buffer(), bar_x, 124, bar_y);
+        assert!(bar_text.contains(" 聊天   终端    ×"), "{bar_text:?}");
+        let svg = render_buffer_to_svg(term.backend().buffer(), 124, 30, &app.palette);
+        assert!(svg.starts_with("<svg "));
+        std::fs::write(
+            out_dir.join(format!("design_a_chat_stop_bar_{theme_name}_zh.svg")),
+            svg,
+        )
+        .unwrap();
+    }
 }
 
 #[test]
@@ -1438,7 +2203,7 @@ fn chat_composer_mouse_click_moves_cursor_across_layouts_and_preserves_prioritie
     click_at(&mut app, hit.text_x + 2, hit.inner.y);
     assert_eq!(app.chat_drafts[key].cursor_byte, expected_byte);
 
-    // 6. Active [ Stop ] button keeps hit priority; clicking to its left moves cursor
+    // 6. Active Stop button keeps hit priority; clicking to its left moves cursor
     app.panes[0].chat_sending = true;
     app.chat_drafts
         .entry(key.into())

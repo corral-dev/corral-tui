@@ -23,6 +23,9 @@ pub fn handle_coco_memory_rpc(
     params: &Value,
     ctx: Option<&RpcContext>,
 ) -> Value {
+    if !corral_core::coco_frontoffice::coco_enabled() {
+        return err_response(req_id, "feature_disabled", "Coco is disabled in Settings.");
+    }
     match method {
         "coco.memory.list" => {
             let kind = match params
@@ -239,4 +242,30 @@ fn rpc_actor(ctx: Option<&RpcContext>) -> String {
         }
     })
     .unwrap_or_else(|| "rpc-client".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RestoreCocoEnv(Option<std::ffi::OsString>);
+
+    impl Drop for RestoreCocoEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("CORRAL_COCO_ENABLED", v),
+                None => std::env::remove_var("CORRAL_COCO_ENABLED"),
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_coco_gates_memory_list() {
+        let _guard = RestoreCocoEnv(std::env::var_os("CORRAL_COCO_ENABLED"));
+        std::env::set_var("CORRAL_COCO_ENABLED", "0");
+
+        let resp = handle_coco_memory_rpc(json!(1), "coco.memory.list", &json!({}), None);
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["e"]["code"], "feature_disabled");
+    }
 }

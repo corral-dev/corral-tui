@@ -29,6 +29,8 @@ pub fn handles_coco_timeline_method(method: &str) -> bool {
             | "coco.mutes.list"
             | "coco.mutes.add"
             | "coco.mutes.remove"
+            | "coco.settings.get"
+            | "coco.settings.set"
     )
 }
 
@@ -38,6 +40,12 @@ pub fn handle_coco_timeline_rpc(
     params: &Value,
     ctx: Option<&RpcContext>,
 ) -> Value {
+    if !matches!(method, "coco.settings.get" | "coco.settings.set")
+        && !corral_core::coco_frontoffice::coco_enabled()
+    {
+        return err_response(req_id, "feature_disabled", "Coco is disabled in Settings.");
+    }
+
     let thread_id = params
         .get("thread_id")
         .and_then(Value::as_str)
@@ -329,6 +337,8 @@ pub fn handle_coco_timeline_rpc(
             let window_minutes = params.get("window_minutes").and_then(Value::as_i64);
             let watch_session_key = params.get("watch_session_key").and_then(Value::as_str);
             let watch_cwd_contains = params.get("watch_cwd_contains").and_then(Value::as_str);
+            let action_cwd = params.get("cwd").and_then(Value::as_str);
+            let action_runtime = params.get("runtime").and_then(Value::as_str);
             let actor = rpc_actor(ctx);
             let mut tl = match CocoTimelineStore::open_default() {
                 Ok(s) => s,
@@ -343,6 +353,8 @@ pub fn handle_coco_timeline_rpc(
                 window_minutes,
                 watch_session_key,
                 watch_cwd_contains,
+                action_cwd,
+                action_runtime,
                 dedupe_key: None,
                 actor: &actor,
             }) {
@@ -457,6 +469,43 @@ pub fn handle_coco_timeline_rpc(
                 Err(e) => err_response(req_id, "internal_error", &e.to_string()),
             }
         }
+        "coco.settings.get" => {
+            let settings = corral_core::coco_frontoffice::load_coco_settings();
+            ok_response(
+                req_id,
+                json!({
+                    "enabled": corral_core::coco_frontoffice::coco_enabled(),
+                    "model": settings.model,
+                    "frontoffice_available": corral_core::coco_frontoffice::frontoffice_available(),
+                }),
+            )
+        }
+        "coco.settings.set" => {
+            let Some(enabled) = params.get("enabled").and_then(Value::as_bool) else {
+                return err_response(
+                    req_id,
+                    "usage_error",
+                    "missing required bool param: enabled",
+                );
+            };
+            let settings = match corral_core::coco_frontoffice::set_coco_enabled(enabled) {
+                Ok(s) => s,
+                Err(e) => return err_response(req_id, "internal_error", &e.to_string()),
+            };
+            if let Some(c) = ctx {
+                c.hub.broadcast_capabilities_changed(
+                    crate::plugin_rpc::global_plugin_rpc_manager().capabilities_plugins(),
+                );
+            }
+            ok_response(
+                req_id,
+                json!({
+                    "enabled": settings.enabled,
+                    "model": settings.model,
+                    "frontoffice_available": corral_core::coco_frontoffice::frontoffice_available(),
+                }),
+            )
+        }
         _ => err_response(req_id, "not_found", &format!("unknown method: {method}")),
     }
 }
@@ -545,4 +594,39 @@ fn rpc_actor(ctx: Option<&RpcContext>) -> String {
         }
     })
     .unwrap_or_else(|| "rpc-client".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RestoreCocoEnv(Option<std::ffi::OsString>);
+
+    impl Drop for RestoreCocoEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("CORRAL_COCO_ENABLED", v),
+                None => std::env::remove_var("CORRAL_COCO_ENABLED"),
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_coco_gates_timeline_and_jobs_but_allows_settings_get() {
+        let _guard = RestoreCocoEnv(std::env::var_os("CORRAL_COCO_ENABLED"));
+        std::env::set_var("CORRAL_COCO_ENABLED", "0");
+
+        for method in ["coco.thread.events", "coco.thread.status", "coco.jobs.list"] {
+            let resp = handle_coco_timeline_rpc(json!(1), method, &json!({}), None);
+            assert_eq!(resp["ok"], false, "expected failure for {method}");
+            assert_eq!(
+                resp["e"]["code"], "feature_disabled",
+                "expected feature_disabled for {method}"
+            );
+        }
+
+        let settings = handle_coco_timeline_rpc(json!(2), "coco.settings.get", &json!({}), None);
+        assert_eq!(settings["ok"], true);
+        assert_eq!(settings["d"]["enabled"], false);
+    }
 }

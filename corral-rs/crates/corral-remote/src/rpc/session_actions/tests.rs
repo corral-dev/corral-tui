@@ -224,6 +224,31 @@ fn cursor_clone_session_dir_duplicates_and_updates_meta() {
 
 #[test]
 fn coco_main_interrupt_and_mark_read_and_messages_work() {
+    let prev = std::env::var_os("CORRAL_COCO_ENABLED");
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("CORRAL_COCO_ENABLED", v),
+                None => std::env::remove_var("CORRAL_COCO_ENABLED"),
+            }
+        }
+    }
+    let _guard = RestoreEnv(prev);
+
+    // Disabled by default -> returns feature_disabled
+    std::env::set_var("CORRAL_COCO_ENABLED", "0");
+    let disabled = handle_session_action_rpc(
+        json!(9),
+        "session.interrupt",
+        &json!({ "key": "coco:main" }),
+        None,
+    );
+    assert_eq!(disabled["ok"], false);
+    assert_eq!(disabled["e"]["code"], "feature_disabled");
+
+    // Enabled -> interrupt and markRead succeed
+    std::env::set_var("CORRAL_COCO_ENABLED", "1");
     let cancel = corral_core::coco_frontoffice::CocoTurnRegistry::global()
         .begin(corral_core::coco_timeline::DEFAULT_THREAD_ID);
     let resp = handle_session_action_rpc(

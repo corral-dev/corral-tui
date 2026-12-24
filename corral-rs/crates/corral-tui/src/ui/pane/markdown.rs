@@ -9,22 +9,9 @@ pub(super) fn format_hhmm(ts_epoch: f64) -> Option<String> {
     Some(dt.format("%H:%M").to_string())
 }
 
-pub(super) fn summarize_tool_group(tools: &[ToolCallItem], lang: UiLang) -> (String, bool, bool) {
-    let mut any_error = false;
-    let mut any_running = false;
-    for t in tools {
-        if t.status == "error" || t.status == "failed" {
-            any_error = true;
-        }
-        if t.status == "running" {
-            any_running = true;
-        }
-    }
-    (
-        lang.chat_tool_steps_label(tools.len()),
-        any_error,
-        any_running,
-    )
+pub(super) fn summarize_tool_group(tools: &[ToolCallItem], lang: UiLang) -> (String, bool) {
+    let any_running = tools.iter().any(|t| t.status == "running");
+    (lang.chat_tool_steps_label(tools.len()), any_running)
 }
 
 fn render_turn_fold_divider(
@@ -97,6 +84,7 @@ pub(super) fn build_chat_lines(
     selected_tool_group: Option<usize>,
     selected_turn_fold: Option<usize>,
     is_working: bool,
+    is_tool_working: bool,
     pal: &Palette,
     lang: UiLang,
     mut img_ctx: Option<&mut MarkdownImageCtx<'_>>,
@@ -179,7 +167,8 @@ pub(super) fn build_chat_lines(
 
     let flush_tools = |pending: &mut Vec<ToolCallItem>,
                        out: &mut Vec<Line<'static>>,
-                       groups: &mut Vec<ChatToolGroup>| {
+                       groups: &mut Vec<ChatToolGroup>,
+                       is_trailing_active: bool| {
         if pending.is_empty() {
             return;
         }
@@ -189,7 +178,8 @@ pub(super) fn build_chat_lines(
         }
         let group_idx = groups.len();
         let line_idx = out.len();
-        let (summary, any_err, any_run) = summarize_tool_group(&tools, lang);
+        let (summary, any_run) = summarize_tool_group(&tools, lang);
+        let show_spinner = is_tool_working && (any_run || is_trailing_active);
         let is_selected = selected_tool_group == Some(group_idx);
         let bg = if is_selected {
             pal.chat_capsule_active_bg
@@ -209,14 +199,7 @@ pub(super) fn build_chat_lines(
             .fg(if is_selected { pal.primary } else { pal.dim })
             .bg(bg);
         let pad_st = Style::default().fg(label_fg).bg(bg);
-        let prefix = if any_err {
-            Some((
-                "⚠ ",
-                Style::default()
-                    .fg(if is_selected { pal.primary } else { pal.muted })
-                    .bg(bg),
-            ))
-        } else if any_run {
+        let prefix = if show_spinner {
             Some((
                 "⠋ ",
                 Style::default()
@@ -225,7 +208,8 @@ pub(super) fn build_chat_lines(
                     } else {
                         pal.success
                     })
-                    .bg(bg),
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
             ))
         } else {
             None
@@ -235,6 +219,7 @@ pub(super) fn build_chat_lines(
         let chevron_w = chevron_str.width();
         let max_summary_w = col_w.saturating_sub(2 + prefix_w + chevron_w);
         let mut pill_spans = vec![Span::raw(" ".repeat(pad_left))];
+        let mut spinner_col = None;
         if max_summary_w == 0 {
             let fallback = truncate_ellipsis(&format!(" {summary} "), col_w);
             pill_spans.push(Span::styled(fallback, label_st));
@@ -242,6 +227,7 @@ pub(super) fn build_chat_lines(
             let clipped_summary = truncate_ellipsis(&summary, max_summary_w);
             pill_spans.push(Span::styled(" ".to_string(), pad_st));
             if let Some((sym, sym_st)) = prefix {
+                spinner_col = Some(pad_left + 1);
                 pill_spans.push(Span::styled(sym.to_string(), sym_st));
             }
             pill_spans.push(Span::styled(clipped_summary, label_st));
@@ -254,6 +240,7 @@ pub(super) fn build_chat_lines(
             line_start: line_idx,
             line_end: line_idx,
             tools,
+            spinner_col,
         });
     };
 
@@ -274,7 +261,7 @@ pub(super) fn build_chat_lines(
                 };
                 if need_ts {
                     if let Some(hhmm) = format_hhmm(ts) {
-                        flush_tools(pending_tools, out, tool_groups);
+                        flush_tools(pending_tools, out, tool_groups, false);
                         let lw = hhmm.width();
                         let left = pad_left + col_w.saturating_sub(lw) / 2;
                         out.push(Line::from(vec![
@@ -291,7 +278,7 @@ pub(super) fn build_chat_lines(
 
         if m.role == "user" {
             let group_count = tool_groups.len();
-            flush_tools(pending_tools, out, tool_groups);
+            flush_tools(pending_tools, out, tool_groups, false);
             *previous_was_user_bubble &= tool_groups.len() == group_count;
             let normalized = corral_core::chat_projection::normalize_chat_line_endings(&m.text);
             let (images, body) =
@@ -370,7 +357,7 @@ pub(super) fn build_chat_lines(
             let body = normalized_asst.trim();
             if !body.is_empty() {
                 let group_count = tool_groups.len();
-                flush_tools(pending_tools, out, tool_groups);
+                flush_tools(pending_tools, out, tool_groups, false);
                 *previous_was_user_bubble &= tool_groups.len() == group_count;
                 let start = out.len();
                 render_chat_markdown_into(
@@ -421,6 +408,15 @@ pub(super) fn build_chat_lines(
 
     let last_turn_idx = turn_ranges.len().saturating_sub(1);
     let stream_body = streaming_text.trim();
+    let last_persisted_asst = if unconfirmed_opts.is_empty() {
+        crate::app::chat_stream::current_reply(messages)
+    } else {
+        None
+    };
+    let stream_is_dup = !stream_body.is_empty()
+        && last_persisted_asst
+            .is_some_and(|la| crate::app::chat_stream::is_already_persisted(stream_body, la));
+    let has_trailing_stream = !stream_body.is_empty() && !stream_is_dup;
     for (t_idx, (t_start, t_end)) in turn_ranges.into_iter().enumerate() {
         let slice = &ordered[t_start..t_end];
         let is_trailing_turn = t_idx == last_turn_idx;
@@ -474,7 +470,7 @@ pub(super) fn build_chat_lines(
                         &mut previous_was_user_bubble,
                     );
                 }
-                flush_tools(&mut pending_tools, &mut out, &mut tool_groups);
+                flush_tools(&mut pending_tools, &mut out, &mut tool_groups, false);
 
                 // Emit time separator before the fold header when needed.
                 if let Some(ts) = proc_slice
@@ -537,7 +533,7 @@ pub(super) fn build_chat_lines(
                             &mut previous_was_user_bubble,
                         );
                     }
-                    flush_tools(&mut pending_tools, &mut out, &mut tool_groups);
+                    flush_tools(&mut pending_tools, &mut out, &mut tool_groups, false);
                     let collapse_fold_idx = turn_folds.len();
                     let collapse_line_idx = out.len();
                     let is_collapse_selected = selected_turn_fold == Some(collapse_fold_idx);
@@ -571,7 +567,12 @@ pub(super) fn build_chat_lines(
                         &mut previous_was_user_bubble,
                     );
                 }
-                flush_tools(&mut pending_tools, &mut out, &mut tool_groups);
+                flush_tools(
+                    &mut pending_tools,
+                    &mut out,
+                    &mut tool_groups,
+                    is_trailing_turn && !has_trailing_stream,
+                );
                 continue;
             }
         }
@@ -588,18 +589,15 @@ pub(super) fn build_chat_lines(
                 &mut previous_was_user_bubble,
             );
         }
-        flush_tools(&mut pending_tools, &mut out, &mut tool_groups);
+        flush_tools(
+            &mut pending_tools,
+            &mut out,
+            &mut tool_groups,
+            is_trailing_turn && !has_trailing_stream,
+        );
     }
 
-    let last_persisted_asst = if unconfirmed_opts.is_empty() {
-        crate::app::chat_stream::current_reply(messages)
-    } else {
-        None
-    };
-    let stream_is_dup = !stream_body.is_empty()
-        && last_persisted_asst
-            .is_some_and(|la| crate::app::chat_stream::is_already_persisted(stream_body, la));
-    if !stream_body.is_empty() && !stream_is_dup {
+    if has_trailing_stream {
         let stabilized = crate::app::chat_stream::stabilize_streaming_markdown(stream_body);
         let before_len = out.len();
         render_chat_markdown_into(
@@ -729,6 +727,7 @@ pub(super) struct MarkdownImageCtx<'a> {
     pub cache: &'a mut chat_image::ChatImageCache,
     pub blocks: &'a mut Vec<ChatImageBlock>,
     pub allow_enqueue: bool,
+    pub lang: UiLang,
 }
 
 fn emit_markdown_image_ref(
@@ -798,22 +797,49 @@ fn emit_markdown_image_ref(
             }
             let line_end = out.len().saturating_sub(1);
             let caption_line = out.len();
-            let dims = format!("  {}×{}", rendered.src_w, rendered.src_h);
-            let expand_hint = "  ⤢";
-            let max_name_w = body_w
-                .saturating_sub(2 + dims.len() + expand_hint.width())
-                .max(4);
+            let row_w = rendered.cols.max(36).min(body_w);
+            let compact = row_w < 46;
+            let full_chip = format!(" ⤢ {} ", ctx.lang.chat_image_fullscreen_btn(compact));
+            let open_chip = rendered
+                .open_path
+                .is_some()
+                .then(|| format!(" ↗ {} ", ctx.lang.chat_image_open_system_btn(compact)));
+            let full_chip_w = full_chip.width();
+            let open_chip_w = open_chip.as_ref().map_or(0, |s| s.width());
+            let chips_w = full_chip_w
+                + if open_chip.is_some() {
+                    1 + open_chip_w
+                } else {
+                    0
+                };
+            let max_name_w = row_w.saturating_sub(2 + chips_w + 2).max(4);
             let clipped_name = truncate_ellipsis(&label, max_name_w);
-            let cap_spans = vec![
+            let left_text = format!("▸ {clipped_name}");
+            let left_w = left_text.width();
+            let gap_w = row_w.saturating_sub(left_w + chips_w).max(2);
+            let mut cap_spans = vec![
                 Span::raw(indent.clone()),
-                Span::styled(format!("▸ {clipped_name}{dims}"), muted_style),
-                Span::styled(expand_hint.to_string(), Style::default().fg(pal.dim)),
+                Span::styled(left_text, muted_style),
+                Span::raw(" ".repeat(gap_w)),
+                Span::styled(full_chip, Style::default().fg(pal.soft).bg(pal.surface)),
             ];
+            let mut system_open_col_range = None;
+            if let Some(chip2) = open_chip {
+                cap_spans.push(Span::raw(" "));
+                let start_col = pad_left + left_w + gap_w + full_chip_w + 1;
+                let end_col = start_col + open_chip_w;
+                cap_spans.push(Span::styled(
+                    chip2,
+                    Style::default().fg(pal.muted).bg(pal.chat_capsule_bg),
+                ));
+                system_open_col_range = Some((start_col, end_col));
+            }
             out.push(Line::from(cap_spans));
             ctx.blocks.push(ChatImageBlock {
                 line_start,
                 line_end,
                 caption_line,
+                system_open_col_range,
                 target: chat_image::ChatImageViewerTarget {
                     session_key: ctx.session_key.to_string(),
                     session_cwd: ctx.session_cwd.to_string(),

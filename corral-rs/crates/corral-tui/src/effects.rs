@@ -1641,12 +1641,30 @@ pub(crate) fn execute_effects(
                     });
                 }
             }
+            Effect::SetCocoEnabled(enabled) => {
+                if !app.is_demo && !app.read_only {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = corral_core::coco_frontoffice::set_coco_enabled(enabled);
+                    });
+                }
+            }
             Effect::LoadCocoState => {
                 if app.is_demo {
                     continue;
                 }
                 let tx_c = tx.clone();
                 tokio::task::spawn_blocking(move || {
+                    let coco_enabled = corral_core::coco_frontoffice::coco_enabled();
+                    if !coco_enabled {
+                        let _ = tx_c.send(Action::CocoSnapshotLoaded {
+                            coco_enabled: false,
+                            summary: corral_core::coco_frontoffice::CocoSummarySnapshot::default(),
+                            messages: Vec::new(),
+                            latest_proactive_seq: None,
+                            latest_proactive_text: None,
+                        });
+                        return;
+                    }
                     let coco_dir = corral_core::paths::coco_workspace_dir();
                     let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
                     let is_working =
@@ -1671,6 +1689,7 @@ pub(crate) fn execute_effects(
                             .map(|ev| (Some(ev.seq), Some(ev.text)))
                             .unwrap_or((None, None));
                     let _ = tx_c.send(Action::CocoSnapshotLoaded {
+                        coco_enabled: true,
                         summary,
                         messages,
                         latest_proactive_seq,

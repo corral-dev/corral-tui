@@ -256,6 +256,7 @@ pub fn render_coco_surface(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 cache: &mut app.chat_images,
                 blocks: &mut coco_img_blocks,
                 allow_enqueue: !app.dragging_resizer,
+                lang,
             };
             render_markdown_into(
                 &m.text,
@@ -349,6 +350,20 @@ pub fn render_coco_surface(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 ),
                 b.target.clone(),
             ));
+            if b.caption_line >= offset && b.caption_line < vis_end {
+                if let (Some((s, e)), Some(ref path)) =
+                    (b.system_open_col_range, &b.target.open_path)
+                {
+                    let chip_x = col_x.saturating_add(s as u16);
+                    let chip_end = col_x.saturating_add(e as u16).min(right_edge);
+                    if chip_end > chip_x {
+                        let cap_y = transcript_y.saturating_add((b.caption_line - offset) as u16);
+                        app.hits
+                            .chat_image_open_rects
+                            .push((Rect::new(chip_x, cap_y, chip_end - chip_x, 1), path.clone()));
+                    }
+                }
+            }
         }
     }
 

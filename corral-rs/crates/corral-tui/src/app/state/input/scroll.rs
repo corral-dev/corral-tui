@@ -76,17 +76,26 @@ impl AppState {
                 return true;
             }
         }
-        for &(r, pane_idx) in &self.hits.hud_rects {
+        for i in 0..self.hits.hud_rects.len() {
+            let (r, pane_idx) = self.hits.hud_rects[i];
             if hit(r, x, y) {
+                if !self.panes.get(pane_idx).is_some_and(|p| p.hud_expanded) {
+                    continue;
+                }
+                let limit = self
+                    .hits
+                    .hud_scroll_limits
+                    .iter()
+                    .find_map(|&(idx, max)| (idx == pane_idx).then_some(max))
+                    .unwrap_or(0);
                 if let Some(p) = self.panes.get_mut(pane_idx) {
-                    if p.hud_expanded {
-                        p.hud_scroll = if up {
-                            p.hud_scroll.saturating_add(1)
-                        } else {
-                            p.hud_scroll.saturating_sub(1)
-                        };
-                        return true;
-                    }
+                    let current = p.hud_scroll.min(limit);
+                    p.hud_scroll = if up {
+                        current.saturating_add(1).min(limit)
+                    } else {
+                        current.saturating_sub(1)
+                    };
+                    return true;
                 }
             }
         }

@@ -3,7 +3,7 @@
 //! floating `Your prompts` HUD.
 
 use crate::app::state::{
-    chat_scrollbar_thumb_bounds, expanded_turns_signature, normalize_selection, AppState,
+    chat_scrollbar_thumb_bounds, expanded_turns_signature, hit, normalize_selection, AppState,
     BaseFocus, ChatComposerHit, ChatComposerRowHit, ChatFocus, ChatImageBlock, ChatScrollbarHit,
     ChatToolGroup, ChatTurnFold, HitRegions,
 };
@@ -20,9 +20,7 @@ use chrono::{Local, TimeZone};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
-};
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -41,6 +39,21 @@ use question::*;
 
 /// Canonical human-prompt classification shared with `corral-remote`.
 pub use corral_core::prompts::{is_human_user_prompt, is_injected_user_prompt};
+
+/// Cadence (ms) shared by the `Working…` footer spinner and active `N steps` capsules.
+pub const CHAT_SPINNER_FRAME_MS: u128 = 120;
+
+pub fn chat_spinner_frame_at(now_ms: u128) -> &'static str {
+    let tick = (now_ms / CHAT_SPINNER_FRAME_MS) as usize;
+    SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
+}
+
+pub fn chat_spinner_frame() -> &'static str {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    chat_spinner_frame_at(now_ms)
+}
 
 pub fn render_right_area(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let pal = app.palette;
@@ -355,8 +368,8 @@ fn composer_row_hits_map_cjk_combining_newlines_and_prefix() {
     assert_eq!(hit.byte_offset_at(2 + prefix.len() as u16 + 1, 1), Some(1)); // 'i'
     assert_eq!(hit.byte_offset_at(2 + prefix.len() as u16 + 2, 1), Some(2)); // end
 
-    // Stop button reserved blank final row maps to draft end (field_w=13 > 7+5 keeps [Stop])
-    let layout = ChatComposerLayout::new("abcdef", 6, 0, 13, Some(" [Stop]".into()), 3);
+    // Stop button reserved blank final row maps to draft end (field_w=14 > 8+5 keeps padded Stop)
+    let layout = ChatComposerLayout::new("abcdef", 6, 0, 14, Some(" ■ Stop ".into()), 3);
     assert_eq!(layout.lines.len(), layout.row_hits.len());
     assert_eq!(layout.lines.last().map(String::as_str), Some(""));
     assert_eq!(layout.row_hits.last().map(|r| r.end_byte), Some(6));
@@ -480,7 +493,7 @@ fn render_single_pane(
                     || app.lookup_session(&session_key_owned).is_some_and(|s| {
                         s.live && s.hosted_tmux_name.is_some() && s.dot == AttentionDot::Working
                     })));
-        let stop = is_running.then(|| format!(" [{}]", app.lang.chat_stop_btn()));
+        let stop = is_running.then(|| format!(" {} ", app.lang.chat_stop_btn()));
         Some(ChatComposerLayout::new(
             &draft_text,
             cursor_byte,
@@ -665,6 +678,7 @@ fn render_single_pane(
                         || (s.live
                             && s.hosted_tmux_name.is_some()
                             && s.dot == AttentionDot::Working)));
+            let is_tool_working = is_working_for_fold || (s.live && s.dot == AttentionDot::Working);
             let opt_sig =
                 crate::app::state::optimistic_msgs_signature(&app.panes[idx].chat_optimistic_msgs);
             let stream_hash =
@@ -679,6 +693,7 @@ fn render_single_pane(
                 || app.panes[idx].chat_cache_expanded_sig != exp_sig
                 || app.panes[idx].chat_cache_selected_fold != sel_fold
                 || app.panes[idx].chat_cache_is_working != is_working_for_fold
+                || app.panes[idx].chat_cache_is_tool_working != is_tool_working
                 || app.panes[idx].chat_cache_optimistic_sig != opt_sig
                 || app.panes[idx].chat_cache_streaming_hash != stream_hash
                 || app.panes[idx].chat_cache_image_gen != img_gen
@@ -701,6 +716,7 @@ fn render_single_pane(
                     cache: &mut app.chat_images,
                     blocks: &mut image_blocks,
                     allow_enqueue: allow_img_enqueue,
+                    lang: app.lang,
                 };
                 let (chat_lines, anchors, tool_groups, turn_folds) = build_chat_lines(
                     &s,
@@ -714,6 +730,7 @@ fn render_single_pane(
                     sel_tool,
                     sel_fold,
                     is_working_for_fold,
+                    is_tool_working,
                     &pal,
                     app.lang,
                     Some(&mut img_ctx),
@@ -753,6 +770,7 @@ fn render_single_pane(
                 pane.chat_cache_expanded_sig = exp_sig;
                 pane.chat_cache_selected_fold = pane.chat_selected_turn_fold;
                 pane.chat_cache_is_working = is_working_for_fold;
+                pane.chat_cache_is_tool_working = is_tool_working;
                 pane.chat_cache_optimistic_sig = opt_sig;
                 pane.chat_cache_streaming_hash = stream_hash;
                 pane.chat_cache_image_gen = img_gen;
@@ -883,9 +901,42 @@ fn render_single_pane(
             }
 
             // Register clickable hit regions for visible collapsed tool capsules
+            // and animate active step spinners in sync with `Working…` without rebuilding the cache.
+            let spinner_frame = chat_spinner_frame();
+            let selected_tool_group = app.panes[idx].chat_selected_tool_group;
+            let content_right = content_rect.x.saturating_add(content_rect.width);
             for (gi, g) in app.panes[idx].chat_tool_groups.iter().enumerate() {
                 if g.line_start >= offset && g.line_start < offset + view_h {
                     let y = content_rect.y + (g.line_start - offset) as u16;
+                    if let Some(sp_col) = g.spinner_col {
+                        let sx = content_rect.x.saturating_add(sp_col as u16);
+                        if sx < content_right {
+                            let row_i = (g.line_start - offset) as u16;
+                            let cell_selected = norm_sel.is_some_and(|(r0, c0, r1, c1)| {
+                                row_i >= r0
+                                    && row_i <= r1
+                                    && (row_i > r0 || sp_col >= c0 as usize)
+                                    && (row_i < r1 || sp_col <= c1 as usize)
+                            });
+                            let is_sel = selected_tool_group == Some(gi);
+                            let fg = if is_sel { pal.primary } else { pal.success };
+                            let bg = if cell_selected {
+                                pal.selection_bg
+                            } else if is_sel {
+                                pal.chat_capsule_active_bg
+                            } else {
+                                pal.chat_capsule_bg
+                            };
+                            draw_str(
+                                buf,
+                                sx,
+                                y,
+                                sx.saturating_add(1),
+                                spinner_frame,
+                                CellStyle::bold(fg, bg),
+                            );
+                        }
+                    }
                     app.hits.chat_tool_capsule_rects.push((
                         Rect::new(col_x, y, (col_w as u16).min(content_rect.width), 1),
                         idx,
@@ -904,7 +955,9 @@ fn render_single_pane(
                     ));
                 }
             }
-            // Register clickable hit regions for visible inline Markdown images (open full-screen viewer)
+            // Register clickable hit regions for visible inline Markdown images.
+            // Default click on image/caption opens full-screen Modal::ImageViewer;
+            // clicking the inline "Open original" chip launches the system viewer directly.
             let vis_end = offset + view_h;
             for b in &app.panes[idx].chat_image_blocks {
                 let b_end = b.caption_line.max(b.line_end);
@@ -919,6 +972,21 @@ fn render_single_pane(
                     Rect::new(col_x, y, (col_w as u16).min(content_rect.width), h),
                     b.target.clone(),
                 ));
+                if b.caption_line >= offset && b.caption_line < vis_end {
+                    if let (Some((s, e)), Some(ref path)) =
+                        (b.system_open_col_range, &b.target.open_path)
+                    {
+                        let chip_x = content_rect.x.saturating_add(s as u16);
+                        let chip_end = content_rect.x.saturating_add(e as u16).min(content_right);
+                        if chip_end > chip_x {
+                            let cap_y = content_rect.y + (b.caption_line - offset) as u16;
+                            app.hits.chat_image_open_rects.push((
+                                Rect::new(chip_x, cap_y, chip_end - chip_x, 1),
+                                path.clone(),
+                            ));
+                        }
+                    }
+                }
             }
 
             // Render blank breathing gap (when working) and `[↓ Latest]` inside `content_rect`,
@@ -1046,12 +1114,6 @@ fn render_single_pane(
                     }
                 }
                 if show_working && status_right > col_x + 3 {
-                    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-                    let tick = (std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis())
-                        / 120) as usize;
-                    let sp = frames[tick % frames.len()];
                     let status = app.panes[idx]
                         .chat_working_status
                         .as_deref()
@@ -1063,7 +1125,7 @@ fn render_single_pane(
                         col_x,
                         sy,
                         status_right,
-                        &format!(" {sp} "),
+                        &format!(" {spinner_frame} "),
                         CellStyle::bold(pal.success, pal.background),
                     );
                     draw_str(
@@ -1255,6 +1317,7 @@ fn render_single_pane(
                         app.lang,
                         &mut app.hits,
                         idx,
+                        app.hovered_cell,
                     );
                 }
             }
@@ -1288,9 +1351,12 @@ fn render_single_pane(
     let close_btn = " × ";
     let close_w = 3u16;
     let close_x = bar_rect.x + bar_rect.width.saturating_sub(close_w);
-    app.hits
-        .pane_close_rects
-        .push((Rect::new(close_x, bar_rect.y, close_w, 1), idx));
+    let close_rect = Rect::new(close_x, bar_rect.y, close_w, 1);
+    let close_hovered = app.modals.is_empty()
+        && app
+            .hovered_cell
+            .is_some_and(|(hx, hy)| hit(close_rect, hx, hy));
+    app.hits.pane_close_rects.push((close_rect, idx));
 
     let buf = frame.buffer_mut();
     let by = bar_rect.y;
@@ -1306,63 +1372,59 @@ fn render_single_pane(
         let tui_lbl = app.lang.tui_mode_label();
         let seg_chat = format!(" {chat_lbl} ");
         let seg_tui = format!(" {tui_lbl} ");
-        let seg_total_w = 1 + seg_chat.width() + 1 + seg_tui.width() + 1; // `[ Chat │ TUI ]` (close_btn has leading space)
+        // ` Chat   TUI ` + two separating columns before close; same width as the old framed switch.
+        let multi_w = seg_chat.width() + 1 + seg_tui.width() + 2;
         let single_target = if cur_mode == PaneViewMode::Chat {
             PaneViewMode::Terminal
         } else {
             PaneViewMode::Chat
         };
-        let single_lbl = if single_target == PaneViewMode::Terminal {
-            format!("[ {tui_lbl} ]")
+        let single_seg = if single_target == PaneViewMode::Terminal {
+            format!(" {tui_lbl} ")
         } else {
-            format!("[ {chat_lbl} ]")
+            format!(" {chat_lbl} ")
         };
+        let single_total_w = single_seg.width() + 2;
 
-        if usable_w >= seg_total_w + 10 {
-            let tx = right_edge_x.saturating_sub(seg_total_w as u16);
-            let mut x = tx;
-            let frame_st = CellStyle::plain(pal.dim, bar_bg);
-            let muted_st = CellStyle::plain(pal.muted, bar_bg);
+        if usable_w >= multi_w + 10 {
+            let tx = right_edge_x.saturating_sub(multi_w as u16);
             let active_st = CellStyle::bold(pal.primary, bar_bg);
-            x = draw_str(buf, x, by, right_edge_x, "[", frame_st);
-            let chat_x0 = x;
+            let muted_st = CellStyle::plain(pal.muted, bar_bg);
+            let chat_w = seg_chat.width() as u16;
             let chat_st = if cur_mode == PaneViewMode::Chat {
                 active_st
             } else {
                 muted_st
             };
-            x = draw_str(buf, x, by, right_edge_x, &seg_chat, chat_st);
-            let chat_w = x.saturating_sub(chat_x0);
+            draw_str(buf, tx, by, right_edge_x, &seg_chat, chat_st);
             app.hits.pane_mode_toggle_rects.push((
-                Rect::new(chat_x0, by, chat_w, 1),
+                Rect::new(tx, by, chat_w, 1),
                 idx,
                 PaneViewMode::Chat,
             ));
-            x = draw_str(buf, x, by, right_edge_x, "│", frame_st);
-            let tui_x0 = x;
+            let tui_x0 = tx.saturating_add(chat_w).saturating_add(1);
+            let tui_w = seg_tui.width() as u16;
             let tui_st = if cur_mode == PaneViewMode::Terminal {
                 active_st
             } else {
                 muted_st
             };
-            x = draw_str(buf, x, by, right_edge_x, &seg_tui, tui_st);
-            let tui_w = x.saturating_sub(tui_x0);
+            draw_str(buf, tui_x0, by, right_edge_x, &seg_tui, tui_st);
             app.hits.pane_mode_toggle_rects.push((
                 Rect::new(tui_x0, by, tui_w, 1),
                 idx,
                 PaneViewMode::Terminal,
             ));
-            draw_str(buf, x, by, right_edge_x, "]", frame_st);
             right_edge_x = tx;
-        } else if usable_w >= single_lbl.width() + 8 {
-            let sw = single_lbl.width() as u16;
-            let tx = right_edge_x.saturating_sub(sw);
+        } else if usable_w >= single_total_w + 8 {
+            let sw = single_seg.width() as u16;
+            let tx = right_edge_x.saturating_sub(sw).saturating_sub(2);
             draw_str(
                 buf,
                 tx,
                 by,
                 right_edge_x,
-                &single_lbl,
+                &single_seg,
                 CellStyle::plain(pal.muted, bar_bg),
             );
             app.hits
@@ -1457,6 +1519,6 @@ fn render_single_pane(
         by,
         bar_right,
         close_btn,
-        CellStyle::plain(if is_active_pane { pal.soft } else { pal.muted }, bar_bg),
+        CellStyle::plain(if close_hovered { pal.error } else { pal.muted }, bar_bg),
     );
 }

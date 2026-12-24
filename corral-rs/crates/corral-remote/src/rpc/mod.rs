@@ -628,6 +628,7 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         "session_create_receipts": true,
         "chat_streaming": true,
         "quotas": has_quotas,
+        "coco_enabled": corral_core::coco_frontoffice::coco_enabled(),
         "plugin_management": true,
         "session_model_switch": true,
         "pq_v3": true,
@@ -1289,6 +1290,20 @@ mod tests {
             assert_eq!(caps[key], true, "missing capability {key}");
         }
         assert_eq!(caps["planes"], json!(["control", "data"]));
+        assert!(caps["coco_enabled"].is_boolean());
+        let settings_resp = dispatch_rpc_with_context(
+            &json!({ "id": 12, "m": "coco.settings.get", "p": {} }),
+            "1.0.18",
+            Some(&ctx),
+        );
+        assert_eq!(settings_resp["ok"], true);
+        assert!(settings_resp["d"]["enabled"].is_boolean());
+        let bad_set = dispatch_rpc_with_context(
+            &json!({ "id": 13, "m": "coco.settings.set", "p": {} }),
+            "1.0.18",
+            Some(&ctx),
+        );
+        assert_eq!(bad_set["ok"], false);
         let tok = d["data_bind"].as_str().unwrap();
         assert!(consume_data_bind_token(tok, [0x44u8; 32]));
         assert!(!consume_data_bind_token(tok, [0x44u8; 32]));

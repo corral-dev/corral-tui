@@ -617,12 +617,16 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
             )
         })
         .collect();
-    if only_coco && corral_core::coco_frontoffice::frontoffice_available() {
-        items.retain(|v| {
-            v.get("key").and_then(Value::as_str)
-                != Some(corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY)
-        });
-        items.insert(0, coco_main_wire_payload());
+    if only_coco {
+        if !corral_core::coco_frontoffice::coco_enabled() {
+            items.clear();
+        } else if corral_core::coco_frontoffice::frontoffice_available() {
+            items.retain(|v| {
+                v.get("key").and_then(Value::as_str)
+                    != Some(corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY)
+            });
+            items.insert(0, coco_main_wire_payload());
+        }
     }
     let aliases = corral_core::scanner::resolve_hosted_aliases_with(&snap, &hosted);
 

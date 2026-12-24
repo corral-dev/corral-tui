@@ -107,6 +107,13 @@ pub fn run_sleep_consolidation_in_dir(
     force: bool,
     cfg: &SleepConsolidationConfig,
 ) -> SleepConsolidationReport {
+    if !corral_core::coco_frontoffice::coco_enabled() {
+        return SleepConsolidationReport {
+            ran: false,
+            blocked_reason: Some("coco_disabled".to_string()),
+            ..Default::default()
+        };
+    }
     let disable_sleep = std::env::var("CORRAL_COCO_DISABLE_SLEEP_CONSOLIDATION")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let disable_llm = std::env::var("CORRAL_COCO_DISABLE_TIER1_LLM")
@@ -309,12 +316,29 @@ where
                     continue;
                 }
             };
-            let is_open = tl
-                .get_matter(item.matter_id.trim())
-                .ok()
-                .flatten()
-                .is_some_and(|m| matches!(m.status.as_str(), "open" | "snoozed"));
-            if !is_open {
+            let Some(matter) = tl.get_matter(item.matter_id.trim()).ok().flatten() else {
+                continue;
+            };
+            if !matches!(matter.status.as_str(), "open" | "snoozed") {
+                continue;
+            }
+            // Never let offline consolidation silently cancel or close executable scheduled jobs.
+            if matter.kind == "scheduled_job" {
+                report
+                    .skipped_errors
+                    .push(format!("scheduled_job_protected:{}", matter.matter_id));
+                continue;
+            }
+            // Protect future reminders/commitments from silent dismissal unless the user
+            // explicitly asked to cancel/stop/delete them in this event batch.
+            if status == "dismissed"
+                && matter.due_at_ms.is_some_and(|due| due > now_ms)
+                && !user_explicitly_canceled_reminder(&events)
+            {
+                report.skipped_errors.push(format!(
+                    "future_matter_dismiss_protected:{}",
+                    matter.matter_id
+                ));
                 continue;
             }
             if tl
@@ -407,6 +431,8 @@ where
                         window_minutes: None,
                         watch_session_key: None,
                         watch_cwd_contains: None,
+                        action_cwd: None,
+                        action_runtime: None,
                         dedupe_key: Some(&dedupe_key),
                         actor: "coco-sleep",
                     },
@@ -462,6 +488,8 @@ fn build_consolidation_prompt(
          - Never invent reminders, deadlines, or commitments the user did not explicitly state or agree to.\n\
          - Only set `pinned: true` for core identity (`kind: \"profile\"`).\n\
          - Only close open matters when the user clearly indicated they were handled or dismissed.\n\
+         - NEVER close or dismiss `scheduled_job` matters.\n\
+         - NEVER dismiss a future reminder or commitment unless the user explicitly asked to cancel, stop, or delete it.\n\
          - Only add mutes when the user clearly asked not to bring up a topic.\n\
          - Match the user's language in `content` and `rolling_summary` (keep `rolling_summary` <= 400 chars).\n\
          Output ONLY valid JSON:\n\
@@ -574,6 +602,32 @@ fn parse_consolidation_response(raw: &str) -> Result<RawConsolidationResponse, S
         .map_err(|e| format!("invalid_json: {e}"))
 }
 
+fn user_explicitly_canceled_reminder(events: &[corral_core::coco_timeline::CocoEvent]) -> bool {
+    let zh = [
+        "取消",
+        "删掉",
+        "删除",
+        "不用提醒",
+        "别提醒",
+        "停掉",
+        "停止提醒",
+        "作废",
+    ];
+    let en = [
+        "cancel",
+        "delete",
+        "remove reminder",
+        "stop reminding",
+        "don't remind",
+        "do not remind",
+        "dismiss",
+    ];
+    events.iter().filter(|ev| ev.role == "user").any(|ev| {
+        let lower = ev.text.to_ascii_lowercase();
+        zh.iter().any(|m| ev.text.contains(m)) || en.iter().any(|m| lower.contains(m))
+    })
+}
+
 fn normalize_key(raw: &str) -> String {
     let out: String = raw
         .chars()
@@ -660,6 +714,8 @@ mod tests {
                     window_minutes: None,
                     watch_session_key: None,
                     watch_cwd_contains: None,
+                    action_cwd: None,
+                    action_runtime: None,
                     dedupe_key: None,
                     actor: "coco",
                 },
@@ -841,6 +897,96 @@ mod tests {
         assert_eq!(r_noop.consolidated_to_seq, ev.seq);
         assert_eq!(r_noop.memories_upserted, 0);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sleep_consolidation_protects_scheduled_jobs_and_future_reminders() {
+        let dir = temp_dir("protect-matters");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let t0: i64 = 1_750_000_000_000;
+        let sched = tl
+            .add_matter_at(
+                NewCocoMatter {
+                    thread_id: DEFAULT_THREAD_ID,
+                    kind: "scheduled_job",
+                    title: "Auto continue",
+                    body: "send continue",
+                    due_at_ms: Some(t0 + 600_000),
+                    window_minutes: None,
+                    watch_session_key: None,
+                    watch_cwd_contains: None,
+                    action_cwd: None,
+                    action_runtime: None,
+                    dedupe_key: None,
+                    actor: "coco",
+                },
+                t0 - 10_000,
+            )
+            .unwrap();
+        let rem = tl
+            .add_matter_at(
+                NewCocoMatter {
+                    thread_id: DEFAULT_THREAD_ID,
+                    kind: "reminder",
+                    title: "Confirm result at 17:05",
+                    body: "watcher log",
+                    due_at_ms: Some(t0 + 1_200_000),
+                    window_minutes: None,
+                    watch_session_key: None,
+                    watch_cwd_contains: None,
+                    action_cwd: None,
+                    action_runtime: None,
+                    dedupe_key: None,
+                    actor: "coco",
+                },
+                t0 - 10_000,
+            )
+            .unwrap();
+        let _ev = tl
+            .append_event_at(
+                NewCocoEvent {
+                    thread_id: DEFAULT_THREAD_ID,
+                    command_id: None,
+                    kind: "user_message",
+                    visibility: "user",
+                    role: "user",
+                    text: "既然确定时间了，就改成定时触发吧。",
+                    payload_json: None,
+                    source_loop_id: None,
+                    source_job_id: None,
+                    source_turn_id: None,
+                    actor: "user",
+                },
+                t0,
+            )
+            .unwrap();
+        let snap = SidebarSnapshot {
+            version: 1,
+            order: Vec::new(),
+            sessions: std::collections::BTreeMap::new(),
+        };
+        let cfg = SleepConsolidationConfig::default();
+        let resp = serde_json::json!({
+            "action": "consolidate",
+            "complete_matters": [
+                {"matter_id": sched.matter_id, "status": "dismissed", "reason": "stale"},
+                {"matter_id": rem.matter_id, "status": "dismissed", "reason": "watcher stopped"}
+            ]
+        })
+        .to_string();
+        let report = run_sleep_consolidation_with_llm(&dir, &snap, t0 + 1_000, true, &cfg, |_| {
+            Some(resp.clone())
+        });
+        assert_eq!(report.matters_completed, 0);
+        assert_eq!(
+            tl.get_matter(&sched.matter_id).unwrap().unwrap().status,
+            "open"
+        );
+        assert_eq!(
+            tl.get_matter(&rem.matter_id).unwrap().unwrap().status,
+            "open"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

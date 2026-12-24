@@ -370,6 +370,14 @@ pub(crate) async fn run_event_loop(
                                 .lookup_session(&p.session_key)
                                 .is_some_and(|s| s.live && s.dot == data::AttentionDot::Working))
                 }));
+        let has_tool_spinner_anim = app.window_focused
+            && (app.panes.iter().any(|p| {
+                p.is_chat_view() && p.chat_tool_groups.iter().any(|g| g.spinner_col.is_some())
+            }) || matches!(
+                app.top_modal(),
+                Some(app::modal::Modal::ToolActivity { tools, .. })
+                    if tools.iter().any(|t| t.status == "running")
+            ));
         // Use elapsed wall/monotonic seconds, not a relative sleep reset by
         // every terminal event. Only run this timer while the panel is active.
         let next_update_second = match (&app.update_panel, app.update_panel_visible) {
@@ -391,8 +399,8 @@ pub(crate) async fn run_event_loop(
                 tokio::time::sleep(app::state::SIDEBAR_ANIM_TICK).await;
             } else if has_hud_anim {
                 tokio::time::sleep(Duration::from_millis(80)).await;
-            } else if has_chat_stream_anim {
-                tokio::time::sleep(Duration::from_millis(140)).await;
+            } else if has_chat_stream_anim || has_tool_spinner_anim {
+                tokio::time::sleep(Duration::from_millis(120)).await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -960,6 +968,8 @@ pub(crate) async fn run_event_loop(
                 if has_chat_stream_anim {
                     app.dirty = true;
                     spawn_open_pane_freshness_check(app, &action_tx);
+                } else if has_tool_spinner_anim {
+                    app.dirty = true;
                 }
                 if has_sidebar_anim || has_notif_anim {
                     app.dirty = true;

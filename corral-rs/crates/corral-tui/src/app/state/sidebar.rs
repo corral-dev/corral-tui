@@ -76,7 +76,6 @@ pub(crate) fn sidebar_row_anim_keys(rows: &[SidebarRow]) -> Vec<String> {
                 current_smart = Some(section_id.clone());
                 format!("smart.header:{section_id}")
             }
-            SidebarRow::SmartShowMore { section_id, .. } => format!("smart.more:{section_id}"),
             SidebarRow::Divider => {
                 let next = rows[i + 1..]
                     .iter()
@@ -353,11 +352,17 @@ impl AppState {
     }
 
     pub fn shows_coco_pinned(&self) -> bool {
+        if !self.coco_enabled {
+            return false;
+        }
         let q = self.filter_query.trim().to_ascii_lowercase();
         q.is_empty() || "coco".contains(&q)
     }
 
     pub fn open_coco(&mut self, effects: &mut Vec<Effect>) {
+        if !self.coco_enabled {
+            return;
+        }
         self.coco.active = true;
         self.coco.chat_focus = ChatFocus::Composer;
         self.coco.summary.unread = false;
@@ -916,7 +921,6 @@ impl AppState {
     fn rebuild_smart_rows(&mut self, prev_key: Option<String>, suppress_anim: bool) {
         use corral_core::smartlist::{
             project_smart_sections, SmartCandidate, SmartProjectionState, SmartSectionLabels,
-            SMART_GROUP_PREVIEW_LIMIT,
         };
 
         let has_scope = !self.runtime_filters.is_empty() || !self.project_filters.is_empty();
@@ -967,7 +971,6 @@ impl AppState {
             group_order: &mut self.smart_group_order,
             member_order: &mut self.smart_member_order,
             section_collapsed: &mut self.smart_section_collapsed,
-            expanded_full_groups: &mut self.smart_expanded_full_groups,
         };
         let sections = project_smart_sections(
             self.smart_snapshot.as_ref(),
@@ -1067,36 +1070,17 @@ impl AppState {
             });
 
             if !sec.collapsed {
-                if sec.display_count > 0 {
+                if count > 0 {
                     rows.push(SidebarRow::Spacer);
                 }
-                for (idx, key) in sec.keys.iter().take(sec.display_count).enumerate() {
-                    let stripe = (sec.display_count - 1 - idx) % 2 == 1;
+                for (idx, key) in sec.keys.iter().enumerate() {
+                    let stripe = (count - 1 - idx) % 2 == 1;
                     rows.push(SidebarRow::SessionCard {
                         session_key: key.clone(),
                         in_group: None,
                         is_last_member: false,
                         stripe,
                         title_match_indices: Vec::new(),
-                    });
-                }
-                if sec.is_smart_group && !has_scope && count > SMART_GROUP_PREVIEW_LIMIT {
-                    let hidden_dot = if sec.show_all {
-                        AttentionDot::None
-                    } else {
-                        sec.keys.iter().skip(sec.display_count).fold(
-                            AttentionDot::None,
-                            |acc, k| match self.lookup_session(k) {
-                                Some(s) => acc.merge_rollup(s.dot),
-                                None => acc,
-                            },
-                        )
-                    };
-                    rows.push(SidebarRow::SmartShowMore {
-                        section_id: sec.id.clone(),
-                        hidden_count: count - SMART_GROUP_PREVIEW_LIMIT,
-                        expanded: sec.show_all,
-                        status_dot: hidden_dot,
                     });
                 }
             }
