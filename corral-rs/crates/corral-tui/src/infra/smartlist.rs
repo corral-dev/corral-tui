@@ -11,7 +11,7 @@ pub use corral_core::smartlist::{
 };
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
@@ -97,7 +97,17 @@ fn resolve_corral_bin() -> String {
             }
         }
     }
-    "corral".to_string()
+    #[cfg(windows)]
+    {
+        if let Some(found) = corral_core::shell_env::which("corral.exe") {
+            return found.to_string_lossy().to_string();
+        }
+        String::new()
+    }
+    #[cfg(not(windows))]
+    {
+        "corral".to_string()
+    }
 }
 
 struct RunningSession {
@@ -167,7 +177,14 @@ impl RunningSession {
 
 /// Manages the lifecycle of a lazy `corral-smartlist --rpc-stdio` child process for TUI.
 pub struct SmartListClient {
+    inner: Arc<SmartListClientInner>,
+}
+
+struct SmartListClientInner {
     session: Mutex<Option<Arc<RunningSession>>>,
+    wanted_active: AtomicBool,
+    generation: AtomicU64,
+    unexpected_exits: AtomicU64,
 }
 
 impl Default for SmartListClient {
@@ -179,13 +196,21 @@ impl Default for SmartListClient {
 impl SmartListClient {
     pub fn new() -> Self {
         Self {
-            session: Mutex::new(None),
+            inner: Arc::new(SmartListClientInner {
+                session: Mutex::new(None),
+                wanted_active: AtomicBool::new(false),
+                generation: AtomicU64::new(0),
+                unexpected_exits: AtomicU64::new(0),
+            }),
         }
     }
 
     /// Starts (or reuses) the plugin stdio RPC process and subscribes to `smartlist.watch`.
     pub fn activate(&self, tx: UnboundedSender<Action>) -> Result<(), String> {
-        let session = self.ensure_session(tx)?;
+        self.inner.wanted_active.store(true, Ordering::SeqCst);
+        self.inner.unexpected_exits.store(0, Ordering::SeqCst);
+        let gen = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let session = self.inner.ensure_session(tx, gen)?;
         session.send_request("smartlist.watch", serde_json::json!({}), true)?;
         Ok(())
     }
@@ -197,7 +222,8 @@ impl SmartListClient {
         force: bool,
         readonly: bool,
     ) -> Result<(), String> {
-        let session = self.ensure_session(tx)?;
+        let gen = self.inner.generation.load(Ordering::SeqCst);
+        let session = self.inner.ensure_session(tx, gen)?;
         session.send_request(
             "smartlist.refresh",
             serde_json::json!({ "force": force, "async": true }),
@@ -208,13 +234,21 @@ impl SmartListClient {
 
     /// Unwatches and terminates any running smartlist plugin process.
     pub fn deactivate(&self) {
-        let taken = self.session.lock().ok().and_then(|mut g| g.take());
+        self.inner.wanted_active.store(false, Ordering::SeqCst);
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        let taken = self.inner.session.lock().ok().and_then(|mut g| g.take());
         if let Some(sess) = taken {
             sess.stop();
         }
     }
+}
 
-    fn ensure_session(&self, tx: UnboundedSender<Action>) -> Result<Arc<RunningSession>, String> {
+impl SmartListClientInner {
+    fn ensure_session(
+        self: &Arc<Self>,
+        tx: UnboundedSender<Action>,
+        gen: u64,
+    ) -> Result<Arc<RunningSession>, String> {
         let mut guard = self
             .session
             .lock()
@@ -240,15 +274,24 @@ impl SmartListClient {
             ));
         }
 
-        let mut cmd = Command::new(&entrypoint);
+        let mut cmd = corral_core::plugins::build_plugin_command(&entry)
+            .map_err(|e| format!("failed to prepare smartlist plugin: {e}"))?;
         if entry.rpc_args.is_empty() {
             cmd.arg("--rpc-stdio");
         } else {
             cmd.args(&entry.rpc_args);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
         corral_core::shell_env::apply_to_command(&mut cmd);
-        cmd.env("CORRAL_BIN", resolve_corral_bin())
-            .env("CORRAL_PLUGIN_NAME", &plugin_name)
+        let corral_bin = resolve_corral_bin();
+        if !corral_bin.is_empty() {
+            cmd.env("CORRAL_BIN", corral_bin);
+        }
+        cmd.env("CORRAL_PLUGIN_NAME", &plugin_name)
             .env("CORRAL_PLUGIN_DIR", &entry.plugin_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -268,6 +311,7 @@ impl SmartListClient {
 
         let stopping = Arc::new(AtomicBool::new(false));
         let stopping_bg = stopping.clone();
+        let inner_bg = Arc::clone(self);
         std::thread::Builder::new()
             .name("corral-tui-smartlist-rpc".to_string())
             .spawn(move || {
@@ -281,6 +325,9 @@ impl SmartListClient {
                         continue;
                     }
                     if let Some(action) = parse_rpc_frame(trimmed) {
+                        if matches!(action, Action::SmartListSnapshot { .. }) {
+                            inner_bg.unexpected_exits.store(0, Ordering::SeqCst);
+                        }
                         if tx.send(action).is_err() {
                             break;
                         }
@@ -290,6 +337,36 @@ impl SmartListClient {
                     let _ = tx.send(Action::SmartListError(
                         "smartlist plugin exited unexpectedly".to_string(),
                     ));
+                    if inner_bg.wanted_active.load(Ordering::SeqCst)
+                        && inner_bg.generation.load(Ordering::SeqCst) == gen
+                    {
+                        let attempt = inner_bg.unexpected_exits.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt <= 3 {
+                            let delay = match attempt {
+                                1 => std::time::Duration::from_millis(500),
+                                2 => std::time::Duration::from_secs(2),
+                                _ => std::time::Duration::from_secs(5),
+                            };
+                            let inner_retry = Arc::clone(&inner_bg);
+                            let _ = std::thread::Builder::new()
+                                .name("corral-tui-smartlist-rewatch".to_string())
+                                .spawn(move || {
+                                    std::thread::sleep(delay);
+                                    if !inner_retry.wanted_active.load(Ordering::SeqCst)
+                                        || inner_retry.generation.load(Ordering::SeqCst) != gen
+                                    {
+                                        return;
+                                    }
+                                    if let Ok(sess) = inner_retry.ensure_session(tx, gen) {
+                                        let _ = sess.send_request(
+                                            "smartlist.watch",
+                                            serde_json::json!({}),
+                                            true,
+                                        );
+                                    }
+                                });
+                        }
+                    }
                 }
             })
             .map_err(|e| format!("failed spawning smartlist reader thread: {e}"))?;

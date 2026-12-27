@@ -2553,6 +2553,174 @@ class SmartlistReviewRegressionsTests(unittest.TestCase):
             self.assertEqual(r2.model, "pi")
             self.assertEqual(attempts, ["pi"])
 
+    def test_dynamic_working_set_scales_with_activity_and_retires_prior_wave(self) -> None:
+        now = self.clock.now
+
+        # 1. Quiet day: 4 sessions across 18h are all retained (no forced trimming).
+        quiet = [
+            _sess("pi:q0", title="Quiet active", mtime=now - 600, live=True, attention="working"),
+            _sess("pi:q1", title="Quiet 1.5h", mtime=now - 5400),
+            _sess("pi:q2", title="Quiet 3h", mtime=now - 3 * 3600),
+            _sess("pi:q3", title="Quiet 18h", mtime=now - 18 * 3600),
+        ]
+        active_quiet, _ = ingest.normalize_and_filter_sessions(quiet, now=now)
+        self.assertEqual([s["key"] for s in active_quiet], ["pi:q0", "pi:q1", "pi:q2", "pi:q3"])
+
+        # 2. Busy afternoon after 10h sleep gap: current wave (10 sessions) retires yesterday's finished wave (20 sessions).
+        today_wave = [
+            _sess(f"pi:t{i}", title=f"Today task {i}", mtime=now - (i + 1) * 600, project="Corral")
+            for i in range(10)
+        ]
+        yesterday_wave = [
+            _sess(f"pi:y{i}", title=f"Yesterday task {i}", mtime=now - (14 * 3600 + i * 600), project="Corral")
+            for i in range(20)
+        ]
+        active_busy, _ = ingest.normalize_and_filter_sessions(today_wave + yesterday_wave, now=now)
+        busy_keys = {s["key"] for s in active_busy}
+        self.assertTrue({f"pi:t{i}" for i in range(10)}.issubset(busy_keys))
+        self.assertFalse(any(k.startswith("pi:y") for k in busy_keys))
+
+        # 3. Morning resumption (17h idle, 0 new sessions): prior wave's tail stays visible for resumption.
+        morning_now = now + 17 * 3600
+        active_morning, _ = ingest.normalize_and_filter_sessions(today_wave, now=morning_now)
+        self.assertEqual(len(active_morning), 10)
+
+        # 4. Early ramp-up (3 new sessions after 10h gap < min wave threshold 6): preserves recent prior wave tail.
+        ramp_now = now + 10 * 3600
+        new_three = [
+            _sess(f"pi:n{i}", title=f"Morning start {i}", mtime=ramp_now - (i + 1) * 600, live=True)
+            for i in range(3)
+        ]
+        active_ramp, _ = ingest.normalize_and_filter_sessions(new_three + today_wave, now=ramp_now)
+        ramp_keys = {s["key"] for s in active_ramp}
+        self.assertTrue({"pi:n0", "pi:n1", "pi:n2"}.issubset(ramp_keys))
+        self.assertTrue(any(k.startswith("pi:t") for k in ramp_keys))
+
+        # 5. Open-loop exemption + safety cap: working/waiting/unread never dropped even with 55 open-loop items.
+        open_loop_burst = [
+            _sess(
+                f"pi:ol{i}",
+                title=f"Open loop {i}",
+                mtime=now - (i + 1) * 60,
+                live=(i % 3 != 2),
+                attention=("working" if i % 3 == 0 else ("waiting" if i % 3 == 1 else "unread")),
+            )
+            for i in range(55)
+        ]
+        active_open, _ = ingest.normalize_and_filter_sessions(open_loop_burst, now=now)
+        self.assertEqual(len(active_open), 55)
+        self.assertEqual(ingest.DEFAULT_MAX_ACTIVE_SESSIONS, 48)
+
+        # 6. Idle-host 14d fallback caps at DEFAULT_FALLBACK_MAX_ACTIVE_SESSIONS (15) and trims stale waves.
+        weekend_idle = [
+            _sess(f"pi:w{i}", title=f"Weekend task {i}", mtime=now - (48 * 3600 + i * 300), project="Corral")
+            for i in range(40)
+        ]
+        active_fallback, _ = ingest.normalize_and_filter_sessions(weekend_idle, now=now)
+        self.assertLessEqual(len(active_fallback), ingest.DEFAULT_FALLBACK_MAX_ACTIVE_SESSIONS)
+        self.assertEqual(ingest.DEFAULT_FALLBACK_MAX_ACTIVE_SESSIONS, 15)
+
+    def test_dynamic_activation_double_threshold_hysteresis_prevents_boundary_flicker(self) -> None:
+        now = self.clock.now
+        # Construct 26 tight finished sessions: around rank 22..25 scores sit in the [0.20, 0.28) hysteresis band.
+        raw = [
+            _sess(f"pi:h{i:02d}", title=f"Burst item {i}", mtime=now - (i + 1) * 60, project="Corral")
+            for i in range(28)
+        ]
+        fresh_active, _ = ingest.normalize_and_filter_sessions(raw, now=now, previously_active_keys=None)
+        fresh_keys = {s["key"] for s in fresh_active}
+        # Rank 23: 2^(-23/12) * ~0.996 = ~0.264 -> below enter (0.28), above exit (0.20).
+        self.assertNotIn("pi:h23", fresh_keys)
+        # When already in the active working set, hysteresis keeps pi:h23 until it drops below exit (0.20).
+        held_active, _ = ingest.normalize_and_filter_sessions(
+            raw,
+            now=now,
+            previously_active_keys=fresh_keys | {"pi:h23", "pi:h27"},
+        )
+        held_keys = {s["key"] for s in held_active}
+        self.assertIn("pi:h23", held_keys)
+        # Rank 27: 2^(-27/12) = ~0.210 -> still >= 0.20, push it past 2h rel_age so score drops < 0.20.
+        raw_aged = list(raw)
+        raw_aged[-1] = _sess("pi:h27", title="Burst item 27", mtime=now - 3 * 3600, project="Corral")
+        after_drop, _ = ingest.normalize_and_filter_sessions(
+            raw_aged,
+            now=now,
+            previously_active_keys=held_keys,
+        )
+        self.assertNotIn("pi:h27", {s["key"] for s in after_drop})
+
+    def test_empty_live_placeholder_expires_after_15_minutes(self) -> None:
+        now = self.clock.now
+        fresh_blank = {
+            "key": "antigravity:blank_fresh",
+            "runtime": "antigravity",
+            "title": "Antigravity · 新会话",
+            "mtime": now - 5 * 60,
+            "live": True,
+            "initiated_by": "human",
+        }
+        stale_blank = {
+            "key": "antigravity:blank_stale",
+            "runtime": "antigravity",
+            "title": "Antigravity · 新会话",
+            "mtime": now - 20 * 60,
+            "live": True,
+            "initiated_by": "human",
+        }
+        active, _ = ingest.normalize_and_filter_sessions([fresh_blank, stale_blank], now=now)
+        self.assertEqual([s["key"] for s in active], ["antigravity:blank_fresh"])
+
+    def test_cold_singleton_topic_folds_into_other_while_preserving_assignment(self) -> None:
+        now = self.clock.now
+        state = self.store.load()
+        state["groups"]["grp_cold"] = state_machine.make_group_record(name="Cold Topic", desc="Old chore", now=now - 7200)
+        state["groups"]["grp_fresh"] = state_machine.make_group_record(name="Fresh Topic", desc="Recent chore", now=now - 600)
+        state["groups"]["grp_live"] = state_machine.make_group_record(name="Live Topic", desc="Live chore", now=now - 7200)
+        state["groups"]["grp_locked"] = state_machine.make_group_record(name="Locked Topic", desc="Pinned name", now=now - 7200)
+        state["groups"]["grp_locked"]["locked_name"] = True
+        for key, gid in (
+            ("pi:cold1", "grp_cold"),
+            ("pi:fresh1", "grp_fresh"),
+            ("pi:live1", "grp_live"),
+            ("pi:locked1", "grp_locked"),
+        ):
+            state["assignments"][key] = {
+                "group_id": gid,
+                "input_fp": f"v1:{key}",
+                "title_state": "stable",
+                "source": "llm",
+                "pinned": False,
+                "assigned_at": now - 7200,
+            }
+        raw = [
+            _sess("pi:cold1", title="Old finished chore", mtime=now - 2 * 3600, live=False, attention="none"),
+            _sess("pi:fresh1", title="Just finished chore", mtime=now - 10 * 60, live=False, attention="none"),
+            _sess("pi:live1", title="Old live chore", mtime=now - 2 * 3600, live=True, attention="none"),
+            _sess("pi:locked1", title="Old locked chore", mtime=now - 2 * 3600, live=False, attention="none"),
+        ]
+        active, pinned = ingest.normalize_and_filter_sessions(raw, now=now)
+        snap = state_machine.project_snapshot(state, active, pinned, now=now)
+        topic_ids = {sec["id"] for sec in snap["sections"] if sec["kind"] == "topic"}
+        self.assertNotIn("grp_cold", topic_ids)
+        self.assertEqual(topic_ids, {"grp_fresh", "grp_live", "grp_locked"})
+        other_sec = next(sec for sec in snap["sections"] if sec["kind"] == "other")
+        self.assertEqual([s["key"] for s in other_sec["sessions"]], ["pi:cold1"])
+        # Underlying assignment is preserved; adding a second session restores grp_cold automatically.
+        self.assertEqual(state["assignments"]["pi:cold1"]["group_id"], "grp_cold")
+        state["assignments"]["pi:cold2"] = {
+            "group_id": "grp_cold",
+            "input_fp": "v1:pi:cold2",
+            "title_state": "stable",
+            "source": "llm",
+            "pinned": False,
+            "assigned_at": now - 60,
+        }
+        raw2 = raw + [_sess("pi:cold2", title="Follow-up chore", mtime=now - 60, live=True, attention="working")]
+        active2, pinned2 = ingest.normalize_and_filter_sessions(raw2, now=now)
+        snap2 = state_machine.project_snapshot(state, active2, pinned2, now=now)
+        topic_ids2 = {sec["id"] for sec in snap2["sections"] if sec["kind"] == "topic"}
+        self.assertIn("grp_cold", topic_ids2)
+
 
 if __name__ == "__main__":
     unittest.main()

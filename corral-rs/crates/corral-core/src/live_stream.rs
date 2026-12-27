@@ -888,7 +888,7 @@ struct DraftState {
 }
 
 struct SessionStream {
-    normalizer: NativeEventNormalizer,
+    normalizer: Option<NativeEventNormalizer>,
     drafts: HashMap<String, DraftState>,
     draft_order: Vec<String>,
     pending_clears: VecDeque<String>,
@@ -1301,6 +1301,161 @@ impl LiveStreamBroker {
         }
     }
 
+    /// Feeds a direct incremental text delta for a Corral-native virtual session
+    /// (such as `coco:main`) without requiring a SeshKit runtime normalizer.
+    pub fn ingest_direct_chunk(&self, canonical_key: &str, stream_id: &str, delta_text: &str) {
+        let key = canonical_key.trim();
+        let sid = stream_id.trim();
+        if key.is_empty() || sid.is_empty() || delta_text.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let wall_now = now_unix_f64();
+        let immediate_emits: Vec<Value>;
+        let mut need_flush_thread = false;
+
+        {
+            let (lock, _cvar) = &*self.inner;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.sessions.contains_key(key) {
+                st.sessions.insert(
+                    key.to_string(),
+                    SessionStream {
+                        normalizer: None,
+                        drafts: HashMap::new(),
+                        draft_order: Vec::new(),
+                        pending_clears: VecDeque::new(),
+                        last_activity: now,
+                    },
+                );
+                st.session_order.push_back(key.to_string());
+                while st.sessions.len() > MAX_SESSIONS {
+                    if let Some(oldest) = st.session_order.pop_front() {
+                        st.sessions.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                st.session_order.retain(|k| k != key);
+                st.session_order.push_back(key.to_string());
+            }
+
+            let Some(session_state) = st.sessions.get_mut(key) else {
+                return;
+            };
+            session_state.last_activity = now;
+
+            if !session_state.drafts.contains_key(sid) {
+                let after_seq = self
+                    .after_seq_provider
+                    .as_ref()
+                    .map(|f| f(key))
+                    .unwrap_or(0);
+                session_state.draft_order.push(sid.to_string());
+                session_state.drafts.insert(
+                    sid.to_string(),
+                    DraftState {
+                        stream_id: sid.to_string(),
+                        after_seq,
+                        timestamp: wall_now,
+                        text: String::new(),
+                        sent_text: String::new(),
+                        rev: 0,
+                        complete: false,
+                        dirty: false,
+                        overflowed: false,
+                        updated_at: now,
+                        completed_at: None,
+                    },
+                );
+            }
+            if let Some(draft) = session_state.drafts.get_mut(sid) {
+                if !draft.overflowed {
+                    if draft.text.len() + delta_text.len() > self.max_draft_bytes {
+                        draft.overflowed = true;
+                        draft.dirty = false;
+                        draft.complete = true;
+                        draft.completed_at = Some(now);
+                        if draft.rev > 0 {
+                            session_state
+                                .pending_clears
+                                .push_back(draft.stream_id.clone());
+                        }
+                    } else {
+                        draft.text.push_str(delta_text);
+                        draft.dirty = true;
+                        draft.updated_at = now;
+                    }
+                }
+            }
+
+            immediate_emits = collect_emits(session_state, true);
+            let has_dirty = session_state.drafts.values().any(|d| d.dirty)
+                || !session_state.pending_clears.is_empty();
+            let has_drafts = !session_state.drafts.is_empty();
+            if (has_dirty || has_drafts) && st.started && !st.stop && !st.flush_running {
+                st.flush_running = true;
+                need_flush_thread = true;
+            }
+        }
+
+        if need_flush_thread {
+            self.spawn_flush_thread_from_ref();
+        }
+        for payload in immediate_emits {
+            (self.emit_event)(key, payload);
+        }
+    }
+
+    /// Completes a direct stream draft so clients reconcile it smoothly with the
+    /// persisted assistant message.
+    pub fn ingest_direct_complete(&self, canonical_key: &str, stream_id: &str) {
+        let key = canonical_key.trim();
+        let sid = stream_id.trim();
+        if key.is_empty() || sid.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let immediate_emits: Vec<Value>;
+        let mut need_flush_thread = false;
+
+        {
+            let (lock, _cvar) = &*self.inner;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session_state) = st.sessions.get_mut(key) else {
+                return;
+            };
+            session_state.last_activity = now;
+            if let Some(draft) = session_state.drafts.get_mut(sid) {
+                if !draft.overflowed && !draft.complete {
+                    draft.complete = true;
+                    draft.completed_at = Some(now);
+                    draft.dirty = true;
+                    draft.updated_at = now;
+                }
+            }
+            immediate_emits = collect_emits(session_state, true);
+            let has_dirty = session_state.drafts.values().any(|d| d.dirty)
+                || !session_state.pending_clears.is_empty();
+            let has_drafts = !session_state.drafts.is_empty();
+            if (has_dirty || has_drafts) && st.started && !st.stop && !st.flush_running {
+                st.flush_running = true;
+                need_flush_thread = true;
+            }
+        }
+
+        if need_flush_thread {
+            self.spawn_flush_thread_from_ref();
+        }
+        for payload in immediate_emits {
+            (self.emit_event)(key, payload);
+        }
+        if let Some(ref cb) = self.on_turn_activity {
+            cb(key);
+        }
+    }
+
     /// Feeds one native live event for `runtime:session_id`.
     pub fn ingest(&self, runtime: &str, session_id: &str, raw_event: &Value) {
         let rt = runtime.trim().to_ascii_lowercase();
@@ -1325,7 +1480,7 @@ impl LiveStreamBroker {
                 st.sessions.insert(
                     canonical_key.clone(),
                     SessionStream {
-                        normalizer,
+                        normalizer: Some(normalizer),
                         drafts: HashMap::new(),
                         draft_order: Vec::new(),
                         pending_clears: VecDeque::new(),
@@ -1350,7 +1505,10 @@ impl LiveStreamBroker {
             };
             session_state.last_activity = now;
 
-            let Ok(updates) = session_state.normalizer.normalize(raw_event) else {
+            let Some(ref mut normalizer) = session_state.normalizer else {
+                return;
+            };
+            let Ok(updates) = normalizer.normalize(raw_event) else {
                 return;
             };
 
@@ -1430,10 +1588,12 @@ impl LiveStreamBroker {
             }
 
             if has_lifecycle
-                && matches!(
-                    session_state.normalizer.outcome.status,
-                    NativeOutcomeStatus::Done | NativeOutcomeStatus::Aborted
-                )
+                && session_state.normalizer.as_ref().is_some_and(|n| {
+                    matches!(
+                        n.outcome.status,
+                        NativeOutcomeStatus::Done | NativeOutcomeStatus::Aborted
+                    )
+                })
             {
                 turn_activity = true;
                 for draft in session_state.drafts.values_mut() {
@@ -2224,5 +2384,53 @@ mod tests {
 
         broker.stop();
         let _ = fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn direct_stream_supports_coco_main_without_seshkit_normalizer() {
+        let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let activity: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_cb = Arc::clone(&events);
+        let act_cb = Arc::clone(&activity);
+        let broker = LiveStreamBroker::new(LiveStreamBrokerConfig {
+            emit_event: Arc::new(move |key, payload| {
+                ev_cb.lock().unwrap().push((key.to_string(), payload));
+            }),
+            on_turn_activity: Some(Arc::new(move |key| {
+                act_cb.lock().unwrap().push(key.to_string());
+            })),
+            after_seq_provider: None,
+            opencode_resolver: None,
+            socket_path: None,
+            enable_socket: false,
+            enable_opencode_sse: false,
+            flush_interval: Duration::from_millis(15),
+            complete_grace: Duration::from_millis(200),
+            idle_draft: Duration::from_secs(5),
+            max_draft_bytes: 8192,
+        });
+        broker.start();
+        broker.ingest_direct_chunk("coco:main", "coco-turn-1", "你好 ");
+        broker.ingest_direct_chunk("coco:main", "coco-turn-1", "Max！");
+        broker.ingest_direct_complete("coco:main", "coco-turn-1");
+
+        let ev = events.lock().unwrap();
+        assert!(ev
+            .iter()
+            .any(|(k, p)| k == "coco:main" && p["op"] == "replace" && p["text"] == "你好 "));
+        assert!(ev
+            .iter()
+            .any(|(k, p)| k == "coco:main" && p["complete"] == true));
+        assert!(activity.lock().unwrap().iter().any(|k| k == "coco:main"));
+        let active = broker.active_streams("coco:main");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0]["text"], "你好 Max！");
+
+        let cleared = broker.reconcile_official(
+            "coco:main",
+            &[json!({ "seq": 5, "role": "assistant", "text": "你好 Max！" })],
+        );
+        assert_eq!(cleared, vec!["coco-turn-1"]);
+        broker.stop();
     }
 }

@@ -288,18 +288,33 @@ fn print_memory_list(items: &[MemoryRecord]) {
         println!("No memories found.");
         return;
     }
+    let now_ms = now_unix_ms();
     for r in items {
-        let pin = if r.pinned { " [pinned]" } else { "" };
+        let tier = if r.pinned { " [core]" } else { " [recall]" };
+        let ttl = r
+            .expires_at
+            .map(|exp| {
+                let rem_ms = exp.saturating_sub(now_ms);
+                let days = rem_ms / 86_400_000;
+                if days >= 1 {
+                    format!(" [ttl:{days}d]")
+                } else {
+                    let hours = (rem_ms / 3_600_000).max(1);
+                    format!(" [ttl:{hours}h]")
+                }
+            })
+            .unwrap_or_default();
         let del = if r.deleted_at.is_some() {
             " [deleted]"
         } else {
             ""
         };
         println!(
-            "- `{}` ({}{}{} rev={}): {}",
+            "- `{}` ({}{}{}{} rev={}): {}",
             r.id,
             r.kind.as_str(),
-            pin,
+            tier,
+            ttl,
             del,
             r.revision,
             r.content

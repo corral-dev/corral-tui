@@ -6,10 +6,15 @@ import time
 import uuid
 from typing import Any
 
-from corral_smartlist.ingest import DEFAULT_SESSION_TTL_SECONDS, compact_member_summary
+from corral_smartlist.ingest import (
+    DEFAULT_SESSION_TTL_SECONDS,
+    STAGING_PLACEHOLDER_TTL_SECONDS,
+    compact_member_summary,
+)
 
 DORMANT_MEMORY_TTL_SECONDS = 14 * 24 * 3600.0
 HYSTERESIS_COOLDOWN_SECONDS = 24 * 3600.0
+COLD_SINGLETON_FOLD_AGE_SECONDS = 3600.0
 SPLIT_TRIGGER_COUNT = 9
 SPLIT_PERSIST_CHECKS = 2
 SPLIT_PERSIST_SECONDS = 30 * 60.0
@@ -814,7 +819,8 @@ def _project_buckets(
         if (ts - eff) > effective_ttl:
             continue
         if sess.get("is_staging_new"):
-            staging_candidates.append(sess)
+            if (ts - eff) <= STAGING_PLACEHOLDER_TTL_SECONDS:
+                staging_candidates.append(sess)
             continue
         skey = sess["key"]
         asn = assignments.get(skey)
@@ -838,6 +844,27 @@ def _project_buckets(
             grouped_members.setdefault(hinted_gid, []).append(sess)
         else:
             staging_new.append(sess)
+
+    # Fold cold 1-session exited/read non-locked non-pinned topic groups into fallback_recent (Other)
+    # at projection time while preserving their underlying assignments for zero-cost reactivation.
+    for gid in list(grouped_members.keys()):
+        members = grouped_members[gid]
+        if len(members) != 1:
+            continue
+        sess = members[0]
+        grp = groups_map.get(gid) or {}
+        asn = assignments.get(sess["key"]) if isinstance(assignments.get(sess["key"]), dict) else {}
+        if (
+            grp.get("locked_name")
+            or asn.get("pinned")
+            or sess.get("live")
+            or (sess.get("attention_kind") or "none") != "none"
+        ):
+            continue
+        eff = float(sess.get("effective_active_at", sess.get("mtime", 0.0)))
+        if (ts - eff) >= COLD_SINGLETON_FOLD_AGE_SECONDS:
+            grouped_members.pop(gid, None)
+            fallback_recent.append(sess)
 
     def _sort_bucket_members(bucket_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         persisted = member_order.get(bucket_id)

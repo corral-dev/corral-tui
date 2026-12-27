@@ -17,13 +17,13 @@ use corral_core::coco_timeline::{
 use corral_core::snapshot::SidebarSnapshot;
 use serde::{Deserialize, Serialize};
 
-use crate::titlegen;
-
 const MAX_MEMORY_UPSERTS: usize = 4;
+const MAX_MEMORY_RETIRES: usize = 3;
 const MAX_MATTER_COMPLETIONS: usize = 5;
 const MAX_MUTE_ADDITIONS: usize = 3;
 const MAX_MATTER_ADDITIONS: usize = 2;
-const MAX_ROLLING_SUMMARY_BYTES: usize = 500;
+const MAX_ROLLING_SUMMARY_CHARS: usize = 450;
+const MAX_ROLLING_SUMMARY_BYTES: usize = 1800;
 const MAX_MUTE_DURATION_HOURS: i64 = 24 * 90;
 const MAX_MATTER_DUE_HOURS: i64 = 720;
 
@@ -36,6 +36,8 @@ pub struct SleepConsolidationReport {
     pub consolidated_to_seq: i64,
     pub events_inspected: usize,
     pub memories_upserted: usize,
+    #[serde(default)]
+    pub memories_retired: usize,
     pub matters_completed: usize,
     pub matters_added: usize,
     pub mutes_added: usize,
@@ -51,6 +53,8 @@ struct RawConsolidationResponse {
     rolling_summary: Option<String>,
     #[serde(default)]
     upsert_memories: Vec<RawMemoryUpsert>,
+    #[serde(default)]
+    retire_memories: Vec<RawMemoryRetire>,
     #[serde(default)]
     complete_matters: Vec<RawMatterCompletion>,
     #[serde(default)]
@@ -69,6 +73,15 @@ struct RawMemoryUpsert {
     content: String,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMemoryRetire {
+    id: String,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,17 +138,32 @@ pub fn run_sleep_consolidation_in_dir(
             ..Default::default()
         };
     }
-    let Some(gateway_cfg) = titlegen::GatewayConfig::load() else {
+    if !corral_core::llm_gateway::coco_llm_available() {
         return SleepConsolidationReport {
             ran: false,
             blocked_reason: Some("gateway_unconfigured".to_string()),
             ..Default::default()
         };
-    };
+    }
 
     run_sleep_consolidation_with_llm(workspace_dir, snapshot, now_ms, force, cfg, |prompt| {
-        titlegen::call_gateway_chat(&gateway_cfg, prompt, 15)
+        call_sleep_llm_with_retry(prompt)
     })
+}
+
+/// Calls Coco's resolved LLM backend for offline sleep consolidation with a higher reasoning-safe
+/// token/timeout budget (3072 tokens, 30s) and one short retry on empty/transient failures.
+fn call_sleep_llm_with_retry(prompt: &str) -> Option<String> {
+    for attempt in 0..2 {
+        match corral_core::llm_gateway::call_coco_chat_with_budget(prompt, 3072, 30) {
+            Ok(text) => return Some(text),
+            Err(_) if attempt == 0 => {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Runs idle-window sleep consolidation with an injectable LLM callable (used by unit tests).
@@ -214,6 +242,31 @@ where
         .last()
         .map(|e| e.seq)
         .unwrap_or(gate.last_consolidated_event_seq);
+
+    // Prevent the self-feeding echo chamber: unilateral proactive notifications or
+    // unattended job announcements with zero user participation must NEVER be
+    // distilled into permanent memories or bloat `rolling_summary`.
+    let has_user_interaction = events.iter().any(|ev| {
+        ev.kind == "user_message" || (ev.kind == "assistant_message" && ev.role == "assistant")
+    });
+    if !has_user_interaction {
+        let _ = tl.record_sleep_consolidation(
+            DEFAULT_THREAD_ID,
+            Some(max_batch_seq),
+            None,
+            now_ms,
+            "coco-sleep",
+        );
+        return SleepConsolidationReport {
+            ran: false,
+            blocked_reason: Some("proactive_only_batch".to_string()),
+            consolidated_from_seq: gate.last_consolidated_event_seq,
+            consolidated_to_seq: max_batch_seq,
+            events_inspected: events.len(),
+            ..Default::default()
+        };
+    }
+
     let mut report = SleepConsolidationReport {
         ran: true,
         blocked_reason: None,
@@ -243,8 +296,10 @@ where
 
     let mut clean_summary: Option<String> = None;
     if parsed.action.trim().eq_ignore_ascii_case("consolidate") {
-        // 1) Distill durable memories (bounded, never silently pinning non-profile notes).
+        // 1) Distill durable memories (bounded, never silently pinning non-profile notes,
+        // and filtering ephemeral coding-changelog/commit status noise unless explicitly requested).
         if !parsed.upsert_memories.is_empty() {
+            let explicit_remember = user_explicitly_requested_remember(&events);
             match CocoMemoryStore::open_in_dir(workspace_dir) {
                 Ok(mut mem) => {
                     for item in parsed.upsert_memories.into_iter().take(MAX_MEMORY_UPSERTS) {
@@ -261,6 +316,20 @@ where
                                 continue;
                             }
                         };
+                        if !explicit_remember
+                            && is_ephemeral_coding_changelog_memory(
+                                kind,
+                                item.id.as_deref(),
+                                content,
+                                &item.tags,
+                            )
+                        {
+                            report.skipped_errors.push(format!(
+                                "memory_upsert_filtered_changelog:{}",
+                                item.id.as_deref().unwrap_or("auto")
+                            ));
+                            continue;
+                        }
                         let existing_pinned = item
                             .id
                             .as_deref()
@@ -274,6 +343,10 @@ where
                         } else {
                             Some(false)
                         };
+                        let expires_at = item
+                            .expires_in_days
+                            .filter(|&d| d > 0)
+                            .map(|d| now_ms + d.clamp(1, 365) * 86_400_000);
                         let req = MemoryUpsert {
                             id: item.id,
                             kind,
@@ -282,7 +355,7 @@ where
                             tags: item.tags,
                             source: "sleep-consolidation".to_string(),
                             actor: "coco-sleep".to_string(),
-                            expires_at: None,
+                            expires_at,
                             expected_revision: None,
                         };
                         match mem.upsert_at(req, now_ms) {
@@ -290,6 +363,44 @@ where
                             Err(e) => report
                                 .skipped_errors
                                 .push(format!("memory_upsert_skipped: {e}")),
+                        }
+                    }
+                }
+                Err(e) => report
+                    .skipped_errors
+                    .push(format!("memory_store_error: {e}")),
+            }
+        }
+
+        // 1b) Retire outdated/superseded memories (bounded; strictly protects pinned/profile
+        // unless the user explicitly asked to forget them in this batch).
+        if !parsed.retire_memories.is_empty() {
+            let explicit_forget = user_explicitly_requested_forget(&events);
+            match CocoMemoryStore::open_in_dir(workspace_dir) {
+                Ok(mut mem) => {
+                    for item in parsed.retire_memories.into_iter().take(MAX_MEMORY_RETIRES) {
+                        let id = item.id.trim();
+                        if id.is_empty() {
+                            continue;
+                        }
+                        let Some(existing) = mem.get(id, false).ok().flatten() else {
+                            continue;
+                        };
+                        if (existing.pinned || existing.kind == MemoryKind::Profile)
+                            && !explicit_forget
+                        {
+                            report
+                                .skipped_errors
+                                .push(format!("memory_retire_protected:{id}"));
+                            continue;
+                        }
+                        let _ = item.reason;
+                        match mem.delete_at(id, "coco-sleep", now_ms) {
+                            Ok(true) => report.memories_retired += 1,
+                            Ok(false) => {}
+                            Err(e) => report
+                                .skipped_errors
+                                .push(format!("memory_retire_skipped:{id}: {e}")),
                         }
                     }
                 }
@@ -449,7 +560,9 @@ where
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| truncate_utf8(s, MAX_ROLLING_SUMMARY_BYTES));
+            .map(|s| {
+                truncate_chars_and_bytes(s, MAX_ROLLING_SUMMARY_CHARS, MAX_ROLLING_SUMMARY_BYTES)
+            });
     }
 
     if tl
@@ -483,8 +596,13 @@ fn build_consolidation_prompt(
         "You are Coco's offline sleep-time consolidation engine running while the user is idle.\n\
          Review the newly completed Coco conversation events below and consolidate ONLY high-signal, explicitly stated durable updates.\n\
          Strict safety rules:\n\
-         - Return `{\"action\":\"noop\"}` when nothing durable or actionable changed.\n\
+         - Return `{\"action\":\"noop\"}` when nothing durable or actionable changed AND `[Current Thread Summary]` has no stale/resolved items that need pruning.\n\
          - Never extract passwords, API keys, tokens, secrets, or transient chatter.\n\
+         - `proactive_message` events are system broadcasts: NEVER distill unilateral coding-session completion broadcasts into permanent memories unless the user explicitly reacted to or asked to remember them.\n\
+         - NEVER store coding-session changelogs, commit hashes, push/merge milestones, bug-fix completion reports, or test/build pass statuses in `upsert_memories` — those live in Git and coding history (`corral recall`). Reserve `upsert_memories` for durable personal identity (`profile`), preferences (`preference`), standing decisions (`decision`), people (`person`), or user-shared temporary plans/context (with `expires_in_days`, e.g. 7–30).\n\
+         - Reuse existing memory `id`s when updating facts; set `expires_in_days` (e.g. 7–30) for temporary plans or short-term context, and `null` for durable preferences/profile/decisions.\n\
+         - Use `retire_memories` ONLY to soft-delete obsolete/superseded non-profile memories (never touch `pinned` or `profile` unless the user asked to forget them).\n\
+         - When later events resolve or supersede an older open issue mentioned in `[Current Thread Summary]`, ALWAYS rewrite `rolling_summary` to drop/condense the resolved saga instead of leaving stale unresolved wording.\n\
          - Never invent reminders, deadlines, or commitments the user did not explicitly state or agree to.\n\
          - Only set `pinned: true` for core identity (`kind: \"profile\"`).\n\
          - Only close open matters when the user clearly indicated they were handled or dismissed.\n\
@@ -495,7 +613,7 @@ fn build_consolidation_prompt(
          Output ONLY valid JSON:\n\
          {\"action\":\"noop\"}\n\
          OR\n\
-         {\"action\":\"consolidate\",\"rolling_summary\":\"optional\",\"upsert_memories\":[{\"id\":\"optional.stable.key\",\"kind\":\"profile|preference|fact|decision|person|note\",\"pinned\":false,\"content\":\"...\",\"tags\":[]}],\"complete_matters\":[{\"matter_id\":\"mtr_...\",\"status\":\"done|dismissed\",\"reason\":\"...\"}],\"add_mutes\":[{\"topic\":\"...\",\"reason\":\"...\",\"duration_hours\":null}],\"add_matters\":[{\"kind\":\"reminder|commitment\",\"title\":\"...\",\"body\":\"\",\"due_in_hours\":24}]}\n\n",
+         {\"action\":\"consolidate\",\"rolling_summary\":\"optional\",\"upsert_memories\":[{\"id\":\"optional.stable.key\",\"kind\":\"profile|preference|fact|decision|person|note\",\"pinned\":false,\"content\":\"...\",\"tags\":[],\"expires_in_days\":null}],\"retire_memories\":[{\"id\":\"stale.key\",\"reason\":\"superseded\"}],\"complete_matters\":[{\"matter_id\":\"mtr_...\",\"status\":\"done|dismissed\",\"reason\":\"...\"}],\"add_mutes\":[{\"topic\":\"...\",\"reason\":\"...\",\"duration_hours\":null}],\"add_matters\":[{\"kind\":\"reminder|commitment\",\"title\":\"...\",\"body\":\"\",\"due_in_hours\":24}]}\n\n",
     );
 
     if let Ok(Some(thread)) = tl.get_thread(DEFAULT_THREAD_ID) {
@@ -511,7 +629,7 @@ fn build_consolidation_prompt(
 
     if let Ok(Some(mem)) = CocoMemoryStore::open_read_only_in_dir(workspace_dir) {
         if let Ok(existing) = mem.list(&MemoryListFilter {
-            limit: Some(30),
+            limit: Some(60),
             ..Default::default()
         }) {
             if !existing.is_empty() {
@@ -646,6 +764,140 @@ fn normalize_key(raw: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn user_explicitly_requested_forget(events: &[corral_core::coco_timeline::CocoEvent]) -> bool {
+    let zh = ["忘掉", "忘记", "删掉记忆", "删除记忆", "别记住", "清空记忆"];
+    let en = ["forget", "delete memory", "remove memory", "erase memory"];
+    events.iter().filter(|ev| ev.role == "user").any(|ev| {
+        let lower = ev.text.to_ascii_lowercase();
+        zh.iter().any(|m| ev.text.contains(m)) || en.iter().any(|m| lower.contains(m))
+    })
+}
+
+fn user_explicitly_requested_remember(events: &[corral_core::coco_timeline::CocoEvent]) -> bool {
+    let zh = ["记住", "记下来", "记一下", "帮我记", "存进记忆", "写进记忆"];
+    let en = [
+        "remember this",
+        "remember that",
+        "save to memory",
+        "note that down",
+    ];
+    events.iter().filter(|ev| ev.role == "user").any(|ev| {
+        let lower = ev.text.to_ascii_lowercase();
+        zh.iter().any(|m| ev.text.contains(m)) || en.iter().any(|m| lower.contains(m))
+    })
+}
+
+fn has_commit_hash_reference(lower: &str) -> bool {
+    for prefix in ["提交 ", "提交(", "提交（", "commit ", "commit(", "sha "] {
+        if let Some(pos) = lower.find(prefix) {
+            let tail = &lower[pos + prefix.len()..];
+            let hex_len = tail.chars().take_while(|c| c.is_ascii_hexdigit()).count();
+            if hex_len >= 6 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_ephemeral_coding_changelog_memory(
+    kind: MemoryKind,
+    id: Option<&str>,
+    content: &str,
+    tags: &[String],
+) -> bool {
+    if !matches!(kind, MemoryKind::Fact | MemoryKind::Note) {
+        return false;
+    }
+    let lower = content.to_ascii_lowercase();
+    let id_lower = id.unwrap_or("").trim().to_ascii_lowercase();
+    let tag_lowers: Vec<String> = tags.iter().map(|t| t.trim().to_ascii_lowercase()).collect();
+
+    const STATUS_TAGS: &[&str] = &[
+        "project-status",
+        "commit",
+        "build-status",
+        "release-status",
+        "changelog",
+        "ci-status",
+    ];
+    if tag_lowers.iter().any(|t| STATUS_TAGS.contains(&t.as_str())) {
+        return true;
+    }
+
+    const DELIVERY_MARKERS: &[&str] = &[
+        "推送到 main",
+        "推送到main",
+        "推送到 master",
+        "推送到master",
+        "已合并到",
+        "pushed to main",
+        "pushed to master",
+        "merged into",
+        "merged to main",
+        "pr #",
+    ];
+    if has_commit_hash_reference(&lower) || DELIVERY_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+
+    const COMPLETION_MARKERS: &[&str] = &[
+        "已完成",
+        "已修复",
+        "修好了",
+        "验收已通过",
+        "验收通过",
+        "测试已通过",
+        "测试体系已加固",
+        "排查修复",
+        "build passed",
+        "tests passed",
+        "ci passed",
+        "fix completed",
+    ];
+    const CODING_CUES: &[&str] = &[
+        "引擎",
+        "渲染层",
+        "测试体系",
+        "真机浏览器",
+        "分支",
+        "仓库",
+        "提交",
+        "编译",
+        "构建",
+        "回归",
+        "修复",
+        "第一阶段",
+        "phase",
+        "commit",
+        "branch",
+        "build",
+        "test",
+    ];
+    let has_completion = COMPLETION_MARKERS.iter().any(|m| lower.contains(m));
+    let has_coding_context = id_lower.starts_with("project.")
+        || id_lower.starts_with("repo.")
+        || id_lower.starts_with("code.")
+        || tag_lowers
+            .iter()
+            .any(|t| matches!(t.as_str(), "project" | "repo" | "code"))
+        || CODING_CUES.iter().any(|c| lower.contains(c));
+
+    has_completion && has_coding_context
+}
+
+fn truncate_chars_and_bytes(input: &str, max_chars: usize, max_bytes: usize) -> String {
+    let char_count = input.chars().count();
+    let by_chars = if char_count <= max_chars {
+        input.to_string()
+    } else {
+        let mut s: String = input.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    };
+    truncate_utf8(&by_chars, max_bytes)
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> String {
@@ -987,6 +1239,285 @@ mod tests {
             tl.get_matter(&rem.matter_id).unwrap().unwrap().status,
             "open"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sleep_consolidation_skips_unilateral_proactive_only_batches_with_zero_llm_calls() {
+        let dir = temp_dir("proactive-only-skip");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let t0: i64 = 1_750_000_000_000;
+        let ev = tl
+            .append_event_at(
+                NewCocoEvent {
+                    thread_id: DEFAULT_THREAD_ID,
+                    command_id: None,
+                    kind: "proactive_message",
+                    visibility: "user",
+                    role: "assistant",
+                    text: "NeatEditor 修复已完成。",
+                    payload_json: None,
+                    source_loop_id: None,
+                    source_job_id: None,
+                    source_turn_id: None,
+                    actor: "daemon-auto",
+                },
+                t0,
+            )
+            .unwrap();
+        let snap = empty_snapshot();
+        let cfg = test_cfg();
+        let report = run_sleep_consolidation_with_llm(
+            &dir,
+            &snap,
+            t0 + 15 * 60 * 1_000,
+            false,
+            &cfg,
+            |_| panic!("proactive-only batch must never invoke LLM"),
+        );
+        assert!(!report.ran);
+        assert_eq!(
+            report.blocked_reason.as_deref(),
+            Some("proactive_only_batch")
+        );
+        assert_eq!(report.consolidated_to_seq, ev.seq);
+        assert_eq!(report.memories_upserted, 0);
+        let state = tl.get_proactive_state(DEFAULT_THREAD_ID).unwrap();
+        assert_eq!(state.last_consolidated_event_seq, ev.seq);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sleep_consolidation_supports_ttl_retires_stale_memory_and_preserves_cjk_summary() {
+        let dir = temp_dir("ttl-retire-cjk");
+        let mut mem = CocoMemoryStore::open_in_dir(&dir).unwrap();
+        let t0: i64 = corral_core::coco_timeline::now_unix_ms() - 20 * 60 * 1_000;
+        mem.upsert_at(
+            MemoryUpsert {
+                id: Some("user.name".into()),
+                kind: MemoryKind::Profile,
+                pinned: Some(true),
+                content: "User is Max".into(),
+                tags: vec![],
+                source: "user".into(),
+                actor: "user".into(),
+                expires_at: None,
+                expected_revision: None,
+            },
+            t0 - 10_000,
+        )
+        .unwrap();
+        mem.upsert_at(
+            MemoryUpsert {
+                id: Some("project.old_task".into()),
+                kind: MemoryKind::Fact,
+                pinned: Some(false),
+                content: "Old temporary status".into(),
+                tags: vec![],
+                source: "sleep-consolidation".into(),
+                actor: "coco-sleep".into(),
+                expires_at: None,
+                expected_revision: None,
+            },
+            t0 - 10_000,
+        )
+        .unwrap();
+
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        tl.append_event_at(
+            NewCocoEvent {
+                thread_id: DEFAULT_THREAD_ID,
+                command_id: None,
+                kind: "user_message",
+                visibility: "user",
+                role: "user",
+                text: "那个旧任务已经废弃了，接下来两周我在集中冲刺新版上线。",
+                payload_json: None,
+                source_loop_id: None,
+                source_job_id: None,
+                source_turn_id: None,
+                actor: "user",
+            },
+            t0,
+        )
+        .unwrap();
+
+        // 240 Chinese chars (~720 UTF-8 bytes > legacy 500-byte bug, <= 450-char limit).
+        let long_cjk_summary =
+            "这是一段用于验证中文滚动摘要不会被旧的五百字节上限硬截断的长文本。".repeat(8);
+        assert!(long_cjk_summary.len() > 600);
+        assert!(long_cjk_summary.chars().count() < 400);
+
+        let snap = empty_snapshot();
+        let cfg = test_cfg();
+        let now_ms = t0 + 15 * 60 * 1_000;
+        let resp = serde_json::json!({
+            "action": "consolidate",
+            "rolling_summary": long_cjk_summary,
+            "upsert_memories": [
+                {
+                    "id": "project.release_sprint",
+                    "kind": "fact",
+                    "content": "未来两周集中冲刺新版上线",
+                    "tags": ["sprint"],
+                    "expires_in_days": 14
+                }
+            ],
+            "retire_memories": [
+                { "id": "project.old_task", "reason": "abandoned" },
+                { "id": "user.name", "reason": "should be protected" }
+            ]
+        })
+        .to_string();
+
+        let report = run_sleep_consolidation_with_llm(&dir, &snap, now_ms, false, &cfg, |_| {
+            Some(resp.clone())
+        });
+        assert_eq!(report.memories_upserted, 1);
+        assert_eq!(report.memories_retired, 1);
+        assert!(report
+            .skipped_errors
+            .iter()
+            .any(|e| e == "memory_retire_protected:user.name"));
+
+        let mem_after = CocoMemoryStore::open_in_dir(&dir).unwrap();
+        let sprint = mem_after
+            .get("project.release_sprint", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sprint.expires_at, Some(now_ms + 14 * 86_400_000));
+        assert!(mem_after.get("project.old_task", false).unwrap().is_none());
+        assert!(mem_after.get("user.name", false).unwrap().is_some());
+
+        let saved_summary = tl
+            .get_thread(DEFAULT_THREAD_ID)
+            .unwrap()
+            .unwrap()
+            .rolling_summary
+            .unwrap();
+        assert_eq!(saved_summary, long_cjk_summary);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sleep_consolidation_filters_ephemeral_coding_changelog_facts_unless_explicitly_requested() {
+        let dir = temp_dir("filter-coding-changelog");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let t0: i64 = corral_core::coco_timeline::now_unix_ms() - 20 * 60 * 1_000;
+        tl.append_event_at(
+            NewCocoEvent {
+                thread_id: DEFAULT_THREAD_ID,
+                command_id: None,
+                kind: "user_message",
+                visibility: "user",
+                role: "user",
+                text: "帮我看下 NeatEditor 和 Terminal v2 刚才跑完没，顺便以后回复保持简短。",
+                payload_json: None,
+                source_loop_id: None,
+                source_job_id: None,
+                source_turn_id: None,
+                actor: "user",
+            },
+            t0,
+        )
+        .unwrap();
+
+        let snap = empty_snapshot();
+        let cfg = test_cfg();
+        let now_ms = t0 + 15 * 60 * 1_000;
+        let resp = serde_json::json!({
+            "action": "consolidate",
+            "upsert_memories": [
+                {
+                    "id": "project.neateditor.markdown_fix",
+                    "kind": "fact",
+                    "content": "NeatEditor 共享 Markdown 引擎和渲染层的横向排查修复已完成，测试体系已加固，同源 NeatMark 也已修复。",
+                    "tags": ["project", "neateditor", "neatmark"]
+                },
+                {
+                    "id": "project.terminal_v2.phase1",
+                    "kind": "fact",
+                    "content": "Terminal v2 第一阶段已完成并推送到 main（提交 f5063c2），真机浏览器验收已通过。",
+                    "tags": ["terminal-v2", "project-status"]
+                },
+                {
+                    "id": "pref.reply_style",
+                    "kind": "preference",
+                    "content": "回复保持简短直接",
+                    "tags": ["style"]
+                }
+            ]
+        })
+        .to_string();
+
+        let report = run_sleep_consolidation_with_llm(&dir, &snap, now_ms, false, &cfg, |_| {
+            Some(resp.clone())
+        });
+        assert_eq!(report.memories_upserted, 1);
+        assert!(report
+            .skipped_errors
+            .iter()
+            .any(|e| e == "memory_upsert_filtered_changelog:project.neateditor.markdown_fix"));
+        assert!(report
+            .skipped_errors
+            .iter()
+            .any(|e| e == "memory_upsert_filtered_changelog:project.terminal_v2.phase1"));
+
+        let mem = CocoMemoryStore::open_in_dir(&dir).unwrap();
+        assert!(mem
+            .get("project.neateditor.markdown_fix", false)
+            .unwrap()
+            .is_none());
+        assert!(mem
+            .get("project.terminal_v2.phase1", false)
+            .unwrap()
+            .is_none());
+        assert!(mem.get("pref.reply_style", false).unwrap().is_some());
+
+        // Explicit user request to remember a commit hash IS honored.
+        tl.append_event_at(
+            NewCocoEvent {
+                thread_id: DEFAULT_THREAD_ID,
+                command_id: None,
+                kind: "user_message",
+                visibility: "user",
+                role: "user",
+                text: "帮我记住 Terminal v2 第一阶段基准提交是 f5063c2。",
+                payload_json: None,
+                source_loop_id: None,
+                source_job_id: None,
+                source_turn_id: None,
+                actor: "user",
+            },
+            now_ms + 1_000,
+        )
+        .unwrap();
+        let resp_explicit = serde_json::json!({
+            "action": "consolidate",
+            "upsert_memories": [
+                {
+                    "id": "project.terminal_v2.baseline",
+                    "kind": "fact",
+                    "content": "Terminal v2 第一阶段基准提交是 f5063c2",
+                    "tags": ["terminal-v2"],
+                    "expires_in_days": 14
+                }
+            ]
+        })
+        .to_string();
+        let report2 = run_sleep_consolidation_with_llm(
+            &dir,
+            &snap,
+            now_ms + 35 * 60 * 1_000,
+            false,
+            &cfg,
+            |_| Some(resp_explicit.clone()),
+        );
+        assert_eq!(report2.memories_upserted, 1);
+        assert!(mem
+            .get("project.terminal_v2.baseline", false)
+            .unwrap()
+            .is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 }

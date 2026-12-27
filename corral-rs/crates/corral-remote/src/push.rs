@@ -664,19 +664,28 @@ impl SubscriptionHub {
     }
 
     pub fn watch_plugin_channel(&self, ch: &ChannelId, channel: impl Into<String>) {
+        let ctrl = self.control_channel_for(ch);
         if let Ok(mut guard) = self.channels.lock() {
-            if let Some(st) = guard.get_mut(ch) {
+            if let Some(st) = guard.get_mut(&ctrl) {
                 st.watched_plugin_channels.insert(channel.into());
             }
         }
     }
 
     pub fn unwatch_plugin_channel(&self, ch: &ChannelId, channel: &str) {
+        let ctrl = self.control_channel_for(ch);
         if let Ok(mut guard) = self.channels.lock() {
-            if let Some(st) = guard.get_mut(ch) {
+            if let Some(st) = guard.get_mut(&ctrl) {
                 st.watched_plugin_channels.remove(channel);
             }
         }
+    }
+
+    pub(crate) fn is_orphaned_and_empty(&self) -> bool {
+        if Arc::strong_count(&self.channels) > 1 {
+            return false;
+        }
+        self.channels.lock().map(|g| g.is_empty()).unwrap_or(true)
     }
 
     pub fn has_plugin_channel_subscribers(&self, channel_or_prefix: &str) -> bool {
@@ -777,9 +786,9 @@ impl SubscriptionHub {
             "d": data,
         });
         if let Ok(guard) = self.channels.lock() {
-            for st in guard.values() {
+            for (&ch_id, st) in guard.iter() {
                 if st.watched_plugin_channels.contains(channel) {
-                    let _ = st.push_tx.send(evt.clone());
+                    st.send_event_direct(ch_id, evt.clone());
                 }
             }
         }

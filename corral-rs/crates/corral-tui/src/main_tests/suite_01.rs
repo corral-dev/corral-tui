@@ -132,6 +132,11 @@ fn python_global_keys_intercept_in_live_pane_and_terminal_keys_pass_through() {
             crate::app::modal::ActionChoice::CopyCorralId { corral_id, available: true, .. }
             if corral_id.starts_with("claude:") && corral_id.len() == "claude:".len() + 8
         )));
+        assert!(choices.iter().any(|c| matches!(
+            c,
+            crate::app::modal::ActionChoice::CopySessionLink { link, available: true, .. }
+            if link.starts_with("corral://session/claude:")
+        )));
         assert!(choices
             .iter()
             .any(|c| matches!(c, crate::app::modal::ActionChoice::DeleteSession)));
@@ -748,6 +753,53 @@ fn external_live_session_blocks_enter_and_historical_session_resumes() {
     assert!(effects2.iter().any(
         |e| matches!(e, Effect::SendChatMessage { session, text, .. } if session.id == "demo-csv" && text == "hi")
     ));
+}
+
+#[test]
+fn active_cross_process_acp_lease_blocks_tui_terminal_switch_until_released() {
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    let session_key = "cursor:demo-csv";
+    app.open_single_pane(session_key, false);
+    assert_eq!(
+        app.panes[0].view_mode,
+        crate::infra::data::PaneViewMode::Chat
+    );
+
+    corral_core::acp_mux::register_active_acp_key(session_key);
+    let mut blocked_effects = Vec::new();
+    app.set_pane_view_mode(
+        0,
+        crate::infra::data::PaneViewMode::Terminal,
+        &mut blocked_effects,
+    );
+    assert_eq!(
+        app.panes[0].view_mode,
+        crate::infra::data::PaneViewMode::Chat,
+        "must stay in Chat mode while an active ACP turn owns the session"
+    );
+    assert!(
+        !blocked_effects
+            .iter()
+            .any(|e| matches!(e, Effect::ResumeSession { .. })),
+        "must never spawn a competing tmux process while ACP turn is active"
+    );
+    assert!(app.status_toast.is_some());
+
+    corral_core::acp_mux::unregister_active_acp_key(session_key);
+    let mut resumed_effects = Vec::new();
+    app.set_pane_view_mode(
+        0,
+        crate::infra::data::PaneViewMode::Terminal,
+        &mut resumed_effects,
+    );
+    assert_eq!(
+        app.panes[0].view_mode,
+        crate::infra::data::PaneViewMode::Terminal
+    );
+    assert!(resumed_effects
+        .iter()
+        .any(|e| matches!(e, Effect::ResumeSession { .. })));
 }
 
 #[test]

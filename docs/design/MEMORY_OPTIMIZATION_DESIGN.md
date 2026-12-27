@@ -2,7 +2,13 @@
 
 ## Rust host: history bursts and input isolation
 
-The Rust host shares one process-wide, non-queuing budget for expensive history RPCs across LAN and relay. When all four slots are in use, additional history requests receive retryable `rate_limited`; text input, terminal typing, and command receipts do not consume history slots. Session lookup for message reads does not request loop counts. The rich-message LRU uses a 64 MiB estimated payload budget in addition to its entry count; oversized histories remain readable without being retained. The macOS remote LaunchAgent requests a 4096-file soft limit for its own process only.
+The Rust host shares process-wide, non-queuing concurrency budgets across LAN and relay so cold transcript bursts never starve interactive inputs or media rendering:
+
+- **`HISTORY_RPC_SLOTS` (12 slots):** gates expensive history reads (`session.get`, `session.messages`, `session.userPrompts`, `session.prompts`, `session.toolDetail`, `session.locate_message`, `session.locateMessage`, `session.export`); excess calls receive retryable `rate_limited`.
+- **`MEDIA_RPC_SLOTS` (8 slots, isolated from history):** gates `media.image` and `media.file` so concurrent history reads can never reject or stall inline image previews with `rate_limited` (updated 2026-12-27 after Mac sidebar hover bursts starved `media.image` under the prior shared 4-slot cap).
+- **Unthrottled control/live paths:** `session.watch`, `session.unwatch`, text input, terminal typing, and command receipts do not consume history or media slots.
+
+Session lookup for message reads does not request loop counts. The rich-message LRU uses a 64 MiB estimated payload budget in addition to its entry count; oversized histories remain readable without being retained. The macOS remote LaunchAgent requests a 4096-file soft limit for its own process only.
 
 On 2026-12-12, the `corral serve` process recorded a 23.4 GiB physical-footprint peak on a 16 GiB Mac. During the same incident the RPC log showed hundreds of history requests, some taking more than 80 seconds, and `EMFILE` affected history reads, snapshot writes, and the pre-send tmux liveness check. After the burst, its footprint was 2.2 GiB, including 1.9 GiB classified as `Malloc Large (empty)` by `vmmap`. These are host measurements; they do not attribute the peak to the TUI or demonstrate a retained-object leak.
 

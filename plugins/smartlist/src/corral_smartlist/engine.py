@@ -159,7 +159,18 @@ class SmartlistEngine:
             return self._transport
         return llm.resolve_default_transport()
 
-    def _fetch_sessions(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    @staticmethod
+    def _previous_active_keys(state: dict[str, Any]) -> set[str] | None:
+        raw_keys = state.get("active_session_keys")
+        if isinstance(raw_keys, list) and raw_keys:
+            return {str(k) for k in raw_keys if isinstance(k, str) and k}
+        return None
+
+    def _fetch_sessions(
+        self,
+        *,
+        previously_active_keys: set[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         raw = self._session_fetcher() if self._session_fetcher is not None else fetch_corral_sessions()
         titles_map = self._title_loader() if self._title_loader is not None else load_title_states()
         return normalize_and_filter_sessions(
@@ -167,6 +178,7 @@ class SmartlistEngine:
             now=self._now(),
             session_ttl=self.session_ttl,
             title_cache=titles_map,
+            previously_active_keys=previously_active_keys,
         )
 
     def snapshot(self, *, session_ttl: float | None = None) -> dict[str, Any]:
@@ -176,7 +188,13 @@ class SmartlistEngine:
         state = self.store.load()
         raw = self._session_fetcher() if self._session_fetcher is not None else fetch_corral_sessions()
         titles_map = self._title_loader() if self._title_loader is not None else load_title_states()
-        active, pinned = normalize_and_filter_sessions(raw, now=now, session_ttl=ttl, title_cache=titles_map)
+        active, pinned = normalize_and_filter_sessions(
+            raw,
+            now=now,
+            session_ttl=ttl,
+            title_cache=titles_map,
+            previously_active_keys=self._previous_active_keys(state),
+        )
         return state_machine.project_snapshot(state, active, pinned, now=now, session_ttl=ttl)
 
     def status(self, *, audit_limit: int = 10) -> dict[str, Any]:
@@ -371,7 +389,9 @@ class SmartlistEngine:
                     "snapshot": snap,
                 }
 
-        active_sessions, pinned_active = self._fetch_sessions()
+        active_sessions, pinned_active = self._fetch_sessions(
+            previously_active_keys=self._previous_active_keys(initial_state)
+        )
         self._cached_sig = sig
         self._cached_sessions = (active_sessions, pinned_active)
         active_by_key = {s["key"]: s for s in active_sessions}
@@ -1132,6 +1152,7 @@ class SmartlistEngine:
             pinned_active=pinned_active,
             session_ttl=self.session_ttl,
         )
+        working["active_session_keys"] = [s["key"] for s in active_sessions]
         if _sig_has_real_files(sig):
             working["source_signature"] = sig
 

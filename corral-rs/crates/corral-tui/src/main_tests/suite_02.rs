@@ -178,7 +178,7 @@ fn runtime_surfaces_hide_uninstalled_agents_and_keep_the_cursor() {
     assert_eq!(
         app.new_pane_menu_items()
             .iter()
-            .map(|p| p.0)
+            .map(|p| p.0.as_str())
             .collect::<Vec<_>>(),
         ["shell", "claude"]
     );
@@ -211,8 +211,12 @@ fn runtime_surfaces_hide_uninstalled_agents_and_keep_the_cursor() {
     app.update(key(KeyCode::Right, KeyModifiers::NONE));
     app.update(key(KeyCode::Down, KeyModifiers::NONE));
     assert_eq!(app.hits.ns_rt_rects.len(), 1);
+    assert!(
+        app.hits.ns_add_runtime_rect.width > 0,
+        "right column must render + Custom runtime… secondary action"
+    );
     assert!(matches!(app.top_modal(), Some(Modal::NewSession(ns))
-        if ns.runtimes == ["claude"] && ns.runtime_cursor == 0
+        if ns.runtimes.iter().map(|r| r.id.as_str()).eq(["claude"]) && ns.runtime_cursor == 1
         && ns.quick_starts.iter().all(|c| c.runtime_id == "claude")));
 
     app.update(key(KeyCode::Esc, KeyModifiers::NONE));
@@ -222,6 +226,459 @@ fn runtime_surfaces_hide_uninstalled_agents_and_keep_the_cursor() {
     let effects = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
     assert!(effects.is_empty());
     assert!(matches!(app.top_modal(), Some(Modal::NewSession(ns)) if ns.runtimes.is_empty()));
+}
+
+#[test]
+fn new_session_right_column_opens_custom_runtime_form_and_esc_returns() {
+    use crate::app::modal::CustomRuntimeStep;
+
+    let mut app = make_demo_app();
+    app.installed_runtimes.clear();
+    app.installed_runtimes.insert("claude".into(), true);
+    app.installed_runtimes.insert("pi".into(), true);
+    app.installed_runtimes.insert("opencode".into(), true);
+    app.lang = crate::core::i18n::UiLang::Zh;
+    app.open_new_session_modal();
+    if let Some(Modal::NewSession(ns)) = app.modals.last_mut() {
+        // Keep test deterministic regardless of host ~/.config/corral/custom-runtimes.json.
+        ns.runtimes.retain(|r| !r.is_custom);
+        ns.runtimes.push(crate::app::modal::LaunchRuntimeChoice {
+            id: "test-ui-ds-99".into(),
+            base_runtime: "pi".into(),
+            label: "test-ui-ds-99".into(),
+            model: Some("subswap-opencode-go/deepseek-v4.1-flash".into()),
+            effort: Some("max".into()),
+            is_custom: true,
+        });
+    }
+
+    let backend = TestBackend::new(120, 36);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    assert!(
+        app.hits.ns_add_runtime_rect.width > 0,
+        "expected + Custom runtime… rect at bottom of right column"
+    );
+    assert_eq!(
+        app.hits.ns_add_runtime_rect.y,
+        app.hits.ns_columns[1].y + app.hits.ns_columns[1].height.saturating_sub(1),
+        "+ Custom runtime… must be anchored to bottom of right column"
+    );
+
+    let svg_out_dir = std::env::var_os("CORRAL_TEST_SVG_DIR").map(std::path::PathBuf::from);
+    // Custom runtime row hides gray model detail and exposes a right-aligned clickable Edit button.
+    let rendered_ns: String = term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        !rendered_ns.contains("deepseek-v4.1-flash"),
+        "NewSession right column must omit gray model detail on custom runtime rows"
+    );
+    assert!(
+        !app.hits.ns_rt_edit_rects.is_empty(),
+        "expected clickable Edit rect on custom runtime row"
+    );
+    if let Some(ref out_dir) = svg_out_dir {
+        let _ = std::fs::create_dir_all(out_dir);
+        let mut clean_ns = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        clean_ns
+            .draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+        let svg_ns = render_buffer_to_svg(clean_ns.backend().buffer(), 120, 36, &app.palette);
+        let _ = std::fs::write(out_dir.join("tui-new-session-custom-rt.svg"), svg_ns);
+    }
+
+    let assert_no_zh_leaks = |buf: &ratatui::buffer::Buffer, step_name: &str| {
+        let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
+        for leak in ["Filter", "Reasoning", "Field", "Pick", "Fill", "optional"] {
+            assert!(
+                !rendered.contains(leak),
+                "unexpected English leak '{leak}' in Chinese {step_name}"
+            );
+        }
+    };
+
+    // Open via Ctrl+R -> Step 1: PickBase
+    app.update(key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns))
+            if ns.custom_runtime_form.as_ref().is_some_and(|f| f.step == CustomRuntimeStep::PickBase)
+    ));
+    // Navigate to `pi` (reset to top first so ordering never causes an endless loop)
+    for _ in 0..8 {
+        app.update(key(KeyCode::Up, KeyModifiers::NONE));
+    }
+    for _ in 0..8 {
+        let cur = match app.top_modal() {
+            Some(Modal::NewSession(ns)) => ns.custom_runtime_form.as_ref().unwrap().base_runtime(),
+            _ => panic!("expected form"),
+        };
+        if cur == "pi" {
+            break;
+        }
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        match app.top_modal() {
+            Some(Modal::NewSession(ns)) => ns.custom_runtime_form.as_ref().unwrap().base_runtime(),
+            _ => panic!("expected form"),
+        },
+        "pi"
+    );
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    assert!(app.hits.ns_cr_back_rect.width > 0);
+    assert!(app.hits.ns_cr_base_rects.len() >= 3);
+    assert_no_zh_leaks(term.backend().buffer(), "step 1");
+    if let Some(ref out_dir) = svg_out_dir {
+        let _ = std::fs::create_dir_all(out_dir);
+        let svg = render_buffer_to_svg(term.backend().buffer(), 120, 36, &app.palette);
+        let _ = std::fs::write(out_dir.join("tui-cr-step1-base.svg"), svg);
+    }
+
+    // Enter -> Step 2: PickModel (two-column reusing ModelPicker interaction)
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns))
+            if ns.custom_runtime_form.as_ref().is_some_and(|f| f.step == CustomRuntimeStep::PickModel)
+    ));
+    // Inject deterministic catalog models for reproducible UI assertions & SVGs
+    if let Some(Modal::NewSession(ns)) = app.modals.last_mut() {
+        if let Some(ref mut form) = ns.custom_runtime_form {
+            form.models = vec![
+                corral_core::model_switch::ModelOption {
+                    id: "subswap-opencode-go/deepseek-v4.1-flash".into(),
+                    label: "deepseek-v4.1-flash".into(),
+                    efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+                    ..Default::default()
+                },
+                corral_core::model_switch::ModelOption {
+                    id: "llm-gateway/gemini-4-hydrogen".into(),
+                    label: "gemini-4-hydrogen".into(),
+                    efforts: vec!["low".into(), "high".into()],
+                    ..Default::default()
+                },
+                corral_core::model_switch::ModelOption {
+                    id: "openai/gpt-5.6-sol".into(),
+                    label: "gpt-5.6-sol".into(),
+                    efforts: vec!["high".into()],
+                    ..Default::default()
+                },
+            ];
+            form.model_cursor = 0;
+            form.effort_cursor = 0;
+            form.model_column = 0;
+        }
+    }
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    assert!(
+        app.hits.modal_cursor.is_some(),
+        "Step 2 filter must expose cursor"
+    );
+    assert_eq!(app.hits.model_picker_model_rects.len(), 3);
+    assert_eq!(app.hits.model_effort_rects.len(), 5); // Default + 4 efforts
+    assert_no_zh_leaks(term.backend().buffer(), "step 2");
+    {
+        let mut clean_term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        clean_term
+            .draw(|f| {
+                ui::render(f, &mut app);
+            })
+            .unwrap();
+        let foot_y = app.hits.modal_rect.bottom().saturating_sub(2);
+        let foot_row: String = (app.hits.modal_rect.x..app.hits.modal_rect.right())
+            .map(|x| clean_term.backend().buffer()[(x, foot_y)].symbol())
+            .collect();
+        assert!(
+            foot_row.contains("↑↓ 选 择")
+                && foot_row.contains("Enter 确 认")
+                && !foot_row.contains('录'),
+            "Step 2 footer must render cleanly: {foot_row:?}"
+        );
+        if let Some(ref out_dir) = svg_out_dir {
+            let svg = render_buffer_to_svg(clean_term.backend().buffer(), 120, 36, &app.palette);
+            let _ = std::fs::write(out_dir.join("tui-cr-step2-model.svg"), svg);
+        }
+    }
+
+    // Filter models, Enter -> right column (Reasoning), select `max` (index 4), Enter -> Step 3
+    for ch in "flash".chars() {
+        app.update(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        match app.top_modal() {
+            Some(Modal::NewSession(ns)) => ns.custom_runtime_form.as_ref().unwrap().model_column,
+            _ => panic!("expected form"),
+        },
+        1,
+        "Enter on model with efforts must focus Reasoning column"
+    );
+    for _ in 0..4 {
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+    }
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    // Step 3: ConfirmName with auto-prefilled short name `pi-ds-flash`
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns))
+            if ns.custom_runtime_form.as_ref().is_some_and(|f| {
+                f.step == CustomRuntimeStep::ConfirmName
+                    && f.id == "pi-ds-flash"
+                    && f.effort.as_deref() == Some("max")
+            })
+    ));
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    assert!(
+        app.hits.modal_cursor.is_some(),
+        "Step 3 id input must expose cursor"
+    );
+    assert!(app.hits.ns_cr_save_rect.width > 0);
+    assert_no_zh_leaks(term.backend().buffer(), "step 3");
+    if let Some(ref out_dir) = svg_out_dir {
+        let svg = render_buffer_to_svg(term.backend().buffer(), 120, 36, &app.palette);
+        let _ = std::fs::write(out_dir.join("tui-cr-step3-name.svg"), svg);
+    }
+
+    // Ctrl+U clears, typing locks manual ID
+    app.update(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert_eq!(
+        match app.top_modal() {
+            Some(Modal::NewSession(ns)) => ns.custom_runtime_form.as_ref().unwrap().id.clone(),
+            _ => panic!("expected form"),
+        },
+        ""
+    );
+    for ch in "myrt".chars() {
+        app.update(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    assert!(match app.top_modal() {
+        Some(Modal::NewSession(ns)) => ns.custom_runtime_form.as_ref().unwrap().id_manually_edited,
+        _ => panic!("expected form"),
+    });
+
+    // Esc steps back cleanly: Step 3 -> Step 2 (with filter) -> clear filter -> Step 1 -> NewSession
+    app.update(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns))
+            if ns.custom_runtime_form.as_ref().is_some_and(|f| f.step == CustomRuntimeStep::PickModel)
+    ));
+    app.update(key(KeyCode::Esc, KeyModifiers::NONE)); // exits Reasoning col -> col 0
+    app.update(key(KeyCode::Esc, KeyModifiers::NONE)); // clears filter "flash"
+    app.update(key(KeyCode::Esc, KeyModifiers::NONE)); // Step 2 -> Step 1
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns))
+            if ns.custom_runtime_form.as_ref().is_some_and(|f| f.step == CustomRuntimeStep::PickBase)
+    ));
+
+    // opencode custom model fallback skips effort straight to Step 3 with `oc-gpt5`
+    for _ in 0..8 {
+        app.update(key(KeyCode::Up, KeyModifiers::NONE));
+    }
+    for _ in 0..8 {
+        let cur = match app.top_modal() {
+            Some(Modal::NewSession(ns)) => ns.custom_runtime_form.as_ref().unwrap().base_runtime(),
+            _ => panic!("expected form"),
+        };
+        if cur == "opencode" {
+            break;
+        }
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        match app.top_modal() {
+            Some(Modal::NewSession(ns)) => ns.custom_runtime_form.as_ref().unwrap().base_runtime(),
+            _ => panic!("expected form"),
+        },
+        "opencode"
+    );
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE)); // Step 2 for opencode
+    for ch in "openai/gpt-5".chars() {
+        app.update(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns))
+            if ns.custom_runtime_form.as_ref().is_some_and(|f| {
+                f.step == CustomRuntimeStep::ConfirmName && f.id == "oc-gpt5" && f.effort.is_none()
+            })
+    ));
+
+    // Full Esc back to NewSession
+    app.update(key(KeyCode::Esc, KeyModifiers::NONE)); // 3 -> 2
+    app.update(key(KeyCode::Esc, KeyModifiers::NONE)); // clear filter
+    app.update(key(KeyCode::Esc, KeyModifiers::NONE)); // 2 -> 1
+    app.update(key(KeyCode::Esc, KeyModifiers::NONE)); // close wizard
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns)) if ns.custom_runtime_form.is_none()
+    ));
+
+    // Also openable via Down to the bottom action row + Enter
+    let rt_len = match app.top_modal() {
+        Some(Modal::NewSession(ns)) => ns.runtimes.len(),
+        _ => panic!("expected NewSession"),
+    };
+    app.update(key(KeyCode::Right, KeyModifiers::NONE));
+    for _ in 0..rt_len {
+        app.update(key(KeyCode::Down, KeyModifiers::NONE));
+    }
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns)) if ns.custom_runtime_form.is_some()
+    ));
+
+    // Close wizard and click the right-aligned Edit button on the custom runtime row.
+    app.update(key(KeyCode::Esc, KeyModifiers::NONE));
+    let mut click_term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    click_term
+        .draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+    let edit_rect = app.hits.ns_rt_edit_rects.last().unwrap().0;
+    app.update(Action::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: edit_rect.x,
+        row: edit_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns))
+            if ns.custom_runtime_form.as_ref().is_some_and(|f| {
+                f.editing_id.as_deref() == Some("test-ui-ds-99")
+                    && f.step == CustomRuntimeStep::PickModel
+            })
+    ));
+    let mut edit1_term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    edit1_term
+        .draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+    assert!(
+        !app.hits.ns_cr_delete_rects.is_empty(),
+        "Edit step 1 header must expose clickable Delete button"
+    );
+    assert!(
+        app.hits.ns_cr_back_rect.right() <= app.hits.ns_cr_delete_rects[0].x,
+        "Back hit rect must not overlap Delete button"
+    );
+    if let Some(ref out_dir) = svg_out_dir {
+        let svg = render_buffer_to_svg(edit1_term.backend().buffer(), 120, 36, &app.palette);
+        let _ = std::fs::write(out_dir.join("tui-cr-edit-step1.svg"), svg);
+    }
+
+    // Advance to Edit ConfirmName step and verify both Save and Delete pills render cleanly.
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    if matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns))
+            if ns.custom_runtime_form.as_ref().is_some_and(|f| f.step == CustomRuntimeStep::PickModel)
+    ) {
+        app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    }
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns))
+            if ns.custom_runtime_form.as_ref().is_some_and(|f| f.step == CustomRuntimeStep::ConfirmName)
+    ));
+    let mut edit2_term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    edit2_term
+        .draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+    assert!(
+        app.hits.ns_cr_delete_rects.len() >= 2,
+        "Edit ConfirmName must expose both header and action-pill Delete buttons"
+    );
+    if let Some(ref out_dir) = svg_out_dir {
+        let svg = render_buffer_to_svg(edit2_term.backend().buffer(), 120, 36, &app.palette);
+        let _ = std::fs::write(out_dir.join("tui-cr-edit-step2.svg"), svg);
+    }
+
+    // Clicking Delete closes edit mode cleanly.
+    let del_rect = app.hits.ns_cr_delete_rects[1];
+    app.update(Action::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: del_rect.x,
+        row: del_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(matches!(
+        app.top_modal(),
+        Some(Modal::NewSession(ns)) if ns.custom_runtime_form.is_none()
+    ));
+}
+
+#[test]
+fn new_session_modal_renders_custom_runtime_and_hides_when_base_missing() {
+    let mut app = make_demo_app();
+    app.installed_runtimes.clear();
+    app.installed_runtimes.insert("pi".into(), true);
+    app.open_new_session_modal();
+    if let Some(Modal::NewSession(ns)) = app.modals.last_mut() {
+        ns.runtimes.push(crate::app::modal::LaunchRuntimeChoice {
+            id: "ds".into(),
+            base_runtime: "pi".into(),
+            label: "DeepSeek Flash".into(),
+            model: Some("subswap-opencode-go/deepseek-v4.1-flash".into()),
+            effort: Some("max".into()),
+            is_custom: true,
+        });
+        ns.runtime_cursor = ns.runtimes.len() - 1;
+        ns.column = 1;
+    }
+    let backend = TestBackend::new(120, 36);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let rendered: String = term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        rendered.contains("DeepSeek Flash"),
+        "expected custom runtime label in NewSession modal"
+    );
+
+    // When base_runtime is uninstalled, load_effective_custom_runtimes hides it.
+    app.installed_runtimes.insert("pi".into(), false);
+    assert!(app
+        .launch_runtime_choices()
+        .iter()
+        .all(|c| c.base_runtime != "pi"));
 }
 
 #[test]

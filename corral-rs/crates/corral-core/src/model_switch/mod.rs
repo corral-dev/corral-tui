@@ -548,36 +548,62 @@ pub fn resolve_session_model_with_overrides_path(
     if id.is_empty() {
         return (None, None);
     }
-    if let Some((m, e)) = session_store::selection(&rt, id, history_path) {
-        if e.is_none() && rt == "claude" {
-            let key = format!("{rt}:{id}");
-            let map = load_overrides_from(overrides_file);
-            let override_effort = map.get(&key).and_then(|entry| {
-                let model_matches = entry
-                    .model
-                    .as_deref()
-                    .is_none_or(|om| om.eq_ignore_ascii_case(&m));
-                model_matches.then(|| entry.effort.clone()).flatten()
-            });
-            let fallback_effort = override_effort.or_else(|| {
-                let (def_m, def_e) =
-                    resolve_runtime_default_model_from("claude", &crate::paths::home_dir());
-                def_m
-                    .as_deref()
-                    .is_none_or(|dm| dm.eq_ignore_ascii_case(&m))
-                    .then_some(def_e)
-                    .flatten()
-            });
-            return (Some(m), fallback_effort);
-        }
-        return (Some(m), e);
-    }
-    let key = format!("{rt}:{}", id);
+    let store_sel = session_store::selection_with_timestamp(&rt, id, history_path);
+    resolve_session_model_inner(&rt, id, history_path, overrides_file, store_sel)
+}
+
+fn resolve_session_model_inner(
+    rt: &str,
+    id: &str,
+    history_path: &str,
+    overrides_file: &Path,
+    store_sel: Option<session_store::ObservedSelection>,
+) -> (Option<String>, Option<String>) {
+    let key = format!("{rt}:{id}");
     let map = load_overrides_from(overrides_file);
     let (override_model, override_effort, override_updated_at) = map
         .get(&key)
         .map(|entry| (entry.model.clone(), entry.effort.clone(), entry.updated_at))
         .unwrap_or((None, None, None));
+    let has_override = override_model.is_some() || override_effort.is_some();
+
+    // Native session-store evidence (agy logs/db, claude hooks, pi/codex claims,
+    // cursor meta/store.db) wins when there is no timestamped Corral override OR
+    // when the native store was updated strictly after the Corral switch (e.g.
+    // respawn finished booting or the user switched directly inside the TUI).
+    // While a respawned CLI is booting after `session.setModel`, stale pre-switch
+    // store files must NOT revert the UI back to the old model.
+    let store_wins = match (&store_sel, has_override, override_updated_at) {
+        (None, _, _) => false,
+        (Some(_), false, _) => true,
+        (Some(_), true, None) => true,
+        (Some(obs), true, Some(ovr_ts)) => {
+            obs.observed_at.is_some_and(|obs_ts| obs_ts > ovr_ts + 0.5)
+        }
+    };
+
+    if store_wins {
+        let obs = store_sel.unwrap();
+        if obs.effort.is_none() && rt == "claude" {
+            let override_effort = override_model
+                .as_deref()
+                .is_none_or(|om| om.eq_ignore_ascii_case(&obs.model))
+                .then_some(override_effort)
+                .flatten();
+            let fallback_effort = override_effort.or_else(|| {
+                let (def_m, def_e) =
+                    resolve_runtime_default_model_from("claude", &crate::paths::home_dir());
+                def_m
+                    .as_deref()
+                    .is_none_or(|dm| dm.eq_ignore_ascii_case(&obs.model))
+                    .then_some(def_e)
+                    .flatten()
+            });
+            return (Some(obs.model), fallback_effort);
+        }
+        return (Some(obs.model), obs.effort);
+    }
+
     let history_mtime = if history_path.trim().is_empty() {
         None
     } else {
@@ -590,12 +616,12 @@ pub fn resolve_session_model_with_overrides_path(
     // If the session history file was updated after the recorded Corral override
     // (for example, the user switched models directly inside the agent's TUI),
     // prefer the live model recorded in history over the stale override.
-    let history_is_newer = (override_model.is_some() || override_effort.is_some())
+    let history_is_newer = has_override
         && (matches!((override_updated_at, history_mtime), (Some(ts), Some(mt)) if mt > ts + 0.5)
             || matches!((override_updated_at, history_mtime), (None, Some(_))));
     let (model, effort) = if history_is_newer {
         let (hist_model, hist_effort) =
-            resolve_session_model_from_history(&rt, history_path, None, None);
+            resolve_session_model_from_history(rt, history_path, None, None);
         let same_model = hist_model.is_none()
             || override_model
                 .as_deref()
@@ -605,13 +631,9 @@ pub fn resolve_session_model_with_overrides_path(
         let e = hist_effort.or(if same_model { override_effort } else { None });
         (m, e)
     } else {
-        resolve_session_model_from_history(&rt, history_path, override_model, override_effort)
+        let seed_model = override_model.or_else(|| store_sel.as_ref().map(|s| s.model.clone()));
+        resolve_session_model_from_history(rt, history_path, seed_model, override_effort)
     };
-    if model.is_none() && rt == "codex" {
-        if let Some((m, e)) = crate::identity::codex_selection(id) {
-            return (Some(m), e);
-        }
-    }
     // No runtime-wide setting proves which model this session is using.
     (model, effort)
 }
@@ -711,7 +733,7 @@ fn refresh_runtime_async(rt: String, use_disk_cache: bool) {
         });
 }
 
-fn get_catalog(rt: &str, allow_blocking: bool) -> Vec<ModelOption> {
+pub fn get_catalog(rt: &str, allow_blocking: bool) -> Vec<ModelOption> {
     let Some(meta) = adapter_meta(rt) else {
         return Vec::new();
     };
@@ -1048,6 +1070,80 @@ pub fn apply_switch_argv_to_plan(
     argv
 }
 
+/// Resolves launch argv flags for a remembered per-runtime default when an
+/// interactive Corral UI (`corral-tui` or `corral-remote` `session.new`) creates
+/// a built-in runtime session with no explicit model/effort or custom-runtime
+/// preset. Intentionally NOT called by CLI direct launch (`corral <runtime>`).
+///
+/// Returns `(extra_argv, applied_model, applied_effort)`. When `extra_argv` is
+/// empty (e.g. no saved default, or a runtime without switch flags such as
+/// `opencode`), both `applied_model` and `applied_effort` are `None`.
+pub fn resolve_remembered_launch_flags_from(
+    defaults_path: &Path,
+    runtime: &str,
+) -> (Vec<String>, Option<String>, Option<String>) {
+    let (saved_m, saved_e) = load_runtime_default_from(defaults_path, runtime);
+    if saved_m.is_none() && saved_e.is_none() {
+        return (Vec::new(), None, None);
+    }
+    let extra = build_resume_extra_argv(runtime, saved_m.as_deref(), saved_e.as_deref());
+    if extra.is_empty() {
+        return (Vec::new(), None, None);
+    }
+    (extra, saved_m, saved_e)
+}
+
+pub fn resolve_remembered_launch_flags(
+    runtime: &str,
+) -> (Vec<String>, Option<String>, Option<String>) {
+    resolve_remembered_launch_flags_from(&state::runtime_defaults_path(), runtime)
+}
+
+/// Resolves model/effort flags to inject when resuming an unhosted session that
+/// has either a deferred pending switch or a fresh per-session switch override
+/// recorded after its transcript file was last modified.
+///
+/// Returns `(extra_argv, model, effort, from_pending)`.
+pub fn resolve_resume_switch_flags_from(
+    pending_path: &Path,
+    overrides_file: &Path,
+    runtime: &str,
+    session_id: &str,
+    history_path: &str,
+) -> (Vec<String>, Option<String>, Option<String>, bool) {
+    let (candidate, from_pending) =
+        if let Some(p) = load_pending_switch_from(pending_path, runtime, session_id) {
+            (Some(p), true)
+        } else {
+            (
+                load_fresh_switch_override_from(overrides_file, runtime, session_id, history_path),
+                false,
+            )
+        };
+    let Some((m, e)) = candidate else {
+        return (Vec::new(), None, None, false);
+    };
+    let extra = build_resume_extra_argv(runtime, m.as_deref(), e.as_deref());
+    if extra.is_empty() {
+        return (Vec::new(), None, None, false);
+    }
+    (extra, m, e, from_pending)
+}
+
+pub fn resolve_resume_switch_flags(
+    runtime: &str,
+    session_id: &str,
+    history_path: &str,
+) -> (Vec<String>, Option<String>, Option<String>, bool) {
+    resolve_resume_switch_flags_from(
+        &state::pending_switches_path(),
+        &overrides_path(),
+        runtime,
+        session_id,
+        history_path,
+    )
+}
+
 pub fn resolve_session_model_state(
     runtime: &str,
     session_id: &str,
@@ -1323,7 +1419,13 @@ pub fn set_session_model(
         }
     }
 
+    if rt == "antigravity" {
+        agy_state::reset_live_log_before_respawn(&s.id);
+    }
     restart(&extra).map_err(|e| ("unavailable", e))?;
+    if rt == "claude" {
+        claude_hook::clear_cached_selection(&s.id);
+    }
     clear_pending_switch(&s.runtime, &s.id);
     record_switch_override(
         &s.runtime,

@@ -1597,3 +1597,145 @@ fn run_create_dry_run_passthrough_runtime_args_and_help_surface() {
     assert!(desc_str.contains("runtime-args"));
     assert!(desc_str.contains("deepseek-v4.1-flash"));
 }
+
+#[test]
+fn deep_link_cli_outputs_and_commands() {
+    let env = IsolatedEnv::new("deep-links");
+
+    // Seed a paired host_id in remote.json (IsolatedEnv routes CORRAL_CACHE_DIR to env.cache/corral).
+    let remote_dir = env.cache.join("corral/remote");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    std::fs::write(
+        remote_dir.join("remote.json"),
+        r#"{"host_id":"ABCDEF1234567890"}"#,
+    )
+    .unwrap();
+
+    // Seed a Codex rollout session.
+    let now = chrono::Utc::now();
+    let codex_dir = env
+        .home
+        .join(".codex/sessions")
+        .join(now.format("%Y/%m/%d").to_string());
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let sid = "01a20000-0000-7000-8000-000000000099";
+    let t0 = (now - chrono::Duration::seconds(20))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let t1 = (now - chrono::Duration::seconds(19))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let t2 = (now - chrono::Duration::seconds(18))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    std::fs::write(
+        codex_dir.join(format!("rollout-fixture-{sid}.jsonl")),
+        format!(
+            concat!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{t0}\",\"payload\":{{\"id\":\"{sid}\",\"cwd\":\"{cwd}\"}}}}\n",
+                "{{\"type\":\"event_msg\",\"timestamp\":\"{t1}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Verify DeepLinkBeacon99\"}}}}\n",
+                "{{\"type\":\"event_msg\",\"timestamp\":\"{t2}\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t1\",\"last_agent_message\":\"DeepLinkBeacon99 done\"}}}}\n"
+            ),
+            cwd = env.project_dir.display(),
+            sid = sid,
+            t0 = t0,
+            t1 = t1,
+            t2 = t2,
+        ),
+    )
+    .unwrap();
+
+    // 1. `corral list --json` emits `link` with corral_id and 8-char host prefix.
+    let listed = env.run_json(&["list", "--fresh", "--json"]);
+    assert_eq!(listed["ok"], true, "listed={listed}");
+    let sessions = listed["data"]["sessions"]
+        .as_array()
+        .expect("sessions array");
+    let first = sessions
+        .iter()
+        .find(|s| s["title"].as_str() == Some("Verify DeepLinkBeacon99"))
+        .unwrap_or_else(|| panic!("seeded session {sid} missing in listed={listed}"));
+    let cid = first["ref"].as_str().unwrap().to_string();
+    let expected_link = format!("corral://session/{cid}?host=abcdef12");
+    assert_eq!(first["link"].as_str(), Some(expected_link.as_str()));
+
+    // 2. `corral list --fields ref,link --json` projects `link` cleanly.
+    let projected = env.run_json(&["list", "--fresh", "--fields", "ref,link", "--json"]);
+    assert_eq!(projected["ok"], true);
+    let proj_sessions = projected["data"]["sessions"].as_array().unwrap();
+    assert!(
+        proj_sessions
+            .iter()
+            .any(|s| s["link"].as_str() == Some(expected_link.as_str())),
+        "expected {expected_link} in projected={projected}"
+    );
+
+    // 3. `corral search --json` and `--format tsv` carry `link`.
+    let searched = env.run_json(&["search", "DeepLinkBeacon99", "--fresh", "--json"]);
+    assert_eq!(searched["ok"], true);
+    assert_eq!(
+        searched["data"]["sessions"][0]["link"].as_str(),
+        Some(expected_link.as_str())
+    );
+    let search_tsv = env
+        .cmd(&["search", "DeepLinkBeacon99", "--fresh", "--format", "tsv"])
+        .output()
+        .unwrap();
+    assert!(search_tsv.status.success());
+    let search_tsv_str = String::from_utf8_lossy(&search_tsv.stdout);
+    assert!(search_tsv_str.contains(&expected_link), "{search_tsv_str}");
+
+    // 4. `corral show --compact` includes `link`, and `corral show <corral://...>` unwraps deep links!
+    let shown = env.run_json(&["show", &expected_link, "--compact"]);
+    assert_eq!(shown["ok"], true);
+    assert_eq!(shown["data"]["link"].as_str(), Some(expected_link.as_str()));
+
+    let shown_text = env
+        .cmd(&["show", &cid, "--format", "text"])
+        .output()
+        .unwrap();
+    assert!(shown_text.status.success());
+    let shown_text_str = String::from_utf8_lossy(&shown_text.stdout);
+    assert!(
+        shown_text_str.contains(&format!("link: {expected_link}")),
+        "{shown_text_str}"
+    );
+
+    // 5. `corral link` (text, --no-host, --view terminal --split --json) & `corral open --dry-run`.
+    let link_text = env.cmd(&["link", &cid]).output().unwrap();
+    assert!(link_text.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&link_text.stdout).trim(),
+        expected_link
+    );
+
+    let link_opts = env.run_json(&[
+        "link",
+        &cid,
+        "--no-host",
+        "--view",
+        "terminal",
+        "--split",
+        "--json",
+    ]);
+    assert_eq!(link_opts["ok"], true);
+    assert_eq!(
+        link_opts["data"]["link"].as_str(),
+        Some(format!("corral://session/{cid}?view=terminal&mode=split").as_str())
+    );
+
+    let opened_dry = env.run_json(&["open", &cid, "--dry-run", "--json"]);
+    assert_eq!(opened_dry["ok"], true);
+    assert_eq!(opened_dry["data"]["opened"], false);
+    assert_eq!(opened_dry["data"]["dry_run"], true);
+    assert_eq!(
+        opened_dry["data"]["link"].as_str(),
+        Some(expected_link.as_str())
+    );
+
+    // 6. `corral describe link` and `corral describe open` are documented.
+    let desc_link = env.run_json(&["describe", "link", "--json"]);
+    assert_eq!(desc_link["ok"], true);
+    let desc_open = env.run_json(&["describe", "open", "--json"]);
+    assert_eq!(desc_open["ok"], true);
+}

@@ -1,5 +1,7 @@
 # Web Task Butler (draft-driven dispatch) — requirements and analysis
 
+> **Current Ideas direction:** The private journal prototype supersedes the canvas-first presentation in requirement 13. The original canvas remains available while the isolated prototype is evaluated.
+
 > Status: **analysis draft; owner decisions recorded, design freeze pending** (2026-09-29; state model and minimal-first plan added 2026-11-03). Page preview front end in `cli/web/ideas/` (§10.1); no backend or entry point yet.
 > Read before planning, implementing, or reviewing the local web idea editor, the
 > coordinator agent, the worker agents, or Corral changes made for them.
@@ -129,7 +131,7 @@ coordinator proposals in this document remain outside that bounded CLI work.
     in only one panel or require a separate upload-first workflow. Existing taken-up content
     remains read-only; this requirement does not reopen it. Browser feasibility, the proposed
     shared editor, local persistence, synchronization and worker delivery are specified in
-    [Ideas mixed input](IDEAS_MIXED_INPUT_DESIGN.md). The owner approved its local-preview
+    the private mixed-input design. The owner approved its local-preview
     development contract; §15 records implementation, independent reviews, deployed behavior
     and remaining acceptance. Backend replication and real-worker delivery remain future work.
 
@@ -1167,7 +1169,7 @@ The owner asked for the page first, polished for a future general audience. It l
 
 ### 10.2 Mixed text, images and files (design, 2026-11-04)
 
-[Ideas mixed input](IDEAS_MIXED_INPUT_DESIGN.md) owns the detailed design for requirement 21:
+The private mixed-input design owns the detailed design for requirement 21:
 input coverage, browser clipboard limits, shared CodeMirror editing, Markdown asset references,
 attachment-aware take-up, local drafts, account isolation, synchronization, safe storage and
 verified worker delivery. It extends the minimal page rather than replacing the canvas with

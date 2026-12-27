@@ -64,6 +64,7 @@ pub(crate) fn spawn_open_pane_freshness_check(app: &AppState, tx: &UnboundedSend
             let session = app.data.sessions.get(key)?;
             let is_active_chat = p.is_chat_view()
                 && (p.chat_sending
+                    || !app.optimistic_msgs_for(key).is_empty()
                     || p.question_panel.is_active()
                     || !p.chat_streaming_text.is_empty()
                     || p.chat_stream_anchor_prompt.is_some()
@@ -139,13 +140,55 @@ pub(crate) fn spawn_open_pane_freshness_check(app: &AppState, tx: &UnboundedSend
     });
 }
 
+pub(crate) fn parse_path_plugin_name(fname: &str, is_windows: bool) -> Option<String> {
+    let lower = fname.to_ascii_lowercase();
+    if lower.ends_with(".old")
+        || lower.contains(".old.")
+        || lower.contains(".new.")
+        || lower.contains(".bak.")
+        || lower.ends_with(".bak")
+        || lower.ends_with(".tmp")
+        || lower.contains(".tmp.")
+    {
+        return None;
+    }
+    let after_prefix = if is_windows {
+        if !lower.starts_with("corral-") {
+            return None;
+        }
+        &fname["corral-".len()..]
+    } else {
+        fname.strip_prefix("corral-")?
+    };
+    let stem = if is_windows {
+        let ap_lower = after_prefix.to_ascii_lowercase();
+        let ext = [".exe", ".cmd", ".bat", ".com"]
+            .iter()
+            .find(|e| ap_lower.ends_with(*e))?;
+        &after_prefix[..after_prefix.len() - ext.len()]
+    } else {
+        after_prefix
+    };
+    if stem.is_empty() {
+        return None;
+    }
+    let stem_lower = stem.to_ascii_lowercase();
+    if matches!(
+        stem_lower.as_str(),
+        "rs" | "tui" | "tui-rs" | "daemon" | "remote" | "host"
+    ) {
+        return None;
+    }
+    Some(stem.to_string())
+}
+
 pub(crate) fn collect_plugin_rows() -> Vec<app::modal::PluginRow> {
     let idx = corral_core::plugins::load_plugin_index();
     let mut rows = Vec::new();
     let mut installed_cmds: HashSet<String> = HashSet::new();
     for (name, entry) in idx.plugins {
         for c in &entry.commands {
-            installed_cmds.insert(format!("corral-{c}"));
+            installed_cmds.insert(c.to_ascii_lowercase());
         }
         rows.push(app::modal::PluginRow {
             kind: app::modal::PluginRowKind::Installed,
@@ -180,28 +223,37 @@ pub(crate) fn collect_plugin_rows() -> Vec<app::modal::PluginRow> {
             };
             for ent in entries.flatten() {
                 let fname = ent.file_name().to_string_lossy().into_owned();
-                if let Some(cmd_suffix) = fname.strip_prefix("corral-") {
-                    if cmd_suffix.is_empty()
-                        || matches!(cmd_suffix, "tui" | "tui-rs" | "daemon" | "remote")
-                        || installed_cmds.contains(&fname)
-                        || !seen_bin.insert(fname.clone())
-                    {
+                let Some(cmd_suffix) = parse_path_plugin_name(&fname, cfg!(windows)) else {
+                    continue;
+                };
+                let cmd_lower = cmd_suffix.to_ascii_lowercase();
+                if installed_cmds.contains(&cmd_lower) || !seen_bin.insert(cmd_lower) {
+                    continue;
+                }
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let exec = std::fs::metadata(&p)
+                        .map(|m| m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false);
+                    if !exec {
                         continue;
                     }
-                    let p = ent.path();
-                    if p.is_file() {
-                        rows.push(app::modal::PluginRow {
-                            kind: app::modal::PluginRowKind::Path,
-                            name: cmd_suffix.to_string(),
-                            version: String::new(),
-                            description: p.display().to_string(),
-                            enabled: true,
-                            commands: vec![cmd_suffix.to_string()],
-                            status: "PATH binary".to_string(),
-                            entrypoint: p.display().to_string(),
-                        });
-                    }
                 }
+                rows.push(app::modal::PluginRow {
+                    kind: app::modal::PluginRowKind::Path,
+                    name: cmd_suffix.clone(),
+                    version: String::new(),
+                    description: p.display().to_string(),
+                    enabled: true,
+                    commands: vec![cmd_suffix],
+                    status: "PATH binary".to_string(),
+                    entrypoint: p.display().to_string(),
+                });
             }
         }
     }
@@ -513,7 +565,23 @@ pub(crate) fn resolve_pointer_shape(app: &AppState, x: u16, y: u16) -> PointerSh
                     .any(|(r, _)| hit(*r, x, y))
                     || app.hits.ns_qs_rects.iter().any(|(r, _)| hit(*r, x, y))
                     || hit(app.hits.ns_open_folder_rect, x, y)
+                    || hit(app.hits.ns_add_runtime_rect, x, y)
+                    || hit(app.hits.ns_cr_back_rect, x, y)
+                    || app.hits.ns_cr_base_rects.iter().any(|(r, _)| hit(*r, x, y))
+                    || hit(app.hits.ns_cr_save_rect, x, y)
+                    || app.hits.ns_cr_delete_rects.iter().any(|&r| hit(r, x, y))
+                    || app
+                        .hits
+                        .model_picker_model_rects
+                        .iter()
+                        .any(|(r, _)| hit(*r, x, y))
+                    || app
+                        .hits
+                        .model_effort_rects
+                        .iter()
+                        .any(|(r, _)| hit(*r, x, y))
                     || app.hits.ns_proj_rects.iter().any(|(r, _)| hit(*r, x, y))
+                    || app.hits.ns_rt_edit_rects.iter().any(|(r, _)| hit(*r, x, y))
                     || app.hits.ns_rt_rects.iter().any(|(r, _)| hit(*r, x, y))))
             || (matches!(
                 app.modals.last(),
@@ -660,4 +728,44 @@ pub(crate) fn resolve_pointer_shape(app: &AppState, x: u16, y: u16) -> PointerSh
 
 pub(crate) fn update_pointer_shape(app: &AppState, x: u16, y: u16, tracker: &mut PointerTracker) {
     tracker.set(resolve_pointer_shape(app, x, y));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_path_plugin_name;
+
+    #[test]
+    fn parse_path_plugin_name_filters_core_and_backup_binaries() {
+        // Windows rules
+        assert_eq!(parse_path_plugin_name("corral-tui-rs.exe", true), None);
+        assert_eq!(
+            parse_path_plugin_name("corral-tui-rs.exe.old.7492.1796698740808", true),
+            None
+        );
+        assert_eq!(parse_path_plugin_name("corral-rs.exe", true), None);
+        assert_eq!(parse_path_plugin_name("corral-host.exe", true), None);
+        assert_eq!(parse_path_plugin_name("corral-daemon.exe", true), None);
+        assert_eq!(parse_path_plugin_name("corral-remote.exe", true), None);
+        assert_eq!(parse_path_plugin_name("corral-foo.dll", true), None);
+        assert_eq!(parse_path_plugin_name("corral-foo", true), None);
+        assert_eq!(
+            parse_path_plugin_name("corral-foo.exe", true),
+            Some("foo".into())
+        );
+        assert_eq!(
+            parse_path_plugin_name("Corral-Bar.CMD", true),
+            Some("Bar".into())
+        );
+        assert_eq!(parse_path_plugin_name("corral-foo.exe.new.123", true), None);
+
+        // Unix rules
+        assert_eq!(parse_path_plugin_name("corral-tui-rs", false), None);
+        assert_eq!(parse_path_plugin_name("corral-rs", false), None);
+        assert_eq!(parse_path_plugin_name("corral-host", false), None);
+        assert_eq!(parse_path_plugin_name("corral-foo.old", false), None);
+        assert_eq!(
+            parse_path_plugin_name("corral-foo", false),
+            Some("foo".into())
+        );
+    }
 }

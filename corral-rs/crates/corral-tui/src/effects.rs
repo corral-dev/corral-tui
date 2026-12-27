@@ -503,10 +503,10 @@ pub(crate) fn execute_effects(
                 let tx_h = tx.clone();
                 let ro = app.read_only;
                 tokio::task::spawn_blocking(move || {
-                    if let Some((key, tmux_name)) =
-                        tmux::host_new_session(&runtime, &cwd, width, height)
+                    if let Some((key, tmux_name, base_runtime)) =
+                        tmux::host_new_session_with_base(&runtime, &cwd, width, height)
                     {
-                        if !ro && runtime != "shell" {
+                        if !ro && base_runtime != "shell" {
                             let label = cwd
                                 .trim_end_matches('/')
                                 .rsplit('/')
@@ -518,11 +518,11 @@ pub(crate) fn execute_effects(
                             key: key.clone(),
                             pending_key,
                             tmux_name: tmux_name.clone(),
-                            runtime: runtime.clone(),
+                            runtime: base_runtime.clone(),
                             cwd,
                             as_split,
                         });
-                        spawn_early_exit_monitor(tx_h, key, runtime, tmux_name);
+                        spawn_early_exit_monitor(tx_h, key, base_runtime, tmux_name);
                     } else if let Some(pk) = pending_key {
                         let _ = tx_h.send(Action::HostedFailed {
                             pending_key: pk,
@@ -542,29 +542,7 @@ pub(crate) fn execute_effects(
                 *ctx.launch_cooldown_until = Some(Instant::now() + Duration::from_secs(6));
                 let tx_h = tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    if let Some((key, tmux_name)) = tmux::host_resume_session(
-                        &session.runtime,
-                        &session.id,
-                        &session.path,
-                        &session.cwd,
-                        width,
-                        height,
-                    ) {
-                        let _ = tx_h.send(Action::HostedCreated {
-                            key: key.clone(),
-                            pending_key: None,
-                            tmux_name: tmux_name.clone(),
-                            runtime: session.runtime.clone(),
-                            cwd: session.cwd,
-                            as_split: false,
-                        });
-                        spawn_early_exit_monitor(tx_h, key, session.runtime, tmux_name);
-                    } else {
-                        let _ = tx_h.send(Action::Toast(format!(
-                            "Failed to resume {}",
-                            session.runtime
-                        )));
-                    }
+                    tui_resume_session_blocking(session, width, height, tx_h);
                 });
             }
             Effect::RestartSession {
@@ -1416,8 +1394,39 @@ pub(crate) fn execute_effects(
                 let tx_c = tx.clone();
                 let ro = app.read_only;
                 tokio::task::spawn_blocking(move || {
-                    let target_tmux = tmux_name.or_else(|| session.hosted_tmux_name.clone());
+                    // Wait for any in-flight asynchronous model switch on this
+                    // session to complete before delivering the queued prompt.
+                    let session_lock = tmux::per_session_switch_lock(&session.key);
+                    let _session_guard = session_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let target_tmux = tmux_name
+                        .or_else(|| session.hosted_tmux_name.clone())
+                        .or_else(|| find_existing_hosted_tmux(&session.runtime, &session.id));
                     let send_result = if let Some(tname) = target_tmux {
+                        let is_working = attention_hint.as_deref() == Some("working")
+                            || session.dot == data::AttentionDot::Working;
+                        if !is_working {
+                            if let Some((flushed_m, flushed_e, flushed_cat)) =
+                                tmux::flush_pending_model_switch_for_session(
+                                    &session.runtime,
+                                    &session.id,
+                                    &session.path,
+                                    &session.cwd,
+                                    &tname,
+                                    false,
+                                    width,
+                                    height,
+                                )
+                            {
+                                tmux::wait_for_pane_visible(&tname, height, Duration::from_secs(6));
+                                let _ = tx_c.send(Action::SessionModelLoaded {
+                                    started: Instant::now(),
+                                    key: session.key.clone(),
+                                    model: flushed_m,
+                                    effort: flushed_e,
+                                    catalog: Some(flushed_cat),
+                                });
+                            }
+                        }
                         tmux::send_chat_message_to_pane(
                             &tname,
                             &session.runtime,
@@ -1426,7 +1435,16 @@ pub(crate) fn execute_effects(
                             attention_hint.as_deref(),
                         )
                         .map(|()| tname)
+                    } else if corral_core::acp_mux::is_active_acp_key(&session.key) {
+                        Err(format!(
+                            "{} is currently finishing a turn over ACP in Corral Host — wait for it to finish before sending from TUI",
+                            session.runtime
+                        ))
                     } else {
+                        // Local TUI always hosts unhosted turns in launchd-managed
+                        // `tmux -L corral-keepalive` rather than an ephemeral in-process
+                        // ACP subprocess, guaranteeing turn survival across TUI restarts,
+                        // instant lossless Chat<->Terminal switching, and single-writer safety.
                         tmux::resume_and_send_chat_message(
                             &session.runtime,
                             &session.id,
@@ -1473,7 +1491,9 @@ pub(crate) fn execute_effects(
                 runtime,
             } => {
                 tokio::task::spawn_blocking(move || {
-                    let _ = tmux::interrupt_hosted_session(&tmux_name, &runtime);
+                    if !tmux_name.is_empty() {
+                        let _ = tmux::interrupt_hosted_session(&tmux_name, &runtime);
+                    }
                 });
             }
             Effect::LoadSessionModel {
@@ -1512,6 +1532,8 @@ pub(crate) fn execute_effects(
             } => {
                 let tx_m = tx.clone();
                 tokio::task::spawn_blocking(move || {
+                    let session_lock = tmux::per_session_switch_lock(&session.key);
+                    let _session_guard = session_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let sw_sess = corral_core::model_switch::SwitchSession {
                         key: session.key.clone(),
                         runtime: session.runtime.clone(),
@@ -1558,18 +1580,18 @@ pub(crate) fn execute_effects(
                                     &session.path,
                                     false,
                                 );
-                            let final_m = res
+                            let queued_m = res
                                 .get("model")
                                 .and_then(serde_json::Value::as_str)
                                 .map(String::from)
-                                .or(cur_m)
                                 .or(model);
-                            let final_e = res
+                            let queued_e = res
                                 .get("reasoning_level")
                                 .and_then(serde_json::Value::as_str)
                                 .map(String::from)
-                                .or(cur_e)
                                 .or(effort);
+                            let final_m = queued_m.or(cur_m);
+                            let final_e = queued_e.or(cur_e);
                             let _ = tx_m.send(Action::SessionModelSwitched {
                                 key: session.key,
                                 model: final_m,
@@ -1579,11 +1601,18 @@ pub(crate) fn execute_effects(
                             });
                         }
                         Err((_, err)) => {
+                            let (cur_m, cur_e, cat) =
+                                corral_core::model_switch::resolve_session_model_state(
+                                    &session.runtime,
+                                    &session.id,
+                                    &session.path,
+                                    false,
+                                );
                             let _ = tx_m.send(Action::SessionModelSwitched {
                                 key: session.key,
-                                model: None,
-                                effort: None,
-                                catalog: None,
+                                model: cur_m,
+                                effort: cur_e,
+                                catalog: Some(cat),
                                 error: Some(err),
                             });
                         }
@@ -1667,8 +1696,8 @@ pub(crate) fn execute_effects(
                     }
                     let coco_dir = corral_core::paths::coco_workspace_dir();
                     let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
-                    let is_working =
-                        corral_core::coco_frontoffice::CocoTurnRegistry::global().is_working(tid);
+                    let is_working = corral_core::coco_frontoffice::CocoTurnRegistry::global()
+                        .is_working_in_dir(&coco_dir, tid);
                     let summary =
                         corral_core::coco_frontoffice::coco_summary_snapshot(&coco_dir, is_working);
                     let items = corral_core::coco_frontoffice::project_coco_conversation(
@@ -1824,15 +1853,16 @@ pub(crate) fn execute_effects(
                 tokio::task::spawn_blocking(move || {
                     let coco_dir = corral_core::paths::coco_workspace_dir();
                     let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
-                    let status =
-                        match corral_core::coco_timeline::CocoTimelineStore::open_in_dir(&coco_dir)
-                            .and_then(|mut tl| {
-                                tl.finish_job(&job_id, "canceled", "Canceled from TUI.", "tui")
-                            }) {
-                            Ok(Some(_)) => format!("Canceled {job_id}"),
-                            Ok(None) => format!("Not found: {job_id}"),
-                            Err(e) => e.to_string(),
-                        };
+                    let status = match corral_core::coco_frontoffice::cancel_coco_job(
+                        &coco_dir,
+                        &job_id,
+                        "Canceled from TUI.",
+                        "tui",
+                    ) {
+                        Ok(Some(_)) => format!("Canceled {job_id}"),
+                        Ok(None) => format!("Not found: {job_id}"),
+                        Err(e) => e.to_string(),
+                    };
                     let jobs =
                         corral_core::coco_timeline::CocoTimelineStore::open_in_dir(&coco_dir)
                             .and_then(|tl| tl.list_jobs(tid, false, 50))
@@ -1843,4 +1873,108 @@ pub(crate) fn execute_effects(
         }
     }
     should_quit
+}
+
+/// Resumes a historical session into a hosted tmux pane. Serialized with
+/// `SendChatMessage`/`SwitchSessionModel` admission via the per-session lock so
+/// a busy ACP turn cannot race a tmux handover; busy resumes refuse
+/// non-destructively without clearing active/queued work or spawning tmux.
+pub(crate) fn tui_resume_session_blocking(
+    session: data::SessionItem,
+    width: u16,
+    height: u16,
+    tx_h: UnboundedSender<Action>,
+) {
+    let session_lock = tmux::per_session_switch_lock(&session.key);
+    let _session_guard = session_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if corral_core::acp_mux::is_active_acp_key(&session.key) {
+        let _ = tx_h.send(Action::Toast(format!(
+            "{} is currently finishing a turn over ACP — wait for it to finish or stop it before opening Terminal",
+            session.runtime
+        )));
+        return;
+    }
+    if let Some(existing_tmux) = find_existing_hosted_tmux(&session.runtime, &session.id) {
+        let _ = tx_h.send(Action::HostedCreated {
+            key: session.key.clone(),
+            pending_key: None,
+            tmux_name: existing_tmux,
+            runtime: session.runtime.clone(),
+            cwd: session.cwd,
+            as_split: false,
+        });
+        return;
+    }
+    if let Some((key, tmux_name)) = tmux::host_resume_session(
+        &session.runtime,
+        &session.id,
+        &session.path,
+        &session.cwd,
+        width,
+        height,
+    ) {
+        let _ = tx_h.send(Action::HostedCreated {
+            key: key.clone(),
+            pending_key: None,
+            tmux_name: tmux_name.clone(),
+            runtime: session.runtime.clone(),
+            cwd: session.cwd,
+            as_split: false,
+        });
+        spawn_early_exit_monitor(tx_h, key, session.runtime, tmux_name);
+    } else {
+        let _ = tx_h.send(Action::Toast(format!(
+            "Failed to resume {}",
+            session.runtime
+        )));
+    }
+}
+
+/// Resolves an already-live hosted tmux pane for `(runtime, session_id)` from
+/// `corral-keepalive` so local TUI never spawns a duplicate process when a pane
+/// was created concurrently (e.g. from Mac/iPhone or another TUI window).
+fn find_existing_hosted_tmux(runtime: &str, session_id: &str) -> Option<String> {
+    if runtime.is_empty() || session_id.is_empty() {
+        return None;
+    }
+    let hosted = tmux::list_hosted_sessions();
+    if let Some(entry) = hosted.get(&format!("{runtime}:{session_id}")) {
+        return Some(entry.tmux_name.clone());
+    }
+    let alnum_sid: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let short_id: String = alnum_sid.chars().take(8).collect();
+    if !short_id.is_empty() {
+        if let Some(entry) = hosted.get(&format!("{runtime}:{short_id}")) {
+            return Some(entry.tmux_name.clone());
+        }
+        if alnum_sid != short_id {
+            if let Some(entry) = hosted.get(&format!("{runtime}:{alnum_sid}")) {
+                return Some(entry.tmux_name.clone());
+            }
+        }
+    }
+    if alnum_sid.is_empty() {
+        return None;
+    }
+    // Fall back to a host-generated 8+ char ident prefix only when it maps to a
+    // single live hosted pane; reject empty or ambiguous matches.
+    let mut matches = hosted.values().filter(|entry| {
+        if entry.runtime != runtime {
+            return false;
+        }
+        let alnum_ident: String = entry
+            .ident
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        !alnum_ident.is_empty() && alnum_ident.len() >= 8 && alnum_sid.starts_with(&alnum_ident)
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first.tmux_name.clone())
 }

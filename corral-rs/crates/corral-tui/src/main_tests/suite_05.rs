@@ -1427,7 +1427,8 @@ fn chat_user_bubble_restores_half_padding_and_selection_stays_on_text() {
         ],
     );
     // 3-pane split on 120 cols -> each pane col_w <= 40 (previously fell back to left-align!)
-    app.open_group_panes_focus(&[k1, k2, k3], None, false);
+    let focus = k3.clone();
+    app.open_group_panes_focus(&[k1, k2, k3], Some(&focus), false);
     let mut term = Terminal::new(TestBackend::new(120, 26)).unwrap();
     term.draw(|f| {
         ui::render(f, &mut app);
@@ -1736,6 +1737,76 @@ fn chat_markdown_table_renders_box_on_wide_and_falls_back_to_list_on_narrow() {
     assert!(
         narrow_text.contains("▸ foliate-js") && narrow_text.contains("Format: EPUB / AZW3"),
         "narrow list fallback should show item title and Header: value pairs: {narrow_text}"
+    );
+}
+
+#[test]
+fn chat_markdown_table_splits_html_br_in_wide_and_narrow_modes_while_preserving_code() {
+    let mut app = make_demo_app();
+    app.lang = crate::core::i18n::UiLang::En;
+    let key = "cursor:demo-csv".to_string();
+    app.open_single_pane(&key, false);
+    app.conversations.insert(
+        key,
+        vec![crate::infra::data::ConversationMessage {
+            role: "assistant".into(),
+            text: concat!(
+                "| Stage | Items | Notes |\n",
+                "|---|---|---|\n",
+                "| **P0** | 1. Alpha<br>2. Beta<br/>3. Gamma | Keep `<br>` in code |\n",
+                "\n",
+                "LineA<BR />LineB and `<br>`\n",
+            )
+            .into(),
+            timestamp: None,
+            ..Default::default()
+        }],
+    );
+
+    let mut wide = Terminal::new(TestBackend::new(120, 28)).unwrap();
+    wide.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let wide_text = app.panes[0].rendered_plain_lines.join("\n");
+    assert!(
+        !wide_text.contains("Alpha<br>")
+            && !wide_text.contains("Beta<br/>")
+            && !wide_text.contains("<BR />"),
+        "wide table/prose should render <br> as line breaks: {wide_text}"
+    );
+    assert!(
+        wide_text.contains("1. Alpha")
+            && wide_text.contains("2. Beta")
+            && wide_text.contains("3. Gamma"),
+        "wide table should contain all split cell lines: {wide_text}"
+    );
+    assert!(
+        wide_text.contains("Keep <br> in code") && wide_text.contains("LineB and <br>"),
+        "inline code `<br>` must remain literal: {wide_text}"
+    );
+
+    // Narrow viewport (28 cols) triggers vertical key-value list fallback
+    let mut narrow = Terminal::new(TestBackend::new(28, 28)).unwrap();
+    narrow
+        .draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+    let narrow_text = app.panes[0].rendered_plain_lines.join("\n");
+    assert!(
+        !narrow_text.contains('┬'),
+        "28-col narrow pane should fall back to vertical list: {narrow_text}"
+    );
+    assert!(
+        !narrow_text.contains("Alpha<br>") && !narrow_text.contains("Beta<br/>"),
+        "narrow list fallback should split <br> cleanly: {narrow_text}"
+    );
+    assert!(
+        narrow_text.contains("Items: 1. Alpha")
+            && narrow_text.contains("2. Beta")
+            && narrow_text.contains("3. Gamma"),
+        "narrow list fallback should preserve all cell lines: {narrow_text}"
     );
 }
 #[test]

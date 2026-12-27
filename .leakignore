@@ -54,3 +54,9 @@ fp:82193d9e3c2f6fa7
 
 # Synthetic test fixture verifying secret rejection in coco_sleep_consolidation.rs
 fp:734a6329fd4386a1
+
+# scripts/coco_eval.py (commit a00b92f5): synthetic home-path and fake sk-* secret-rejection fixtures (replaced in follow-up commit)
+fp:d7ab7f844b894819
+fp:59b3c9d3894a7e70
+fp:f8670c0d6714f752
+fp:827176b580c20c3a

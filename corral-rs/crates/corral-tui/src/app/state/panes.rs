@@ -280,7 +280,6 @@ impl AppState {
             chat_selected_turn_fold: None,
             chat_cache_image_gen: 0,
             chat_sending: false,
-            chat_optimistic_msgs: Vec::new(),
             chat_streaming_text: String::new(),
             chat_stream_anchor_prompt: None,
             chat_stream_base_assistant_count: 0,
@@ -341,17 +340,35 @@ impl AppState {
         };
         let tmux_name = s.hosted_tmux_name.clone();
         let cwd = s.cwd.clone();
-        for old in &mut self.panes {
-            if let Some(flag) = old.prompt_cancel.take() {
-                flag.store(true, Ordering::Relaxed);
-            }
-            if let Some(ref t) = old.tmux_name {
-                if Some(t) != tmux_name.as_ref() {
-                    self.pending_release_views.push(t.clone());
+        let reuse_existing = self.panes.len() == 1
+            && self.panes[0].session_key == key
+            && !self.panes[0].pending_launch
+            && self.panes[0].startup_failure.is_none();
+        if reuse_existing {
+            if self.panes[0].tmux_name != tmux_name {
+                if let Some(ref old_t) = self.panes[0].tmux_name {
+                    self.pending_release_views.push(old_t.clone());
+                }
+                self.panes[0].tmux_name = tmux_name.clone();
+                self.panes[0].synced_size = None;
+                self.panes[0].live_content_ready = tmux_name.as_deref() == Some("__demo_live__");
+                if tmux_name.is_none() && !key.starts_with("shell:") {
+                    self.panes[0].view_mode = PaneViewMode::Chat;
                 }
             }
+        } else {
+            for old in &mut self.panes {
+                if let Some(flag) = old.prompt_cancel.take() {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                if let Some(ref t) = old.tmux_name {
+                    if Some(t) != tmux_name.as_ref() {
+                        self.pending_release_views.push(t.clone());
+                    }
+                }
+            }
+            self.panes = vec![self.make_open_pane(key, tmux_name.clone())];
         }
-        self.panes = vec![self.make_open_pane(key, tmux_name.clone())];
         self.active_pane_idx = 0;
         self.selection = None;
         if !key.starts_with("shell:") {
@@ -390,13 +407,42 @@ impl AppState {
                 .zip(target_keys.iter())
                 .all(|(a, b)| *a == b.as_str());
         if !same_group {
+            let mut old_by_key: HashMap<String, OpenPane> = HashMap::new();
+            for mut old in self.panes.drain(..) {
+                if !old.pending_launch && old.startup_failure.is_none() {
+                    old_by_key.insert(old.session_key.clone(), old);
+                } else {
+                    if let Some(flag) = old.prompt_cancel.take() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    if let Some(ref t) = old.tmux_name {
+                        self.pending_release_views.push(t.clone());
+                    }
+                }
+            }
             let mut new_panes = Vec::with_capacity(target_keys.len());
             for key in &target_keys {
                 if let Some(s) = self.data.sessions.get(key) {
-                    new_panes.push(self.make_open_pane(key, s.hosted_tmux_name.clone()));
+                    let tname = s.hosted_tmux_name.clone();
+                    if let Some(mut reused) = old_by_key.remove(key) {
+                        if reused.tmux_name != tname {
+                            if let Some(ref old_t) = reused.tmux_name {
+                                self.pending_release_views.push(old_t.clone());
+                            }
+                            reused.tmux_name = tname.clone();
+                            reused.synced_size = None;
+                            reused.live_content_ready = tname.as_deref() == Some("__demo_live__");
+                            if tname.is_none() && !key.starts_with("shell:") {
+                                reused.view_mode = PaneViewMode::Chat;
+                            }
+                        }
+                        new_panes.push(reused);
+                    } else {
+                        new_panes.push(self.make_open_pane(key, tname));
+                    }
                 }
             }
-            for old in &mut self.panes {
+            for (_, mut old) in old_by_key {
                 if let Some(flag) = old.prompt_cancel.take() {
                     flag.store(true, Ordering::Relaxed);
                 }
@@ -578,6 +624,16 @@ impl AppState {
             self.status_toast = Some(self.lang.chat_external_readonly_hint().to_string());
             return;
         }
+        if mode == PaneViewMode::Terminal
+            && !self.panes.get(idx).is_some_and(|p| p.tmux_name.is_some())
+            && corral_core::acp_mux::is_active_acp_key(&sk)
+        {
+            self.status_toast = Some(
+                "Session is finishing a turn over ACP — wait for it to finish before opening Terminal"
+                    .to_string(),
+            );
+            return;
+        }
         self.session_view_modes.insert(sk.clone(), mode);
         match mode {
             PaneViewMode::Chat => {
@@ -623,6 +679,12 @@ impl AppState {
     pub fn send_chat_message(&mut self, idx: usize, effects: &mut Vec<Effect>) {
         if self.is_pane_external_readonly(idx) {
             self.status_toast = Some(self.lang.chat_external_readonly_hint().to_string());
+            return;
+        }
+        if !self.panes.get(idx).is_some_and(OpenPane::is_chat_view) {
+            return;
+        }
+        if self.try_execute_chat_slash_command(idx, effects) {
             return;
         }
         let Some(pane) = self.panes.get(idx) else {
@@ -694,37 +756,51 @@ Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
             }
             return;
         }
+        let is_actively_working = session.live
+            && (session.dot == AttentionDot::Working
+                || self.panes.get(idx).is_some_and(|p| {
+                    p.chat_working_status.is_some()
+                        || !p.chat_streaming_text.is_empty()
+                        || p.chat_stream_anchor_prompt.is_some()
+                }));
         let attention_hint = if session.live && session.dot == AttentionDot::Waiting {
             Some("waiting".to_string())
-        } else if session.live
-            && (session.dot == AttentionDot::Working
-                || self
-                    .panes
-                    .get(idx)
-                    .is_some_and(|p| p.chat_working_status.is_some()))
-        {
+        } else if is_actively_working {
             Some("working".to_string())
         } else {
             None
         };
         let baseline_known = self.conversations.contains_key(&sk);
-        let (after_msg_count, after_user_count, base_asst) =
-            self.conversations.get(&sk).map_or((0, 0, 0), |ms| {
-                let users = ms.iter().filter(|m| m.role == "user").count();
-                let assts = ms
-                    .iter()
-                    .filter(|m| m.role != "user" && !m.text.trim().is_empty())
-                    .count();
-                (ms.len(), users, assts)
-            });
-        let mut opt_id = 0u64;
+        let (after_msg_count, after_user_count, base_asst, anchor_turn_id, transcript_mid_turn) =
+            self.conversations
+                .get(&sk)
+                .map_or((0, 0, 0, None, false), |ms| {
+                    let users = ms.iter().filter(|m| m.role == "user").count();
+                    let assts = ms
+                        .iter()
+                        .filter(|m| m.role != "user" && !m.text.trim().is_empty())
+                        .count();
+                    let last = ms.last();
+                    let anchor_tid = last.and_then(|m| m.turn_id);
+                    let mid_turn = session.live
+                        && last.is_some_and(|m| {
+                            m.role == "user" || m.tools.iter().any(|t| t.status == "running")
+                        });
+                    (ms.len(), users, assts, anchor_tid, mid_turn)
+                });
+        let has_prior_unconfirmed = !self.optimistic_msgs_for(&sk).is_empty();
+        let sent_while_working =
+            is_actively_working || has_prior_unconfirmed || transcript_mid_turn;
+        let opt_id = self.push_optimistic_message(
+            &sk,
+            optimistic,
+            after_user_count,
+            after_msg_count,
+            anchor_turn_id,
+            sent_while_working,
+            baseline_known,
+        );
         if let Some(p) = self.panes.get_mut(idx) {
-            opt_id = p.push_optimistic_message(
-                optimistic,
-                after_user_count,
-                after_msg_count,
-                baseline_known,
-            );
             p.chat_streaming_text.clear();
             p.chat_stream_anchor_prompt = Some(text.clone());
             p.chat_stream_base_assistant_count = base_asst;
@@ -923,6 +999,17 @@ Switch to **>_ TUI** anytime from the pane footer or `^t` Actions.",
     }
 }
 
+pub(super) fn is_standalone_slash_token(
+    text: &str,
+    has_images: bool,
+    token_start: usize,
+    token_end: usize,
+) -> bool {
+    !has_images
+        && text.get(..token_start).is_some_and(|s| s.trim().is_empty())
+        && text.get(token_end..).is_some_and(|s| s.trim().is_empty())
+}
+
 fn slice_by_display_cols(line: &str, start_col: usize, end_col: usize) -> String {
     let mut out = String::new();
     let mut col = 0usize;
@@ -1043,7 +1130,26 @@ impl AppState {
         effects
     }
 
+    pub fn runtime_supports_model_picker(&self, key: &str, runtime: &str) -> bool {
+        matches!(
+            runtime,
+            "antigravity" | "codex" | "pi" | "claude" | "cursor"
+        ) || self
+            .session_models
+            .get(key)
+            .is_some_and(|info| !info.model_options().is_empty() || info.model.is_some())
+    }
+
     pub fn open_model_picker_for_pane(&mut self, idx: usize, effects: &mut Vec<Effect>) {
+        self.open_model_picker_for_pane_with_filter(idx, None, effects);
+    }
+
+    pub fn open_model_picker_for_pane_with_filter(
+        &mut self,
+        idx: usize,
+        initial_filter: Option<String>,
+        effects: &mut Vec<Effect>,
+    ) {
         let Some(pane) = self.panes.get(idx) else {
             return;
         };
@@ -1079,33 +1185,73 @@ impl AppState {
         }
         let cur_model = info.model.clone();
         let cur_effort = info.effort.clone();
+        let model_filter = initial_filter.unwrap_or_default();
+        let filtered = filtered_model_indices(&models, &model_filter);
         let model_cursor = cur_model
             .as_deref()
             .and_then(|cm| {
-                models.iter().position(|m| {
-                    crate::app::chat_features::SessionModelInfo::matches_option(m, cm)
+                filtered.iter().position(|&mi| {
+                    models.get(mi).is_some_and(|m| {
+                        crate::app::chat_features::SessionModelInfo::matches_option(m, cm)
+                    })
                 })
             })
             .unwrap_or(0);
-        let effort_cursor = cur_effort
-            .as_deref()
-            .and_then(|ce| {
-                models
-                    .get(model_cursor)
-                    .and_then(|m| m.efforts.iter().position(|e| e.eq_ignore_ascii_case(ce)))
-            })
-            .unwrap_or(0);
+        let effort_cursor = sync_effort_cursor(
+            &models,
+            filtered.get(model_cursor).copied(),
+            None,
+            cur_effort.as_deref(),
+            0,
+        );
         self.push_modal(Modal::ModelPicker {
             session_key: sk,
             runtime: session.runtime,
             models,
-            model_filter: String::new(),
+            model_filter,
             model_cursor,
             effort_cursor,
             column: 0,
             current_model: cur_model,
             current_effort: cur_effort,
         });
+    }
+
+    pub fn try_execute_chat_slash_command(
+        &mut self,
+        idx: usize,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
+        if self.is_pane_external_readonly(idx) {
+            return false;
+        }
+        let Some(sk) = self
+            .panes
+            .get(idx)
+            .filter(|p| p.is_chat_view())
+            .map(|p| p.session_key.clone())
+        else {
+            return false;
+        };
+        let Some(cmd) = self.chat_drafts.get(&sk).and_then(|d| {
+            if !d.images.is_empty() {
+                return None;
+            }
+            crate::app::chat_features::parse_chat_slash_command(&d.text)
+        }) else {
+            return false;
+        };
+        match cmd {
+            crate::app::chat_features::ChatSlashCommand::Model { filter } => {
+                if let Some(draft) = self.chat_drafts.get_mut(&sk) {
+                    draft.clear();
+                }
+                self.composer_completion = None;
+                self.composer_completion_dismissed = None;
+                self.open_model_picker_for_pane_with_filter(idx, filter, effects);
+                true
+            }
+        }
     }
 
     pub fn refresh_composer_completion(&mut self, idx: usize, effects: &mut Vec<Effect>) {
@@ -1118,10 +1264,10 @@ impl AppState {
             return;
         }
         let sk = pane.session_key.clone();
-        let (text, cursor_byte) = self
+        let (text, cursor_byte, has_images) = self
             .chat_drafts
             .get(&sk)
-            .map(|d| (d.text.clone(), d.cursor_byte))
+            .map(|d| (d.text.clone(), d.cursor_byte, !d.images.is_empty()))
             .unwrap_or_default();
         let Some((kind, token_start, token_end, query)) =
             crate::app::chat_features::detect_completion_trigger(&text, cursor_byte)
@@ -1136,8 +1282,30 @@ impl AppState {
         }
         self.composer_completion_dismissed = None;
 
+        let is_standalone = is_standalone_slash_token(&text, has_images, token_start, token_end);
+        let allow_model_picker =
+            kind == crate::app::chat_features::CompletionKind::Skill && is_standalone && {
+                if let Some(s) = self.lookup_session(&sk) {
+                    self.runtime_supports_model_picker(&sk, &s.runtime)
+                } else {
+                    self.is_demo
+                }
+            };
+        let builtins = crate::app::chat_features::builtin_slash_command_items(
+            &query,
+            self.lang,
+            allow_model_picker,
+        );
+
         if self.is_demo {
-            let items = crate::app::chat_features::demo_completions(kind, &query);
+            let demo_items = crate::app::chat_features::demo_completions(kind, &query);
+            let items = if kind == crate::app::chat_features::CompletionKind::Skill {
+                crate::app::chat_features::merge_builtin_slash_completions(
+                    &query, builtins, demo_items,
+                )
+            } else {
+                demo_items
+            };
             self.composer_completion = Some(crate::app::chat_features::ComposerCompletionState {
                 pane_idx: idx,
                 session_key: sk,
@@ -1155,13 +1323,29 @@ impl AppState {
             self.composer_completion = None;
             return;
         };
-        // Keep existing items while loading to prevent flicker on rapid typing
-        let prev_items = self
+        // Keep existing skill items while loading to prevent flicker on rapid typing,
+        // while recomputing built-in slash commands synchronously.
+        let prev_skills: Vec<_> = self
             .composer_completion
             .as_ref()
             .filter(|c| c.session_key == sk && c.kind == kind)
-            .map(|c| c.items.clone())
+            .map(|c| {
+                c.items
+                    .iter()
+                    .filter(|it| it.action.is_none())
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
+        let items = if kind == crate::app::chat_features::CompletionKind::Skill {
+            crate::app::chat_features::merge_builtin_slash_completions(
+                &query,
+                builtins,
+                prev_skills,
+            )
+        } else {
+            prev_skills
+        };
         self.composer_completion = Some(crate::app::chat_features::ComposerCompletionState {
             pane_idx: idx,
             session_key: sk.clone(),
@@ -1169,7 +1353,7 @@ impl AppState {
             token_start,
             token_end,
             query: query.clone(),
-            items: prev_items,
+            items,
             cursor: 0,
         });
         effects.push(Effect::LoadComposerCompletions {
@@ -1181,7 +1365,13 @@ impl AppState {
         });
     }
 
-    pub fn accept_composer_completion(&mut self, idx: usize, item_idx: Option<usize>) -> bool {
+    pub fn accept_composer_completion(
+        &mut self,
+        idx: usize,
+        item_idx: Option<usize>,
+        execute_actions: bool,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
         let Some(comp) = self.composer_completion.clone() else {
             return false;
         };
@@ -1189,7 +1379,18 @@ impl AppState {
             return false;
         }
         let chosen_idx = item_idx.unwrap_or(comp.cursor).min(comp.items.len() - 1);
-        let item = &comp.items[chosen_idx];
+        let item = comp.items[chosen_idx].clone();
+        if execute_actions
+            && item.action == Some(crate::app::chat_features::CompletionAction::OpenModelPicker)
+        {
+            if let Some(draft) = self.chat_drafts.get_mut(&comp.session_key) {
+                draft.clear();
+            }
+            self.composer_completion = None;
+            self.composer_completion_dismissed = None;
+            self.open_model_picker_for_pane(idx, effects);
+            return true;
+        }
         let draft = self.chat_drafts.entry(comp.session_key).or_default();
         let start = comp.token_start.min(draft.text.len());
         let end = comp.token_end.min(draft.text.len());

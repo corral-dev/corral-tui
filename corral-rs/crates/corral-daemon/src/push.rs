@@ -26,10 +26,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub use corral_core::notifications::{
-    build_notification_event_fields, derive_completion_id, plain_text_preview,
-    LocalNotificationEvent, ABORT_SETTLE_SECONDS, KIND_ABORTED, KIND_COCO_PROACTIVE,
-    KIND_COMPLETED, KIND_QUOTA_RECOVERED, KIND_TRANSIENT, KIND_WAITING, NEW_SESSION_FRESHNESS_SECS,
-    STATUS_ABORTED, STATUS_DONE,
+    build_notification_event_fields, derive_completion_id, is_e2e_probe_snapshot_session,
+    plain_text_preview, LocalNotificationEvent, ABORT_SETTLE_SECONDS, KIND_ABORTED,
+    KIND_COCO_PROACTIVE, KIND_COMPLETED, KIND_QUOTA_RECOVERED, KIND_TRANSIENT, KIND_WAITING,
+    NEW_SESSION_FRESHNESS_SECS, STATUS_ABORTED, STATUS_DONE,
 };
 
 const THROTTLE_SECONDS: f64 = 120.0;
@@ -460,6 +460,9 @@ impl PushEngine {
             }
 
             for s in &all_sessions {
+                if is_e2e_probe_snapshot_session(s) {
+                    continue;
+                }
                 let key = s.key();
                 let prev = state.last_status.insert(key.clone(), s.status_tag.clone());
                 let cid = derive_completion_id(s);
@@ -602,7 +605,7 @@ impl PushEngine {
         F: FnMut(PushFramePayload) -> Result<()>,
     {
         let session_key = session.key();
-        if session_key.is_empty() {
+        if session_key.is_empty() || is_e2e_probe_snapshot_session(session) {
             return 0;
         }
         let eligible: Vec<&PushDevice> = devices
@@ -770,7 +773,10 @@ impl PushEngine {
             last_code: "queued".to_string(),
             status: status_base,
             parked: false,
-            plaintext_b64: if kind == KIND_QUOTA_RECOVERED {
+            plaintext_b64: if kind == KIND_QUOTA_RECOVERED
+                || kind == KIND_COCO_PROACTIVE
+                || completion_id.starts_with("planner:")
+            {
                 BASE64_STD.encode(plaintext)
             } else {
                 String::new()
@@ -884,12 +890,15 @@ impl PushEngine {
 
         let mut resent = 0usize;
         for (push_id, entry) in due {
-            let stored_plaintext =
-                if entry.kind == KIND_QUOTA_RECOVERED && !entry.plaintext_b64.is_empty() {
-                    BASE64_STD.decode(&entry.plaintext_b64).ok()
-                } else {
-                    None
-                };
+            let stored_plaintext = if (entry.kind == KIND_QUOTA_RECOVERED
+                || entry.kind == KIND_COCO_PROACTIVE
+                || entry.completion.starts_with("planner:"))
+                && !entry.plaintext_b64.is_empty()
+            {
+                BASE64_STD.decode(&entry.plaintext_b64).ok()
+            } else {
+                None
+            };
             let session_opt = if stored_plaintext.is_some() {
                 None
             } else {
@@ -1134,6 +1143,24 @@ impl PushEngine {
     /// Emits a proactive Coco notification (`KIND_COCO_PROACTIVE`) sealed E2E for
     /// paired devices, deduplicated by `(key, completion_id, kind)`.
     pub fn emit_coco_proactive<S, F>(
+        &self,
+        ev: &LocalNotificationEvent,
+        devices: &[PushDevice],
+        now: f64,
+        mut seal_fn: S,
+        mut send_fn: F,
+    ) -> usize
+    where
+        S: FnMut(&PushDevice, &[u8]) -> Result<Vec<u8>>,
+        F: FnMut(PushFramePayload) -> Result<()>,
+    {
+        self.emit_custom_event(ev, devices, now, &mut seal_fn, &mut send_fn)
+    }
+
+    /// Emits a Corral Planner milestone notification (`completed`, `waiting` gate, or
+    /// `aborted` blocked/conflict) sealed E2E for paired devices, preserving retry plaintext
+    /// and deduplicating by `(key, completion_id, kind)`.
+    pub fn emit_planner_event<S, F>(
         &self,
         ev: &LocalNotificationEvent,
         devices: &[PushDevice],
@@ -2329,6 +2356,143 @@ mod tests {
         );
         assert_eq!(q2, 0);
         assert_eq!(sent_frames, 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn emit_planner_event_seals_retries_and_deduplicates() {
+        let dir = temp_dir("planner-push");
+        let engine = PushEngine::open(dir.clone());
+        let dev = PushDevice {
+            id: "iphone-plan".to_string(),
+            public_key: "pk".to_string(),
+            push_token: "tok-plan".to_string(),
+            push_env: "production".to_string(),
+            push_gateway_url: String::new(),
+            push_grant: String::new(),
+            notify_completed: true,
+            notify_aborted: true,
+            notify_transient: false,
+            notify_quota_recovered: false,
+        };
+        let ev = LocalNotificationEvent {
+            key: "antigravity:init1234".to_string(),
+            title: "Plan: Build Auth".to_string(),
+            runtime: "antigravity".to_string(),
+            cwd: String::new(),
+            body: "Gate 'Review' (gate-1) awaiting human approval".to_string(),
+            kind: KIND_WAITING.to_string(),
+            completion_id: "planner:plan-1:gate:gate-1:1000".to_string(),
+            ts: 1000.0,
+        };
+        let mut sent_frames = 0usize;
+        let q1 = engine.emit_planner_event(
+            &ev,
+            std::slice::from_ref(&dev),
+            1000.0,
+            |_, pt| Ok(pt.to_vec()),
+            |_| {
+                sent_frames += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(q1, 1);
+        assert_eq!(sent_frames, 1);
+
+        // Duplicate emission of the same dedupe_key is suppressed.
+        let q2 = engine.emit_planner_event(
+            &ev,
+            &[dev],
+            1005.0,
+            |_, pt| Ok(pt.to_vec()),
+            |_| {
+                sent_frames += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(q2, 0);
+        assert_eq!(sent_frames, 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn e2e_probe_and_ephemeral_cwd_sessions_never_emit_apns_or_local_events() {
+        let dir = temp_dir("e2e-probe-suppress");
+        let engine = PushEngine::open(dir.clone());
+        let dev = test_device("iphone-e2e", true, true);
+
+        // Baseline snapshot with one normal running session.
+        let base_normal = make_session("claude", "normal-1", "⏳执行中", "", 1000.0);
+        let snap0 = make_snap(vec![base_normal]);
+
+        let att = HashMap::new();
+        let mut sent = 0usize;
+        let (q0, ev0) = engine.on_snapshot_with_attention(
+            &snap0,
+            &att,
+            std::slice::from_ref(&dev),
+            1000.0,
+            |_, pt| Ok(pt.to_vec()),
+            |_| {
+                sent += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(q0, 0);
+        assert!(ev0.is_empty());
+
+        // Next snapshot: two E2E probe sessions (one by FULL6 text, one by corral-e2e cwd)
+        // plus the normal session completing. Only the normal session may notify.
+        let mut probe_text = make_session(
+            "claude",
+            "probe-full6",
+            STATUS_DONE,
+            "RECALL_OK: FULL6_CLAUDE",
+            1005.0,
+        );
+        probe_text.first_user_msg = "Remember FULL6_CLAUDE. Reply with ONLY: FULL6_CLAUDE".into();
+        probe_text.completion_id = "cid-probe-1".into();
+
+        let mut probe_cwd = make_session("codex", "probe-cwd", STATUS_DONE, "Done.", 1005.0);
+        probe_cwd.cwd = "/tmp/corral-e2e-suite-42/codex".into();
+        probe_cwd.cwd_display = probe_cwd.cwd.clone();
+        probe_cwd.completion_id = "cid-probe-2".into();
+
+        let mut done_normal = make_session("claude", "normal-1", STATUS_DONE, "All fixed.", 1005.0);
+        done_normal.completion_id = "cid-normal-1".into();
+
+        let snap1 = make_snap(vec![probe_text.clone(), probe_cwd, done_normal]);
+
+        let (q1, ev1) = engine.on_snapshot_with_attention(
+            &snap1,
+            &att,
+            std::slice::from_ref(&dev),
+            1005.0,
+            |_, pt| Ok(pt.to_vec()),
+            |_| {
+                sent += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(q1, 1);
+        assert_eq!(sent, 1);
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0].key, "claude:normal-1");
+
+        // Explicit `on_waiting` must also suppress probe sessions.
+        let q_wait = engine.on_waiting(
+            &probe_text,
+            std::slice::from_ref(&dev),
+            1006.0,
+            |_, pt| Ok(pt.to_vec()),
+            |_| {
+                sent += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(q_wait, 0);
+        assert_eq!(sent, 1);
+
         let _ = fs::remove_dir_all(dir);
     }
 }

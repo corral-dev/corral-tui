@@ -570,14 +570,17 @@ fn chat_empty_art_disappears_for_optimistic_streaming_and_history() {
 
     draw_art_present(&mut app, &mut term, true);
 
-    app.panes[0].push_optimistic_message(
+    app.push_optimistic_message(
+        &key,
         data::ConversationMessage::text_only("user", "hello", None),
         0,
         0,
+        None,
+        false,
         true,
     );
     draw_art_present(&mut app, &mut term, false);
-    app.panes[0].chat_optimistic_msgs.clear();
+    app.chat_optimistic_msgs.remove(&key);
     draw_art_present(&mut app, &mut term, true);
 
     app.panes[0].chat_streaming_text = "partial reply".into();

@@ -36,6 +36,24 @@ pub(super) fn notify_hosted_sessions_mutated(ctx: Option<&RpcContext>) {
     }
 }
 
+/// Appends ACP-staged upload paths to tmux chat input using the same
+/// path-plus-trailing-space convention as `input.image` / `input.file`.
+pub(super) fn format_tmux_input_with_attachments(
+    text: &str,
+    attachments: &[crate::acp_chat::StagedAttachment],
+) -> Option<String> {
+    if attachments.is_empty() {
+        return None;
+    }
+    let mut combined = String::new();
+    for attachment in attachments {
+        combined.push_str(&attachment.path);
+        combined.push(' ');
+    }
+    combined.push_str(text);
+    Some(combined)
+}
+
 pub fn handle_session_action_rpc(
     req_id: Value,
     method: &str,
@@ -116,8 +134,28 @@ pub fn handle_session_action_rpc(
                         }
                     })
                     .unwrap_or_else(|| "remote".to_string());
+                let attachments = corral_core::coco_frontoffice::CocoTurnRegistry::global()
+                    .take_staged_attachments(tid);
+                let recorded_text = if attachments.is_empty() {
+                    text.to_string()
+                } else {
+                    let paths_prefix = attachments
+                        .iter()
+                        .map(|a| a.path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if text.trim().is_empty() {
+                        paths_prefix
+                    } else {
+                        format!("{paths_prefix}\n{text}")
+                    }
+                };
                 let user_ev = match corral_core::coco_frontoffice::record_user_message(
-                    &coco_dir, tid, text, cmd_id_opt, &actor,
+                    &coco_dir,
+                    tid,
+                    &recorded_text,
+                    cmd_id_opt,
+                    &actor,
                 ) {
                     Ok(ev) => ev,
                     Err(e) => {
@@ -133,7 +171,8 @@ pub fn handle_session_action_rpc(
                     }
                 };
                 if let Some(c) = ctx {
-                    c.hub.broadcast_session_input_echo(key, text, cmd_id_opt);
+                    c.hub
+                        .broadcast_session_input_echo(key, &recorded_text, cmd_id_opt);
                 }
                 let cancel = corral_core::coco_frontoffice::CocoTurnRegistry::global().begin(tid);
                 crate::push::notify_global_session_activity(
@@ -143,15 +182,21 @@ pub fn handle_session_action_rpc(
                 let text_owned = text.to_string();
                 let cmd_owned = cmd_id_opt.map(ToString::to_string);
                 let user_seq = user_ev.seq;
+                let stream_id = format!("coco-turn-{user_seq}");
                 std::thread::spawn(move || {
                     struct FinishGuard {
                         tid: &'static str,
                         token: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                        stream_id: String,
                     }
                     impl Drop for FinishGuard {
                         fn drop(&mut self) {
                             corral_core::coco_frontoffice::CocoTurnRegistry::global()
                                 .finish(self.tid, &self.token);
+                            crate::live_stream::global_live_stream_broker().ingest_direct_complete(
+                                corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                                &self.stream_id,
+                            );
                             corral_core::attention::notify_daemon_wake();
                             crate::push::notify_global_session_activity(
                                 corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
@@ -162,33 +207,89 @@ pub fn handle_session_action_rpc(
                     let _guard = FinishGuard {
                         tid: corral_core::coco_timeline::DEFAULT_THREAD_ID,
                         token: std::sync::Arc::clone(&cancel),
+                        stream_id: stream_id.clone(),
                     };
-                    if let Err(err) = corral_core::coco_frontoffice::run_frontoffice_turn(
-                        &coco_dir,
-                        corral_core::coco_timeline::DEFAULT_THREAD_ID,
-                        &text_owned,
-                        cmd_owned.as_deref(),
-                        Some(user_seq),
-                        &actor,
-                        cancel,
-                    ) {
-                        let _ =
-                            corral_core::coco_timeline::CocoTimelineStore::open_in_dir(&coco_dir)
-                                .and_then(|mut tl| {
-                                    tl.append_event(corral_core::coco_timeline::NewCocoEvent {
-                                        thread_id: corral_core::coco_timeline::DEFAULT_THREAD_ID,
-                                        command_id: None,
-                                        kind: "assistant_message",
-                                        visibility: "user",
-                                        role: "assistant",
-                                        text: &format!("抱歉，刚才前台响应出错：{err}"),
-                                        payload_json: None,
-                                        source_loop_id: None,
-                                        source_job_id: None,
-                                        source_turn_id: None,
-                                        actor: "coco-frontoffice",
-                                    })
-                                });
+                    let stream_id_cb = stream_id.clone();
+                    let turn_res =
+                        corral_core::coco_frontoffice::run_frontoffice_turn_streaming_with_clear(
+                            &coco_dir,
+                            corral_core::coco_timeline::DEFAULT_THREAD_ID,
+                            &text_owned,
+                            cmd_owned.as_deref(),
+                            Some(user_seq),
+                            &actor,
+                            &attachments,
+                            cancel,
+                            move |delta| {
+                                crate::live_stream::global_live_stream_broker()
+                                    .ingest_direct_chunk(
+                                        corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                                        &stream_id_cb,
+                                        delta,
+                                    );
+                            },
+                            || {
+                                let cleared = crate::live_stream::global_live_stream_broker()
+                                    .clear_session(
+                                        corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                                    );
+                                for sid in cleared {
+                                    crate::push::broadcast_global_stream_event(
+                                        corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                                        json!({ "op": "clear", "stream_id": sid }),
+                                    );
+                                }
+                            },
+                        );
+                    match turn_res {
+                        Ok(out) if out.canceled => {
+                            let cleared = crate::live_stream::global_live_stream_broker()
+                                .clear_session(
+                                    corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                                );
+                            for sid in cleared {
+                                crate::push::broadcast_global_stream_event(
+                                    corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                                    json!({ "op": "clear", "stream_id": sid }),
+                                );
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!("[coco-frontoffice] turn failed: {err}");
+                            let cleared = crate::live_stream::global_live_stream_broker()
+                                .clear_session(
+                                    corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                                );
+                            for sid in cleared {
+                                crate::push::broadcast_global_stream_event(
+                                    corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                                    json!({ "op": "clear", "stream_id": sid }),
+                                );
+                            }
+                            let friendly =
+                                corral_core::coco_frontoffice::format_friendly_frontoffice_error(
+                                    &err.to_string(),
+                                );
+                            let _ = corral_core::coco_timeline::CocoTimelineStore::open_in_dir(
+                                &coco_dir,
+                            )
+                            .and_then(|mut tl| {
+                                tl.append_event(corral_core::coco_timeline::NewCocoEvent {
+                                    thread_id: corral_core::coco_timeline::DEFAULT_THREAD_ID,
+                                    command_id: None,
+                                    kind: "assistant_message",
+                                    visibility: "user",
+                                    role: "assistant",
+                                    text: &friendly,
+                                    payload_json: None,
+                                    source_loop_id: None,
+                                    source_job_id: None,
+                                    source_turn_id: None,
+                                    actor: "coco-frontoffice",
+                                })
+                            });
+                        }
                     }
                 });
                 let payload = json!({
@@ -220,15 +321,43 @@ pub fn handle_session_action_rpc(
                 let key_lock = per_key_resume_lock(&canonical_for_lock);
                 drop(key_lock.lock().unwrap_or_else(|e| e.into_inner()));
             }
-            // Chat-mode ACP fast path: when submitting plain text to an unhosted
-            // session whose runtime supports silent ACP resume (e.g. Antigravity
-            // `agy acp`, OpenCode `opencode acp`, or installed `codex-acp` /
-            // `claude-agent-acp`), execute over persistent warm ACP stdio with
-            // live token streaming instead of booting a full tmux PTY. Falls back
-            // transparently to tmux if ACP spawn/resume fails.
+            // Chat-mode ACP fast path: default ON for Antigravity (`agy acp`),
+            // opt-in for other silent-resume ACP runtimes. Executes over the shared
+            // multiplexed warm ACP process with live streaming, model/effort sync,
+            // native image attachments, and native mid-turn steering.
+            if submit && !key.starts_with("shell:") {
+                if crate::acp_chat::global_acp_chat_manager()
+                    .is_active_in_unrelated_process(&canonical_for_lock)
+                {
+                    let msg = "Session is currently finishing an ACP turn in another Corral process. Wait for it to settle before sending.";
+                    if !cmd_id.is_empty() {
+                        crate::command_receipts::global_receipts().fail(cmd_id, "busy", msg);
+                    }
+                    return err_response(req_id, "busy", msg);
+                }
+                let existing_tmux = find_hosted_pane_for_key(key)
+                    .or_else(|| find_hosted_pane_for_key(&canonical_for_lock));
+                if existing_tmux.is_some() {
+                    let acp_mgr = crate::acp_chat::global_acp_chat_manager();
+                    if acp_mgr.has_warm_session(&canonical_for_lock)
+                        && !acp_mgr.has_active_turn(&canonical_for_lock)
+                    {
+                        acp_mgr.release_for_handover(&canonical_for_lock);
+                    }
+                }
+            }
+            // Take staged uploads exactly once for this submitted turn before any
+            // handover/fallback path can drop them from the ACP manager. They either
+            // travel with the ACP prompt or with the tmux fallback, never both and
+            // never into a later turn.
+            let acp_staged = if submit && !key.starts_with("shell:") {
+                crate::acp_chat::global_acp_chat_manager()
+                    .take_staged_attachments(&canonical_for_lock)
+            } else {
+                Vec::new()
+            };
             if submit
                 && !key.starts_with("shell:")
-                && !crate::model_switch::has_pending_switch(&canonical_for_lock)
                 && find_hosted_pane_for_key(key).is_none()
                 && find_hosted_pane_for_key(&canonical_for_lock).is_none()
             {
@@ -244,26 +373,37 @@ pub fn handle_session_action_rpc(
                             {
                                 None
                             } else {
-                                let resolved = corral_core::search_index::global_search_service()
-                                    .find_session_info(&canonical_for_lock)
-                                    .or_else(|| {
-                                        let opts = seshkit_core::parsers::ScanOptions {
-                                            limit: 500,
-                                            include_missing_cwd: true,
-                                            home: corral_core::paths::home_dir(),
-                                        };
-                                        seshkit_core::commands::resolve_ref(
-                                            &canonical_for_lock,
-                                            &opts,
-                                        )
-                                        .ok()
-                                    });
+                                let acp_cwd = crate::acp_chat::global_acp_chat_manager()
+                                    .warm_session_meta(&canonical_for_lock)
+                                    .map(|m| m.cwd)
+                                    .filter(|s| !s.is_empty());
+                                let resolved = if acp_cwd.is_some() {
+                                    None
+                                } else {
+                                    corral_core::search_index::global_search_service()
+                                        .find_session_info(&canonical_for_lock)
+                                        .or_else(|| {
+                                            let opts = seshkit_core::parsers::ScanOptions {
+                                                limit: 500,
+                                                include_missing_cwd: true,
+                                                home: corral_core::paths::home_dir(),
+                                            };
+                                            seshkit_core::commands::resolve_ref(
+                                                &canonical_for_lock,
+                                                &opts,
+                                            )
+                                            .ok()
+                                        })
+                                };
                                 let default_home =
                                     corral_core::paths::home_dir().display().to_string();
-                                let cwd = resolved
-                                    .as_ref()
-                                    .map(|r| r.cwd.clone())
-                                    .filter(|s| !s.is_empty())
+                                let cwd = acp_cwd
+                                    .or_else(|| {
+                                        resolved
+                                            .as_ref()
+                                            .map(|r| r.cwd.clone())
+                                            .filter(|s| !s.is_empty())
+                                    })
                                     .unwrap_or(default_home);
                                 let delivered_text =
                                     crate::rpc::coco_timeline::prepare_turn_injection(
@@ -274,52 +414,73 @@ pub fn handle_session_action_rpc(
                                         cmd_id,
                                     );
                                 let prompt_text = delivered_text.as_deref().unwrap_or(text);
-                                crate::acp_chat::global_acp_chat_manager()
-                                    .submit_turn(
-                                        &canonical_for_lock,
-                                        acp_rt,
-                                        acp_sid,
-                                        &cwd,
-                                        prompt_text,
-                                    )
-                                    .ok()
+                                Some(
+                                    crate::acp_chat::global_acp_chat_manager()
+                                        .submit_turn_with_attachments(
+                                            &canonical_for_lock,
+                                            acp_rt,
+                                            acp_sid,
+                                            &cwd,
+                                            prompt_text,
+                                            acp_staged.clone(),
+                                        ),
+                                )
                             }
                         };
-                        if let Some(res) = acp_result {
-                            let now = corral_core::attention::now_unix_f64();
-                            let _ = corral_core::attention::mark_turn_submitted(
-                                &corral_core::paths::attention_db_path(),
-                                acp_rt,
-                                acp_sid,
-                                now,
-                            );
-                            corral_core::attention::notify_daemon_wake();
-                            if let Some(c) = ctx {
-                                let cmd_id_opt = params.get("command_id").and_then(Value::as_str);
-                                c.hub.broadcast_session_input_echo(key, text, cmd_id_opt);
-                                let payload = crate::rpc::session_list::build_sessions_list_payload(
-                                    &json!({}),
+                        match acp_result {
+                            Some(Ok(res)) => {
+                                let now = corral_core::attention::now_unix_f64();
+                                let _ = corral_core::attention::mark_turn_submitted(
+                                    &corral_core::paths::attention_db_path(),
+                                    acp_rt,
+                                    acp_sid,
+                                    now,
                                 );
-                                if let Some(ver) = payload
-                                    .get("version")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                                {
-                                    c.hub.broadcast_sessions_if_changed(&ver, payload);
+                                corral_core::attention::notify_daemon_wake();
+                                if let Some(c) = ctx {
+                                    let cmd_id_opt =
+                                        params.get("command_id").and_then(Value::as_str);
+                                    c.hub.broadcast_session_input_echo(key, text, cmd_id_opt);
+                                    let payload =
+                                        crate::rpc::session_list::build_sessions_list_payload(
+                                            &json!({}),
+                                        );
+                                    if let Some(ver) = payload
+                                        .get("version")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                    {
+                                        c.hub.broadcast_sessions_if_changed(&ver, payload);
+                                    }
                                 }
+                                let payload = json!({
+                                    "ok": true,
+                                    "status": "delivered",
+                                    "backend": "acp",
+                                    "reused": res.reused_warm,
+                                    "turn_id": res.turn_id,
+                                });
+                                if !cmd_id.is_empty() {
+                                    crate::command_receipts::global_receipts()
+                                        .complete(cmd_id, &payload);
+                                }
+                                return ok_response(req_id, payload);
                             }
-                            let payload = json!({
-                                "ok": true,
-                                "status": "delivered",
-                                "backend": "acp",
-                                "reused": res.reused_warm,
-                                "turn_id": res.turn_id,
-                            });
-                            if !cmd_id.is_empty() {
-                                crate::command_receipts::global_receipts()
-                                    .complete(cmd_id, &payload);
+                            Some(Err(crate::acp_chat::AcpSubmitFailure::Ambiguous(msg))) => {
+                                let detail = format!(
+                                    "ACP prompt dispatch outcome is ambiguous; not retrying over tmux to avoid duplicate delivery or misrouted attachments: {msg}"
+                                );
+                                if !cmd_id.is_empty() {
+                                    crate::command_receipts::global_receipts().mark_uncertain(
+                                        cmd_id,
+                                        "uncertain_delivery",
+                                        &detail,
+                                    );
+                                }
+                                return err_response(req_id, "uncertain_delivery", &detail);
                             }
-                            return ok_response(req_id, payload);
+                            Some(Err(crate::acp_chat::AcpSubmitFailure::PreDispatch(_))) | None => {
+                            }
                         }
                     }
                 }
@@ -333,7 +494,13 @@ pub fn handle_session_action_rpc(
                     return err_response(req_id, code, &msg);
                 }
             };
-            if resumed || take_freshly_spawned_pane(&pane) {
+            let canonical = crate::rpc::resolve_canonical_session_key(key);
+            let runtime = canonical
+                .split_once(':')
+                .map(|(rt, _)| rt)
+                .unwrap_or_else(|| key.split_once(':').map(|(rt, _)| rt).unwrap_or(""));
+            let freshly_spawned = take_freshly_spawned_pane(&pane);
+            if resumed || freshly_spawned {
                 if let Err(msg) = wait_for_resumed_pane_ready(&pane, RESUME_INPUT_SETTLE_MAX_WAIT) {
                     if !cmd_id.is_empty() {
                         crate::command_receipts::global_receipts().fail(
@@ -345,7 +512,6 @@ pub fn handle_session_action_rpc(
                     return err_response(req_id, "unavailable", &msg);
                 }
             }
-            let canonical = crate::rpc::resolve_canonical_session_key(key);
             let staged = if submit && canonical.starts_with("pi:") {
                 match pi_uploads::take(ctx, &canonical, &pane, text) {
                     Ok(batch) => batch,
@@ -361,33 +527,31 @@ pub fn handle_session_action_rpc(
                 None
             };
             let display_text = text;
-            let text = staged.as_deref().unwrap_or(text);
-            let runtime = canonical
-                .split_once(':')
-                .map(|(rt, _)| rt)
-                .unwrap_or_else(|| key.split_once(':').map(|(rt, _)| rt).unwrap_or(""));
+            let base_text = staged.as_deref().unwrap_or(text);
+            let tmux_with_attachments = format_tmux_input_with_attachments(base_text, &acp_staged);
+            let base_text = tmux_with_attachments.as_deref().unwrap_or(base_text);
             let coco_synced_text = if submit && staged.is_none() {
                 corral_core::search_index::global_search_service()
                     .find_session_info(&canonical)
                     .and_then(|info| {
                         crate::rpc::coco_timeline::prepare_turn_injection(
-                            &canonical,
-                            runtime,
-                            &info.cwd,
-                            display_text,
-                            cmd_id,
+                            &canonical, runtime, &info.cwd, base_text, cmd_id,
                         )
                     })
             } else {
                 None
             };
-            let text = coco_synced_text.as_deref().unwrap_or(text);
+            let text = coco_synced_text.as_deref().unwrap_or(base_text);
             let backend = corral_core::control::bound_asc_backend(&pane);
             let target = if submit && matches!(runtime, "opencode" | "cursor" | "antigravity") {
                 crate::rpc::sessions::resolve_input_target(&canonical)
             } else {
                 None
             };
+            // Mark the pane busy before `deliver_chat_text` so neither
+            // concurrent `session.setModel` nor background idle-switch flushes
+            // can kill the pane while a turn is being submitted or starting.
+            let mut input_busy_guard = submit.then(|| begin_pane_input_busy(&pane));
             let delivery = if !submit {
                 // Interactive terminal paste (`⌘V` / dictation): paste immediately
                 // via `tmux paste-buffer -p` under the pane lock without chat-composer
@@ -418,6 +582,9 @@ pub fn handle_session_action_rpc(
             };
             match delivery {
                 Ok(()) => {
+                    if let Some(guard) = input_busy_guard.as_mut() {
+                        guard.mark_submitted();
+                    }
                     if submit {
                         if let Some((rt, sid)) = canonical.split_once(':') {
                             let now = corral_core::attention::now_unix_f64();
@@ -733,6 +900,11 @@ pub fn handle_session_action_rpc(
                     }
                 };
                 let path_str = saved.display().to_string();
+                corral_core::coco_frontoffice::CocoTurnRegistry::global().stage_attachment(
+                    corral_core::coco_timeline::DEFAULT_THREAD_ID,
+                    path_str.clone(),
+                    method == "input.image",
+                );
                 let payload = json!({
                     "ok": true,
                     "status": "delivered",
@@ -748,6 +920,50 @@ pub fn handle_session_action_rpc(
 
             let theme = crate::rpc::remember_client_theme(ctx, params);
             let canonical_for_lock = crate::rpc::resolve_canonical_session_key(key);
+            // Unhosted ACP-eligible sessions (Antigravity default-on): stage the
+            // uploaded image/file for the next ACP `session/prompt` instead of
+            // booting a tmux PTY just to paste a path.
+            if !key.starts_with("shell:")
+                && find_hosted_pane_for_key(key).is_none()
+                && find_hosted_pane_for_key(&canonical_for_lock).is_none()
+            {
+                if let Some((acp_rt, _)) = canonical_for_lock.split_once(':') {
+                    if is_active_runtime(acp_rt)
+                        && crate::acp_chat::is_eligible_for_chat_acp(acp_rt)
+                    {
+                        let saved = match stage_uploaded_file(filename, &bytes) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                if !cmd_id.is_empty() {
+                                    crate::command_receipts::global_receipts().fail(
+                                        cmd_id,
+                                        "unavailable",
+                                        &e,
+                                    );
+                                }
+                                return err_response(req_id, "unavailable", &e);
+                            }
+                        };
+                        let path_str = saved.display().to_string();
+                        crate::acp_chat::global_acp_chat_manager().stage_attachment(
+                            &canonical_for_lock,
+                            path_str.clone(),
+                            method == "input.image",
+                        );
+                        let payload = json!({
+                            "ok": true,
+                            "status": "delivered",
+                            "staged": true,
+                            "backend": "acp",
+                            "path": path_str,
+                        });
+                        if !cmd_id.is_empty() {
+                            crate::command_receipts::global_receipts().complete(cmd_id, &payload);
+                        }
+                        return ok_response(req_id, payload);
+                    }
+                }
+            }
             crate::rpc::sessions::flush_pending_model_switch_if_idle(
                 &canonical_for_lock,
                 theme.as_deref(),
@@ -839,6 +1055,14 @@ pub fn handle_session_action_rpc(
                 }
                 let canceled = corral_core::coco_frontoffice::CocoTurnRegistry::global()
                     .cancel(corral_core::coco_timeline::DEFAULT_THREAD_ID);
+                let cleared = crate::live_stream::global_live_stream_broker()
+                    .clear_session(corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY);
+                for sid in cleared {
+                    crate::push::broadcast_global_stream_event(
+                        corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+                        json!({ "op": "clear", "stream_id": sid }),
+                    );
+                }
                 crate::push::notify_global_session_activity(
                     corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
                 );
@@ -991,13 +1215,124 @@ pub fn handle_session_action_rpc(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let effort = params
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let prompt = params
                 .get("prompt")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let force_tmux = params
+                .get("hosted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || params
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .is_some_and(|b| b.eq_ignore_ascii_case("tmux"));
             let theme = crate::rpc::remember_client_theme(ctx, params);
-            match spawn_session_with_options(runtime, &cwd, model, prompt, theme.as_deref()) {
+            // Create new eligible ACP sessions directly over the shared multiplexed
+            // ACP process unless the caller explicitly requested a tmux PTY (`hosted: true`
+            // / `backend: "tmux"`). Returns the canonical UUID immediately with zero TUI
+            // trust/survey modals and falls back cleanly to tmux on error.
+            let acp_created = if !is_coco_scope && !force_tmux {
+                corral_core::custom_runtimes::resolve_runtime_target(None, runtime)
+                    .ok()
+                    .and_then(|resolved| {
+                        let base_rt = resolved.base_runtime.as_str();
+                        let has_custom_extra = resolved
+                            .custom
+                            .as_ref()
+                            .is_some_and(|c| !c.extra_args.is_empty());
+                        if has_custom_extra
+                            || !is_active_runtime(base_rt)
+                            || !crate::acp_chat::is_eligible_for_chat_acp(base_rt)
+                        {
+                            return None;
+                        }
+                        let eff_model =
+                            model.or_else(|| resolved.custom.as_ref().map(|c| c.model.as_str()));
+                        let eff_effort = effort
+                            .or_else(|| resolved.custom.as_ref().and_then(|c| c.effort.as_deref()));
+                        let created = crate::acp_chat::global_acp_chat_manager()
+                            .create_session(base_rt, &cwd, eff_model, eff_effort, prompt)
+                            .ok()?;
+                        let has_prompt = created.turn_id.is_some();
+                        if has_prompt {
+                            let now_att = corral_core::attention::now_unix_f64();
+                            let _ = corral_core::attention::mark_turn_submitted(
+                                &corral_core::paths::attention_db_path(),
+                                base_rt,
+                                &created.native_id,
+                                now_att,
+                            );
+                            corral_core::attention::notify_daemon_wake();
+                        }
+                        crate::message_cache::global_message_cache()
+                            .mark_fresh_placeholder(&created.canonical_key);
+                        let short_id: String = created.native_id.chars().take(8).collect();
+                        let now = now_unix_f64();
+                        // Ownership contract: idle warm ACP reports `live: false, hosted: false`
+                        // (so Mac/iPhone never misread it as `runsElsewhere`), while an active
+                        // prompted turn reports `live: true, hosted: true`.
+                        let mut session = json!({
+                            "key": created.canonical_key,
+                            "runtime": base_rt,
+                            "id": created.native_id,
+                            "short_id": short_id,
+                            "corral_id": format!("{base_rt}:{short_id}"),
+                            "title": format!("{} · 新会话", runtime_display_name(base_rt)),
+                            "cwd": created.cwd,
+                            "cwd_display": cwd_display_for(&created.cwd),
+                            "mtime": now,
+                            "time": "just now",
+                            "size_kb": 0.0,
+                            "status": if has_prompt { "🔄思考中" } else { "⏳待回复" },
+                            "status_tag": if has_prompt { "🔄思考中" } else { "⏳待回复" },
+                            "live": has_prompt,
+                            "hosted": has_prompt,
+                            "backend": "acp",
+                            "attention": if has_prompt { "working" } else { "none" },
+                            "marker": if has_prompt { "working" } else { "" },
+                            "needs_attention": has_prompt,
+                            "last_user": prompt.unwrap_or(""),
+                            "last_agent": "",
+                            "completion_id": "",
+                            "model": created.model,
+                            "reasoning_level": created.effort,
+                            "rich": true,
+                            "pinned": false,
+                        });
+                        if let Some(ref cr) = resolved.custom {
+                            session
+                                .as_object_mut()
+                                .unwrap()
+                                .insert("custom_runtime".into(), Value::String(cr.id.clone()));
+                        }
+                        Some(json!({ "session": session, "backend": "acp" }))
+                    })
+            } else {
+                None
+            };
+            if let Some(payload) = acp_created {
+                if !client_req_id.is_empty() {
+                    crate::command_receipts::global_receipts().complete(client_req_id, &payload);
+                }
+                notify_hosted_sessions_mutated(ctx);
+                return ok_response(req_id, payload);
+            }
+            match spawn_session_with_options(
+                runtime,
+                &cwd,
+                model,
+                effort,
+                &[],
+                prompt,
+                theme.as_deref(),
+            ) {
                 Ok(mut payload) => {
                     if is_coco_scope {
                         if let Some(sess) =
@@ -1038,7 +1373,27 @@ pub fn handle_session_action_rpc(
             let canonical = resolve_canonical_session_key(key);
             let key_lock = per_key_resume_lock(&canonical);
             let _resume_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
-            crate::acp_chat::global_acp_chat_manager().release_for_handover(&canonical);
+            let released_acp_meta = if method == "session.resume" {
+                match crate::acp_chat::global_acp_chat_manager()
+                    .release_if_idle_for_terminal_with_meta(&canonical)
+                {
+                    Ok(meta) => meta,
+                    Err(msg) => return err_response(req_id, "busy", &msg),
+                }
+            } else {
+                if crate::acp_chat::global_acp_chat_manager()
+                    .is_active_in_unrelated_process(&canonical)
+                {
+                    return err_response(
+                        req_id,
+                        "busy",
+                        "Session is currently finishing an ACP turn in another Corral process. Wait for it to settle before restarting.",
+                    );
+                }
+                let meta = crate::acp_chat::global_acp_chat_manager().warm_session_meta(&canonical);
+                crate::acp_chat::global_acp_chat_manager().release_for_handover(&canonical);
+                meta
+            };
             let existing = (method == "session.resume")
                 .then(|| find_hosted_pane_for_key(key))
                 .flatten();
@@ -1060,6 +1415,7 @@ pub fn handle_session_action_rpc(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| resolved.as_ref().map(|r| r.cwd.clone()))
+                .or_else(|| released_acp_meta.as_ref().map(|m| m.cwd.clone()))
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_home);
             let path = params
@@ -1069,13 +1425,44 @@ pub fn handle_session_action_rpc(
                 .map(str::to_string)
                 .or_else(|| resolved.as_ref().map(|r| r.path.clone()))
                 .unwrap_or_default();
-            let argv = if existing.is_none() {
-                match corral_core::control::prepare_resume_argv(runtime, sid, &path, &cwd) {
+            let (argv, resume_sw_model, resume_sw_effort, resume_from_pending) = if existing
+                .is_none()
+            {
+                let base_res = if resolved.is_none() && released_acp_meta.is_some() {
+                    // Brand-new empty ACP session (0 turns, not persisted on disk yet)
+                    // switching to Terminal view: spawn a fresh CLI session in `cwd`.
+                    let abs_cwd = std::path::Path::new(&cwd)
+                        .is_absolute()
+                        .then_some(cwd.as_str());
+                    seshctl_core::runtime::build_create_plan(
+                        runtime,
+                        abs_cwd,
+                        &seshctl_core::runtime::CreatePlanOptions {
+                            auto_approve: true,
+                            ..Default::default()
+                        },
+                    )
+                    .ok()
+                    .map(|p| p.argv)
+                    .or_else(|| corral_core::control::build_create_argv(runtime, &cwd))
+                    .ok_or_else(|| format!("unsupported or unavailable runtime: {runtime}"))
+                    .map_err(|msg| ("unavailable".to_string(), msg))
+                } else {
+                    corral_core::control::prepare_resume_argv(runtime, sid, &path, &cwd)
+                        .map_err(|error| (error.code, error.message))
+                };
+                let mut base = match base_res {
                     Ok(argv) => argv,
-                    Err(error) => return err_response(req_id, &error.code, &error.message),
+                    Err((code, msg)) => return err_response(req_id, &code, &msg),
+                };
+                let (sw_extra, sw_m, sw_e, from_pending) =
+                    crate::model_switch::resolve_resume_switch_flags(runtime, sid, &path);
+                if !sw_extra.is_empty() {
+                    base = crate::model_switch::apply_switch_argv_to_plan(runtime, base, &sw_extra);
                 }
+                (base, sw_m, sw_e, from_pending)
             } else {
-                Vec::new()
+                (Vec::new(), None, None, false)
             };
             if method == "session.restart" {
                 let cleared =
@@ -1091,11 +1478,14 @@ pub fn handle_session_action_rpc(
                     let _ = corral_core::scanner::kill_tmux_session_and_reap(&socket, &pane);
                 }
             }
-            let ident: String = sid
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .take(8)
-                .collect();
+            let ident = if existing.is_none() {
+                disambiguated_tmux_ident(runtime, sid)
+            } else {
+                sid.chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(8)
+                    .collect()
+            };
             let titles_map = load_cached_titles();
             let title = resolve_session_title(
                 key,
@@ -1115,6 +1505,15 @@ pub fn handle_session_action_rpc(
             );
             match tmux_name {
                 Ok(tmux_name) => {
+                    if resume_from_pending {
+                        crate::model_switch::clear_pending_switch(runtime, sid);
+                        crate::model_switch::record_switch_override(
+                            runtime,
+                            sid,
+                            resume_sw_model.as_deref(),
+                            resume_sw_effort.as_deref(),
+                        );
+                    }
                     notify_hosted_sessions_mutated(ctx);
                     let now = now_unix_f64();
                     let real_mtime = resolved
@@ -1319,9 +1718,11 @@ pub fn handle_session_action_rpc(
                 corral_core::paths::home_dir().display().to_string()
             };
             match spawn_session_with_options(
-                &plan.target_runtime,
+                target_rt,
                 &cwd,
-                None,
+                plan.target_model.as_deref(),
+                plan.target_effort.as_deref(),
+                &plan.target_extra_args,
                 Some(&plan.inline_prompt),
                 theme.as_deref(),
             ) {
@@ -1352,6 +1753,8 @@ pub fn handle_session_action_rpc(
                 return err_response(req_id, "usage_error", "session.stop requires confirm: true");
             }
             let canonical = resolve_canonical_session_key(key);
+            crate::message_cache::global_message_cache().clear_fresh_placeholder(key);
+            crate::message_cache::global_message_cache().clear_fresh_placeholder(&canonical);
             let stopped_acp =
                 crate::acp_chat::global_acp_chat_manager().release_for_handover(&canonical);
             let Some(pane) = find_hosted_pane_for_key(key) else {
@@ -1406,7 +1809,9 @@ pub fn handle_session_action_rpc(
                 );
             }
             let canonical = resolve_canonical_session_key(key);
-            crate::acp_chat::global_acp_chat_manager().release_for_handover(&canonical);
+            crate::message_cache::global_message_cache().clear_fresh_placeholder(key);
+            crate::message_cache::global_message_cache().clear_fresh_placeholder(&canonical);
+            crate::acp_chat::global_acp_chat_manager().delete_session(&canonical);
             let cleared = crate::live_stream::global_live_stream_broker().clear_session(&canonical);
             for sid in cleared {
                 crate::push::broadcast_global_stream_event(

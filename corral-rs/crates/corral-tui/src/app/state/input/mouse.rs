@@ -10,14 +10,27 @@ impl AppState {
         let x = mouse.column;
         let y = mouse.row;
         if self.update_panel_visible {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                if hit(self.hits.update_panel_primary_rect, x, y) {
-                    self.update_primary(effects);
-                } else if hit(self.hits.update_panel_secondary_rect, x, y) {
-                    self.update_secondary();
+            // Anti-ghost-modal invariant: never silently swallow input when the panel
+            // was not rendered in the current frame; fail open unless committing.
+            let panel_rendered =
+                self.hits.update_panel_rect.width > 0 && self.hits.update_panel_rect.height > 0;
+            if !panel_rendered {
+                if !self.is_update_committing() {
+                    self.update_panel_visible = false;
+                    self.dirty = true;
                 }
+            } else {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    if hit(self.hits.update_panel_primary_rect, x, y) {
+                        self.update_primary(effects);
+                    } else if hit(self.hits.update_panel_secondary_rect, x, y)
+                        || (!hit(self.hits.update_panel_rect, x, y) && !self.is_update_committing())
+                    {
+                        self.update_secondary();
+                    }
+                }
+                return true;
             }
-            return true;
         }
         let has_path_mod = mouse
             .modifiers
@@ -63,6 +76,197 @@ impl AppState {
                     }
                     // NewSession mouse clicks (Quick Start chips, Open Folder, dir tree, projects, runtimes)
                     if matches!(self.modals.last(), Some(Modal::NewSession(_))) {
+                        let has_cr_form = matches!(
+                            self.modals.last(),
+                            Some(Modal::NewSession(ns)) if ns.custom_runtime_form.is_some()
+                        );
+                        if has_cr_form {
+                            use crate::app::modal::CustomRuntimeStep;
+                            if self.hits.ns_cr_delete_rects.iter().any(|&r| hit(r, x, y)) {
+                                let eid = match self.modals.last() {
+                                    Some(Modal::NewSession(ns)) => ns
+                                        .custom_runtime_form
+                                        .as_ref()
+                                        .and_then(|f| f.editing_id.clone()),
+                                    _ => None,
+                                };
+                                if let Some(id) = eid {
+                                    if let Some(mut modal) = self.modals.pop() {
+                                        if let Modal::NewSession(ref mut ns) = modal {
+                                            self.delete_custom_runtime_in_ns(ns, &id);
+                                        }
+                                        self.modals.push(modal);
+                                    }
+                                    return true;
+                                }
+                            }
+                            if hit(self.hits.ns_cr_back_rect, x, y) {
+                                if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
+                                    let close = ns
+                                        .custom_runtime_form
+                                        .as_mut()
+                                        .is_none_or(|f| f.step_back());
+                                    if close {
+                                        ns.custom_runtime_form = None;
+                                    }
+                                }
+                                return true;
+                            }
+                            let step = match self.modals.last() {
+                                Some(Modal::NewSession(ns)) => {
+                                    ns.custom_runtime_form.as_ref().map(|f| f.step)
+                                }
+                                _ => None,
+                            };
+                            match step {
+                                Some(CustomRuntimeStep::PickBase) => {
+                                    for &(r, bi) in &self.hits.ns_cr_base_rects.clone() {
+                                        if hit(r, x, y) {
+                                            if let Some(Modal::NewSession(ns)) =
+                                                self.modals.last_mut()
+                                            {
+                                                if let Some(ref mut form) = ns.custom_runtime_form {
+                                                    if bi < form.base_runtimes.len() {
+                                                        form.base_idx = bi;
+                                                        form.enter_pick_model();
+                                                    }
+                                                }
+                                            }
+                                            return true;
+                                        }
+                                    }
+                                }
+                                Some(CustomRuntimeStep::PickModel) => {
+                                    for &(r, fi) in &self.hits.model_picker_model_rects.clone() {
+                                        if hit(r, x, y) {
+                                            if let Some(Modal::NewSession(ns)) =
+                                                self.modals.last_mut()
+                                            {
+                                                if let Some(ref mut form) = ns.custom_runtime_form {
+                                                    let filtered = filtered_model_indices(
+                                                        &form.models,
+                                                        &form.model_filter,
+                                                    );
+                                                    let custom_row =
+                                                        form.custom_filter_model(&filtered);
+                                                    let total_left = filtered.len()
+                                                        + usize::from(custom_row.is_some());
+                                                    if fi < total_left {
+                                                        form.model_cursor = fi;
+                                                        form.effort_cursor = 0;
+                                                        let efforts = form
+                                                            .effort_choices_for_current(&filtered);
+                                                        if !efforts.is_empty() {
+                                                            form.model_column = 1;
+                                                        } else if let Some(model_id) = form
+                                                            .selected_model_id_for_cursor(&filtered)
+                                                        {
+                                                            form.commit_model_choice(
+                                                                model_id, None,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            return true;
+                                        }
+                                    }
+                                    for &(r, ei) in &self.hits.model_effort_rects.clone() {
+                                        if hit(r, x, y) {
+                                            if let Some(Modal::NewSession(ns)) =
+                                                self.modals.last_mut()
+                                            {
+                                                if let Some(ref mut form) = ns.custom_runtime_form {
+                                                    let filtered = filtered_model_indices(
+                                                        &form.models,
+                                                        &form.model_filter,
+                                                    );
+                                                    let efforts =
+                                                        form.effort_choices_for_current(&filtered);
+                                                    if ei <= efforts.len() {
+                                                        form.effort_cursor = ei;
+                                                        if let Some(model_id) = form
+                                                            .selected_model_id_for_cursor(&filtered)
+                                                        {
+                                                            let eff = if ei > 0 {
+                                                                efforts.get(ei - 1).cloned()
+                                                            } else {
+                                                                None
+                                                            };
+                                                            form.commit_model_choice(model_id, eff);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            return true;
+                                        }
+                                    }
+                                    if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
+                                        if let Some(ref mut form) = ns.custom_runtime_form {
+                                            if hit(self.hits.model_picker_columns[0], x, y) {
+                                                form.model_column = 0;
+                                            } else if hit(self.hits.model_picker_columns[1], x, y) {
+                                                let filtered = filtered_model_indices(
+                                                    &form.models,
+                                                    &form.model_filter,
+                                                );
+                                                if !form
+                                                    .effort_choices_for_current(&filtered)
+                                                    .is_empty()
+                                                {
+                                                    form.model_column = 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Some(CustomRuntimeStep::ConfirmName)
+                                    if hit(self.hits.ns_cr_save_rect, x, y) =>
+                                {
+                                    let built = match self.modals.last() {
+                                        Some(Modal::NewSession(ns)) => ns
+                                            .custom_runtime_form
+                                            .as_ref()
+                                            .map(|form| form.build_custom_runtime()),
+                                        _ => None,
+                                    };
+                                    if let Some(item) = built {
+                                        match corral_core::custom_runtimes::upsert_custom_runtime(
+                                            None, item, true,
+                                        ) {
+                                            Ok(saved) => {
+                                                let choices = self.launch_runtime_choices();
+                                                let new_idx = choices
+                                                    .iter()
+                                                    .position(|c| c.id == saved.id)
+                                                    .unwrap_or(0);
+                                                if let Some(Modal::NewSession(ns)) =
+                                                    self.modals.last_mut()
+                                                {
+                                                    ns.runtimes = choices;
+                                                    ns.runtime_cursor = new_idx;
+                                                    ns.column = 1;
+                                                    ns.custom_runtime_form = None;
+                                                    ns.error_msg = None;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                if let Some(Modal::NewSession(ns)) =
+                                                    self.modals.last_mut()
+                                                {
+                                                    if let Some(ref mut f) = ns.custom_runtime_form
+                                                    {
+                                                        f.error = Some(e.to_string());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            return true;
+                        }
                         let custom_dir = matches!(
                             self.modals.last(),
                             Some(Modal::NewSession(ns)) if ns.custom_dir_mode
@@ -140,6 +344,31 @@ impl AppState {
                             }
                             return true;
                         }
+                        if hit(self.hits.ns_add_runtime_rect, x, y) {
+                            let bases: Vec<&'static str> = self.installed_runtime_ids().collect();
+                            if !bases.is_empty() {
+                                if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
+                                    let preferred = ns
+                                        .runtimes
+                                        .get(ns.runtime_cursor)
+                                        .map(|r| r.base_runtime.as_str());
+                                    let existing_ids: Vec<String> = ns
+                                        .runtimes
+                                        .iter()
+                                        .filter(|r| r.is_custom)
+                                        .map(|r| r.id.clone())
+                                        .collect();
+                                    ns.custom_runtime_form =
+                                        Some(crate::app::modal::CustomRuntimeFormState::new(
+                                            bases,
+                                            preferred,
+                                            existing_ids,
+                                        ));
+                                    ns.error_msg = None;
+                                }
+                            }
+                            return true;
+                        }
                         for &(r, pi) in &self.hits.ns_proj_rects.clone() {
                             if hit(r, x, y) {
                                 if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
@@ -150,10 +379,23 @@ impl AppState {
                                 return true;
                             }
                         }
+                        for &(r, ri) in &self.hits.ns_rt_edit_rects.clone() {
+                            if hit(r, x, y) {
+                                if let Some(mut modal) = self.modals.pop() {
+                                    if let Modal::NewSession(ref mut ns) = modal {
+                                        self.open_custom_runtime_edit_in_ns(ns, ri);
+                                    }
+                                    self.modals.push(modal);
+                                }
+                                return true;
+                            }
+                        }
                         for &(r, ri) in &self.hits.ns_rt_rects.clone() {
                             if hit(r, x, y) {
                                 let rt_opt = match self.modals.last() {
-                                    Some(Modal::NewSession(ns)) => ns.runtimes.get(ri).copied(),
+                                    Some(Modal::NewSession(ns)) => {
+                                        ns.runtimes.get(ri).map(|r| r.id.clone())
+                                    }
                                     _ => None,
                                 };
                                 if let Some(rt) = rt_opt {
@@ -176,12 +418,7 @@ impl AppState {
                                             return true;
                                         }
                                         self.pop_modal();
-                                        self.spawn_hosted_effect(
-                                            rt.to_string(),
-                                            cwd,
-                                            false,
-                                            effects,
-                                        );
+                                        self.spawn_hosted_effect(rt, cwd, false, effects);
                                     } else if let Some(Modal::NewSession(ns)) =
                                         self.modals.last_mut()
                                     {
@@ -492,6 +729,9 @@ impl AppState {
                 }
                 if hit(self.hits.sidebar_toggle_rect, x, y) {
                     self.sidebar_visible = !self.sidebar_visible;
+                    if !self.sidebar_visible {
+                        self.set_hovering_sidebar(false);
+                    }
                     if !self.read_only {
                         effects.push(Effect::SetSidebarVisible(self.sidebar_visible));
                     }
@@ -737,7 +977,7 @@ impl AppState {
                     if hit(r, x, y) {
                         self.active_pane_idx = pane_idx;
                         self.base_focus = BaseFocus::Pane(pane_idx);
-                        self.accept_composer_completion(pane_idx, Some(item_idx));
+                        self.accept_composer_completion(pane_idx, Some(item_idx), true, effects);
                         return true;
                     }
                 }
@@ -1322,6 +1562,25 @@ impl AppState {
                 }
                 if over_scrollbar != self.hovering_chat_scrollbar {
                     self.hovering_chat_scrollbar = over_scrollbar;
+                    changed = true;
+                }
+                let over_sidebar = self.window_focused
+                    && !self.dragging_resizer
+                    && self.sidebar_visible
+                    && self.modals.is_empty()
+                    && !self.update_panel_visible
+                    && hit(self.hits.list_rect, x, y);
+                if self.set_hovering_sidebar(over_sidebar) {
+                    changed = true;
+                }
+                let over_search_results = self.window_focused
+                    && matches!(self.modals.last(), Some(Modal::Search { .. }))
+                    && self
+                        .hits
+                        .modal_item_rects
+                        .iter()
+                        .any(|(r, _)| hit(*r, x, y));
+                if self.set_hovering_search_results(over_search_results) {
                     changed = true;
                 }
                 let top_modal = self.modals.last();

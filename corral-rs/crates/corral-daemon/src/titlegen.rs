@@ -13,10 +13,14 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-pub use corral_core::llm_gateway::{call_gateway_chat, LlmGatewayConfig as GatewayConfig};
+pub use corral_core::llm_gateway::{
+    call_gateway_chat, call_gateway_chat_with_budget, LlmGatewayConfig as GatewayConfig,
+};
 use corral_core::paths::{cache_dir, config_dir, titles_path};
 use corral_core::snapshot::{
-    sanitize_title, task_title, without_image_prefix, SidebarSnapshot, SnapshotSession,
+    detect_session_prompt_language, sanitize_title, strip_handoff_boilerplate, task_title,
+    title_matches_prompt_language, without_image_prefix, PromptLanguage, SidebarSnapshot,
+    SnapshotSession,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -98,30 +102,77 @@ fn session_needs_title(session: &SnapshotSession, cache: &Map<String, Value>, no
     if state == "insufficient" {
         return cached_fp != fp;
     }
-    // Already has a valid generated title -> keep unless empty
-    title.is_empty()
+    if title.is_empty() {
+        return true;
+    }
+    let lang = detect_session_prompt_language(
+        &session.first_user_msg,
+        &session.last_user_msg,
+        &session.last_agent_msg,
+    );
+    if !title_matches_prompt_language(&title, lang) {
+        let retry_at = obj
+            .get("lang_retry_at")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let attempts = obj.get("attempts").and_then(Value::as_u64).unwrap_or(0);
+        if retry_at > 0.0 && (now - retry_at) < retry_delay(attempts) {
+            return false;
+        }
+        return true;
+    }
+    false
 }
 
 pub fn build_title_prompt(session: &SnapshotSession) -> String {
     let key = session.key();
+    let cleaned_first = strip_handoff_boilerplate(&session.first_user_msg);
+    let first_user: String = if cleaned_first.is_empty() {
+        without_image_prefix(&session.first_user_msg)
+            .chars()
+            .take(400)
+            .collect()
+    } else {
+        cleaned_first.chars().take(400).collect()
+    };
+    let last_user: String = without_image_prefix(&session.last_user_msg)
+        .chars()
+        .take(300)
+        .collect();
+    let last_agent: String = session.last_agent_msg.chars().take(300).collect();
     let sample = json!({
         key: {
             "runtime": session.source,
             "cwd": session.cwd_display,
-            "first_user": without_image_prefix(&session.first_user_msg).chars().take(400).collect::<String>(),
-            "last_user": without_image_prefix(&session.last_user_msg).chars().take(300).collect::<String>(),
-            "last_agent": session.last_agent_msg.chars().take(300).collect::<String>(),
+            "first_user": first_user,
+            "last_user": last_user,
+            "last_agent": last_agent,
         }
     });
     let payload = serde_json::to_string_pretty(&sample).unwrap_or_default();
-    format!(
-        "为下面的编程助手会话生成一个简洁准确的标题（中文不超过 16 字，英文不超过 6 词）。\n\
-         概括用户要完成的任务，忽略附件路径和文件名；用户描述简略时参考助手回复。\n\
-         使用与用户消息一致的语言。每个标题必须以恰好 1 个 emoji 开头（emoji + 1 个空格 + 正文），\n\
-         例如 {{\"id\": \"🔧 修复登录闪退\"}} 或 {{\"id\": \"🚀 Fix checkout crash\"}}。\n\
-         若信息不足无法概括，值必须是 {INSUFFICIENT_TITLE_TOKEN}（不要加 emoji）。\n\
-         只输出一个 JSON 对象，不要输出其他任何文字。\n\n{payload}"
-    )
+    let lang = detect_session_prompt_language(
+        &session.first_user_msg,
+        &session.last_user_msg,
+        &session.last_agent_msg,
+    );
+    let instruction = match lang {
+        PromptLanguage::Chinese => format!(
+            "为下面会话生成 1 个简体中文标题（≤16字，1个emoji+空格+正文，如 {{\"id\": \"🔧 修复登录闪退\"}}）。概括任务，忽略路径；信息不足返回 {INSUFFICIENT_TITLE_TOKEN}。仅输出 JSON。"
+        ),
+        PromptLanguage::English => format!(
+            "Write 1 concise English title (<=6 words, 1 emoji + space + text, e.g. {{\"id\": \"🚀 Fix checkout crash\"}}). Summarize the task, ignore paths; return {INSUFFICIENT_TITLE_TOKEN} if insufficient. Output JSON only."
+        ),
+        PromptLanguage::Japanese => format!(
+            "以下のセッションに簡潔な日本語タイトルを1つ作成（16文字以内、絵文字1つ+半角スペース+本文）。情報不足なら {INSUFFICIENT_TITLE_TOKEN}。JSONのみ出力。"
+        ),
+        PromptLanguage::Korean => format!(
+            "아래 세션의 간결한 한국어 제목 1개 작성(16자 이내, 이모지 1개+공백+본문). 정보 부족 시 {INSUFFICIENT_TITLE_TOKEN}. JSON만 출력."
+        ),
+        PromptLanguage::Unknown => format!(
+            "为下面会话生成 1 个与用户消息同语言的简洁标题（1个emoji+空格+正文）。概括任务，忽略路径；信息不足返回 {INSUFFICIENT_TITLE_TOKEN}。仅输出 JSON。"
+        ),
+    };
+    format!("{instruction}\n\n{payload}")
 }
 
 pub fn parse_title_response(raw_text: &str, session_key: &str, session_id: &str) -> Option<String> {
@@ -151,6 +202,22 @@ pub fn parse_title_response(raw_text: &str, session_key: &str, session_id: &str)
     } else {
         Some(clean)
     }
+}
+
+pub fn parse_title_response_for_session(
+    raw_text: &str,
+    session: &SnapshotSession,
+) -> Option<String> {
+    let clean = parse_title_response(raw_text, &session.key(), &session.id)?;
+    if clean == INSUFFICIENT_TITLE_TOKEN {
+        return Some(clean);
+    }
+    let lang = detect_session_prompt_language(
+        &session.first_user_msg,
+        &session.last_user_msg,
+        &session.last_agent_msg,
+    );
+    title_matches_prompt_language(&clean, lang).then_some(clean)
 }
 
 /// Validates title quality (rejects empty, placeholders, and self-prompt leakage).
@@ -248,7 +315,10 @@ where
                 let fp = title_fingerprint(s);
                 let attempts = cache
                     .get(&s.key())
-                    .filter(|v| v["fp"] == fp && v["generation_state"] == "failed")
+                    .filter(|v| {
+                        (v["fp"] == fp && v["generation_state"] == "failed")
+                            || v["lang_retry_at"].as_f64().is_some()
+                    })
                     .and_then(|v| v["attempts"].as_u64())
                     .unwrap_or_default();
                 (s.clone(), attempts)
@@ -261,20 +331,26 @@ where
         return Ok(stats);
     }
 
-    let mut updates: Vec<(String, Value)> = Vec::new();
+    let mut updates: Vec<(String, PromptLanguage, Value)> = Vec::new();
     for (session, attempts) in &candidates {
         let key = session.key();
         let fp = title_fingerprint(session);
+        let lang = detect_session_prompt_language(
+            &session.first_user_msg,
+            &session.last_user_msg,
+            &session.last_agent_msg,
+        );
         let prompt = build_title_prompt(session);
         let response = generate_fn(&prompt);
         match response
             .as_deref()
-            .and_then(|raw| parse_title_response(raw, &key, &session.id))
+            .and_then(|raw| parse_title_response_for_session(raw, session))
         {
             Some(ref t) if t == INSUFFICIENT_TITLE_TOKEN => {
                 stats.insufficient += 1;
                 updates.push((
                     key,
+                    lang,
                     json!({
                         "fp": fp,
                         "title": session.display_title(),
@@ -287,6 +363,7 @@ where
                 stats.updated += 1;
                 updates.push((
                     key,
+                    lang,
                     json!({
                         "fp": fp,
                         "title": title,
@@ -297,6 +374,7 @@ where
                 stats.failed += 1;
                 updates.push((
                     key,
+                    lang,
                     json!({
                         "fp": fp,
                         "title": session.display_title(),
@@ -314,15 +392,33 @@ where
     // Re-acquire lock, merge fresh disk map + our updates, write atomically
     let _lock = acquire_titles_lock(lock_file)?;
     let mut cache = load_titles_map(titles_file);
-    for (k, v) in updates {
-        if cache.get(&k).is_some_and(|prior| {
-            prior["generation_state"].is_null()
-                && prior
-                    .as_str()
-                    .or_else(|| prior["title"].as_str())
-                    .is_some_and(|t| !task_title(t).is_empty())
-        }) {
-            continue;
+    for (k, lang, v) in updates {
+        let is_success = v["generation_state"].is_null();
+        if let Some(prior) = cache.get(&k).cloned() {
+            let prior_valid = prior["generation_state"].is_null();
+            let prior_title = prior
+                .as_str()
+                .or_else(|| prior["title"].as_str())
+                .map(task_title)
+                .unwrap_or_default();
+            if prior_valid && !prior_title.is_empty() {
+                if title_matches_prompt_language(&prior_title, lang) {
+                    // Never clobber an existing valid, language-matched title.
+                    continue;
+                }
+                if !is_success {
+                    // Preserve the readable prior title on retry failure while recording backoff.
+                    let attempts = v["attempts"].as_u64().unwrap_or(1);
+                    let mut preserved = prior.as_object().cloned().unwrap_or_default();
+                    preserved
+                        .entry("title".to_string())
+                        .or_insert_with(|| json!(prior_title));
+                    preserved.insert("lang_retry_at".to_string(), json!(now_unix_f64()));
+                    preserved.insert("attempts".to_string(), json!(attempts));
+                    cache.insert(k, Value::Object(preserved));
+                    continue;
+                }
+            }
         }
         cache.insert(k, v);
     }
@@ -613,7 +709,7 @@ mod tests {
         };
 
         let stats = run_titlegen_pass_with(&snap, &tpath, &lpath, 2, |_prompt| {
-            Some("```json\n{\"codex:new-1\": \"🔔 恢复推送通知\"}\n```".to_string())
+            Some("```json\n{\"codex:new-1\": \"🔔 Fix APNs push delivery\"}\n```".to_string())
         })
         .unwrap();
         assert_eq!(stats.candidates, 1);
@@ -621,7 +717,7 @@ mod tests {
 
         let saved = load_titles_map(&tpath);
         assert_eq!(saved["claude:existing"]["title"], "🔧 已有标题");
-        assert_eq!(saved["codex:new-1"]["title"], "🔔 恢复推送通知");
+        assert_eq!(saved["codex:new-1"]["title"], "🔔 Fix APNs push delivery");
         assert_eq!(
             saved["codex:new-1"]["fp"],
             title_fingerprint(&snap.sessions["codex"][0])
@@ -633,6 +729,104 @@ mod tests {
         })
         .unwrap();
         assert_eq!(stats2.candidates, 0);
+
+        // Language-mismatch rejection and healing regression:
+        let zh_session = SnapshotSession {
+            source: "antigravity".into(),
+            id: "zh-1".into(),
+            short_id: "zh-1".into(),
+            keepalive_name: None,
+            path: "/tmp/zh-1.jsonl".into(),
+            cwd: "/tmp/app".into(),
+            cwd_display: "/tmp/app".into(),
+            mtime: 3000.0,
+            display_time: "now".into(),
+            time_source: "event".into(),
+            event_time: Some(3000.0),
+            file_mtime: 3000.0,
+            size_bytes: 1234,
+            size_kb: 1.2,
+            native_title: None,
+            fallback_title: "关于编排工作流说是要预置一些元认知来着？".into(),
+            status_tag: "⏳进行中".into(),
+            completion_id: String::new(),
+            terminal_error_kind: None,
+            terminal_error_retryable: None,
+            superseded_by: None,
+            live: true,
+            pid: None,
+            pid_started_at: None,
+            first_user_msg: "关于编排工作流说是要预置一些元认知来着？".into(),
+            last_user_msg: "关于编排工作流说是要预置一些元认知来着？".into(),
+            last_agent_msg: String::new(),
+            last_msg_role: Some("user".into()),
+            loop_count: Some(1),
+            viewed_at: None,
+        };
+        let zh_prompt = build_title_prompt(&zh_session);
+        assert!(zh_prompt.contains("简体中文标题"));
+        assert!(zh_prompt.lines().next().unwrap_or("").chars().count() <= 130);
+        assert!(parse_title_response_for_session(
+            r#"{"antigravity:zh-1": "🧠 Explain workflow metacognition presets"}"#,
+            &zh_session
+        )
+        .is_none());
+        assert_eq!(
+            parse_title_response_for_session(
+                r#"{"antigravity:zh-1": "🧠 编排工作流预置元认知"}"#,
+                &zh_session
+            )
+            .as_deref(),
+            Some("🧠 编排工作流预置元认知")
+        );
+
+        // Pre-seed a language-mismatched cached English title; first fail preserves prior title
+        // with backoff, then after cooldown expires a Chinese generation cleanly heals it.
+        let mut zh_sessions = BTreeMap::new();
+        zh_sessions.insert("antigravity".into(), vec![zh_session.clone()]);
+        let zh_snap = SidebarSnapshot {
+            version: 1,
+            order: vec!["antigravity:zh-1".into()],
+            sessions: zh_sessions,
+        };
+        fs::write(
+            &tpath,
+            r#"{"antigravity:zh-1":{"fp":"v4:old","title":"🧩 AgentLoop SDK"}}"#,
+        )
+        .unwrap();
+        let fail_stats = run_titlegen_pass_with(&zh_snap, &tpath, &lpath, 2, |_| None).unwrap();
+        assert_eq!(fail_stats.candidates, 1);
+        assert_eq!(fail_stats.failed, 1);
+        let after_fail = load_titles_map(&tpath);
+        assert_eq!(after_fail["antigravity:zh-1"]["title"], "🧩 AgentLoop SDK");
+        assert!(after_fail["antigravity:zh-1"]["lang_retry_at"]
+            .as_f64()
+            .is_some());
+        // Within backoff cooldown, does not loop immediately.
+        let cool_stats = run_titlegen_pass_with(&zh_snap, &tpath, &lpath, 2, |_| {
+            panic!("should respect lang_retry_at cooldown")
+        })
+        .unwrap();
+        assert_eq!(cool_stats.candidates, 0);
+
+        // Once cooldown elapses, valid Chinese title replaces the mismatched English entry.
+        fs::write(
+            &tpath,
+            r#"{"antigravity:zh-1":{"fp":"v4:old","title":"🧩 AgentLoop SDK","lang_retry_at":1.0,"attempts":1}}"#,
+        )
+        .unwrap();
+        let heal_stats = run_titlegen_pass_with(&zh_snap, &tpath, &lpath, 2, |_| {
+            Some(r#"{"antigravity:zh-1": "🧠 编排工作流预置元认知"}"#.to_string())
+        })
+        .unwrap();
+        assert_eq!(heal_stats.candidates, 1);
+        assert_eq!(heal_stats.updated, 1);
+        let healed = load_titles_map(&tpath);
+        assert_eq!(
+            healed["antigravity:zh-1"]["title"],
+            "🧠 编排工作流预置元认知"
+        );
+        assert!(healed["antigravity:zh-1"]["lang_retry_at"].is_null());
 
         fs::write(&tpath, r#"{"pi:path":{"title":"/Users/example/Desktop/untitled folder/a"},"pi:failed":{"generation_state":"failed","title":"Old fallback"},"pi:valid":"Fix upload"}"#).unwrap();
         let visible = corral_core::snapshot::load_titles(&tpath);

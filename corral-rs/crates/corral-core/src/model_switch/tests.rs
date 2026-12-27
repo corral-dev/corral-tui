@@ -471,8 +471,16 @@ fn concurrent_pending_switch_writes_do_not_lose_updates() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn global_state_test_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 #[test]
 fn set_session_model_defers_while_working_and_converges_when_idle() {
+    let _serial = global_state_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // Backup any existing user state files so the test never pollutes host defaults.
     let orig_overrides = fs::read(overrides_path()).ok();
     let orig_defaults = fs::read(runtime_defaults_path()).ok();
@@ -775,4 +783,418 @@ fn normalize_selection_clears_stale_effort_for_effortless_orchestrator_model() {
         normalize_selection("antigravity", Some("gemini-4-neon-high"), None, &catalog),
         (Some("gemini-4-neon".into()), Some("high".into()))
     );
+}
+
+#[test]
+fn resolve_remembered_launch_flags_across_active_runtimes() {
+    let dir = std::env::temp_dir().join(format!(
+        "corral-ms-remembered-{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let defaults = dir.join("model-runtime-defaults.json");
+
+    record_runtime_default_to(&defaults, "claude", Some("claude-sonnet-5-5"), Some("high"));
+    record_runtime_default_to(&defaults, "codex", Some("gpt-6.2-sol"), Some("xhigh"));
+    record_runtime_default_to(&defaults, "pi", Some("openai/gpt-5"), Some("max"));
+    record_runtime_default_to(&defaults, "cursor", Some("claude-4-sonnet"), None);
+    record_runtime_default_to(
+        &defaults,
+        "antigravity",
+        Some("gemini-4-neon"),
+        Some("high"),
+    );
+    record_runtime_default_to(&defaults, "opencode", Some("any-model"), None);
+
+    let (cl_argv, cl_m, cl_e) = resolve_remembered_launch_flags_from(&defaults, "claude");
+    assert_eq!(
+        cl_argv,
+        vec!["--model", "claude-sonnet-5-5", "--effort", "high"]
+    );
+    assert_eq!(cl_m.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(cl_e.as_deref(), Some("high"));
+
+    let (cx_argv, cx_m, cx_e) = resolve_remembered_launch_flags_from(&defaults, "codex");
+    assert_eq!(
+        cx_argv,
+        vec![
+            "-m",
+            "gpt-6.2-sol",
+            "-c",
+            "model_reasoning_effort=\"xhigh\""
+        ]
+    );
+    assert_eq!(cx_m.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(cx_e.as_deref(), Some("xhigh"));
+
+    let (pi_argv, pi_m, pi_e) = resolve_remembered_launch_flags_from(&defaults, "pi");
+    assert_eq!(
+        pi_argv,
+        vec!["--model", "openai/gpt-5", "--thinking", "max"]
+    );
+    assert_eq!(pi_m.as_deref(), Some("openai/gpt-5"));
+    assert_eq!(pi_e.as_deref(), Some("max"));
+
+    let (cu_argv, cu_m, cu_e) = resolve_remembered_launch_flags_from(&defaults, "cursor");
+    assert_eq!(cu_argv, vec!["--model", "claude-4-sonnet"]);
+    assert_eq!(cu_m.as_deref(), Some("claude-4-sonnet"));
+    assert_eq!(cu_e, None);
+
+    let (ag_argv, ag_m, ag_e) = resolve_remembered_launch_flags_from(&defaults, "antigravity");
+    assert!(!ag_argv.is_empty(), "expected non-empty antigravity flags");
+    assert_eq!(ag_argv[0], "--model");
+    assert_eq!(ag_m.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(ag_e.as_deref(), Some("high"));
+
+    // opencode has no CLI launch switch flags, so remembered flags stay empty.
+    assert_eq!(
+        resolve_remembered_launch_flags_from(&defaults, "opencode"),
+        (Vec::new(), None, None)
+    );
+    assert_eq!(
+        resolve_remembered_launch_flags_from(&defaults, "unknown"),
+        (Vec::new(), None, None)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_pending_switch_id_matches_canonical_and_provisional_pane() {
+    let dir = std::env::temp_dir().join(format!(
+        "corral-ms-find-pending-{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let pending = dir.join("model-pending-switches.json");
+
+    record_pending_switch_to(
+        &pending,
+        "antigravity",
+        "prov1234",
+        Some("gemini-4-neon"),
+        Some("xhigh"),
+    );
+
+    // Matches provisional ident parsed from pane_name when session promoted to canonical UUID.
+    assert_eq!(
+        find_pending_switch_id_from(
+            &pending,
+            "antigravity",
+            "8f0cb5f6-bd0f-4183-bc19-5d445718723a",
+            Some("corral-antigravity-prov1234"),
+        ),
+        Some((
+            "prov1234".to_string(),
+            Some("gemini-4-neon".to_string()),
+            Some("xhigh".to_string()),
+        ))
+    );
+
+    // Does not match a pane from another runtime.
+    assert_eq!(
+        find_pending_switch_id_from(
+            &pending,
+            "codex",
+            "8f0cb5f6-bd0f-4183-bc19-5d445718723a",
+            Some("corral-antigravity-prov1234"),
+        ),
+        None
+    );
+
+    // Exact canonical ID takes priority over provisional pane ident.
+    record_pending_switch_to(
+        &pending,
+        "antigravity",
+        "8f0cb5f6-bd0f-4183-bc19-5d445718723a",
+        Some("gemini-4-neon"),
+        Some("low"),
+    );
+    assert_eq!(
+        find_pending_switch_id_from(
+            &pending,
+            "antigravity",
+            "8f0cb5f6-bd0f-4183-bc19-5d445718723a",
+            Some("corral-antigravity-prov1234"),
+        ),
+        Some((
+            "8f0cb5f6-bd0f-4183-bc19-5d445718723a".to_string(),
+            Some("gemini-4-neon".to_string()),
+            Some("low".to_string()),
+        ))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_resume_switch_flags_prefers_pending_and_ignores_stale_override() {
+    let dir = std::env::temp_dir().join(format!(
+        "corral-ms-resume-flags-{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let pending = dir.join("model-pending-switches.json");
+    let overrides = dir.join("model-overrides.json");
+    let history = dir.join("session.jsonl");
+    fs::write(&history, "{}\n").unwrap();
+
+    // Write an override with a past timestamp older than history mtime -> ignored as stale.
+    let stale_json = serde_json::json!({
+        "claude:sess-stale": {
+            "model": "claude-opus-4-6",
+            "effort": "high",
+            "updated_at": 1000.0
+        }
+    });
+    fs::write(
+        &overrides,
+        serde_json::to_string_pretty(&stale_json).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_resume_switch_flags_from(
+            &pending,
+            &overrides,
+            "claude",
+            "sess-stale",
+            history.to_str().unwrap(),
+        ),
+        (Vec::new(), None, None, false)
+    );
+
+    // Write a fresh override newer than history -> applied with from_pending = false.
+    let future_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        + 60.0;
+    let fresh_json = serde_json::json!({
+        "claude:sess-fresh": {
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "updated_at": future_ts
+        }
+    });
+    fs::write(
+        &overrides,
+        serde_json::to_string_pretty(&fresh_json).unwrap(),
+    )
+    .unwrap();
+    let (extra, m, e, from_pending) = resolve_resume_switch_flags_from(
+        &pending,
+        &overrides,
+        "claude",
+        "sess-fresh",
+        history.to_str().unwrap(),
+    );
+    assert_eq!(
+        extra,
+        vec!["--model", "claude-sonnet-5-5", "--effort", "medium"]
+    );
+    assert_eq!(m.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(e.as_deref(), Some("medium"));
+    assert!(!from_pending);
+
+    // Pending switch overrides fresh override and sets from_pending = true.
+    record_pending_switch_to(
+        &pending,
+        "claude",
+        "sess-fresh",
+        Some("claude-opus-4-6"),
+        Some("max"),
+    );
+    let (extra, m, e, from_pending) = resolve_resume_switch_flags_from(
+        &pending,
+        &overrides,
+        "claude",
+        "sess-fresh",
+        history.to_str().unwrap(),
+    );
+    assert_eq!(extra, vec!["--model", "claude-opus-4-6", "--effort", "max"]);
+    assert_eq!(m.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(e.as_deref(), Some("max"));
+    assert!(from_pending);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pending_switch_keys_cache_reloads_on_external_file_mutation() {
+    let _serial = global_state_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let path = pending_switches_path();
+    let orig = fs::read(&path).ok();
+    let key = "codex:cross-proc-cache-test";
+
+    // Prime cache with current disk state.
+    let _ = has_pending_switch(key);
+
+    // Mutate file directly (simulating another process such as corral-tui vs corral-remote).
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.test-ext");
+    let payload = serde_json::json!({
+        key: {
+            "model": "gpt-6.2-sol",
+            "effort": "high",
+            "updated_at": 1798188980.0
+        }
+    });
+    fs::write(&tmp, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+    fs::rename(&tmp, &path).unwrap();
+
+    let saw_external = has_any_pending_switches() && has_pending_switch(key);
+
+    // Restore original file before asserting so cleanup always runs.
+    match orig {
+        Some(bytes) => {
+            let restore_tmp = path.with_extension("json.test-restore");
+            let _ = fs::write(&restore_tmp, bytes);
+            let _ = fs::rename(&restore_tmp, &path);
+        }
+        None => {
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    assert!(
+        saw_external,
+        "expected cache to reload after external rename"
+    );
+}
+
+#[test]
+fn fresh_override_beats_stale_session_store_and_yields_to_newer_native_evidence() {
+    let dir = std::env::temp_dir().join(format!(
+        "corral-store-override-precedence-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let overrides_file = dir.join("model-overrides.json");
+    let now = now_unix_secs();
+
+    // 1. Fresh Corral override beats pre-respawn stale session store (e.g. agy .db /
+    //    claude hook / pi claim / codex claim / cursor meta.json while replacement CLI boots).
+    record_switch_override_to(
+        &overrides_file,
+        "antigravity",
+        "768da819-2998-4996-93fc-b0d483f5f764",
+        Some("gemini-4-neon"),
+        Some("xhigh"),
+    );
+    let stale_store = Some(session_store::ObservedSelection {
+        model: "gemini-pro-orchestrator-neon".into(),
+        effort: None,
+        observed_at: Some(now - 5.0),
+    });
+    assert_eq!(
+        resolve_session_model_inner(
+            "antigravity",
+            "768da819-2998-4996-93fc-b0d483f5f764",
+            "",
+            &overrides_file,
+            stale_store,
+        ),
+        (Some("gemini-4-neon".into()), Some("xhigh".into()))
+    );
+
+    // 2. Even an observation without a timestamp cannot beat a fresh timestamped override.
+    let untimed_store = Some(session_store::ObservedSelection {
+        model: "gemini-pro-orchestrator-neon".into(),
+        effort: None,
+        observed_at: None,
+    });
+    assert_eq!(
+        resolve_session_model_inner(
+            "antigravity",
+            "768da819-2998-4996-93fc-b0d483f5f764",
+            "",
+            &overrides_file,
+            untimed_store,
+        ),
+        (Some("gemini-4-neon".into()), Some("xhigh".into()))
+    );
+
+    // 3. Once the native runtime writes fresh evidence strictly after the override
+    //    (e.g. user later switches inside TUI), native store wins immediately.
+    let newer_tui_store = Some(session_store::ObservedSelection {
+        model: "claude-opus-5-5".into(),
+        effort: Some("medium".into()),
+        observed_at: Some(now + 2.0),
+    });
+    assert_eq!(
+        resolve_session_model_inner(
+            "antigravity",
+            "768da819-2998-4996-93fc-b0d483f5f764",
+            "",
+            &overrides_file,
+            newer_tui_store,
+        ),
+        (Some("claude-opus-5-5".into()), Some("medium".into()))
+    );
+
+    // 4. Real on-disk Cursor meta.json: stale before override -> override wins;
+    //    when updated after override (backdated override) -> meta.json wins.
+    let cursor_sid = "cursor-store-test";
+    let cursor_dir = dir.join(cursor_sid);
+    fs::create_dir_all(&cursor_dir).unwrap();
+    fs::write(
+        cursor_dir.join("meta.json"),
+        r#"{"modelId":"old-cursor-model"}"#,
+    )
+    .unwrap();
+    record_switch_override_to(
+        &overrides_file,
+        "cursor",
+        cursor_sid,
+        Some("new-cursor-model"),
+        None,
+    );
+    assert_eq!(
+        resolve_session_model_with_overrides_path(
+            "cursor",
+            cursor_sid,
+            cursor_dir.to_str().unwrap(),
+            &overrides_file,
+        ),
+        (Some("new-cursor-model".into()), None)
+    );
+    let backdated = serde_json::json!({
+        format!("cursor:{cursor_sid}"): {
+            "model": "stale-override-model",
+            "updated_at": now - 60.0,
+        }
+    });
+    fs::write(
+        &overrides_file,
+        serde_json::to_string_pretty(&backdated).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_session_model_with_overrides_path(
+            "cursor",
+            cursor_sid,
+            cursor_dir.to_str().unwrap(),
+            &overrides_file,
+        ),
+        (Some("old-cursor-model".into()), None)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

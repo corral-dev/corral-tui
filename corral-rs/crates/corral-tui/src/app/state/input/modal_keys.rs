@@ -9,6 +9,25 @@ impl AppState {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Esc {
             if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
+                if let Some(ref mut form) = ns.custom_runtime_form {
+                    if form.step == crate::app::modal::CustomRuntimeStep::PickModel {
+                        if form.model_column == 0 && !form.model_filter.is_empty() {
+                            form.model_filter.clear();
+                            form.model_cursor = 0;
+                            form.effort_cursor = 0;
+                            form.error = None;
+                            return;
+                        }
+                        if form.model_column == 1 {
+                            form.model_column = 0;
+                            return;
+                        }
+                    }
+                    if form.step_back() {
+                        ns.custom_runtime_form = None;
+                    }
+                    return;
+                }
                 if ns.custom_dir_mode {
                     ns.custom_dir_mode = false;
                     ns.custom_dir_error = None;
@@ -179,7 +198,222 @@ impl AppState {
                 _ => {}
             },
             Modal::NewSession(ns) => {
-                if ns.custom_dir_mode {
+                if ns.custom_runtime_form.is_some() {
+                    use crate::app::modal::CustomRuntimeStep;
+                    enum CrAction {
+                        None,
+                        Save,
+                        Delete(String),
+                    }
+                    let action = if let Some(ref mut form) = ns.custom_runtime_form {
+                        let mut act = CrAction::None;
+                        match form.step {
+                            CustomRuntimeStep::PickBase => match key.code {
+                                KeyCode::Up | KeyCode::Char('k') if !ctrl => {
+                                    form.base_idx = form.base_idx.saturating_sub(1);
+                                }
+                                KeyCode::Down | KeyCode::Char('j') if !ctrl => {
+                                    if form.base_idx + 1 < form.base_runtimes.len() {
+                                        form.base_idx += 1;
+                                    }
+                                }
+                                KeyCode::Enter | KeyCode::Right => {
+                                    form.enter_pick_model();
+                                }
+                                _ => {}
+                            },
+                            CustomRuntimeStep::PickModel => {
+                                let filtered =
+                                    filtered_model_indices(&form.models, &form.model_filter);
+                                let custom_row = form.custom_filter_model(&filtered);
+                                let total_left = filtered.len() + usize::from(custom_row.is_some());
+                                if form.model_cursor >= total_left {
+                                    form.model_cursor = total_left.saturating_sub(1);
+                                }
+                                let efforts = form.effort_choices_for_current(&filtered);
+                                let has_efforts = !efforts.is_empty();
+                                if form.model_column == 1 && !has_efforts {
+                                    form.model_column = 0;
+                                }
+                                if form.effort_cursor > efforts.len() {
+                                    form.effort_cursor = 0;
+                                }
+
+                                match key.code {
+                                    KeyCode::Left => {
+                                        form.model_column = 0;
+                                    }
+                                    KeyCode::Char('h') if !ctrl && form.model_column == 1 => {
+                                        form.model_column = 0;
+                                    }
+                                    KeyCode::Right => {
+                                        if has_efforts {
+                                            form.model_column = 1;
+                                        }
+                                    }
+                                    KeyCode::Tab | KeyCode::BackTab => {
+                                        if form.model_column == 0 {
+                                            if has_efforts {
+                                                form.model_column = 1;
+                                            }
+                                        } else {
+                                            form.model_column = 0;
+                                        }
+                                    }
+                                    KeyCode::Up => {
+                                        if form.model_column == 0 {
+                                            form.model_cursor = form.model_cursor.saturating_sub(1);
+                                            form.effort_cursor = 0;
+                                        } else {
+                                            form.effort_cursor =
+                                                form.effort_cursor.saturating_sub(1);
+                                        }
+                                    }
+                                    KeyCode::Char('k') if !ctrl && form.model_column == 1 => {
+                                        form.effort_cursor = form.effort_cursor.saturating_sub(1);
+                                    }
+                                    KeyCode::Down => {
+                                        if form.model_column == 0 {
+                                            if form.model_cursor + 1 < total_left {
+                                                form.model_cursor += 1;
+                                                form.effort_cursor = 0;
+                                            }
+                                        } else if form.effort_cursor < efforts.len() {
+                                            form.effort_cursor += 1;
+                                        }
+                                    }
+                                    KeyCode::Char('j') if !ctrl && form.model_column == 1 => {
+                                        if form.effort_cursor < efforts.len() {
+                                            form.effort_cursor += 1;
+                                        }
+                                    }
+                                    KeyCode::PageUp if form.model_column == 0 && total_left > 0 => {
+                                        form.model_cursor = form.model_cursor.saturating_sub(6);
+                                        form.effort_cursor = 0;
+                                    }
+                                    KeyCode::PageDown
+                                        if form.model_column == 0 && total_left > 0 =>
+                                    {
+                                        form.model_cursor =
+                                            (form.model_cursor + 6).min(total_left - 1);
+                                        form.effort_cursor = 0;
+                                    }
+                                    KeyCode::Char('d') | KeyCode::Char('D') if ctrl => {
+                                        if let Some(ref eid) = form.editing_id {
+                                            act = CrAction::Delete(eid.clone());
+                                        }
+                                    }
+                                    KeyCode::Char('u') | KeyCode::Char('U')
+                                        if ctrl && form.model_column == 0 =>
+                                    {
+                                        form.model_filter.clear();
+                                        form.model_cursor = 0;
+                                        form.effort_cursor = 0;
+                                        form.error = None;
+                                    }
+                                    KeyCode::Backspace if form.model_column == 0 => {
+                                        form.model_filter.pop();
+                                        form.model_cursor = 0;
+                                        form.effort_cursor = 0;
+                                        form.error = None;
+                                    }
+                                    KeyCode::Char(c) if !ctrl && form.model_column == 0 => {
+                                        form.model_filter.push(c);
+                                        form.model_cursor = 0;
+                                        form.effort_cursor = 0;
+                                        form.error = None;
+                                    }
+                                    KeyCode::Enter => {
+                                        if let Some(model_id) =
+                                            form.selected_model_id_for_cursor(&filtered)
+                                        {
+                                            if form.model_column == 0 && has_efforts {
+                                                form.model_column = 1;
+                                            } else {
+                                                let eff = if has_efforts && form.effort_cursor > 0 {
+                                                    efforts.get(form.effort_cursor - 1).cloned()
+                                                } else {
+                                                    None
+                                                };
+                                                form.commit_model_choice(model_id, eff);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            CustomRuntimeStep::ConfirmName => match key.code {
+                                KeyCode::Enter => {
+                                    act = CrAction::Save;
+                                }
+                                KeyCode::Char('s') | KeyCode::Char('S') if ctrl => {
+                                    act = CrAction::Save;
+                                }
+                                KeyCode::Char('d') | KeyCode::Char('D') if ctrl => {
+                                    if let Some(ref eid) = form.editing_id {
+                                        act = CrAction::Delete(eid.clone());
+                                    }
+                                }
+                                KeyCode::Char('u') | KeyCode::Char('U')
+                                    if ctrl && form.editing_id.is_none() =>
+                                {
+                                    form.id.clear();
+                                    form.id_manually_edited = false;
+                                    form.error = None;
+                                }
+                                KeyCode::Backspace if form.editing_id.is_none() => {
+                                    form.id.pop();
+                                    form.id_manually_edited = !form.id.trim().is_empty();
+                                    form.error = None;
+                                }
+                                KeyCode::Char(c) if !ctrl && form.editing_id.is_none() => {
+                                    form.id.push(c);
+                                    form.id_manually_edited = !form.id.trim().is_empty();
+                                    form.error = None;
+                                }
+                                _ => {}
+                            },
+                        }
+                        act
+                    } else {
+                        CrAction::None
+                    };
+                    match action {
+                        CrAction::Save => {
+                            let built = ns
+                                .custom_runtime_form
+                                .as_ref()
+                                .map(|form| form.build_custom_runtime());
+                            if let Some(item) = built {
+                                match corral_core::custom_runtimes::upsert_custom_runtime(
+                                    None, item, true,
+                                ) {
+                                    Ok(saved) => {
+                                        let choices = self.launch_runtime_choices();
+                                        let new_idx = choices
+                                            .iter()
+                                            .position(|c| c.id == saved.id)
+                                            .unwrap_or(0);
+                                        ns.runtimes = choices;
+                                        ns.runtime_cursor = new_idx;
+                                        ns.column = 1;
+                                        ns.custom_runtime_form = None;
+                                        ns.error_msg = None;
+                                    }
+                                    Err(e) => {
+                                        if let Some(ref mut f) = ns.custom_runtime_form {
+                                            f.error = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        CrAction::Delete(eid) => {
+                            self.delete_custom_runtime_in_ns(ns, &eid);
+                        }
+                        CrAction::None => {}
+                    }
+                } else if ns.custom_dir_mode {
                     if ns.dir_tree.is_none() {
                         let fallback_cwd = self
                             .current_or_fallback_cwd()
@@ -344,6 +578,41 @@ impl AppState {
                             ns.custom_dir_mode = true;
                             ns.custom_dir_error = None;
                         }
+                        KeyCode::Char('r') | KeyCode::Char('R') if ctrl => {
+                            let bases: Vec<&'static str> = self.installed_runtime_ids().collect();
+                            if !bases.is_empty() {
+                                let preferred = ns
+                                    .runtimes
+                                    .get(ns.runtime_cursor)
+                                    .map(|r| r.base_runtime.as_str());
+                                let existing_ids: Vec<String> = ns
+                                    .runtimes
+                                    .iter()
+                                    .filter(|r| r.is_custom)
+                                    .map(|r| r.id.clone())
+                                    .collect();
+                                ns.custom_runtime_form =
+                                    Some(crate::app::modal::CustomRuntimeFormState::new(
+                                        bases,
+                                        preferred,
+                                        existing_ids,
+                                    ));
+                                ns.error_msg = None;
+                            }
+                        }
+                        KeyCode::Char('e') | KeyCode::Char('E') if !ctrl && ns.column == 1 => {
+                            self.open_custom_runtime_edit_in_ns(ns, ns.runtime_cursor);
+                        }
+                        KeyCode::Char('d') | KeyCode::Char('D') if ctrl && ns.column == 1 => {
+                            let custom_id = ns
+                                .runtimes
+                                .get(ns.runtime_cursor)
+                                .filter(|rt| rt.is_custom)
+                                .map(|rt| rt.id.clone());
+                            if let Some(id) = custom_id {
+                                self.delete_custom_runtime_in_ns(ns, &id);
+                            }
+                        }
                         KeyCode::Tab => {
                             let max_qs = if ns.visible_qs_count > 0 {
                                 ns.visible_qs_count.min(ns.quick_starts.len())
@@ -402,8 +671,12 @@ impl AppState {
                                 if ns.project_cursor + 1 < max_n {
                                     ns.project_cursor += 1;
                                 }
-                            } else if ns.runtime_cursor + 1 < ns.runtimes.len() {
-                                ns.runtime_cursor += 1;
+                            } else {
+                                let max_n =
+                                    ns.runtimes.len() + usize::from(!ns.runtimes.is_empty());
+                                if ns.runtime_cursor + 1 < max_n {
+                                    ns.runtime_cursor += 1;
+                                }
                             }
                         }
                         KeyCode::Enter => {
@@ -438,7 +711,32 @@ impl AppState {
                                 } else {
                                     ns.column = 1;
                                 }
-                            } else if let Some(&rt) = ns.runtimes.get(ns.runtime_cursor) {
+                            } else if ns.column == 1
+                                && !ns.runtimes.is_empty()
+                                && ns.runtime_cursor >= ns.runtimes.len()
+                            {
+                                let bases: Vec<&'static str> =
+                                    self.installed_runtime_ids().collect();
+                                if !bases.is_empty() {
+                                    let preferred = ns
+                                        .runtimes
+                                        .get(ns.runtime_cursor)
+                                        .map(|r| r.base_runtime.as_str());
+                                    let existing_ids: Vec<String> = ns
+                                        .runtimes
+                                        .iter()
+                                        .filter(|r| r.is_custom)
+                                        .map(|r| r.id.clone())
+                                        .collect();
+                                    ns.custom_runtime_form =
+                                        Some(crate::app::modal::CustomRuntimeFormState::new(
+                                            bases,
+                                            preferred,
+                                            existing_ids,
+                                        ));
+                                    ns.error_msg = None;
+                                }
+                            } else if let Some(rt) = ns.runtimes.get(ns.runtime_cursor) {
                                 let filtered = filtered_projects(ns);
                                 if let Some((_, cwd)) = filtered.get(ns.project_cursor).cloned() {
                                     if !Path::new(&cwd).is_dir() {
@@ -446,7 +744,7 @@ impl AppState {
                                     } else {
                                         keep_modal = false;
                                         self.spawn_hosted_effect(
-                                            rt.to_string(),
+                                            rt.id.clone(),
                                             cwd,
                                             false,
                                             effects,
@@ -539,6 +837,13 @@ impl AppState {
                                                     .push(Effect::CopyClipboard(corral_id.clone()));
                                                 self.status_toast =
                                                     Some(format!("Copied {corral_id}"));
+                                            }
+                                        }
+                                        ActionChoice::CopySessionLink { link, .. } => {
+                                            if !link.is_empty() {
+                                                effects.push(Effect::CopyClipboard(link.clone()));
+                                                self.status_toast =
+                                                    Some("Copied session link".to_string());
                                             }
                                         }
                                         ActionChoice::RestartSession { .. } => {
@@ -757,13 +1062,13 @@ impl AppState {
                     }
                     KeyCode::Enter => {
                         keep_modal = false;
-                        if let Some(&(rt_id, _)) = items.get(*cursor) {
+                        if let Some((rt_id, _, _)) = items.get(*cursor) {
                             if rt_id == "shell" {
                                 if let Some(cwd) = self.current_or_fallback_cwd() {
-                                    self.spawn_hosted_effect(rt_id.to_string(), cwd, true, effects);
+                                    self.spawn_hosted_effect(rt_id.clone(), cwd, true, effects);
                                 }
                             } else if let Some(cwd) = self.current_project_cwd() {
-                                self.spawn_hosted_effect(rt_id.to_string(), cwd, true, effects);
+                                self.spawn_hosted_effect(rt_id.clone(), cwd, true, effects);
                             } else {
                                 self.open_new_session_modal();
                             }

@@ -93,6 +93,7 @@ struct PluginProcess {
     stdin: Mutex<ChildStdin>,
     pending: PendingMap,
     alive: Arc<AtomicBool>,
+    intentional_stop: Arc<AtomicBool>,
     last_used: Mutex<Instant>,
     /// Tracks active watch/subscribe channels owned by this plugin so idle reaper
     /// does not prematurely tear down a watched poller.
@@ -138,6 +139,7 @@ impl PluginProcess {
     }
 
     fn terminate(&self) {
+        self.intentional_stop.store(true, Ordering::Relaxed);
         self.alive.store(false, Ordering::Relaxed);
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
@@ -160,6 +162,7 @@ struct ManagerInner {
     processes: Mutex<HashMap<String, Arc<PluginProcess>>>,
     hubs: Mutex<Vec<SubscriptionHub>>,
     callbacks: Mutex<Vec<EventCallback>>,
+    respawn_attempts: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 /// Thread-safe manager for on-demand plugin stdio JSONL RPC subprocesses.
@@ -179,6 +182,7 @@ impl PluginRpcManager {
                 processes: Mutex::new(HashMap::new()),
                 hubs: Mutex::new(Vec::new()),
                 callbacks: Mutex::new(Vec::new()),
+                respawn_attempts: Mutex::new(HashMap::new()),
             }),
         };
         mgr.spawn_reaper_thread();
@@ -195,6 +199,7 @@ impl PluginRpcManager {
                 processes: Mutex::new(HashMap::new()),
                 hubs: Mutex::new(Vec::new()),
                 callbacks: Mutex::new(Vec::new()),
+                respawn_attempts: Mutex::new(HashMap::new()),
             }),
         };
         mgr.spawn_reaper_thread();
@@ -215,7 +220,44 @@ impl PluginRpcManager {
     /// Attaches a `SubscriptionHub` so plugin push events are forwarded to subscribed channels.
     pub fn attach_hub(&self, hub: SubscriptionHub) {
         if let Ok(mut hubs) = self.inner.hubs.lock() {
+            // Prune hubs whose owning worker/relay loop has already dropped AND has no channels left.
+            hubs.retain(|h| !h.is_orphaned_and_empty());
             hubs.push(hub);
+        }
+    }
+
+    /// Returns `true` if ANY attached `SubscriptionHub` (LAN or Relay) currently has at least one
+    /// subscriber watching `channel_or_prefix`.
+    pub fn has_any_plugin_channel_subscribers(&self, channel_or_prefix: &str) -> bool {
+        let Ok(mut hubs) = self.inner.hubs.lock() else {
+            return false;
+        };
+        hubs.retain(|h| !h.is_orphaned_and_empty());
+        hubs.iter()
+            .any(|hub| hub.has_plugin_channel_subscribers(channel_or_prefix))
+    }
+
+    /// Replays watch RPCs for `plugin_name` when any attached hub still has subscribers for its
+    /// channels (e.g. after a plugin upgrade or unexpected child exit), broadcasting the fresh
+    /// snapshot to all subscribed clients.
+    pub fn rewatch_if_subscribed(&self, plugin_name: &str) {
+        let idx = self.load_index();
+        let Some(entry) = idx.plugins.get(plugin_name) else {
+            return;
+        };
+        if !entry.enabled || entry.rpc_args.is_empty() {
+            return;
+        }
+        for ch in plugin_watch_channels_for_entry(plugin_name, entry) {
+            if !self.has_any_plugin_channel_subscribers(ch) {
+                continue;
+            }
+            let Some(watch_method) = plugin_watch_method_for_channel(ch) else {
+                continue;
+            };
+            if let Ok(data) = self.call(watch_method, json!({}), true, DEFAULT_CALL_TIMEOUT) {
+                self.dispatch_event(ch, data);
+            }
         }
     }
 
@@ -364,7 +406,8 @@ impl PluginRpcManager {
         &self,
         plugin_name: &str,
         entry: &PluginIndexEntry,
-    ) -> Result<Arc<PluginProcess>, PluginRpcError> {
+    ) -> Result<(Arc<PluginProcess>, bool, HashSet<String>), PluginRpcError> {
+        let mut inherited_watches = HashSet::new();
         {
             let mut guard = self
                 .inner
@@ -380,11 +423,19 @@ impl PluginRpcManager {
                     && existing.bundle_fingerprint.as_deref() == current_fp
                 {
                     existing.touch();
-                    return Ok(Arc::clone(existing));
+                    return Ok((Arc::clone(existing), false, inherited_watches));
                 }
                 if let Some(stale) = guard.remove(plugin_name) {
+                    if let Ok(w) = stale.active_watches.lock() {
+                        inherited_watches.extend(w.iter().cloned());
+                    }
                     stale.terminate();
                 }
+            }
+        }
+        for ch in plugin_watch_channels_for_entry(plugin_name, entry) {
+            if self.has_any_plugin_channel_subscribers(ch) {
+                inherited_watches.insert(ch.to_string());
             }
         }
 
@@ -448,11 +499,17 @@ impl PluginRpcManager {
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let intentional_stop = Arc::new(AtomicBool::new(false));
 
         let reader_pending = Arc::clone(&pending);
         let reader_alive = Arc::clone(&alive);
+        let reader_intentional_stop = Arc::clone(&intentional_stop);
         let reader_mgr = self.clone();
         let pname_for_thread = plugin_name.to_string();
+        let channels_for_thread: Vec<String> = plugin_watch_channels_for_entry(plugin_name, entry)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
 
         let _ = std::thread::Builder::new()
             .name(format!("corral-plugin-rpc-{plugin_name}"))
@@ -503,6 +560,14 @@ impl PluginRpcManager {
                         ))));
                     }
                 }
+                if !reader_intentional_stop.load(Ordering::Relaxed) {
+                    let has_subs = channels_for_thread
+                        .iter()
+                        .any(|ch| reader_mgr.has_any_plugin_channel_subscribers(ch));
+                    if has_subs {
+                        reader_mgr.schedule_unexpected_exit_rewatch(pname_for_thread);
+                    }
+                }
             });
 
         let proc = Arc::new(PluginProcess {
@@ -514,6 +579,7 @@ impl PluginRpcManager {
             stdin: Mutex::new(stdin),
             pending,
             alive,
+            intentional_stop,
             last_used: Mutex::new(Instant::now()),
             active_watches: Mutex::new(HashSet::new()),
         });
@@ -521,32 +587,48 @@ impl PluginRpcManager {
         if let Ok(mut guard) = self.inner.processes.lock() {
             guard.insert(plugin_name.to_string(), Arc::clone(&proc));
         }
-        Ok(proc)
+        Ok((proc, true, inherited_watches))
     }
 
-    /// Calls a plugin RPC method over stdio JSONL, enforcing readonly checks and timeouts.
-    pub fn call(
+    fn schedule_unexpected_exit_rewatch(&self, plugin_name: String) {
+        let backoff = {
+            let Ok(mut attempts) = self.inner.respawn_attempts.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            let entry = attempts.entry(plugin_name.clone()).or_insert((0, now));
+            if now.duration_since(entry.1) > Duration::from_secs(60) {
+                entry.0 = 0;
+            }
+            if entry.0 >= 3 {
+                return;
+            }
+            entry.0 += 1;
+            entry.1 = now;
+            match entry.0 {
+                1 => Duration::from_millis(200),
+                2 => Duration::from_secs(1),
+                _ => Duration::from_secs(3),
+            }
+        };
+        let mgr = self.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("corral-plugin-rpc-rewatch-{plugin_name}"))
+            .spawn(move || {
+                std::thread::sleep(backoff);
+                mgr.rewatch_if_subscribed(&plugin_name);
+            });
+    }
+
+    fn send_on_process(
         &self,
+        plugin_name: &str,
+        proc: &Arc<PluginProcess>,
         method: &str,
         params: Value,
         readonly: bool,
         timeout: Duration,
     ) -> Result<Value, PluginRpcError> {
-        let Some((plugin_name, entry)) =
-            resolve_remote_namespace_plugin_in(&self.plugins_root(), method)
-        else {
-            return Err(PluginRpcError::unavailable(format!(
-                "no enabled plugin handles `{method}`"
-            )));
-        };
-
-        if readonly && !is_readonly_plugin_method(method) {
-            return Err(PluginRpcError::forbidden(format!(
-                "read-only pairing cannot call mutating plugin method `{method}`"
-            )));
-        }
-
-        let proc = self.get_or_spawn(&plugin_name, &entry)?;
         let req_id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
 
@@ -576,7 +658,7 @@ impl PluginRpcManager {
                 if let Ok(mut pending) = proc.pending.lock() {
                     pending.remove(&req_id);
                 }
-                self.stop_plugin(&plugin_name);
+                self.stop_plugin(plugin_name);
                 return Err(PluginRpcError::unavailable(format!(
                     "failed writing to plugin `{plugin_name}`: {e}"
                 )));
@@ -598,6 +680,7 @@ impl PluginRpcManager {
                 "plugin `{plugin_name}` disconnected while handling `{method}`"
             ))),
         };
+
         if method.starts_with("smartlist.") {
             if let Ok(ref mut val) = result {
                 sanitize_smartlist_payload(val);
@@ -610,6 +693,9 @@ impl PluginRpcManager {
                 if let Some(ch) = plugin_watch_channel_for_method(method, &params) {
                     if method.ends_with(".watch") || method.ends_with(".subscribe") {
                         watches.insert(ch);
+                        if let Ok(mut attempts) = self.inner.respawn_attempts.lock() {
+                            attempts.remove(plugin_name);
+                        }
                     } else if method.ends_with(".unwatch") || method.ends_with(".unsubscribe") {
                         watches.remove(&ch);
                     }
@@ -618,6 +704,54 @@ impl PluginRpcManager {
         }
 
         result
+    }
+
+    /// Calls a plugin RPC method over stdio JSONL, enforcing readonly checks and timeouts.
+    pub fn call(
+        &self,
+        method: &str,
+        params: Value,
+        readonly: bool,
+        timeout: Duration,
+    ) -> Result<Value, PluginRpcError> {
+        let Some((plugin_name, entry)) =
+            resolve_remote_namespace_plugin_in(&self.plugins_root(), method)
+        else {
+            return Err(PluginRpcError::unavailable(format!(
+                "no enabled plugin handles `{method}`"
+            )));
+        };
+
+        if readonly && !is_readonly_plugin_method(method) {
+            return Err(PluginRpcError::forbidden(format!(
+                "read-only pairing cannot call mutating plugin method `{method}`"
+            )));
+        }
+
+        let (proc, spawned_fresh, inherited_watches) = self.get_or_spawn(&plugin_name, &entry)?;
+        if spawned_fresh && !inherited_watches.is_empty() {
+            let current_watch_ch = plugin_watch_channel_for_method(method, &params);
+            for ch in inherited_watches {
+                if current_watch_ch.as_deref() == Some(ch.as_str()) {
+                    continue;
+                }
+                let Some(watch_method) = plugin_watch_method_for_channel(&ch) else {
+                    continue;
+                };
+                if let Ok(data) = self.send_on_process(
+                    &plugin_name,
+                    &proc,
+                    watch_method,
+                    json!({}),
+                    true,
+                    DEFAULT_CALL_TIMEOUT,
+                ) {
+                    self.dispatch_event(&ch, data);
+                }
+            }
+        }
+
+        self.send_on_process(&plugin_name, &proc, method, params, readonly, timeout)
     }
 }
 
@@ -736,6 +870,28 @@ pub fn plugin_watch_channel_for_method(method: &str, _params: &Value) -> Option<
         "quotas.watch" | "quotas.unwatch" => Some("quotas".to_string()),
         _ => None,
     }
+}
+
+fn plugin_watch_method_for_channel(channel: &str) -> Option<&'static str> {
+    match channel {
+        "smartlist" => Some("smartlist.watch"),
+        "quotas" => Some("quotas.watch"),
+        _ => None,
+    }
+}
+
+fn plugin_watch_channels_for_entry(
+    plugin_name: &str,
+    entry: &PluginIndexEntry,
+) -> Vec<&'static str> {
+    let mut channels = Vec::new();
+    if plugin_name == "smartlist" || entry.remote_namespaces.iter().any(|ns| ns == "smartlist.") {
+        channels.push("smartlist");
+    }
+    if entry.remote_namespaces.iter().any(|ns| ns == "quotas.") {
+        channels.push("quotas");
+    }
+    channels
 }
 
 /// Process-wide singleton `PluginRpcManager` used by `corral-remote` RPC handlers.
@@ -907,6 +1063,138 @@ for raw in sys.stdin:
             pid1, pid2,
             "upgraded plugin bundle_fingerprint must recycle the live RPC child process"
         );
+
+        mgr.stop_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replays_active_watch_on_recycle_and_preserves_cross_hub_subscribers() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("corral-plugin-rpc-rewatch-{nanos}"));
+        create_mock_plugin(&root, "smartlist", "smartlist.");
+
+        let mgr = PluginRpcManager::new(root.clone(), Duration::from_secs(30));
+
+        // Simulate LAN hub (Mac) + Relay hub (iPhone) sharing one PluginRpcManager.
+        let hub_lan = SubscriptionHub::new();
+        let hub_relay = SubscriptionHub::new();
+        let ch_mac = [1u8; 16];
+        let ch_phone = [2u8; 16];
+        let (tx_mac, mut rx_mac) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_phone, mut rx_phone) = tokio::sync::mpsc::unbounded_channel();
+        hub_lan.register_channel(ch_mac, tx_mac);
+        hub_relay.register_channel(ch_phone, tx_phone);
+        hub_lan.watch_plugin_channel(&ch_mac, "smartlist");
+        hub_relay.watch_plugin_channel(&ch_phone, "smartlist");
+        mgr.attach_hub(hub_lan.clone());
+        mgr.attach_hub(hub_relay.clone());
+
+        assert!(mgr.has_any_plugin_channel_subscribers("smartlist"));
+        // Phone unwatch on relay hub must NOT clear cross-hub subscriber presence while Mac watches on LAN.
+        hub_relay.unwatch_plugin_channel(&ch_phone, "smartlist");
+        assert!(!hub_relay.has_plugin_channel_subscribers("smartlist"));
+        assert!(mgr.has_any_plugin_channel_subscribers("smartlist"));
+
+        let _ = mgr
+            .call("smartlist.watch", json!({}), true, Duration::from_secs(5))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        while rx_mac.try_recv().is_ok() {}
+        while rx_phone.try_recv().is_ok() {}
+
+        // Trigger bundle_fingerprint change -> next non-watch RPC recycles child and MUST replay smartlist.watch.
+        let manifest_path = root.join("smartlist/plugin.json");
+        let mut val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        val["version"] = json!("0.2.0");
+        val["source"] = json!({"type": "official", "bundle_fingerprint": "sha256:rewatch"});
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+        corral_core::plugins::rebuild_plugin_index_in(&root).unwrap();
+
+        let _ = mgr
+            .call("smartlist.status", json!({}), true, Duration::from_secs(5))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let evt = rx_mac
+            .try_recv()
+            .expect("Mac subscriber on LAN hub must receive replayed smartlist watch snapshot after recycle");
+        assert_eq!(evt["c"], "smartlist");
+        assert!(
+            rx_phone.try_recv().is_err(),
+            "unwatched phone channel must not receive events"
+        );
+
+        // Once Mac also unwatches, cross-hub subscriber count reaches zero.
+        hub_lan.unwatch_plugin_channel(&ch_mac, "smartlist");
+        assert!(!mgr.has_any_plugin_channel_subscribers("smartlist"));
+
+        mgr.stop_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_respawns_and_rewatches_after_unexpected_plugin_exit() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("corral-plugin-rpc-crash-{nanos}"));
+        create_mock_plugin(&root, "smartlist", "smartlist.");
+
+        let mgr = PluginRpcManager::new(root.clone(), Duration::from_secs(30));
+        let hub = SubscriptionHub::new();
+        let ch = [3u8; 16];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.register_channel(ch, tx);
+        hub.watch_plugin_channel(&ch, "smartlist");
+        mgr.attach_hub(hub.clone());
+
+        let _ = mgr
+            .call("smartlist.watch", json!({}), true, Duration::from_secs(5))
+            .unwrap();
+        let pid1 = mgr
+            .call("smartlist.status", json!({}), true, Duration::from_secs(5))
+            .unwrap()["pid"]
+            .as_u64()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        while rx.try_recv().is_ok() {}
+
+        // Kill the child process directly (simulating unexpected crash without intentional_stop).
+        {
+            let guard = mgr.inner.processes.lock().unwrap();
+            let proc = guard.get("smartlist").unwrap();
+            let mut child = proc.child.lock().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        // Wait for automatic respawn + rewatch (~200ms backoff + spawn).
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut received = false;
+        while Instant::now() < deadline {
+            if let Ok(evt) = rx.try_recv() {
+                if evt["c"] == "smartlist" {
+                    received = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            received,
+            "expected automatic respawn and smartlist snapshot broadcast after unexpected child exit"
+        );
+        let pid2 = mgr
+            .call("smartlist.status", json!({}), true, Duration::from_secs(5))
+            .unwrap()["pid"]
+            .as_u64()
+            .unwrap();
+        assert_ne!(pid1, pid2);
 
         mgr.stop_all();
         let _ = std::fs::remove_dir_all(&root);

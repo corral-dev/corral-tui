@@ -127,6 +127,8 @@ fn raw_argv_prefers_json_errors() -> bool {
                 | "skills"
                 | "plugin"
                 | "cache"
+                | "runtime"
+                | "runtimes"
         )
     )
 }

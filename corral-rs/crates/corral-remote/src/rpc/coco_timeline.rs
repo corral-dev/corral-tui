@@ -21,6 +21,7 @@ pub fn handles_coco_timeline_method(method: &str) -> bool {
             | "coco.thread.events"
             | "coco.thread.rotate"
             | "coco.thread.recall"
+            | "coco.thread.traces"
             | "coco.matters.list"
             | "coco.matters.add"
             | "coco.matters.snooze"
@@ -167,18 +168,13 @@ pub fn handle_coco_timeline_rpc(
                 return err_response(req_id, "usage_error", "missing required param: job_id");
             };
             let actor = rpc_actor(ctx);
-            let mut tl = match CocoTimelineStore::open_default() {
-                Ok(s) => s,
-                Err(e) => return err_response(req_id, "internal_error", &e.to_string()),
-            };
-            if let Ok(Some(existing)) = tl.get_job(job_id) {
-                if existing.is_active() {
-                    if let Some(pid) = existing.worker_pid {
-                        send_sigterm(pid);
-                    }
-                }
-            }
-            match tl.finish_job(job_id, "canceled", "Canceled by user.", &actor) {
+            let coco_dir = corral_core::paths::coco_workspace_dir();
+            match corral_core::coco_frontoffice::cancel_coco_job(
+                &coco_dir,
+                job_id,
+                "Canceled by user.",
+                &actor,
+            ) {
                 Ok(Some(job)) => ok_response(req_id, json!({ "job": job })),
                 Ok(None) => err_response(req_id, "not_found", &format!("job not found: {job_id}")),
                 Err(e) => err_response(req_id, "internal_error", &e.to_string()),
@@ -298,6 +294,23 @@ pub fn handle_coco_timeline_rpc(
             match tl.search_events(thread_id, query, limit) {
                 Ok(events) => {
                     ok_response(req_id, json!({ "count": events.len(), "events": events }))
+                }
+                Err(e) => err_response(req_id, "internal_error", &e.to_string()),
+            }
+        }
+        "coco.thread.traces" => {
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(1, 100))
+                .unwrap_or(20);
+            let tl = match CocoTimelineStore::open_default() {
+                Ok(s) => s,
+                Err(e) => return err_response(req_id, "internal_error", &e.to_string()),
+            };
+            match tl.list_traces(thread_id, limit) {
+                Ok(traces) => {
+                    ok_response(req_id, json!({ "count": traces.len(), "traces": traces }))
                 }
                 Err(e) => err_response(req_id, "internal_error", &e.to_string()),
             }
@@ -562,21 +575,6 @@ pub fn prepare_turn_injection(
     Some(format!("{}\n---\n{}", sync.prefix.trim(), user_text))
 }
 
-#[cfg(unix)]
-fn send_sigterm(pid: i64) {
-    if pid > 0 {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-}
-
-#[cfg(not(unix))]
-fn send_sigterm(_pid: i64) {}
-
 fn rpc_actor(ctx: Option<&RpcContext>) -> String {
     ctx.map(|c| {
         if let Some(pk) = c.device_pubkey {
@@ -597,6 +595,9 @@ fn rpc_actor(ctx: Option<&RpcContext>) -> String {
 }
 
 #[cfg(test)]
+pub(crate) static COCO_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -613,10 +614,16 @@ mod tests {
 
     #[test]
     fn disabled_coco_gates_timeline_and_jobs_but_allows_settings_get() {
+        let _lock = COCO_ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = RestoreCocoEnv(std::env::var_os("CORRAL_COCO_ENABLED"));
         std::env::set_var("CORRAL_COCO_ENABLED", "0");
 
-        for method in ["coco.thread.events", "coco.thread.status", "coco.jobs.list"] {
+        for method in [
+            "coco.thread.events",
+            "coco.thread.status",
+            "coco.thread.traces",
+            "coco.jobs.list",
+        ] {
             let resp = handle_coco_timeline_rpc(json!(1), method, &json!({}), None);
             assert_eq!(resp["ok"], false, "expected failure for {method}");
             assert_eq!(

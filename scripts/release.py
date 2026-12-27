@@ -15,6 +15,7 @@ import fcntl
 import json
 import os
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -251,6 +252,19 @@ def apple_heading(versions: dict[str, tuple[str, int]]) -> str:
     if "ios" in versions:
         parts.append("iPhone {} ({})".format(*versions["ios"]))
     return " / ".join(parts)
+
+
+IDEAS_ARTIFACTS = {"IdeasJournal", "journal.html"}
+
+
+def _reject_ideas_artifacts(root: Path, label: str) -> None:
+    if not root.is_dir():
+        return
+    found = sorted(str(path.relative_to(root)) for path in root.rglob("*")
+                   if path.name in IDEAS_ARTIFACTS)
+    if found:
+        raise Failure(f"{label} contains stale Ideas content: {', '.join(found[:5])}",
+                      hint="rebuild without IdeasJournal or journal.html")
 
 
 def changed_product_files(files: list[str], component: str) -> list[str]:
@@ -675,6 +689,7 @@ def sync_deps(*, commit: bool = False, use_tag: bool = False, no_fetch: bool = F
     updated = original
     changes: dict[str, dict[str, str]] = {}
     unchanged: dict[str, str] = {}
+    cargo_pkg_ids: list[str] = []
     for crate, (slug, local_dir) in UPSTREAM_REPOS.items():
         pattern = re.compile(rf'({re.escape(crate)}\s*=\s*\{{[^}}]*\brev\s*=\s*")([0-9a-f]{{7,40}})(")')
         match = pattern.search(updated)
@@ -685,17 +700,32 @@ def sync_deps(*, commit: bool = False, use_tag: bool = False, no_fetch: bool = F
         if new_rev != old_rev:
             updated = pattern.sub(rf"\g<1>{new_rev}\g<3>", updated, count=1)
             changes[crate] = {"from": old_rev[:12], "to": new_rev[:12], "ref": ref_label}
+            cargo_pkg_ids.append(f"git+https://github.com/{slug}?rev={old_rev}#{crate}")
         else:
             unchanged[crate] = old_rev[:12]
     if changes and not dry_run:
+        lockfile = cargo_toml.with_name("Cargo.lock")
+        original_lock = lockfile.read_bytes() if lockfile.exists() else None
         cargo_toml.write_text(updated, encoding="utf-8")
+
+        def rollback() -> None:
+            cargo_toml.write_text(original, encoding="utf-8")
+            if original_lock is not None:
+                lockfile.write_bytes(original_lock)
+            elif lockfile.exists():
+                lockfile.unlink()
+
         env = path_env(Path.home() / ".cargo/bin")
         cargo_args = ["cargo", "update", "--manifest-path", str(cargo_toml)]
-        for crate in changes:
-            cargo_args += ["-p", crate]
-        res = subprocess.run(cargo_args, cwd=CLI, env=env, capture_output=True, text=True, timeout=180)
+        for pkg_id in cargo_pkg_ids:
+            cargo_args += ["-p", pkg_id]
+        try:
+            res = subprocess.run(cargo_args, cwd=CLI, env=env, capture_output=True, text=True, timeout=180)
+        except Exception:
+            rollback()
+            raise
         if res.returncode != 0:
-            cargo_toml.write_text(original, encoding="utf-8")
+            rollback()
             raise Failure(f"cargo update failed: {(res.stderr or res.stdout).strip()[:300]}")
         if commit:
             summary_parts = [f"{k}@{v['to']}" for k, v in changes.items()]
@@ -705,7 +735,169 @@ def sync_deps(*, commit: bool = False, use_tag: bool = False, no_fetch: bool = F
             "committed": bool(changes and commit and not dry_run), "dry_run": dry_run}
 
 
+def _ensure_public_tag_absent(repo_slug: str, tag: str) -> None:
+    url = f"https://github.com/{repo_slug}.git"
+    result = subprocess.run(["git", "ls-remote", "--tags", url, f"refs/tags/{tag}"],
+                            capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()[:200]
+        raise Failure(f"cannot verify public tag {tag} is absent on {repo_slug}: {detail or 'ls-remote failed'}")
+    if result.stdout.strip():
+        raise Failure(f"public tag {tag} already exists on {repo_slug}", hint="choose a new version")
+
+
+def _release_notes_for_heading(changelog: str, heading: str) -> str:
+    match = re.search(r"^##[ \t]+" + re.escape(heading) + r"[ \t]*\n(.*?)(?=^## |\Z)",
+                      changelog, re.M | re.S)
+    if not match:
+        raise Failure(f"CHANGELOG.md has no current section '## {heading}'")
+    body = match.group(1).strip()
+    if not body:
+        raise Failure(f"CHANGELOG.md section '## {heading}' has no release notes")
+    return body + "\n"
+
+
+def _reissue_state(release_id: str) -> tuple[dict, str, int, int]:
+    if not release_id or Path(release_id).name != release_id or release_id in {".", ".."}:
+        raise Failure("invalid release id for --reissue-from")
+    old_workspace = RELEASES / release_id
+    if not state_path(old_workspace).is_file():
+        raise Failure(f"release {release_id} was not found")
+    state = read_state(old_workspace)
+    if state.get("mode") != "release":
+        raise Failure("--reissue-from requires a real release")
+    if state.get("status") != "failed":
+        raise Failure(f"release {release_id} status is {state.get('status')}; --reissue-from requires a terminal failed release")
+    if driver_alive(state):
+        raise Failure(f"release {release_id} still has running drivers", hint="wait for the old release to stop")
+    phases = state.get("phases") or {}
+    if (phases.get("cli.tag") or {}).get("status") != "pending":
+        raise Failure("old release cli.tag is not pending; refusing to reissue after publication")
+    if (phases.get("mac.publish") or {}).get("status") != "pending":
+        raise Failure("old release mac.publish is not pending; refusing to reissue after publication")
+    if (phases.get("ios.deliver") or {}).get("status") != "succeeded":
+        raise Failure("old release ios.deliver has not succeeded")
+    versions = state.get("versions") or {}
+    for component in COMPONENTS:
+        info = versions.get(component)
+        if not isinstance(info, dict) or not info.get("to"):
+            raise Failure(f"old release state is missing the {component} target version")
+    targets = {str(versions[component]["to"]) for component in COMPONENTS}
+    if len(targets) != 1:
+        raise Failure("old release targets differ across cli, mac and ios")
+    try:
+        mac_build = int(versions["mac"]["build"])
+        ios_build = int(versions["ios"]["build"])
+    except (KeyError, TypeError, ValueError):
+        raise Failure("old release state is missing Apple build numbers")
+    return state, targets.pop(), mac_build, ios_build
+
+
+def _reissue_sources(target: str) -> tuple[str, str, dict[str, tuple[str, int]]]:
+    for label, repo in (("CLI", CLI), ("Apple", APPLE)):
+        if git(repo, "status", "--porcelain"):
+            raise Failure(f"{label} source checkout has dirty edits",
+                          hint="run --reissue-from from clean staging checkouts")
+    current_cli = cli_version(CLI)
+    if current_cli != target:
+        raise Failure(f"CLI source version is {current_cli}, expected {target}; --reissue-from does not bump versions")
+    source_versions = apple_versions((APPLE / "project.yml").read_text(encoding="utf-8"))
+    for component in ("mac", "ios"):
+        if source_versions[component][0] != target:
+            raise Failure(f"Apple source {component} version is {source_versions[component][0]}, expected {target}")
+    cli_changelog = (CLI / "CHANGELOG.md").read_text(encoding="utf-8")
+    apple_changelog = (APPLE / "CHANGELOG.md").read_text(encoding="utf-8")
+    for label, changelog, heading in (
+        ("CLI", cli_changelog, target),
+        ("Apple", apple_changelog, apple_heading(source_versions)),
+    ):
+        first = re.search(r"^##[ \t]+(.+?)[ \t]*$", changelog, re.M)
+        if not first or first.group(1).strip() != heading:
+            raise Failure(f"{label} CHANGELOG current heading does not match '{heading}'")
+    cli_notes = _release_notes_for_heading(cli_changelog, target)
+    apple_notes = _release_notes_for_heading(apple_changelog, apple_heading(source_versions))
+    for label, notes in (("CLI", cli_notes), ("Apple", apple_notes)):
+        if "ideas" in notes.lower():
+            raise Failure(f"{label} release notes still mention Ideas",
+                          hint="remove Ideas from the current changelog notes before reissuing")
+    return cli_notes, apple_notes, source_versions
+
+
+def _bump_reissue_apple(target: str, source_versions: dict[str, tuple[str, int]],
+                        mac_build: int, ios_build: int) -> str:
+    project_path = APPLE / "project.yml"
+    changelog_path = APPLE / "CHANGELOG.md"
+    project_text = project_path.read_text(encoding="utf-8")
+    changelog_text = changelog_path.read_text(encoding="utf-8")
+    targets = {"mac": (target, mac_build), "ios": (target, ios_build)}
+    old_heading = apple_heading(source_versions)
+    new_heading = apple_heading(targets)
+    new_project = bump_apple_project(project_text, targets)
+    if apple_versions(new_project) != targets:
+        raise Failure("Apple project.yml build bump did not produce the expected versions")
+    heading_pattern = re.compile(r"^##[ \t]+" + re.escape(old_heading) + r"[ \t]*$", re.M)
+    if len(heading_pattern.findall(changelog_text)) != 1:
+        raise Failure(f"Apple CHANGELOG current heading '{old_heading}' is missing or ambiguous")
+    new_changelog = heading_pattern.sub(f"## {new_heading}", changelog_text, count=1)
+    project_path.write_text(new_project, encoding="utf-8")
+    changelog_path.write_text(new_changelog, encoding="utf-8")
+    try:
+        git(APPLE, "commit", "-q", "-m", f"release: {new_heading}", "--", "project.yml", "CHANGELOG.md")
+    except Failure:
+        project_path.write_text(project_text, encoding="utf-8")
+        changelog_path.write_text(changelog_text, encoding="utf-8")
+        raise
+    head = git(APPLE, "rev-parse", "HEAD")
+    changed = {line for line in git(APPLE, "show", "--pretty=format:", "--name-only", head).splitlines() if line}
+    if changed != {"project.yml", "CHANGELOG.md"}:
+        raise Failure("reissue commit touched unexpected files: " + ", ".join(sorted(changed)))
+    return head
+
+
+def _start_reissue(args) -> dict:
+    old_state, target, old_mac_build, old_ios_build = _reissue_state(args.reissue_from)
+    cli_notes, apple_notes, source_versions = _reissue_sources(target)
+    selected = list(COMPONENTS)
+    preflight(selected, rehearse=False)
+    _ensure_public_tag_absent(CLI_REPO, f"v{target}")
+    _ensure_public_tag_absent(MAC_PUBLIC_REPO, f"mac-v{target}")
+    mac_build = max(source_versions["mac"][1], old_mac_build) + 1
+    ios_build = max(source_versions["ios"][1], old_ios_build) + 1
+    apple_head = _bump_reissue_apple(target, source_versions, mac_build, ios_build)
+    release_id = time.strftime("%Y%m%d-%H%M%S")
+    workspace = RELEASES / release_id
+    workspace.mkdir(parents=True)
+    (workspace / "cli-notes.md").write_text(cli_notes, encoding="utf-8")
+    (workspace / "apple-notes.md").write_text(apple_notes, encoding="utf-8")
+    clones = {}
+    for name, repo in (("cli", CLI), ("apple", APPLE)):
+        clone = workspace / name
+        _clone_repo(repo, clone)
+        clones[name] = git(clone, "rev-parse", "HEAD")
+    if clones["apple"] != apple_head:
+        raise Failure("fresh Apple clone does not match the reissue commit")
+    versions = {component: {"from": target, "to": target} for component in COMPONENTS}
+    versions["mac"]["build"] = mac_build
+    versions["ios"]["build"] = ios_build
+    phases = {}
+    for lane, names in LANES.items():
+        for name in names:
+            skip = name == "ios.push" and "mac" in selected
+            phases[name] = {"lane": lane, "status": "skipped" if skip else "pending"}
+    state = {"id": release_id, "mode": "release", "workspace": str(workspace), "created": time.time(),
+             "status": "running", "components": selected, "versions": versions,
+             "ios_upload_only": getattr(args, "ios_upload_only", False) or bool(old_state.get("ios_upload_only")),
+             "commits": clones, "phases": phases, "results": {}}
+    write_state(workspace, state)
+    spawn_drivers(workspace, lanes_of(state))
+    return status_view(read_state(workspace))
+
+
 def start(args, rehearse: bool) -> dict:
+    if getattr(args, "reissue_from", None):
+        if rehearse:
+            raise Failure("--reissue-from is only available for start")
+        return _start_reissue(args)
     report = plan()
     if report["blockers"] and not rehearse:
         raise Failure("release blocked: " + "; ".join(report["blockers"]))
@@ -789,10 +981,7 @@ def start(args, rehearse: bool) -> dict:
     return status_view(read_state(workspace))
 
 
-def prepare_clone(repo: Path, clone: Path, versions: dict, rehearse: bool, workspace: Path) -> str:
-    """Commit the version bump (in the clone only for rehearsals) and snapshot that commit."""
-    if not rehearse:
-        bump(repo, versions, workspace, rehearse=False)
+def _clone_repo(repo: Path, clone: Path) -> None:
     git(WORKSPACE, "clone", "-q", "--no-hardlinks", "--single-branch", "--branch", "main", str(repo), str(clone))
     for remote in git(repo, "remote").split():
         url = git(repo, "remote", "get-url", remote)
@@ -800,6 +989,13 @@ def prepare_clone(repo: Path, clone: Path, versions: dict, rehearse: bool, works
             git(clone, "remote", "set-url", "origin", url)
         else:
             git(clone, "remote", "add", remote, url)
+
+
+def prepare_clone(repo: Path, clone: Path, versions: dict, rehearse: bool, workspace: Path) -> str:
+    """Commit the version bump (in the clone only for rehearsals) and snapshot that commit."""
+    if not rehearse:
+        bump(repo, versions, workspace, rehearse=False)
+    _clone_repo(repo, clone)
     if rehearse:
         bump(clone, versions, workspace, rehearse=True)
     return git(clone, "rev-parse", "HEAD")
@@ -1132,58 +1328,82 @@ def phase_cli_install(ctx: Context) -> str:
     prebuilt = (ctx.workspace / "dist" / f"corral-{version}-{host_target}.tar.gz") if host_target else None
     with tempfile.TemporaryDirectory(prefix="corral-install-") as tmp_dir:
         prebuilt_signed = False
+        extracted_host_app: Path | None = None
         if prebuilt and prebuilt.is_file():
             with tarfile.open(prebuilt, "r:gz") as tf:
-                cli_member = None
-                for candidate in ("corral", "corral-rs"):
-                    try:
-                        m = tf.getmember(candidate)
-                        if m.isfile():
-                            cli_member = m
-                            break
-                    except KeyError:
-                        continue
-                if cli_member is None:
-                    raise Failure("unexpected archive entry: missing corral binary", log=log)
+                names = set(tf.getnames())
+                if sys.platform == "darwin" and any(n == "CorralHost.app" or n.startswith("CorralHost.app/") for n in names):
+                    host_members = [m for m in tf.getmembers() if m.name == "CorralHost.app" or m.name.startswith("CorralHost.app/")]
+                    tf.extractall(tmp_dir, members=host_members)
+                    extracted_host_app = Path(tmp_dir) / "CorralHost.app"
+                else:
+                    cli_member = None
+                    for candidate in ("corral", "corral-rs"):
+                        try:
+                            m = tf.getmember(candidate)
+                            if m.isfile():
+                                cli_member = m
+                                break
+                        except KeyError:
+                            continue
+                    if cli_member is None:
+                        raise Failure("unexpected archive entry: missing corral binary", log=log)
+                    extracted = tf.extractfile(cli_member)
+                    assert extracted is not None
+                    (Path(tmp_dir) / "corral").write_bytes(extracted.read())
                 tui_member = tf.getmember("corral-tui-rs")
                 if not tui_member.isfile():
                     raise Failure("unexpected archive entry: corral-tui-rs", log=log)
-                for member, out_name in ((cli_member, "corral"), (tui_member, "corral-tui-rs")):
-                    extracted = tf.extractfile(member)
-                    assert extracted is not None
-                    (Path(tmp_dir) / out_name).write_bytes(extracted.read())
+                extracted_tui = tf.extractfile(tui_member)
+                assert extracted_tui is not None
+                (Path(tmp_dir) / "corral-tui-rs").write_bytes(extracted_tui.read())
             prebuilt_signed = True
-            sources = (
-                (Path(tmp_dir) / "corral", "corral"),
-                (Path(tmp_dir) / "corral-tui-rs", "corral-tui-rs"),
-            )
+            tui_src = Path(tmp_dir) / "corral-tui-rs"
+            cli_src = Path(tmp_dir) / "corral"
         else:
             env = path_env(Path.home() / ".cargo/bin")
             must(["cargo", "build", "--release", "--manifest-path", "corral-rs/Cargo.toml", "--bin", "corral-rs", "--bin", "corral-tui-rs"],
                  log, "local corral-rs + corral-tui-rs release build failed", cwd=CLI, env=env)
-            sources = (
-                (CLI / "corral-rs/target/release/corral-rs", "corral"),
-                (CLI / "corral-rs/target/release/corral-tui-rs", "corral-tui-rs"),
-            )
-        for src, dst_name in sources:
-            dst = local_bin / dst_name
-            tmp = local_bin / f".{dst_name}.tmp.{os.getpid()}"
+            cli_src = CLI / "corral-rs/target/release/corral-rs"
+            tui_src = CLI / "corral-rs/target/release/corral-tui-rs"
+
+        if sys.platform == "darwin":
+            host_app_dest = Path(os.environ.get("CORRAL_HOST_APP_PATH", str(Path.home() / "Library/Application Support/Corral/CorralHost.app")))
+            pkg_script = str(CLI / "corral-rs/scripts/package-macos-host-app.sh")
+            if extracted_host_app is None:
+                built_app = Path(tmp_dir) / "CorralHost.app"
+                must(["bash", pkg_script, "build", str(cli_src), version, str(built_app), "--no-timestamp"],
+                     log, "macOS CorralHost.app packaging failed")
+                extracted_host_app = built_app
+            must(["bash", pkg_script, "install", str(extracted_host_app), str(host_app_dest)],
+                 log, "macOS CorralHost.app install failed")
+            corral_link = local_bin / "corral"
+            if corral_link.exists() or corral_link.is_symlink():
+                corral_link.unlink()
+            corral_link.symlink_to(host_app_dest / "Contents/MacOS/corral")
+        else:
+            dst = local_bin / "corral"
+            tmp = local_bin / f".corral.tmp.{os.getpid()}"
             if tmp.exists() or tmp.is_symlink():
                 tmp.unlink()
-            shutil.copy2(src, tmp)
+            shutil.copy2(cli_src, tmp)
             tmp.chmod(0o755)
-            if sys.platform == "darwin" and shutil.which("codesign"):
-                if dst_name == "corral":
-                    existing = dst if dst.exists() else local_bin / "corral-rs"
-                    must(["bash", str(CLI / "corral-rs/scripts/sign-local-host.sh"), str(tmp), str(existing)],
-                         log, "macOS Corral host signing failed")
-                elif not (prebuilt_signed and subprocess.run(
-                    ["codesign", "--verify", "--strict", str(tmp)],
-                    capture_output=True,
-                ).returncode == 0):
-                    must(["codesign", "--force", "--sign", "-", "--identifier", "com.caozc.corral.tui", str(tmp)],
-                         log, f"ad-hoc codesign failed for {dst_name}")
             tmp.replace(dst)
+
+        tui_dst = local_bin / "corral-tui-rs"
+        tui_tmp = local_bin / f".corral-tui-rs.tmp.{os.getpid()}"
+        if tui_tmp.exists() or tui_tmp.is_symlink():
+            tui_tmp.unlink()
+        shutil.copy2(tui_src, tui_tmp)
+        tui_tmp.chmod(0o755)
+        if sys.platform == "darwin" and shutil.which("codesign"):
+            if not (prebuilt_signed and subprocess.run(
+                ["codesign", "--verify", "--strict", str(tui_tmp)],
+                capture_output=True,
+            ).returncode == 0):
+                must(["codesign", "--force", "--sign", "-", "--identifier", "com.caozc.corral.tui", str(tui_tmp)],
+                     log, "ad-hoc codesign failed for corral-tui-rs")
+        tui_tmp.replace(tui_dst)
     link = local_bin / "corral-rs"
     if link.exists() or link.is_symlink():
         link.unlink()
@@ -1213,7 +1433,7 @@ def ios_derived_data() -> Path:
 def phase_ios_build(ctx: Context) -> str:
     dd = ios_derived_data()
     pro_overlay = Path.home() / ".config/corral/release/apple-pro"
-    overlay_files: list[Path] = []
+    overlay_backups: dict[Path, tuple[bytes, int] | None] = {}
     plist_backups: dict[Path, bytes] = {}
     if not os.environ.get("CORRAL_OPEN_SOURCE_ONLY") and (pro_overlay / "project.pro.yml").is_file():
         for plist_rel in ("iOS/Info.plist", "macOS/Info.plist", "macOS/Store-Info.plist"):
@@ -1224,9 +1444,11 @@ def phase_ios_build(ctx: Context) -> str:
             if not source_file.is_file():
                 continue
             dest = ctx.apple / source_file.relative_to(pro_overlay)
+            if dest not in overlay_backups:
+                overlay_backups[dest] = ((dest.read_bytes(), dest.stat().st_mode & 0o777)
+                                         if dest.is_file() else None)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source_file, dest)
-            overlay_files.append(dest)
     try:
         log = ctx.workflow("ios.build", ctx.apple, ["env", "CONFIGURATION=Release", "DESTINATION=generic/platform=iOS",
                                                      f"DERIVED_DATA={dd}",
@@ -1234,9 +1456,15 @@ def phase_ios_build(ctx: Context) -> str:
     finally:
         for plist_path, original in plist_backups.items():
             plist_path.write_bytes(original)
-        for overlay_file in overlay_files:
-            if overlay_file.exists():
-                overlay_file.unlink()
+        for overlay_file, backup in overlay_backups.items():
+            if backup is None:
+                if overlay_file.exists():
+                    overlay_file.unlink()
+            else:
+                original, mode = backup
+                overlay_file.parent.mkdir(parents=True, exist_ok=True)
+                overlay_file.write_bytes(original)
+                overlay_file.chmod(mode)
     if not ios_app(ctx).is_dir():
         raise Failure("Release iPhone app was not produced", log=log)
     return ctx.warnings_gate([log], "apple")
@@ -1250,9 +1478,25 @@ def ios_app(ctx: Context) -> Path:
 
 
 def phase_ios_deliver(ctx: Context) -> str:
+    app = ios_app(ctx)
+    info_path = app / "Info.plist"
+    if not info_path.is_file():
+        raise Failure("iPhone app Info.plist is missing", hint="rerun ios.build")
+    try:
+        info = plistlib.loads(info_path.read_bytes())
+    except Exception as error:
+        raise Failure(f"cannot read iPhone app Info.plist: {error}")
+    version = ctx.version("ios")
+    build = ctx.state["versions"]["ios"].get("build")
+    if str(info.get("CFBundleShortVersionString")) != version or str(info.get("CFBundleVersion")) != str(build):
+        raise Failure(
+            f"iPhone app is {info.get('CFBundleShortVersionString')} ({info.get('CFBundleVersion')}), "
+            f"expected {version} ({build}); refusing to upload a stale build", hint="rerun ios.build")
+    if version == "1.2.0":
+        _reject_ideas_artifacts(app, "iPhone app")
     device = ctx.config.get("ios_device")
     notes = (ctx.workspace / "apple-notes.md").read_text(encoding="utf-8").strip()
-    argv = ["ios-deliver", "--json", "run", str(ios_app(ctx)), "--notes", notes, "--wait"]
+    argv = ["ios-deliver", "--json", "run", str(app), "--notes", notes, "--wait"]
     if device and not ctx.state.get("ios_upload_only"):
         argv[4:4] = ["--device", device, "--mode", "both"]
     else:
@@ -1296,6 +1540,8 @@ def phase_mac_export(ctx: Context) -> str:
         message = json.loads(first[0])["error"]["message"] if first and first[0].startswith("{") else "export failed"
         raise Failure(message, log=log, hint=f"update {recipe} (replace_all or a per-path rule)")
     receipt = json.loads((ctx.workspace / "export-receipt.json").read_text())
+    if ((getattr(ctx, "state", {}) or {}).get("versions", {}).get("mac") or {}).get("to") == "1.2.0":
+        _reject_ideas_artifacts(tree, "Mac export")
     return f"{receipt['file_count']} files, {len(receipt['transforms'])} transformed"
 
 
@@ -1350,6 +1596,8 @@ def phase_mac_prepare(ctx: Context) -> str:
 
 
 def phase_mac_install(ctx: Context) -> str:
+    if ((getattr(ctx, "state", {}) or {}).get("versions", {}).get("mac") or {}).get("to") == "1.2.0":
+        _reject_ideas_artifacts(ctx.workspace / "public-tree", "Mac export")
     ctx.workflow("mac.install", ctx.apple, ["python3", "scripts/publish-mac-release.py", "--install-local",
                                             str(ctx.workspace / "mac")], resource="corral-mac-acceptance")
     version, build = ctx.version("mac"), str(ctx.state["versions"]["mac"]["build"])
@@ -1622,6 +1870,8 @@ def parser() -> argparse.ArgumentParser:
         if name == "start":
             s.add_argument("--ios-upload-only", action="store_true",
                            help="Use AppShelf without directly installing and launching on the iPhone")
+            s.add_argument("--reissue-from", metavar="RELEASE_ID",
+                           help="Fresh-start the same unpublished target from a terminal failed release")
     for name in ("wait", "status", "resume", "summary"):
         s = sub.add_parser(name)
         s.add_argument("--release", help="Release id (default: latest)")

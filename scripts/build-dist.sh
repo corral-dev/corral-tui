@@ -102,16 +102,21 @@ package_target() {
   local target_dir="${CARGO_TARGET_DIR:-corral-rs/target}"
   local stage
   stage="$(mktemp -d)"
-  cp "${target_dir}/${target}/release/corral-rs" "$stage/corral"
   cp "${target_dir}/${target}/release/corral-tui-rs" "$stage/corral-tui-rs"
-  chmod 755 "$stage/corral" "$stage/corral-tui-rs"
-  if [[ "$target" == *-apple-darwin ]]; then
-    sign_macos_binary "$target" "$stage/corral" "com.caozc.corral.cli"
-    sign_macos_binary "$target" "$stage/corral-tui-rs" "com.caozc.corral.tui"
-  fi
-  ln -s corral "$stage/corral-rs"
+  chmod 755 "$stage/corral-tui-rs"
   stage_official_plugins "$stage"
-  tar -C "$stage" -czf "${OUT}/corral-${VERSION}-${target}.tar.gz" corral corral-rs corral-tui-rs plugins
+  if [[ "$target" == *-apple-darwin ]]; then
+    bash "$ROOT/corral-rs/scripts/package-macos-host-app.sh" build       "${target_dir}/${target}/release/corral-rs" "$VERSION" "$stage/CorralHost.app" --timestamp
+    sign_macos_binary "$target" "$stage/corral-tui-rs" "com.caozc.corral.tui"
+    ln -s "CorralHost.app/Contents/MacOS/corral" "$stage/corral"
+    ln -s corral "$stage/corral-rs"
+    tar -C "$stage" -czf "${OUT}/corral-${VERSION}-${target}.tar.gz" CorralHost.app corral corral-rs corral-tui-rs plugins
+  else
+    cp "${target_dir}/${target}/release/corral-rs" "$stage/corral"
+    chmod 755 "$stage/corral"
+    ln -s corral "$stage/corral-rs"
+    tar -C "$stage" -czf "${OUT}/corral-${VERSION}-${target}.tar.gz" corral corral-rs corral-tui-rs plugins
+  fi
   rm -rf "$stage"
   BUILT=$((BUILT + 1))
 }
@@ -126,7 +131,8 @@ package_windows_tui() {
   stage="$(mktemp -d)"
   cp "${target_dir}/${target}/release/corral-tui-rs.exe" "$stage/corral-tui-rs.exe"
   printf '@echo off\r\n"%%~dp0corral-tui-rs.exe" %%*\r\n' > "$stage/corral.cmd"
-  (cd "$stage" && zip -q -r "${OUT}/corral-${VERSION}-${target}.zip" corral-tui-rs.exe corral.cmd)
+  stage_official_plugins "$stage"
+  (cd "$stage" && zip -q -r "${OUT}/corral-${VERSION}-${target}.zip" corral-tui-rs.exe corral.cmd plugins)
   rm -rf "$stage"
   BUILT=$((BUILT + 1))
 }

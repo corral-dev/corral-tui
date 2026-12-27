@@ -560,7 +560,23 @@ impl AppState {
                 }
                 KeyCode::Enter => {
                     if has_comp && !shift && !alt {
-                        self.accept_composer_completion(idx, None);
+                        let should_run_slash = self.composer_completion.as_ref().is_some_and(|c| {
+                            let selected = c.items.get(c.cursor);
+                            selected.is_some_and(|s| {
+                                s.action.is_none()
+                                    && c.cursor == 0
+                                    && !s.name.eq_ignore_ascii_case(&c.query)
+                            }) && self.chat_drafts.get(&c.session_key).is_some_and(|d| {
+                                d.images.is_empty()
+                                    && crate::app::chat_features::parse_chat_slash_command(&d.text)
+                                        .is_some()
+                            })
+                        });
+                        if should_run_slash {
+                            self.try_execute_chat_slash_command(idx, effects);
+                        } else {
+                            self.accept_composer_completion(idx, None, true, effects);
+                        }
                     } else if shift || alt {
                         let draft = self.chat_drafts.entry(sk).or_default();
                         draft.insert_char('\n');
@@ -677,7 +693,7 @@ impl AppState {
                 }
                 KeyCode::Tab => {
                     if has_comp {
-                        self.accept_composer_completion(idx, None);
+                        self.accept_composer_completion(idx, None, false, effects);
                         return;
                     }
                     if group_count > 0 {

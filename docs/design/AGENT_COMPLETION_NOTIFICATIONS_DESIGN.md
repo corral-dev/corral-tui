@@ -36,6 +36,7 @@
   - [Rust `PushEngine` + `seshkit-core` parity (2026-12-06)](#rust-pushengine--seshkit-core-parity-2026-12-06)
   - [Subswap quota-recovery notifications (owner requirement, 2026-12-12)](#subswap-quota-recovery-notifications-owner-requirement-2026-12-12)
   - [Low-latency event-driven notification pipeline (2026-12-13)](#low-latency-event-driven-notification-pipeline-2026-12-13)
+  - [Three-layer E2E and automation notification isolation (2026-12-26)](#three-layer-e2e-and-automation-notification-isolation-2026-12-26)
 <!-- toc:end -->
 
 ## 0. 一句话结论
@@ -366,15 +367,21 @@ search crawl 2026-09-30):
 ### 3.5 Notification sound presets (owner requirement, 2026-10-19)
 
 - Corral notifications never use the system default sound. Owner-approved
-  replacement (2026-11-02): the Apple clients offer exactly three edited,
-  model-generated recordings: Wooden Duet (木质双音), Water Drop (清透水滴),
-  and Electronic Chime (电子钟琴). Preserve the approved edits without further
-  trimming, normalization or effects. Keep the renamed MP3 masters in
+  presets (updated 2026-12-27): the Apple clients ship exclusively 10 curated,
+  multi-genre model-generated presets (Rhodes Bloom / 暖电钢和弦, Koto Dew /
+  古筝清露, Kalimba Spark / 拇指琴星火, Synthwave Pulse / 合成波微光, Bossa Pluck /
+  巴萨吉他, Glass Celesta / 玻璃钢片琴, Chiptune Spark / 像素星币, Handpan Zen /
+  手碟余韵, Pizzicato Hop / 弦乐跳音, Future Bell / 未来微钟); the previous
+  three presets (Wooden Duet, Water Drop, Electronic Chime) were retired and
+  removed. Preserve the approved edits without further trimming, normalization
+  or effects. Keep the renamed MP3 masters in
   `apple/scripts/notification-sounds/sources/`; `generate.py` converts them to
   `apple/Shared/Resources/Sounds/corral-<preset>.caf` (IMA4 CAF, under 2 s).
-  Electronic Chime remains the default chime-style choice. Resolve previous
-  Chime / Marimba / Soft Tap preferences to Electronic Chime / Wooden Duet /
-  Water Drop respectively, including extension-side Keychain reads.
+  Glass Celesta (`glass-celesta`) is the default chime-style choice. Any retired
+  or legacy stored values (`electronic-chime`, `wooden-duet`, `water-drop`,
+  `chime`, `marimba`, `tap`) resolve cleanly to the default (`glass-celesta`),
+  including extension-side Keychain reads, and `MacNotifications.installSounds()`
+  prunes retired `corral-*.caf` files from `~/Library/Sounds`.
   Reuse the inspected `Shared/UI/NotificationSoundPicker.swift` native SwiftUI
   Picker and existing AudioToolbox preview; only its data and labels change,
   not settings layout or interaction. Apple documents IMA4-in-CAF and the
@@ -588,5 +595,15 @@ Supersedes the original 2026-09-19 blind-polling wake assumption on macOS (compl
 - **Host wake & persistence**: `corral-daemon/src/watcher.rs` runs a single macOS `FSEventStream` (`NoDefer | IgnoreSelf | FileEvents`, mutation-filtered, `-shm` excluded) over all six active runtime roots (including `~/.gemini/antigravity*` roots so root-level `conversation_summaries.db-wal` status flips wake immediately) plus `control/`, signaling the daemon via `Condvar` (`wait_for_daemon_wake`). `titlegen` and `reclaim` run on `QOS_CLASS_UTILITY` background threads so they never block notification ticks. `PushEngine::emit_session` batches all pending device records for a session event into one atomic `push-pending.json` write + `fsync` before frame dispatch.
 - **Relay & client fast path**: Daemon snapshot/attention writes trigger `corral_remote::push::notify_global_sessions_changed()` (`tokio::sync::watch`) to wake every LAN + Relay `SubscriptionHub` immediately. `relay/internal/hub/hub.go` dispatches `forwardPush` asynchronously under a bounded 32-slot semaphore. On Apple clients, `HostSessionFeed` patches `SessionListStore.applySessionEvent(summary)` immediately upon receiving `.notification` so list red dots appear on the same frame, and `MacNotifications.deliver` skips redundant `UNUserNotificationCenter.notificationSettings()` XPC round-trips once already authorized.
 - Profiling baselines, root causes, and post-fix timings (`p50 8.80 s → 166 ms`) live in [Performance KB](../PERFORMANCE_KNOWLEDGE_BASE.md#end-to-end-completion-to-notification-latency-2026-12-13).
+
+### Three-layer E2E and automation notification isolation (2026-12-26)
+
+Real-runtime integration tests (`apple_protocol_e2e.rs`, `acp_chat.rs`, `real_runtime_prompt_nav.rs`) preserve the user's real `$HOME` so installed CLIs keep their OAuth/credentials, meaning native session histories land in `$HOME` while the host's production `corral serve` daemon scans continuously. Without isolation, E2E turns fire live APNs pushes to paired iPhones, desktop/TUI banners, Coco proactive triage, titlegen/smartlist LLM jobs, and mutate real `~/.config/corral/state/*` and `tmux -L corral-keepalive`.
+
+Adopted three-layer isolation contract (owner approved 2026-12-26):
+
+1. **Scanner-level ephemeral CWD gate (`corral-core::scanner::is_ephemeral_agent_cwd`):** Extends the SeshKit ephemeral-workspace contract (`SeshKit/docs/CONTRACT.md`) with host-declared path-segment prefixes `corral-e2e-` and `corral-6rt-e2e-` alongside `oc-manager-` and `.seshkit-ignore`. Never filters generic `/tmp` paths. Path-segment matching survives `temp_dir` deletion on test teardown so late-flushed or undeleted test transcripts cannot resurface and trigger notifications. Production `corral serve` automatically suppresses all six downstream consumers (APNs push, local Mac/iOS notifications, TUI banners, Coco proactive tick, titlegen/smartlist/recall-index, and live sidebars) while the owning test process opts into self-visibility via process-local `SESHKIT_INCLUDE_EPHEMERAL=1`.
+2. **Process-scoped Corral state & tmux sandbox (`corral-core::paths::config_dir` + test guard):** `config_dir()` honors `CORRAL_CONFIG_DIR` ahead of `XDG_CONFIG_HOME` (matching `CORRAL_CACHE_DIR`, `CORRAL_STATE_DIR`, `CORRAL_CONTROL_ROOT`, and `CORRAL_TMUX_SOCKET`) without modifying `HOME` or `XDG_*`. Live-runtime E2E suites acquire a shared isolation guard that creates a `/tmp/corral-e2e-<suite>-<pid>/` root with `.seshkit-ignore`, isolates all Corral config/cache/state/control directories and `CORRAL_TMUX_SOCKET`, sets `SESHKIT_INCLUDE_EPHEMERAL=1` process-locally, places all runtime test workspaces (both ACP and hosted tmux) under the `corral-e2e-` root, and tears down the dedicated tmux server on drop.
+3. **Notification-layer probe safety net (`corral-core::notifications::is_e2e_probe_notification`):** Shared by `corral-daemon::push::PushEngine` and `corral-core::notifications::NotificationTransitionTracker` (used by `corral-tui`). Suppresses notifications (without hiding sessions from listings) when session title, first user message, or last agent reply carries an explicit E2E probe marker (`[corral-e2e]`, `FULL6_<RUNTIME>`, `RECALL_OK:`, `INITPROMPT_<RUNTIME>`, `ROUNDTRIP_<RUNTIME>`), covering empty-CWD turn-0 races and ad-hoc test runs inside real project directories.
 
 <!-- 该文档整理/压缩于 2026-12-05 -->

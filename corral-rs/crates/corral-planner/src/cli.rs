@@ -4,9 +4,11 @@ use crate::store::{PlanStore, RunStatus};
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use corral_core::model_profiles::{
-    load_effective_profiles, remove_user_profile, resolve_target, upsert_user_profile, ModelProfile,
+    load_effective_profiles, rank_profiles_for_role, remove_user_profile, resolve_target,
+    upsert_user_profile, ModelProfile, RankQuery,
 };
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -197,6 +199,20 @@ pub enum ModelsAction {
         #[arg(long)]
         compact: bool,
     },
+    /// Rank Pareto `(model × effort)` profiles for a role using hard gates, 8-axis weights,
+    /// optional sparse domain bonus, heterogeneous verification bonus, and local pass-rate feedback
+    Rank {
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long)]
+        exclude_family: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        compact: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -251,7 +267,15 @@ pub fn execute_command(store: &PlanStore, command: PlannerCommand) -> Result<Str
                 None => None,
             };
             let summary = store.save_plan(&graph, spec.as_deref(), cases.as_deref())?;
-            render_json(&json!({ "ok": true, "data": summary }), compact)
+            let warnings = graph.lint_metacognition();
+            if warnings.is_empty() {
+                render_json(&json!({ "ok": true, "data": summary }), compact)
+            } else {
+                render_json(
+                    &json!({ "ok": true, "data": summary, "warnings": warnings }),
+                    compact,
+                )
+            }
         }
         PlannerCommand::List { session, compact } => {
             let plans = store.list_plans(session.as_deref())?;
@@ -410,9 +434,13 @@ pub fn execute_command(store: &PlanStore, command: PlannerCommand) -> Result<Str
                         runtime,
                         model,
                         effort,
+                        model_family: None,
                         cost_tier,
                         speed_tier,
                         enabled: !disabled,
+                        scores: BTreeMap::new(),
+                        domain_scores: BTreeMap::new(),
+                        escalate_to: None,
                         strengths,
                         avoid_for,
                         preconditions,
@@ -451,6 +479,26 @@ pub fn execute_command(store: &PlanStore, command: PlannerCommand) -> Result<Str
                     &json!({ "ok": true, "data": { "target": target } }),
                     compact,
                 )
+            }
+            ModelsAction::Rank {
+                role,
+                domain,
+                exclude_family,
+                all,
+                compact,
+            } => {
+                let profiles = load_effective_profiles(None, None, all)?;
+                let empirical = store.load_profile_feedback(&role).unwrap_or_default();
+                let result = rank_profiles_for_role(
+                    &profiles,
+                    &RankQuery {
+                        role,
+                        domain,
+                        exclude_family,
+                        empirical,
+                    },
+                );
+                render_json(&json!({ "ok": true, "data": result }), compact)
             }
         },
         PlannerCommand::Case { action } => match action {

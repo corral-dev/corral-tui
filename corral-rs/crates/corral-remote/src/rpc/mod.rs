@@ -101,7 +101,11 @@ pub(crate) fn resolve_canonical_session_key(key: &str) -> String {
             corral_core::scanner::resolve_hosted_aliases_with(&empty, &hosted)
         }
     };
-    aliases.get(key).cloned().unwrap_or_else(|| key.to_string())
+    aliases
+        .get(key)
+        .cloned()
+        .or_else(|| crate::acp_chat::global_acp_chat_manager().resolve_warm_canonical_key(key))
+        .unwrap_or_else(|| key.to_string())
 }
 
 fn match_hosted_pane(
@@ -110,16 +114,27 @@ fn match_hosted_pane(
     sid: &str,
     prefix: &str,
 ) -> Option<String> {
+    let sid_alnum: String = sid.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     sessions
         .iter()
-        .find(|h| {
-            h.runtime == rt
-                && !h.ident.is_empty()
-                && (h.ident == sid
-                    || h.ident == prefix
-                    || sid.starts_with(&h.ident)
-                    || h.ident.starts_with(sid))
+        .filter(|h| {
+            if h.runtime != rt || h.ident.is_empty() {
+                return false;
+            }
+            let ident_alnum: String = h
+                .ident
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            h.ident == sid
+                || h.ident == prefix
+                || sid.starts_with(&h.ident)
+                || h.ident.starts_with(sid)
+                || (!sid_alnum.is_empty()
+                    && !ident_alnum.is_empty()
+                    && (sid_alnum.starts_with(&ident_alnum) || ident_alnum.starts_with(&sid_alnum)))
         })
+        .max_by_key(|h| h.ident.len())
         .map(|h| h.tmux_name.clone())
 }
 
@@ -593,6 +608,7 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         "session_create_receipts",
         "chat_streaming",
         "session_model_switch",
+        "custom_runtimes",
         "plugin_management",
         "pq_v3",
         "p2p_iroh",
@@ -631,6 +647,7 @@ fn handle_hello(req_id: Value, params: &Value, version: &str, ctx: Option<&RpcCo
         "coco_enabled": corral_core::coco_frontoffice::coco_enabled(),
         "plugin_management": true,
         "session_model_switch": true,
+        "custom_runtimes": true,
         "pq_v3": true,
         "p2p_iroh": state.p2p_enabled,
         "stateless_http_push": true,
@@ -785,6 +802,8 @@ pub fn is_readonly_rpc_method(method: &str) -> bool {
             | "screen.unwatch"
             | "projects.list"
             | "runtimes.list"
+            | "custom_runtimes.list"
+            | "runtime.models"
             | "runs.list"
             | "shell.list"
             | "search"
@@ -911,25 +930,45 @@ fn handle_pair(req_id: Value, params: &Value, ctx: Option<&RpcContext>) -> Value
     }
 }
 
-static HISTORY_RPC_SLOTS: Semaphore = Semaphore::const_new(4);
+static HISTORY_RPC_SLOTS: Semaphore = Semaphore::const_new(12);
+static MEDIA_RPC_SLOTS: Semaphore = Semaphore::const_new(8);
 
-fn try_history_rpc_slot<'a>(
-    slots: &'a Semaphore,
-    method: &str,
-) -> Result<Option<SemaphorePermit<'a>>, TryAcquireError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RpcConcurrencyPool {
+    History,
+    Media,
+}
+
+fn rpc_concurrency_pool(method: &str) -> Option<RpcConcurrencyPool> {
     match method {
         "session.get"
         | "session.messages"
-        | "session.watch"
         | "session.userPrompts"
         | "session.prompts"
         | "session.toolDetail"
         | "session.locate_message"
         | "session.locateMessage"
-        | "session.export"
-        | "media.image"
-        | "media.file" => slots.try_acquire().map(Some),
-        _ => Ok(None),
+        | "session.export" => Some(RpcConcurrencyPool::History),
+        "media.image" | "media.file" => Some(RpcConcurrencyPool::Media),
+        _ => None,
+    }
+}
+
+fn try_rpc_concurrency_slot<'a>(
+    history_slots: &'a Semaphore,
+    media_slots: &'a Semaphore,
+    method: &str,
+) -> Result<Option<SemaphorePermit<'a>>, (RpcConcurrencyPool, TryAcquireError)> {
+    match rpc_concurrency_pool(method) {
+        Some(RpcConcurrencyPool::History) => history_slots
+            .try_acquire()
+            .map(Some)
+            .map_err(|err| (RpcConcurrencyPool::History, err)),
+        Some(RpcConcurrencyPool::Media) => media_slots
+            .try_acquire()
+            .map(Some)
+            .map_err(|err| (RpcConcurrencyPool::Media, err)),
+        None => Ok(None),
     }
 }
 
@@ -961,14 +1000,25 @@ fn dispatch_rpc_inner(
         }
     }
 
-    // LAN and relay dispatch into the same budget. Never wait or park a worker
-    // behind a burst of cold histories; leave input and receipt handlers free.
-    let Ok(_history_slot) = try_history_rpc_slot(&HISTORY_RPC_SLOTS, method) else {
-        return Some(err_response(
-            req_id,
-            "rate_limited",
-            "History is busy; please retry shortly.",
-        ));
+    // LAN and relay dispatch into isolated concurrency budgets. Never wait or
+    // park a worker behind a burst of cold histories; keep media previews,
+    // live watches, input, and receipt handlers free.
+    let _rpc_slot = match try_rpc_concurrency_slot(&HISTORY_RPC_SLOTS, &MEDIA_RPC_SLOTS, method) {
+        Ok(permit) => permit,
+        Err((RpcConcurrencyPool::History, _)) => {
+            return Some(err_response(
+                req_id,
+                "rate_limited",
+                "History is busy; please retry shortly.",
+            ));
+        }
+        Err((RpcConcurrencyPool::Media, _)) => {
+            return Some(err_response(
+                req_id,
+                "rate_limited",
+                "Media is busy; please retry shortly.",
+            ));
+        }
     };
 
     match method {
@@ -1145,38 +1195,82 @@ mod tests {
     use crate::push::SubscriptionHub;
 
     #[test]
-    fn history_burst_rejects_excess_reads_and_does_not_admit_control_through_history_gate() {
-        let slots = Semaphore::new(4);
-        let admitted: Vec<_> = [
-            "session.messages",
-            "session.userPrompts",
-            "session.watch",
-            "session.toolDetail",
-        ]
-        .into_iter()
-        .map(|method| try_history_rpc_slot(&slots, method).unwrap().unwrap())
-        .collect();
-        for method in [
-            "session.get",
-            "session.messages",
-            "session.userPrompts",
-            "media.image",
-        ] {
-            assert!(try_history_rpc_slot(&slots, method).is_err(), "{method}");
-        }
-        for method in [
-            "input.text",
-            "terminal.input",
-            "session.unwatch",
-            "command.status",
-        ] {
+    fn history_burst_rejects_excess_reads_without_starving_media_watch_or_control() {
+        let history = Semaphore::new(12);
+        let media = Semaphore::new(8);
+        let admitted_history: Vec<_> = (0..12)
+            .map(|idx| {
+                let method = match idx % 4 {
+                    0 => "session.messages",
+                    1 => "session.userPrompts",
+                    2 => "session.toolDetail",
+                    _ => "session.get",
+                };
+                try_rpc_concurrency_slot(&history, &media, method)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        // 13th history read rejects cleanly while pool is saturated.
+        for method in ["session.get", "session.messages", "session.userPrompts"] {
             assert!(
-                try_history_rpc_slot(&slots, method).unwrap().is_none(),
+                try_rpc_concurrency_slot(&history, &media, method).is_err(),
                 "{method}"
             );
         }
-        drop(admitted);
-        assert!(try_history_rpc_slot(&slots, "session.watch")
+        // Media pool stays completely isolated from saturated history reads.
+        let admitted_media: Vec<_> = (0..8)
+            .map(|idx| {
+                let method = if idx % 2 == 0 {
+                    "media.image"
+                } else {
+                    "media.file"
+                };
+                try_rpc_concurrency_slot(&history, &media, method)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        assert!(try_rpc_concurrency_slot(&history, &media, "media.image").is_err());
+        assert!(try_rpc_concurrency_slot(&history, &media, "media.file").is_err());
+
+        // Control and live watch paths bypass both history and media caps.
+        for method in [
+            "sessions.watch",
+            "sessions.unwatch",
+            "session.watch",
+            "session.unwatch",
+            "screen.watch",
+            "screen.unwatch",
+            "layout.watch",
+            "layout.unwatch",
+            "quotas.watch",
+            "quotas.unwatch",
+            "plugin.watch",
+            "plugin.unwatch",
+            "smartlist.watch",
+            "smartlist.unwatch",
+            "planner.watch",
+            "planner.unwatch",
+            "input.text",
+            "terminal.input",
+            "command.status",
+        ] {
+            assert!(
+                try_rpc_concurrency_slot(&history, &media, method)
+                    .unwrap()
+                    .is_none(),
+                "durable watch/control method must stay exempt from concurrency throttle pools: {method}"
+            );
+        }
+        drop(admitted_history);
+        drop(admitted_media);
+        assert!(
+            try_rpc_concurrency_slot(&history, &media, "session.messages")
+                .unwrap()
+                .is_some()
+        );
+        assert!(try_rpc_concurrency_slot(&history, &media, "media.image")
             .unwrap()
             .is_some());
     }
@@ -1283,6 +1377,7 @@ mod tests {
             "session_create_receipts",
             "chat_streaming",
             "session_model_switch",
+            "custom_runtimes",
             "terminal_prompt",
             "terminal_prompt_direct",
             "terminal_latest",

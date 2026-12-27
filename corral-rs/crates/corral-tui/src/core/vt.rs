@@ -1371,6 +1371,98 @@ fn desaturate_rgb((r, g, b): (u8, u8, u8), alpha_256: u16) -> (u8, u8, u8) {
 
 /// Subtle neutral grayscale veil for inactive pane backgrounds:
 /// gently calms colored highlights and adds a ~5% gray scrim without washing out contrast.
+/// Applies the same subtle, contrast-preserving grayscale RGB veil used for
+/// inactive Terminal panes (`veil_bg_rgb` + `veil_fg_rgb`) to an already-rendered
+/// buffer rectangle (e.g. an inactive Chat split pane body and composer).
+pub fn apply_inactive_pane_veil(
+    area: ratatui::layout::Rect,
+    buf: &mut ratatui::buffer::Buffer,
+    default_fg: Color,
+    default_bg: Color,
+    selection: Option<(u16, u16, u16, u16)>,
+    selection_rect: ratatui::layout::Rect,
+) {
+    let buf_area = buf.area;
+    let x0 = area.x.max(buf_area.x);
+    let y0 = area.y.max(buf_area.y);
+    let x1 = area
+        .x
+        .saturating_add(area.width)
+        .min(buf_area.x.saturating_add(buf_area.width));
+    let y1 = area
+        .y
+        .saturating_add(area.height)
+        .min(buf_area.y.saturating_add(buf_area.height));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let bg_rgb = color_to_rgb(default_bg, (23, 26, 27), true);
+    let is_dark = rgb_luma(bg_rgb) < 128;
+    let fg_fallback = if is_dark {
+        (215, 220, 219)
+    } else {
+        (37, 42, 43)
+    };
+    let fg_rgb = color_to_rgb(default_fg, fg_fallback, is_dark);
+    let veiled_bg_rgb = veil_bg_rgb(bg_rgb, is_dark);
+    let veiled_fg_rgb = veil_fg_rgb(fg_rgb, veiled_bg_rgb, false);
+    let dim_default_bg = Color::Rgb(veiled_bg_rgb.0, veiled_bg_rgb.1, veiled_bg_rgb.2);
+    let dim_default_fg = Color::Rgb(veiled_fg_rgb.0, veiled_fg_rgb.1, veiled_fg_rgb.2);
+
+    let sel_x1 = selection_rect.x.saturating_add(selection_rect.width);
+    let sel_y1 = selection_rect.y.saturating_add(selection_rect.height);
+    let buf_w = buf_area.width as usize;
+
+    for y in y0..y1 {
+        let in_sel_rect_y = selection.is_some() && y >= selection_rect.y && y < sel_y1;
+        let (sel_start, sel_end) = if in_sel_rect_y {
+            match selection {
+                Some((r0, c0, r1, c1)) => {
+                    let ry = y - selection_rect.y;
+                    if ry < r0 || ry > r1 {
+                        (usize::MAX, 0usize)
+                    } else if r0 == r1 {
+                        (c0 as usize, c1 as usize)
+                    } else if ry == r0 {
+                        (c0 as usize, usize::MAX)
+                    } else if ry == r1 {
+                        (0, c1 as usize)
+                    } else {
+                        (0, usize::MAX)
+                    }
+                }
+                None => (usize::MAX, 0usize),
+            }
+        } else {
+            (usize::MAX, 0usize)
+        };
+
+        let row_off = (y - buf_area.y) as usize * buf_w;
+        for x in x0..x1 {
+            if in_sel_rect_y && x >= selection_rect.x && x < sel_x1 {
+                let cx = (x - selection_rect.x) as usize;
+                if cx >= sel_start && cx <= sel_end {
+                    continue;
+                }
+            }
+            let dst = &mut buf.content[row_off + (x - buf_area.x) as usize];
+            if dst.fg == default_fg && dst.bg == default_bg && !dst.modifier.contains(Modifier::DIM)
+            {
+                dst.fg = dim_default_fg;
+                dst.bg = dim_default_bg;
+            } else {
+                let raw_bg = color_to_rgb(dst.bg, bg_rgb, is_dark);
+                let raw_fg = color_to_rgb(dst.fg, fg_rgb, is_dark);
+                let v_bg = veil_bg_rgb(raw_bg, is_dark);
+                let v_fg = veil_fg_rgb(raw_fg, v_bg, dst.modifier.contains(Modifier::DIM));
+                dst.fg = Color::Rgb(v_fg.0, v_fg.1, v_fg.2);
+                dst.bg = Color::Rgb(v_bg.0, v_bg.1, v_bg.2);
+            }
+        }
+    }
+}
+
 #[inline]
 fn veil_bg_rgb(bg: (u8, u8, u8), is_dark: bool) -> (u8, u8, u8) {
     let calmed = desaturate_rgb(bg, 64); // 25% desaturation

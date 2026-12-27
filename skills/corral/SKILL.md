@@ -7,7 +7,8 @@ description: Search and read local coding-agent session history, or delegate tas
 
 `corral` queries local session histories (Claude Code, Codex, OpenCode, Cursor, Pi, Antigravity), delegates tasks to existing or fresh sessions via durable **runs**, and coordinates parallel running agents.
 
-- Query commands (`list`, `search`, `show`, `share`, `export`, `peers`, `context`, `plan continue`, `describe`, `diagnose`) are **read-only**.
+- Query commands (`list`, `search`, `show`, `share`, `export`, `peers`, `context`, `link`, `plan continue`, `describe`, `diagnose`) are **read-only**.
+- Session and run outputs include a ready-to-use `link` field (`corral://session/<corral_id>?host=<8-char>`, or without `host` on unpaired machines). When referencing a session to the user, format it as a clickable Markdown link `[Session Title](corral://session/...)`; use `corral link <ref>` to build a link directly or `corral open <ref-or-url>` to jump into the Corral app.
 - `run` and `send` are the explicit control surface; `corral` hosts the terminal and tracks delivery/execution. Never fall back to typing into tmux, calling runtime APIs, or manually resuming a live/hosted session.
 - All JSON commands return `{"ok", "data", "error", "meta"}` (judge by exit code or `ok`: `0` ok, `2` usage, `3` not found, `5` conflict/ambiguous/state, `6` timeout). Pass `--format tsv` on `list`, `search`, `peers`, `share`, and `run list` for compact one-line output that avoids stdout truncation.
 

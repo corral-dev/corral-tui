@@ -61,6 +61,16 @@ impl SnapshotSession {
         viewed_at: Option<f64>,
     ) -> Self {
         let is_live = info.live || keepalive_name.is_some();
+        let user_lang = detect_user_prompt_language(&info.first_user_msg, &info.last_user_msg);
+        let user_fallback = substantive_user_fallback(&info.first_user_msg, &info.last_user_msg);
+        let has_substantive_user = user_fallback
+            .as_deref()
+            .is_some_and(|s| s.chars().count() >= 4);
+        let native_title = info
+            .native_title
+            .map(|t| task_title(&t))
+            .filter(|t| !t.is_empty())
+            .filter(|t| !has_substantive_user || title_matches_prompt_language(t, user_lang));
         let fallback = fallback_title(
             &info.fallback_title,
             &info.first_user_msg,
@@ -82,10 +92,7 @@ impl SnapshotSession {
             file_mtime: info.file_mtime,
             size_bytes: info.size_bytes,
             size_kb: info.size_kb,
-            native_title: info
-                .native_title
-                .map(|t| task_title(&t))
-                .filter(|t| !t.is_empty()),
+            native_title,
             fallback_title: fallback,
             status_tag: info.status_tag,
             live: is_live,
@@ -355,6 +362,216 @@ pub fn without_image_prefix(mut text: &str) -> &str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptLanguage {
+    Chinese,
+    English,
+    Japanese,
+    Korean,
+    Unknown,
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
+}
+
+fn is_kana(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}')
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(c, '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}')
+}
+
+/// Removes Corral's English cross-runtime handoff wrapper lines and leading image paths
+/// so language detection and placeholder titles reflect the user's real prompt.
+pub fn strip_handoff_boilerplate(raw: &str) -> String {
+    let cleaned = without_image_prefix(raw);
+    let mut kept = Vec::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("Continue the work handed off from ")
+            || trimmed.starts_with("Read the handoff package at ")
+            || trimmed.starts_with("Handoff package (read this first)")
+        {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("Task:")
+            .or_else(|| trimmed.strip_prefix("Task："))
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if !body.is_empty() {
+            kept.push(body);
+        }
+    }
+    kept.join("\n")
+}
+
+fn strip_language_noise(raw: &str) -> String {
+    let text = strip_handoff_boilerplate(raw);
+    let mut no_code = String::with_capacity(text.len());
+    let mut in_tick = false;
+    for ch in text.chars() {
+        if ch == '`' {
+            in_tick = !in_tick;
+            no_code.push(' ');
+        } else if !in_tick {
+            no_code.push(ch);
+        }
+    }
+
+    let mut out = String::with_capacity(no_code.len());
+    let bytes = no_code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &no_code[i..];
+        let at_word_start = i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || matches!(
+                bytes[i - 1],
+                b'(' | b'[' | b'<' | b'"' | b'\'' | b',' | b':'
+            );
+        let is_url = rest.starts_with("http://")
+            || rest.starts_with("https://")
+            || rest.starts_with("file://");
+        let is_path = at_word_start && local_path(rest);
+        let is_slash_cmd = at_word_start
+            && rest.starts_with('/')
+            && rest.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic);
+
+        if is_url || is_path || is_slash_cmd {
+            // Stop at ASCII whitespace, closing delimiters, or any non-ASCII char
+            // so adjacent CJK text (e.g. `/tmp/a.png中文` or `https://x.com吗`) is preserved.
+            let mut skip = 1;
+            while i + skip < bytes.len() {
+                let b = bytes[i + skip];
+                if !b.is_ascii()
+                    || b.is_ascii_whitespace()
+                    || matches!(b, b'"' | b'\'' | b')' | b']' | b'>' | b',')
+                {
+                    break;
+                }
+                skip += 1;
+            }
+            out.push(' ');
+            i += skip;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_prose_latin_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 2 || !bytes.iter().all(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    if bytes.iter().all(u8::is_ascii_uppercase) {
+        return false;
+    }
+    !bytes[1..].iter().any(u8::is_ascii_uppercase)
+}
+
+pub fn detect_text_language(raw: &str) -> PromptLanguage {
+    let cleaned = strip_language_noise(raw);
+    let mut han = 0usize;
+    let mut kana = 0usize;
+    let mut hangul = 0usize;
+    for ch in cleaned.chars() {
+        if is_han(ch) {
+            han += 1;
+        } else if is_kana(ch) {
+            kana += 1;
+        } else if is_hangul(ch) {
+            hangul += 1;
+        }
+    }
+    let mut prose_latin = 0usize;
+    for tok in cleaned.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))) {
+        if is_prose_latin_token(tok) {
+            prose_latin += tok.len();
+        }
+    }
+    if kana >= 2 {
+        PromptLanguage::Japanese
+    } else if hangul >= 2 {
+        PromptLanguage::Korean
+    } else if (han >= 2 && han * 4 >= prose_latin) || (han >= 1 && prose_latin == 0) {
+        PromptLanguage::Chinese
+    } else if (prose_latin >= 6 && han == 0 && kana == 0 && hangul == 0)
+        || (prose_latin >= 12 && prose_latin > han * 4)
+    {
+        PromptLanguage::English
+    } else {
+        PromptLanguage::Unknown
+    }
+}
+
+pub fn detect_user_prompt_language(first_user: &str, last_user: &str) -> PromptLanguage {
+    let f = first_user.trim();
+    let l = last_user.trim();
+    if f == l || l.is_empty() {
+        detect_text_language(f)
+    } else if f.is_empty() {
+        detect_text_language(l)
+    } else {
+        let combined = format!("{f}\n{l}");
+        detect_text_language(&combined)
+    }
+}
+
+pub fn detect_session_prompt_language(
+    first_user: &str,
+    last_user: &str,
+    last_agent: &str,
+) -> PromptLanguage {
+    let user_lang = detect_user_prompt_language(first_user, last_user);
+    if user_lang != PromptLanguage::Unknown {
+        user_lang
+    } else {
+        detect_text_language(last_agent)
+    }
+}
+
+pub fn title_matches_prompt_language(title: &str, lang: PromptLanguage) -> bool {
+    match lang {
+        PromptLanguage::Chinese => title.chars().any(is_han),
+        PromptLanguage::Japanese => title.chars().any(|c| is_kana(c) || is_han(c)),
+        PromptLanguage::Korean => title.chars().any(is_hangul),
+        PromptLanguage::English => {
+            let ascii_letters = title.chars().filter(char::is_ascii_alphabetic).count();
+            let cjk = title
+                .chars()
+                .filter(|&c| is_han(c) || is_kana(c) || is_hangul(c))
+                .count();
+            ascii_letters >= 2 && ascii_letters >= cjk * 2
+        }
+        PromptLanguage::Unknown => true,
+    }
+}
+
+pub fn substantive_user_fallback(first: &str, last: &str) -> Option<String> {
+    let cleaned_first = task_title(&strip_handoff_boilerplate(first));
+    let cleaned_last = task_title(&strip_handoff_boilerplate(last));
+    let pick = if cleaned_first.chars().count() >= 4 {
+        cleaned_first
+    } else if cleaned_last.chars().count() >= 4 {
+        cleaned_last
+    } else if !cleaned_first.is_empty() {
+        cleaned_first
+    } else {
+        cleaned_last
+    };
+    (!pick.is_empty()).then(|| pick.chars().take(60).collect())
+}
+
 pub fn task_title(raw: &str) -> String {
     let task = without_image_prefix(raw);
     if local_path(task.trim_start_matches(['"', '\'', '[', '<']))
@@ -366,9 +583,18 @@ pub fn task_title(raw: &str) -> String {
 }
 
 fn fallback_title(raw: &str, first: &str, last: &str, id: &str) -> String {
+    let user_lang = detect_user_prompt_language(first, last);
+    let user_fb = substantive_user_fallback(first, last);
+    let has_substantive_user = user_fb.as_deref().is_some_and(|s| s.chars().count() >= 4);
     let title = task_title(raw);
-    if !title.is_empty() && without_image_prefix(raw) == raw.trim() {
+    if !title.is_empty()
+        && without_image_prefix(raw) == raw.trim()
+        && (!has_substantive_user || title_matches_prompt_language(&title, user_lang))
+    {
         return title;
+    }
+    if let Some(fb) = user_fb {
+        return fb;
     }
     [first, last, raw]
         .into_iter()
@@ -489,5 +715,141 @@ mod tests {
         assert_eq!(loaded.order, vec!["codex:abc12345"]);
         assert_eq!(loaded.total_sessions(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prompt_language_detection_and_placeholder_alignment_across_six_runtimes() {
+        assert_eq!(
+            detect_text_language("关于编排工作流说是要预置一些元认知来着？"),
+            PromptLanguage::Chinese
+        );
+        assert_eq!(
+            detect_text_language(
+                "/var/folders/vh/abc/pasted-image-20261226.png这怎么生成的英文标题，标题语言应该是和用户的提示词的主要语言一致啊"
+            ),
+            PromptLanguage::Chinese
+        );
+        assert_eq!(
+            detect_text_language("给 AgentLoop SDK 和 SwiftUI 加 APNs unit test"),
+            PromptLanguage::Chinese
+        );
+        assert_eq!(
+            detect_text_language("你可以访问到https://ippure.com/吗？"),
+            PromptLanguage::Chinese
+        );
+        assert_eq!(
+            detect_text_language("Fix the \"设置\" button alignment in the macOS sidebar"),
+            PromptLanguage::English
+        );
+        assert_eq!(
+            detect_text_language("Explain workflow metacognition presets"),
+            PromptLanguage::English
+        );
+        assert_eq!(
+            detect_user_prompt_language(
+                "Continue the work handed off from pi session `4a7116dd`.\nRead the handoff package at `/Users/test/.cache/corral/handoff/pi-4a7116dd.md` first.",
+                "我不知道 你帮我优化到底"
+            ),
+            PromptLanguage::Chinese
+        );
+
+        assert!(title_matches_prompt_language(
+            "🧠 编排工作流预置元认知",
+            PromptLanguage::Chinese
+        ));
+        assert!(!title_matches_prompt_language(
+            "Explain workflow metacognition presets",
+            PromptLanguage::Chinese
+        ));
+        assert!(!title_matches_prompt_language(
+            "🧩 AgentLoop SDK",
+            PromptLanguage::Chinese
+        ));
+        assert!(title_matches_prompt_language(
+            "🚀 Fix checkout crash",
+            PromptLanguage::English
+        ));
+        assert!(!title_matches_prompt_language(
+            "🔔 恢复推送通知",
+            PromptLanguage::English
+        ));
+
+        for runtime in ["claude", "codex", "opencode", "cursor", "pi", "antigravity"] {
+            let info = SessionInfo {
+                source: runtime.into(),
+                id: format!("{runtime}-sess-1"),
+                short_id: "sess1".into(),
+                path: format!("/tmp/{runtime}.jsonl"),
+                cwd: "/tmp/app".into(),
+                cwd_display: "/tmp/app".into(),
+                mtime: 100.0,
+                display_time: "now".into(),
+                time_source: "event".into(),
+                event_time: Some(100.0),
+                file_mtime: 100.0,
+                size_bytes: 100,
+                size_kb: 0.1,
+                native_title: Some("Explain workflow metacognition presets".into()),
+                fallback_title: "Explain workflow metacognition presets".into(),
+                status_tag: "⏳进行中".into(),
+                live: true,
+                pid: None,
+                pid_started_at: None,
+                first_user_msg: "关于编排工作流说是要预置一些元认知来着？".into(),
+                last_user_msg: "关于编排工作流说是要预置一些元认知来着？".into(),
+                last_agent_msg: String::new(),
+                last_msg_role: Some("user".into()),
+                loop_count: Some(1),
+                completion_id: String::new(),
+                terminal_error_kind: None,
+                terminal_error_retryable: None,
+                superseded_by: None,
+            };
+            let snap = SnapshotSession::from_seshkit(info, None, None);
+            assert_eq!(snap.native_title, None, "runtime={runtime}");
+            assert_eq!(
+                snap.display_title(),
+                "关于编排工作流说是要预置一些元认知来着？",
+                "runtime={runtime}"
+            );
+
+            // Matching English prompt preserves English native_title
+            let en_info = SessionInfo {
+                source: runtime.into(),
+                id: format!("{runtime}-sess-en"),
+                short_id: "sessen".into(),
+                path: format!("/tmp/{runtime}-en.jsonl"),
+                cwd: "/tmp/app".into(),
+                cwd_display: "/tmp/app".into(),
+                mtime: 100.0,
+                display_time: "now".into(),
+                time_source: "event".into(),
+                event_time: Some(100.0),
+                file_mtime: 100.0,
+                size_bytes: 100,
+                size_kb: 0.1,
+                native_title: Some("Fix APNs push delivery".into()),
+                fallback_title: "Fix APNs push delivery".into(),
+                status_tag: "⏳进行中".into(),
+                live: true,
+                pid: None,
+                pid_started_at: None,
+                first_user_msg: "Fix APNs push notification delivery".into(),
+                last_user_msg: "Verify receipts".into(),
+                last_agent_msg: String::new(),
+                last_msg_role: Some("user".into()),
+                loop_count: Some(1),
+                completion_id: String::new(),
+                terminal_error_kind: None,
+                terminal_error_retryable: None,
+                superseded_by: None,
+            };
+            let en_snap = SnapshotSession::from_seshkit(en_info, None, None);
+            assert_eq!(
+                en_snap.display_title(),
+                "Fix APNs push delivery",
+                "runtime={runtime}"
+            );
+        }
     }
 }

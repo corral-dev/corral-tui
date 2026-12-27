@@ -263,6 +263,7 @@ pub const SESSION_FIELD_NAMES: &[&str] = &[
     "ref",
     "key",
     "corral_id",
+    "link",
     "id",
     "short_id",
     "runtime",
@@ -520,6 +521,7 @@ pub fn parse_fields_arg(raw: Option<&str>) -> Option<Vec<String>> {
 /// can request them explicitly via `--fields`).
 pub const COMPACT_FIELDS: &[&str] = &[
     "ref",
+    "link",
     "title",
     "status",
     "attention",
@@ -535,6 +537,7 @@ pub const COMPACT_FIELDS: &[&str] = &[
 /// is not specified.
 pub const DEFAULT_LIST_FIELDS: &[&str] = &[
     "ref",
+    "link",
     "runtime",
     "title",
     "status",

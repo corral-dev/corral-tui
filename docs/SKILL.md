@@ -54,6 +54,7 @@ SQLite 数据库（`~/.local/share/opencode/opencode.db`，只读打开）下的
 | `corral context <会话>` | 生成接续该会话所需的上下文数据包 |
 | `corral plan continue <会话> --instruction <文本>` | 生成带新指令的非交互式原生续接计划；只返回数据，不执行 |
 | `corral describe [command]` | 查看命令 / 参数 / 输出字段说明 |
+| `corral runtime list\|add\|set\|show\|remove` | 管理自定义运行时预设（短名 -> 底层活跃 runtime + `model` + 可选 `effort`/`extra_args`），并支持 `corral <短名> [OPTIONS] [--] [ARGS...]` 直接启动、`corral run create --runtime <短名>` 与 `corral handoff --to <短名>` |
 | `corral diagnose` | 只读诊断：日志、`last_error`、tmux、`keepalive_server`、`tcc_identity` 与安装路径；不启动 TUI |
 
 > **低摩擦要点**：

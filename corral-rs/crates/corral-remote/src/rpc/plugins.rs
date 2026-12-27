@@ -388,6 +388,23 @@ pub fn handle_plugin_management_rpc(
                         now_unix_f64() as u64
                     );
                     broadcast_plugin_state_change(ctx);
+                    let names_to_rewatch: Vec<String> = if let Some(name) = target {
+                        vec![name.to_string()]
+                    } else {
+                        load_plugin_index_from(&root)
+                            .plugins
+                            .keys()
+                            .cloned()
+                            .collect()
+                    };
+                    let _ = std::thread::Builder::new()
+                        .name("corral-plugin-upgrade-rewatch".into())
+                        .spawn(move || {
+                            let mgr = global_plugin_rpc_manager();
+                            for name in names_to_rewatch {
+                                mgr.rewatch_if_subscribed(&name);
+                            }
+                        });
                     Some(ok_response(
                         req_id,
                         json!({
@@ -501,8 +518,11 @@ pub fn handle_plugin_namespace_rpc(
                 c.hub.watch_plugin_channel(&c.channel_id, ch);
             } else if method.ends_with(".unwatch") || method.ends_with(".unsubscribe") {
                 c.hub.unwatch_plugin_channel(&c.channel_id, &ch);
-                // Only forward unwatch to the plugin process when the last subscriber leaves.
-                if c.hub.has_plugin_channel_subscribers(&ch) {
+                // Only forward unwatch to the plugin process when the last subscriber
+                // across ALL attached hubs (LAN + Relay) leaves.
+                if c.hub.has_plugin_channel_subscribers(&ch)
+                    || mgr.has_any_plugin_channel_subscribers(&ch)
+                {
                     return Some(ok_response(req_id, json!({ "ok": true })));
                 }
             }

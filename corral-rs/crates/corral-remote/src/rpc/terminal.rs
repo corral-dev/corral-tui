@@ -439,14 +439,32 @@ pub fn handle_terminal_rpc(
                 Some(p) => p,
                 None if allow_vote && !key.starts_with("shell:") => {
                     let canonical = crate::rpc::resolve_canonical_session_key(key);
-                    crate::acp_chat::global_acp_chat_manager().release_for_handover(&canonical);
+                    let released_meta = match crate::acp_chat::global_acp_chat_manager()
+                        .release_if_idle_for_terminal_with_meta(&canonical)
+                    {
+                        Ok(meta) => meta,
+                        Err(msg) => return err_response(req_id, "busy", &msg),
+                    };
                     match crate::rpc::session_actions::auto_resume_hosted_session(
                         key,
                         ctx,
                         theme.as_deref(),
                     ) {
                         Ok(p) => p,
-                        Err(msg) => return err_response(req_id, "unavailable", &msg),
+                        Err(msg) => {
+                            if let Some(meta) = released_meta {
+                                match crate::rpc::session_actions::spawn_tmux_for_empty_acp_handover(
+                                    &meta,
+                                    ctx,
+                                    theme.as_deref(),
+                                ) {
+                                    Ok(pane_name) => pane_name,
+                                    Err(e) => return err_response(req_id, "unavailable", &e),
+                                }
+                            } else {
+                                return err_response(req_id, "unavailable", &msg);
+                            }
+                        }
                     }
                 }
                 None => return err_response(req_id, "not_found", "session is not hosted in tmux"),
@@ -476,8 +494,11 @@ pub fn handle_terminal_rpc(
                             if !pane_alive {
                                 if allow_vote && !key.starts_with("shell:") {
                                     let canonical = crate::rpc::resolve_canonical_session_key(key);
-                                    crate::acp_chat::global_acp_chat_manager()
-                                        .release_for_handover(&canonical);
+                                    if let Err(msg) = crate::acp_chat::global_acp_chat_manager()
+                                        .release_if_idle_for_terminal(&canonical)
+                                    {
+                                        return err_response(req_id, "busy", &msg);
+                                    }
                                     match crate::rpc::session_actions::auto_resume_hosted_session(
                                         key,
                                         ctx,

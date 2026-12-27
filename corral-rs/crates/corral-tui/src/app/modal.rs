@@ -26,6 +26,11 @@ pub enum ActionChoice {
         available: bool,
         unavailable_text: Option<String>,
     },
+    CopySessionLink {
+        link: String,
+        available: bool,
+        unavailable_text: Option<String>,
+    },
     DeleteSession,
     NewFromHistory {
         runtime: String,
@@ -41,7 +46,8 @@ impl ActionChoice {
             Self::SwitchPaneMode { available, .. }
             | Self::CopySession { available, .. }
             | Self::RestartSession { available, .. }
-            | Self::CopyCorralId { available, .. } => *available,
+            | Self::CopyCorralId { available, .. }
+            | Self::CopySessionLink { available, .. } => *available,
         }
     }
 }
@@ -201,6 +207,354 @@ impl DirTreeState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchRuntimeChoice {
+    pub id: String,
+    pub base_runtime: String,
+    pub label: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub is_custom: bool,
+}
+
+impl LaunchRuntimeChoice {
+    pub fn builtin(id: &'static str) -> Self {
+        Self {
+            id: id.to_string(),
+            base_runtime: id.to_string(),
+            label: crate::core::theme::runtime_display_name(id).to_string(),
+            model: None,
+            effort: None,
+            is_custom: false,
+        }
+    }
+
+    pub fn detail_suffix(&self) -> Option<String> {
+        let m = self.model.as_deref()?;
+        match self.effort.as_deref() {
+            Some(e) if !e.is_empty() => Some(format!("{m} · {e}")),
+            _ => Some(m.to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CustomRuntimeStep {
+    #[default]
+    PickBase,
+    PickModel,
+    ConfirmName,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CustomRuntimeFormState {
+    pub step: CustomRuntimeStep,
+    pub editing_id: Option<String>,
+    pub existing_ids: Vec<String>,
+    pub base_runtimes: Vec<&'static str>,
+    pub base_idx: usize,
+    pub models: Vec<corral_core::model_switch::ModelOption>,
+    pub model_filter: String,
+    pub model_cursor: usize,
+    /// `0` = Default (`None`), `1..=efforts.len()` = concrete effort.
+    pub effort_cursor: usize,
+    /// `0` = Filter/Models, `1` = Reasoning effort.
+    pub model_column: u8,
+    pub model: String,
+    pub effort: Option<String>,
+    pub id: String,
+    pub id_manually_edited: bool,
+    pub preserved_name: Option<String>,
+    pub preserved_extra_args: Vec<String>,
+    pub error: Option<String>,
+}
+
+impl CustomRuntimeFormState {
+    pub fn new(
+        base_runtimes: Vec<&'static str>,
+        preferred_base: Option<&str>,
+        existing_ids: Vec<String>,
+    ) -> Self {
+        let base_idx = preferred_base
+            .and_then(|pref| base_runtimes.iter().position(|&b| b == pref))
+            .unwrap_or(0);
+        Self {
+            step: CustomRuntimeStep::PickBase,
+            base_runtimes,
+            base_idx,
+            existing_ids,
+            id_manually_edited: false,
+            ..Self::default()
+        }
+    }
+
+    pub fn new_edit(
+        base_runtimes: Vec<&'static str>,
+        existing: &corral_core::custom_runtimes::CustomRuntime,
+        existing_ids: Vec<String>,
+    ) -> Self {
+        let base_idx = base_runtimes
+            .iter()
+            .position(|&b| b == existing.base_runtime)
+            .unwrap_or(0);
+        let mut form = Self {
+            step: CustomRuntimeStep::PickModel,
+            editing_id: Some(existing.id.clone()),
+            existing_ids,
+            base_runtimes,
+            base_idx,
+            model: existing.model.clone(),
+            effort: existing.effort.clone(),
+            id: existing.id.clone(),
+            id_manually_edited: true,
+            preserved_name: existing.name.clone(),
+            preserved_extra_args: existing.extra_args.clone(),
+            ..Self::default()
+        };
+        form.models = corral_core::model_switch::get_catalog(form.base_runtime(), false);
+        if let Some(pos) = form
+            .models
+            .iter()
+            .position(|m| m.id.eq_ignore_ascii_case(&existing.model))
+        {
+            form.model_cursor = pos;
+            if let Some(ref eff) = existing.effort {
+                if let Some(epos) = form.models[pos]
+                    .efforts
+                    .iter()
+                    .position(|e| e.eq_ignore_ascii_case(eff))
+                {
+                    form.effort_cursor = epos + 1;
+                }
+            }
+        } else {
+            form.model_filter = existing.model.clone();
+            if let Some(ref eff) = existing.effort {
+                let fallback = ["low", "medium", "high", "xhigh", "max"];
+                if let Some(epos) = fallback.iter().position(|e| e.eq_ignore_ascii_case(eff)) {
+                    form.effort_cursor = epos + 1;
+                }
+            }
+        }
+        form
+    }
+
+    pub fn base_runtime(&self) -> &'static str {
+        self.base_runtimes
+            .get(self.base_idx)
+            .copied()
+            .or_else(|| self.base_runtimes.first().copied())
+            .unwrap_or("pi")
+    }
+
+    pub fn supports_effort(&self) -> bool {
+        !matches!(self.base_runtime(), "cursor" | "opencode")
+    }
+
+    pub fn has_model_catalog(&self) -> bool {
+        matches!(
+            self.base_runtime(),
+            "claude" | "codex" | "pi" | "antigravity"
+        )
+    }
+
+    pub fn enter_pick_model(&mut self) {
+        let base_changed = !self.model.is_empty() && self.editing_id.is_none();
+        self.models = corral_core::model_switch::get_catalog(self.base_runtime(), false);
+        self.model_filter.clear();
+        self.model_cursor = 0;
+        self.effort_cursor = 0;
+        self.model_column = 0;
+        if base_changed {
+            self.model.clear();
+            self.effort = None;
+            self.id.clear();
+            self.id_manually_edited = false;
+        }
+        self.error = None;
+        self.step = CustomRuntimeStep::PickModel;
+    }
+
+    pub fn poll_catalog_if_empty(&mut self) -> bool {
+        if self.step != CustomRuntimeStep::PickModel
+            || !self.models.is_empty()
+            || !self.has_model_catalog()
+        {
+            return false;
+        }
+        let fetched = corral_core::model_switch::get_catalog(self.base_runtime(), false);
+        if fetched.is_empty() {
+            return false;
+        }
+        self.models = fetched;
+        if self.editing_id.is_some() && !self.model.is_empty() {
+            if let Some(pos) = self
+                .models
+                .iter()
+                .position(|m| m.id.eq_ignore_ascii_case(&self.model))
+            {
+                self.model_filter.clear();
+                self.model_cursor = pos;
+                if let Some(ref eff) = self.effort {
+                    if let Some(epos) = self.models[pos]
+                        .efforts
+                        .iter()
+                        .position(|e| e.eq_ignore_ascii_case(eff))
+                    {
+                        self.effort_cursor = epos + 1;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn custom_filter_model(&self, filtered: &[usize]) -> Option<String> {
+        let trimmed = self.model_filter.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return None;
+        }
+        let exact = filtered
+            .iter()
+            .filter_map(|&mi| self.models.get(mi))
+            .any(|m| m.id.eq_ignore_ascii_case(trimmed));
+        (!exact).then(|| trimmed.to_string())
+    }
+
+    pub fn effort_choices_for_current(&self, filtered: &[usize]) -> Vec<String> {
+        if !self.supports_effort() {
+            return Vec::new();
+        }
+        if let Some(&mi) = filtered.get(self.model_cursor) {
+            if let Some(m) = self.models.get(mi) {
+                return m.efforts.clone();
+            }
+        }
+        if self.custom_filter_model(filtered).is_some() {
+            return ["low", "medium", "high", "xhigh", "max"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        }
+        Vec::new()
+    }
+
+    pub fn selected_model_id_for_cursor(&self, filtered: &[usize]) -> Option<String> {
+        if let Some(&mi) = filtered.get(self.model_cursor) {
+            return self.models.get(mi).map(|m| m.id.clone());
+        }
+        self.custom_filter_model(filtered)
+    }
+
+    pub fn commit_model_choice(&mut self, model_id: String, effort: Option<String>) {
+        self.model = model_id;
+        self.effort = if self.supports_effort() { effort } else { None };
+        self.sync_suggested_id();
+        self.error = None;
+        self.step = CustomRuntimeStep::ConfirmName;
+    }
+
+    pub fn sync_suggested_id(&mut self) {
+        if self.editing_id.is_some() || self.id_manually_edited {
+            return;
+        }
+        self.id = corral_core::custom_runtimes::suggest_custom_runtime_id(
+            self.base_runtime(),
+            &self.model,
+            self.effort.as_deref(),
+            &self.existing_ids,
+        );
+    }
+
+    /// Returns `true` when stepping back should close the wizard and return to NewSession.
+    pub fn step_back(&mut self) -> bool {
+        self.error = None;
+        match self.step {
+            CustomRuntimeStep::ConfirmName => {
+                self.step = CustomRuntimeStep::PickModel;
+                false
+            }
+            CustomRuntimeStep::PickModel => {
+                if self.editing_id.is_some() {
+                    true
+                } else {
+                    self.step = CustomRuntimeStep::PickBase;
+                    false
+                }
+            }
+            CustomRuntimeStep::PickBase => true,
+        }
+    }
+
+    pub fn build_custom_runtime(&self) -> corral_core::custom_runtimes::CustomRuntime {
+        corral_core::custom_runtimes::CustomRuntime {
+            id: self.id.trim().to_ascii_lowercase(),
+            name: self.preserved_name.clone(),
+            base_runtime: self.base_runtime().to_string(),
+            model: self.model.trim().to_string(),
+            effort: if self.supports_effort() {
+                self.effort.clone()
+            } else {
+                None
+            },
+            extra_args: self.preserved_extra_args.clone(),
+            enabled: true,
+        }
+    }
+
+    pub fn suggested_id_placeholder(&self) -> String {
+        let suggested = corral_core::custom_runtimes::suggest_custom_runtime_id(
+            self.base_runtime(),
+            &self.model,
+            self.effort.as_deref(),
+            &self.existing_ids,
+        );
+        if suggested.is_empty() {
+            "ds".to_string()
+        } else {
+            suggested
+        }
+    }
+
+    pub fn command_preview(&self) -> String {
+        let id = {
+            let t = self.id.trim().to_ascii_lowercase();
+            if t.is_empty() {
+                "<id>".to_string()
+            } else {
+                t
+            }
+        };
+        let base = self.base_runtime();
+        let model = {
+            let t = self.model.trim();
+            if t.is_empty() {
+                "<model>".to_string()
+            } else {
+                t.rsplit('/').next().unwrap_or(t).to_string()
+            }
+        };
+        let mut parts = vec![base.to_string(), "--model".to_string(), model];
+        if self.supports_effort() {
+            if let Some(ref eff) = self.effort {
+                let flag = match base {
+                    "pi" => "--thinking",
+                    "codex" => "effort=",
+                    _ => "--effort",
+                };
+                if flag == "effort=" {
+                    parts.push(format!("{flag}{eff}"));
+                } else {
+                    parts.push(flag.to_string());
+                    parts.push(eff.clone());
+                }
+            }
+        }
+        parts.extend(self.preserved_extra_args.iter().cloned());
+        format!("corral {id} → {}", parts.join(" "))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct NewSessionModalState {
     pub quick_starts: Vec<RecentCombo>,
@@ -209,13 +563,14 @@ pub struct NewSessionModalState {
     pub project_filter: String,
     pub projects: Vec<(String, String)>, // (label, cwd)
     pub project_cursor: usize,
-    pub runtimes: Vec<&'static str>,
+    pub runtimes: Vec<LaunchRuntimeChoice>,
     pub runtime_cursor: usize,
     pub column: u8, // 0 = filter/projects, 1 = runtimes
     pub custom_dir_mode: bool,
     pub custom_dir_input: String,
     pub custom_dir_error: Option<String>,
     pub dir_tree: Option<DirTreeState>,
+    pub custom_runtime_form: Option<CustomRuntimeFormState>,
     pub error_msg: Option<String>,
 }
 

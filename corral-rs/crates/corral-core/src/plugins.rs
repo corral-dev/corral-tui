@@ -751,8 +751,17 @@ pub fn doctor_plugins_in(plugins_root: &Path) -> Vec<PluginDoctorEntry> {
         }
         let venv_ok = if entry.runtime == "python-venv" {
             let pdir = Path::new(&entry.plugin_dir);
-            let py = pdir.join(".venv/bin/python");
-            py.is_file() || (!entry.entrypoint.is_empty() && ep_exists && ep_exec)
+            #[cfg(windows)]
+            {
+                pdir.join(".venv/Scripts/python.exe").is_file()
+                    || (find_python_src_module(pdir).is_some()
+                        && resolve_windows_python(pdir).is_some())
+            }
+            #[cfg(not(windows))]
+            {
+                let py = pdir.join(".venv/bin/python");
+                py.is_file() || (!entry.entrypoint.is_empty() && ep_exists && ep_exec)
+            }
         } else {
             true
         };
@@ -886,13 +895,137 @@ pub fn spawn_enabled_plugin_dependency_recovery() {
         });
 }
 
-/// Dispatches a top-level CLI invocation to a plugin executable.
-pub fn dispatch_plugin_cli(entry: &PluginIndexEntry, args: &[String]) -> Result<i32> {
+#[cfg(windows)]
+fn resolve_windows_python(plugin_dir: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let venv_py = plugin_dir.join(".venv/Scripts/python.exe");
+    if venv_py.is_file() {
+        return Some((venv_py, Vec::new()));
+    }
+    if let Some(py) = crate::shell_env::which("python") {
+        return Some((py, Vec::new()));
+    }
+    if let Some(py3) = crate::shell_env::which("python3") {
+        return Some((py3, Vec::new()));
+    }
+    if let Some(launcher) = crate::shell_env::which("py") {
+        return Some((launcher, vec!["-3".to_string()]));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_python_src_module(plugin_dir: &Path) -> Option<String> {
+    let src_dir = plugin_dir.join("src");
+    let entries = std::fs::read_dir(&src_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() && p.join("__main__.py").is_file() {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Builds a cross-platform `Command` for launching a plugin entrypoint.
+/// On Windows, transparently dispatches `.cmd`/`.bat`, sibling `.exe`/`.cmd`,
+/// Python shebang scripts, and `python-venv` `src/<module>` packages using
+/// UTF-8 stdio encoding so extensionless POSIX scripts run cleanly.
+pub fn build_plugin_command(entry: &PluginIndexEntry) -> Result<Command> {
     let ep = Path::new(&entry.entrypoint);
     if !ep.is_file() {
         bail!("plugin entrypoint not found: {}", ep.display());
     }
-    let mut cmd = Command::new(ep);
+    #[cfg(not(windows))]
+    {
+        Ok(Command::new(ep))
+    }
+    #[cfg(windows)]
+    {
+        let ext = ep
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("exe" | "com")) {
+            return Ok(Command::new(ep));
+        }
+        if matches!(ext.as_deref(), Some("cmd" | "bat")) {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C"]).arg(ep);
+            return Ok(cmd);
+        }
+        let sib_exe = ep.with_extension("exe");
+        if sib_exe.is_file() {
+            return Ok(Command::new(sib_exe));
+        }
+        let sib_cmd = ep.with_extension("cmd");
+        if sib_cmd.is_file() {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C"]).arg(sib_cmd);
+            return Ok(cmd);
+        }
+
+        let first_line = std::fs::read_to_string(ep)
+            .ok()
+            .and_then(|raw| raw.lines().next().map(|l| l.trim().to_ascii_lowercase()))
+            .unwrap_or_default();
+        let plugin_dir = Path::new(&entry.plugin_dir);
+
+        if first_line.starts_with("#!") && first_line.contains("python") {
+            let (py_bin, py_args) = resolve_windows_python(plugin_dir)
+                .context("python not found on PATH for Python plugin")?;
+            let mut cmd = Command::new(py_bin);
+            cmd.args(py_args)
+                .arg(ep)
+                .env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8");
+            return Ok(cmd);
+        }
+        if entry.runtime == "python-venv" {
+            if let Some(module) = find_python_src_module(plugin_dir) {
+                let (py_bin, py_args) = resolve_windows_python(plugin_dir)
+                    .context("python not found on PATH for python-venv plugin")?;
+                let src_dir = plugin_dir.join("src");
+                let mut py_path = src_dir.to_string_lossy().into_owned();
+                if let Ok(existing) = std::env::var("PYTHONPATH") {
+                    if !existing.trim().is_empty() {
+                        py_path.push(';');
+                        py_path.push_str(&existing);
+                    }
+                }
+                let mut cmd = Command::new(py_bin);
+                cmd.args(py_args)
+                    .args(["-m", &module])
+                    .env("PYTHONPATH", py_path)
+                    .env("PYTHONUTF8", "1")
+                    .env("PYTHONIOENCODING", "utf-8");
+                return Ok(cmd);
+            }
+        }
+        if first_line.starts_with("#!")
+            && (first_line.contains("sh") || first_line.contains("bash"))
+        {
+            if let Some(sh) =
+                crate::shell_env::which("sh").or_else(|| crate::shell_env::which("bash"))
+            {
+                let mut cmd = Command::new(sh);
+                cmd.arg(ep);
+                return Ok(cmd);
+            }
+            bail!(
+                "POSIX shell (sh/bash) is required for plugin entrypoint {} on Windows",
+                ep.display()
+            );
+        }
+        Ok(Command::new(ep))
+    }
+}
+
+/// Dispatches a top-level CLI invocation to a plugin executable.
+pub fn dispatch_plugin_cli(entry: &PluginIndexEntry, args: &[String]) -> Result<i32> {
+    let ep = Path::new(&entry.entrypoint);
+    let mut cmd = build_plugin_command(entry)?;
     cmd.args(args);
     crate::shell_env::apply_to_command(&mut cmd);
     for (k, v) in crate::external_deps::dependency_env_vars(&entry.external_dependencies, true) {
@@ -913,14 +1046,16 @@ pub fn dispatch_plugin_cli(entry: &PluginIndexEntry, args: &[String]) -> Result<
 /// Reusable by `corral-remote` and CLI tooling.
 pub fn call_plugin_rpc(entry: &PluginIndexEntry, method: &str, params: Value) -> Result<Value> {
     let ep = Path::new(&entry.entrypoint);
-    if !ep.is_file() {
-        bail!("plugin entrypoint not found: {}", ep.display());
-    }
-    let mut cmd = Command::new(ep);
+    let mut cmd = build_plugin_command(entry)?;
     cmd.args(&entry.rpc_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     crate::shell_env::apply_to_command(&mut cmd);
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("CORRAL_BIN", exe);
@@ -976,12 +1111,22 @@ fn provision_python_venv_if_needed(dst_dir: &Path, manifest: &PluginManifest) {
             .unwrap_or(ep_trimmed)
     };
     let target_bin = bin_dir.join(ep_name);
+    #[cfg(not(windows))]
     if target_bin.is_file() && is_executable(&target_bin) {
+        return;
+    }
+    #[cfg(windows)]
+    if find_python_src_module(dst_dir).is_some() && resolve_windows_python(dst_dir).is_some() {
         return;
     }
     let venv_dir = dst_dir.join(".venv");
     if !venv_dir.is_dir() {
         let uv_bin = crate::shell_env::which("uv");
+        let venv_python = if cfg!(windows) {
+            ".venv/Scripts/python.exe"
+        } else {
+            ".venv/bin/python"
+        };
         let uv_ok = uv_bin.as_ref().is_some_and(|uv| {
             std::process::Command::new(uv)
                 .args(["venv", ".venv"])
@@ -993,12 +1138,16 @@ fn provision_python_venv_if_needed(dst_dir: &Path, manifest: &PluginManifest) {
         if uv_ok {
             if let Some(uv) = uv_bin {
                 let _ = std::process::Command::new(uv)
-                    .args(["pip", "install", "--python", ".venv/bin/python", "-e", "."])
+                    .args(["pip", "install", "--python", venv_python, "-e", "."])
                     .current_dir(dst_dir)
                     .env("PATH", crate::shell_env::resolved_path())
                     .status();
             }
-        } else if let Some(py3) = crate::shell_env::which("python3") {
+        } else if let Some(py3) = crate::shell_env::which("python3").or_else(|| {
+            cfg!(windows)
+                .then(|| crate::shell_env::which("python"))
+                .flatten()
+        }) {
             let py_ok = std::process::Command::new(py3)
                 .args(["-m", "venv", ".venv"])
                 .current_dir(dst_dir)
@@ -1006,7 +1155,12 @@ fn provision_python_venv_if_needed(dst_dir: &Path, manifest: &PluginManifest) {
                 .status()
                 .is_ok_and(|st| st.success());
             if py_ok {
-                let _ = std::process::Command::new(venv_dir.join("bin/pip"))
+                let pip_path = if cfg!(windows) {
+                    venv_dir.join("Scripts/pip.exe")
+                } else {
+                    venv_dir.join("bin/pip")
+                };
+                let _ = std::process::Command::new(pip_path)
                     .args(["install", "-e", "."])
                     .current_dir(dst_dir)
                     .env("PATH", crate::shell_env::resolved_path())

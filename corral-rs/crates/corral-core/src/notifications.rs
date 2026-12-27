@@ -277,6 +277,64 @@ pub fn build_notification_event_fields(
     }
 }
 
+/// Explicit E2E / automation probe markers that must never fire user-facing
+/// notifications (APNs, desktop banners, or TUI toasts) even if a test runs inside
+/// a normal workspace or before a runtime persists its `cwd`.
+///
+/// Suppresses notifications only; never hides sessions from listings.
+pub fn is_e2e_probe_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.to_ascii_lowercase().contains("[corral-e2e]") {
+        return true;
+    }
+    if trimmed.contains("RECALL_OK:") {
+        return true;
+    }
+    for prefix in ["FULL6_", "INITPROMPT_", "ROUNDTRIP_"] {
+        let mut rest = trimmed;
+        while let Some(idx) = rest.find(prefix) {
+            let after = &rest[idx + prefix.len()..];
+            if after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
+/// Returns true when a session should never emit user-facing notifications because its
+/// workspace carries an ephemeral E2E marker or its text carries an explicit E2E probe token.
+pub fn is_e2e_probe_session_fields(
+    cwd: &str,
+    title: &str,
+    first_user_msg: &str,
+    last_agent_msg: &str,
+) -> bool {
+    crate::scanner::has_ephemeral_cwd_marker(cwd)
+        || is_e2e_probe_text(title)
+        || is_e2e_probe_text(first_user_msg)
+        || is_e2e_probe_text(last_agent_msg)
+}
+
+/// Convenience wrapper over `SnapshotSession` checking both raw `cwd` and `cwd_display`
+/// plus title, first user message, and last agent reply.
+pub fn is_e2e_probe_snapshot_session(session: &SnapshotSession) -> bool {
+    is_e2e_probe_session_fields(
+        &session.cwd,
+        &session.display_title(),
+        &session.first_user_msg,
+        &session.last_agent_msg,
+    ) || crate::scanner::has_ephemeral_cwd_marker(&session.cwd_display)
+}
+
 /// Deterministic in-memory tracker matching `PushEngine` transition parity.
 #[derive(Default)]
 pub struct NotificationTransitionTracker {
@@ -356,6 +414,9 @@ impl NotificationTransitionTracker {
 
         let mut events = Vec::new();
         for s in sessions {
+            if is_e2e_probe_session_fields(&s.cwd, &s.title, "", &s.last_agent_msg) {
+                continue;
+            }
             let prev = self.last_status.insert(s.key.clone(), s.status_tag.clone());
             let cid = s.derived_completion_id();
             let prev_cid = if !cid.is_empty() {
@@ -531,6 +592,9 @@ impl NotificationTransitionTracker {
                 continue;
             };
             if s.status_tag != STATUS_ABORTED {
+                continue;
+            }
+            if is_e2e_probe_session_fields(&s.cwd, &s.title, "", &s.last_agent_msg) {
                 continue;
             }
             let cid = s.derived_completion_id();
@@ -843,5 +907,70 @@ mod tests {
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].key, "antigravity:canon");
         assert_eq!(ev[0].kind, KIND_COMPLETED);
+    }
+
+    #[test]
+    fn e2e_probe_sessions_are_suppressed_without_affecting_normal_sessions() {
+        assert!(is_e2e_probe_text("[corral-e2e] smoke check"));
+        assert!(is_e2e_probe_text("FULL6_CLAUDE"));
+        assert!(is_e2e_probe_text("RECALL_OK: FULL6_CLAUDE"));
+        assert!(is_e2e_probe_text("Reply with ONLY: INITPROMPT_CODEX"));
+        assert!(is_e2e_probe_text("ROUNDTRIP_OPENCODE"));
+        assert!(!is_e2e_probe_text(
+            "Fix login timeout and add regression test"
+        ));
+        assert!(!is_e2e_probe_text("Recall the previous design decision"));
+
+        let mut tracker = NotificationTransitionTracker::new();
+        tracker.seed_baseline(&[obs(
+            "claude:normal",
+            "claude",
+            "⏳执行中",
+            "",
+            None,
+            100.0,
+            true,
+            None,
+        )]);
+
+        let mut probe_by_text = obs(
+            "claude:probe-text",
+            "claude",
+            STATUS_DONE,
+            "c-probe-1",
+            None,
+            110.0,
+            false,
+            None,
+        );
+        probe_by_text.title = "FULL6_CLAUDE".to_string();
+        probe_by_text.last_agent_msg = "RECALL_OK: FULL6_CLAUDE".to_string();
+
+        let mut probe_by_cwd = obs(
+            "codex:probe-cwd",
+            "codex",
+            STATUS_DONE,
+            "c-probe-2",
+            None,
+            110.0,
+            false,
+            None,
+        );
+        probe_by_cwd.cwd = "/tmp/corral-e2e-suite-123/codex".to_string();
+
+        let normal_done = obs(
+            "claude:normal",
+            "claude",
+            STATUS_DONE,
+            "c-normal-1",
+            None,
+            110.0,
+            false,
+            None,
+        );
+
+        let ev = tracker.observe(&[probe_by_text, probe_by_cwd, normal_done], 110.0, true);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].key, "claude:normal");
     }
 }

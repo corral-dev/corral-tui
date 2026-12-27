@@ -2,9 +2,42 @@
 use crate::identity;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
 
 type Selection = (String, Option<String>);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ObservedSelection {
+    pub model: String,
+    pub effort: Option<String>,
+    /// Unix timestamp (seconds) when this native session-store evidence was last updated.
+    pub observed_at: Option<f64>,
+}
+
+fn file_mtime_unix_secs(path: &Path) -> Option<f64> {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+}
+
+fn sqlite_mtime_unix_secs(db_path: &Path) -> Option<f64> {
+    let mut mtime = file_mtime_unix_secs(db_path);
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = Path::new(&wal_os);
+    if fs::metadata(wal_path).is_ok_and(|meta| meta.len() > 0) {
+        if let Some(wal_mt) = file_mtime_unix_secs(wal_path) {
+            mtime = Some(mtime.map_or(wal_mt, |db_mt| db_mt.max(wal_mt)));
+        }
+    }
+    mtime
+}
 
 fn read_db(path: &Path) -> Option<Connection> {
     let db = Connection::open_with_flags(
@@ -22,21 +55,27 @@ fn field(v: &Value, key: &str) -> Option<String> {
         .flatten()
 }
 
-fn live_opencode(path: &Path, id: &str) -> Option<Selection> {
+fn live_opencode(path: &Path, id: &str) -> Option<ObservedSelection> {
     let meta = fs::metadata(path).ok()?;
-    if meta.len() > 4096 || meta.modified().ok()?.elapsed().ok()? > Duration::from_secs(30) {
+    let modified = meta.modified().ok()?;
+    if meta.len() > 4096 || modified.elapsed().ok()? > Duration::from_secs(30) {
         return None;
     }
+    let observed_at = modified
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs_f64());
     let v: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     let pid = u32::try_from(v["pid"].as_u64()?).ok()?;
     if v["id"].as_str()? != id || pid == 0 || !identity::process_alive(pid) {
         return None;
     }
     let m = &v["selection"];
-    Some((
-        format!("{}/{}", field(m, "providerID")?, field(m, "modelID")?),
-        field(m, "variant"),
-    ))
+    Some(ObservedSelection {
+        model: format!("{}/{}", field(m, "providerID")?, field(m, "modelID")?),
+        effort: field(m, "variant"),
+        observed_at,
+    })
 }
 
 fn opencode(db: &Connection, id: &str) -> Option<Selection> {
@@ -56,18 +95,19 @@ fn opencode(db: &Connection, id: &str) -> Option<Selection> {
     None
 }
 
-fn cursor(path: &Path, id: &str) -> Option<Selection> {
+fn cursor(path: &Path, id: &str) -> Option<ObservedSelection> {
     let dir = if path.is_dir() { path } else { path.parent()? };
     if dir.file_name()?.to_str()? != id {
         return None;
     }
     let meta = dir.join("meta.json");
+    let store_db = dir.join("store.db");
     let on_disk = fs::metadata(&meta)
         .ok()
         .filter(|m| m.len() <= 65536)
-        .and_then(|_| serde_json::from_slice::<Value>(&fs::read(meta).ok()?).ok());
+        .and_then(|_| serde_json::from_slice::<Value>(&fs::read(&meta).ok()?).ok());
     let stored = || {
-        let db = read_db(&dir.join("store.db"))?;
+        let db = read_db(&store_db)?;
         let text: String = db
             .query_row(
                 "SELECT value FROM meta WHERE key='0' AND length(value)<=131072",
@@ -96,20 +136,62 @@ fn cursor(path: &Path, id: &str) -> Option<Selection> {
             field(&v, "reasoningEffort"),
         ))
     };
-    on_disk
-        .and_then(extract)
-        .or_else(|| stored().and_then(extract))
+    if let Some((model, effort)) = on_disk.and_then(extract) {
+        return Some(ObservedSelection {
+            model,
+            effort,
+            observed_at: file_mtime_unix_secs(&meta),
+        });
+    }
+    let (model, effort) = stored().and_then(extract)?;
+    Some(ObservedSelection {
+        model,
+        effort,
+        observed_at: sqlite_mtime_unix_secs(&store_db),
+    })
 }
 
-pub(super) fn selection(rt: &str, id: &str, path: &str) -> Option<Selection> {
+pub(super) fn selection_with_timestamp(
+    rt: &str,
+    id: &str,
+    path: &str,
+) -> Option<ObservedSelection> {
     if id.is_empty() {
         return None;
     }
     match rt {
-        "pi" => identity::active_pi_selection(id),
-        "claude" => super::claude_hook::selection(id),
-        "codex" => identity::codex_selection(id),
-        "antigravity" => super::agy_state::selection(id, path),
+        "pi" => identity::active_pi_selection_with_mtime(id).map(|(model, effort, observed_at)| {
+            ObservedSelection {
+                model,
+                effort,
+                observed_at,
+            }
+        }),
+        "claude" => {
+            super::claude_hook::selection_with_mtime(id).map(|(model, effort, observed_at)| {
+                ObservedSelection {
+                    model,
+                    effort,
+                    observed_at,
+                }
+            })
+        }
+        "codex" => identity::codex_selection_with_mtime(id).map(|(model, effort, observed_at)| {
+            ObservedSelection {
+                model,
+                effort,
+                observed_at,
+            }
+        }),
+        "antigravity" => {
+            super::agy_state::selection_with_mtime(id, path).map(|(model, effort, observed_at)| {
+                ObservedSelection {
+                    model,
+                    effort,
+                    observed_at,
+                }
+            })
+        }
         "opencode" => {
             let canonical = if identity::is_full_opencode_session_id(id) {
                 id.to_owned()
@@ -130,11 +212,21 @@ pub(super) fn selection(rt: &str, id: &str, path: &str) -> Option<Selection> {
             } else {
                 path.into()
             };
-            opencode(&read_db(&db_path)?, &canonical)
+            let (model, effort) = opencode(&read_db(&db_path)?, &canonical)?;
+            Some(ObservedSelection {
+                model,
+                effort,
+                observed_at: sqlite_mtime_unix_secs(&db_path),
+            })
         }
         "cursor" => cursor(Path::new(path), id),
         _ => None,
     }
+}
+
+#[cfg(test)]
+pub(super) fn selection(rt: &str, id: &str, path: &str) -> Option<Selection> {
+    selection_with_timestamp(rt, id, path).map(|obs| (obs.model, obs.effort))
 }
 
 #[cfg(test)]

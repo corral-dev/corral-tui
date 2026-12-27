@@ -112,6 +112,9 @@ fn default_sessions_list_sig(hosted: &[corral_core::scanner::HostedTmuxSession])
     meta_hash(&mut h, &titles_p);
     corral_core::control::runs_db_fingerprint().hash(&mut h);
     TOMBSTONE_GEN.load(Ordering::Acquire).hash(&mut h);
+    crate::acp_chat::global_acp_chat_manager()
+        .state_generation()
+        .hash(&mut h);
     hosted.len().hash(&mut h);
     for item in hosted {
         item.tmux_name.hash(&mut h);
@@ -152,12 +155,27 @@ pub(crate) fn session_wire_payload(
     let active_run = active_runs
         .get(&key)
         .or_else(|| active_runs.get(&short_key));
+    let acp_mgr = crate::acp_chat::global_acp_chat_manager();
+    let acp_warm = acp_mgr.has_warm_session(&key);
+    let acp_active = acp_mgr.has_active_turn(&key);
     let resolved = corral_core::attention::resolve_session_attention(s, db_row, active_run, now);
-    let (attention, marker, needs_attention) = (
-        resolved.attention,
-        resolved.marker,
-        resolved.needs_attention,
-    );
+    let (attention, marker, needs_attention) = if acp_active {
+        ("working", "working", true)
+    } else {
+        (
+            resolved.attention,
+            resolved.marker,
+            resolved.needs_attention,
+        )
+    };
+    // Ownership contract with Mac / iPhone / iPad clients:
+    // `live == true && hosted == false` exclusively means `runsElsewhere` (an external
+    // terminal owns the session). Therefore an IDLE warm ACP handle reports
+    // `live: false, hosted: false` (switch-to-Terminal cleanly hands off via
+    // `session.resume`), while an ACTIVELY RUNNING ACP turn reports BOTH `live: true`
+    // and `hosted: true` (+ `backend: "acp"`), preventing false `runsElsewhere` lockouts.
+    let effective_live = s.live || s.keepalive_name.is_some() || acp_active;
+    let effective_hosted = s.keepalive_name.is_some() || acp_active;
     let is_coco = corral_core::paths::is_coco_workspace_cwd(&s.cwd);
     let raw_last_user = if is_coco {
         corral_core::coco_timeline::strip_turn_sync_prefix(&s.last_user_msg)
@@ -198,9 +216,9 @@ pub(crate) fn session_wire_payload(
             }
         }
     }
-    let hosted = s.keepalive_name.is_some();
+    let hosted = effective_hosted;
     let pinned = pinned_keys.contains_key(&key);
-    let corral_id = if is_provisional {
+    let corral_id = if is_provisional && !acp_warm {
         String::new()
     } else {
         format!("{}:{}", s.source, s.short_id)
@@ -220,7 +238,7 @@ pub(crate) fn session_wire_payload(
         "loop_count": s.loop_count,
         "status": s.status_tag,
         "status_tag": s.status_tag,
-        "live": s.live,
+        "live": effective_live,
         "hosted": hosted,
         "keepalive_name": s.keepalive_name,
         "attention": attention,
@@ -239,6 +257,9 @@ pub(crate) fn session_wire_payload(
     });
     if is_coco {
         obj["scope"] = json!("coco");
+    }
+    if acp_warm && s.keepalive_name.is_none() {
+        obj["backend"] = json!("acp");
     }
     if let Some(run) = active_run.filter(|r| r.is_actively_executing()) {
         obj["delegated_run"] = json!(run);
@@ -319,7 +340,7 @@ fn desktop_pinned_keys(layout: &corral_core::layout::LayoutSnapshot) -> HashSet<
 pub fn coco_main_wire_payload() -> Value {
     let coco_dir = corral_core::paths::coco_workspace_dir();
     let is_working = corral_core::coco_frontoffice::CocoTurnRegistry::global()
-        .is_working(corral_core::coco_timeline::DEFAULT_THREAD_ID);
+        .is_working_in_dir(&coco_dir, corral_core::coco_timeline::DEFAULT_THREAD_ID);
     let snap = corral_core::coco_frontoffice::coco_summary_snapshot(&coco_dir, is_working);
     let attention = if is_working {
         "working"
@@ -451,6 +472,73 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
     let now = corral_core::attention::now_unix_f64();
     let mut snap = load_cached_or_fresh_snapshot(200);
     corral_core::scanner::reconcile_live_hosted_overlay(&mut snap, &hosted, now);
+    // Inject newly created warm ACP sessions that have not written a transcript to disk yet
+    // so empty `+ New Session` ACP conversations remain visible in the sidebar immediately.
+    {
+        let warm_acp = crate::acp_chat::global_acp_chat_manager().list_warm_sessions();
+        if !warm_acp.is_empty() {
+            let existing_keys: HashSet<String> = snap
+                .sessions
+                .values()
+                .flatten()
+                .map(corral_core::snapshot::SnapshotSession::key)
+                .collect();
+            for meta in warm_acp {
+                if existing_keys.contains(&meta.canonical_key) {
+                    continue;
+                }
+                let short_id: String = meta.native_id.chars().take(8).collect();
+                let short_key = format!("{}:{}", meta.runtime, short_id);
+                if is_session_tombstoned(&meta.canonical_key, &short_key) {
+                    continue;
+                }
+                let cwd_display = crate::rpc::cwd_display_for(&meta.cwd);
+                let provisional = corral_core::snapshot::SnapshotSession {
+                    source: meta.runtime.clone(),
+                    id: meta.native_id.clone(),
+                    short_id,
+                    path: String::new(),
+                    cwd: meta.cwd.clone(),
+                    cwd_display,
+                    mtime: meta.created_at,
+                    file_mtime: meta.created_at,
+                    time_source: "provisional".to_string(),
+                    display_time: "just now".to_string(),
+                    size_bytes: 0,
+                    size_kb: 0.0,
+                    live: meta.active,
+                    pid: None,
+                    pid_started_at: None,
+                    keepalive_name: None,
+                    first_user_msg: String::new(),
+                    last_user_msg: String::new(),
+                    last_agent_msg: String::new(),
+                    last_msg_role: None,
+                    native_title: None,
+                    fallback_title: format!(
+                        "{} · 新会话",
+                        crate::rpc::runtime_display_name(&meta.runtime)
+                    ),
+                    status_tag: if meta.active {
+                        "🔄思考中".to_string()
+                    } else {
+                        "⏳待回复".to_string()
+                    },
+                    completion_id: String::new(),
+                    terminal_error_kind: None,
+                    terminal_error_retryable: None,
+                    superseded_by: None,
+                    loop_count: None,
+                    viewed_at: None,
+                    event_time: None,
+                };
+                snap.sessions
+                    .entry(meta.runtime)
+                    .or_default()
+                    .push(provisional);
+            }
+        }
+    }
 
     let layout = corral_core::layout::LayoutStore::default_store().read_snapshot();
     let desktop_pinned = desktop_pinned_keys(&layout);
@@ -579,9 +667,12 @@ pub fn build_sessions_list_payload(params: &Value) -> Value {
             );
             let has_priority_attention =
                 matches!(resolved_att.attention, "waiting" | "working" | "unread");
+            let acp_mgr = crate::acp_chat::global_acp_chat_manager();
+            let acp_live = acp_mgr.has_warm_session(&key) || acp_mgr.has_active_turn(&key);
             let is_priority = desktop_pinned.contains(&key)
                 || s.live
                 || s.keepalive_name.is_some()
+                || acp_live
                 || has_priority_attention
                 || *rt_cnt < 5;
             if is_priority && seen.insert(key) {

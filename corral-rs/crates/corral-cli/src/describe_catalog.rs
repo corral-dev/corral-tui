@@ -28,7 +28,7 @@ pub fn builtin_command_specs() -> Vec<Value> {
                 {"name": "--format", "type": "string", "choices": ["json", "tsv", "text"], "default": "json"},
                 {"name": "--compact", "type": "bool"}
             ],
-            "fields": ["ref", "corral_id", "id", "runtime", "title", "status", "status_tag", "attention", "live", "keepalive", "mtime", "time", "cwd", "cwd_display", "history_path", "size_kb", "resumable", "resume_command", "last_user", "last_agent", "last_msg_role", "initiated_by"]
+            "fields": ["ref", "corral_id", "link", "id", "runtime", "title", "status", "status_tag", "attention", "live", "keepalive", "mtime", "time", "cwd", "cwd_display", "history_path", "size_kb", "resumable", "resume_command", "last_user", "last_agent", "last_msg_role", "initiated_by"]
         }),
         json!({
             "name": "search",
@@ -55,7 +55,7 @@ pub fn builtin_command_specs() -> Vec<Value> {
                 {"name": "--format", "type": "string", "choices": ["json", "tsv", "text"], "default": "json"},
                 {"name": "--compact", "type": "bool"}
             ],
-            "fields": ["ref", "corral_id", "score", "matched_via", "matched_fields", "snippet", "sessions", "hits", "history_read_failures", "failed_runtimes", "next_commands"]
+            "fields": ["ref", "corral_id", "link", "score", "matched_via", "matched_fields", "snippet", "sessions", "hits", "history_read_failures", "failed_runtimes", "next_commands"]
         }),
         json!({
             "name": "recall",
@@ -98,7 +98,7 @@ pub fn builtin_command_specs() -> Vec<Value> {
                 {"name": "--format", "type": "string", "choices": ["json", "tsv", "text"], "default": "json"},
                 {"name": "--compact", "type": "bool"}
             ],
-            "fields": ["self", "count", "peers", "next_commands", "peers[].ref", "peers[].state", "peers[].reachable", "peers[].control", "peers[].same_project", "peers[].touched_files", "peers[].last_user", "peers[].last_agent"]
+            "fields": ["self", "count", "peers", "next_commands", "peers[].ref", "peers[].link", "peers[].state", "peers[].reachable", "peers[].control", "peers[].same_project", "peers[].touched_files", "peers[].last_user", "peers[].last_agent"]
         }),
         json!({
             "name": "show",
@@ -114,7 +114,40 @@ pub fn builtin_command_specs() -> Vec<Value> {
                 {"name": "--format", "type": "string", "choices": ["json", "tsv", "text"], "default": "json"},
                 {"name": "--compact", "type": "bool"}
             ],
-            "fields": ["ref", "corral_id", "runtime", "title", "status", "messages", "message_count_shown", "message_count_total", "control", "session_origin"]
+            "fields": ["ref", "corral_id", "link", "runtime", "title", "status", "messages", "message_count_shown", "message_count_total", "control", "session_origin"]
+        }),
+        json!({
+            "name": "link",
+            "source": "core",
+            "side_effect": "read",
+            "help": "Build a clickable corral://session/... deep link for a session reference",
+            "args": [
+                {"name": "session_ref", "type": "string", "required": true},
+                {"name": "--no-host", "type": "bool", "help": "Omit the ?host=<8-char> query parameter"},
+                {"name": "--view", "type": "string", "choices": ["chat", "terminal"], "help": "Optional target view hint"},
+                {"name": "--split", "type": "bool", "help": "Request opening in a split pane on macOS"},
+                {"name": "--format", "type": "string", "choices": ["json", "text"], "default": "text"},
+                {"name": "--json", "type": "bool"},
+                {"name": "--compact", "type": "bool"}
+            ],
+            "fields": ["ref", "key", "corral_id", "host", "link"]
+        }),
+        json!({
+            "name": "open",
+            "source": "core",
+            "side_effect": "write",
+            "help": "Open a session or corral:// deep link in the Corral app",
+            "args": [
+                {"name": "target", "type": "string", "required": true, "help": "Session reference (e.g. codex:nk5wt3ph) or corral:// URL"},
+                {"name": "--no-host", "type": "bool", "help": "Omit the ?host=<8-char> query parameter when resolving a session ref"},
+                {"name": "--view", "type": "string", "choices": ["chat", "terminal"], "help": "Optional target view hint"},
+                {"name": "--split", "type": "bool", "help": "Request opening in a split pane on macOS"},
+                {"name": "--dry-run", "type": "bool", "help": "Print the resolved URL without launching the system handler"},
+                {"name": "--format", "type": "string", "choices": ["json", "text"], "default": "text"},
+                {"name": "--json", "type": "bool"},
+                {"name": "--compact", "type": "bool"}
+            ],
+            "fields": ["target", "link", "opened", "dry_run"]
         }),
         json!({
             "name": "share",
@@ -582,6 +615,61 @@ pub fn builtin_command_specs() -> Vec<Value> {
             "source": "core",
             "side_effect": "read",
             "help": "Print build version and embedded crate info"
+        }),
+        json!({
+            "name": "runtime",
+            "source": "core",
+            "side_effect": "write",
+            "help": "Manage user-defined custom runtimes (short name -> base runtime + model/effort/args)"
+        }),
+        json!({
+            "name": "runtime list",
+            "source": "core",
+            "side_effect": "read",
+            "help": "List configured custom runtimes (pass --all to include built-in active runtimes)",
+            "args": [
+                {"name": "--all", "type": "bool"},
+                {"name": "--format", "type": "string", "choices": ["json", "tsv", "text"]},
+                {"name": "--json", "type": "bool"},
+                {"name": "--compact", "type": "bool"}
+            ]
+        }),
+        json!({
+            "name": "runtime add",
+            "source": "core",
+            "side_effect": "write",
+            "help": "Add a custom runtime preset (fails on duplicate unless --force)",
+            "args": [
+                {"name": "id", "type": "string", "required": true},
+                {"name": "--base", "type": "string", "required": true},
+                {"name": "--model", "type": "string", "required": true},
+                {"name": "--name", "type": "string"},
+                {"name": "--effort", "type": "string"},
+                {"name": "--arg", "type": "string[]"},
+                {"name": "--disabled", "type": "bool"},
+                {"name": "--force", "type": "bool"},
+                {"name": "--dry-run", "type": "bool"},
+                {"name": "--json", "type": "bool"},
+                {"name": "--compact", "type": "bool"}
+            ]
+        }),
+        json!({
+            "name": "runtime set",
+            "source": "core",
+            "side_effect": "write",
+            "help": "Create or overwrite a custom runtime preset"
+        }),
+        json!({
+            "name": "runtime show",
+            "source": "core",
+            "side_effect": "read",
+            "help": "Show a custom runtime preset and preview its launch argv"
+        }),
+        json!({
+            "name": "runtime remove",
+            "source": "core",
+            "side_effect": "write",
+            "help": "Remove a custom runtime preset by short ID"
         }),
         json!({
             "name": "flex",

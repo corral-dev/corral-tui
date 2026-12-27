@@ -2029,6 +2029,12 @@ fn design_a_sidebar_cards_align_titles_and_keep_clean_breathing_gap() {
     use crate::app::state::SidebarRow;
 
     let mut app = make_demo_app();
+    // Ensure a plain (undotted) demo session stays in an expanded recent bucket
+    // even during 00:00–04:00 local time when `now - 28h` crosses into "Older".
+    if let Some(s) = app.data.sessions.get_mut("opencode:demo-rust") {
+        s.mtime = data::now_epoch() - 600.0;
+    }
+    app.rebuild_rows(None);
     // Ensure we have both a dotted session and an undotted session visible at top.
     let mut dotted_key = None;
     let mut plain_key = None;
@@ -2359,15 +2365,52 @@ fn coco_workspace_filter_and_modals_work() {
     app.rebuild_rows(None);
     assert!(matches!(app.rows.first(), Some(SidebarRow::CocoPinned)));
 
-    // Memory & Jobs modals render cleanly without panic.
+    // Memory & Jobs modals render cleanly (including tier counts & TTL tags) without panic.
     let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    let now_ms = corral_core::coco_memory::now_unix_ms();
     app.push_modal(Modal::CocoMemory {
-        records: Vec::new(),
+        records: vec![
+            corral_core::coco_memory::MemoryRecord {
+                id: "user.name".into(),
+                kind: corral_core::coco_memory::MemoryKind::Profile,
+                pinned: true,
+                content: "User's name is Max".into(),
+                tags: vec![],
+                source: "user".into(),
+                revision: 1,
+                created_at: now_ms,
+                updated_at: now_ms,
+                expires_at: None,
+                deleted_at: None,
+            },
+            corral_core::coco_memory::MemoryRecord {
+                id: "trip.chengdu".into(),
+                kind: corral_core::coco_memory::MemoryKind::Fact,
+                pinned: false,
+                content: "Next week trip to Chengdu".into(),
+                tags: vec!["trip".into()],
+                source: "sleep-consolidation".into(),
+                revision: 1,
+                created_at: now_ms,
+                updated_at: now_ms,
+                expires_at: Some(now_ms + 14 * 86_400_000),
+                deleted_at: None,
+            },
+        ],
         query: String::new(),
         cursor: 0,
         status: String::new(),
     });
     test_draw(&mut term, &mut app);
+    let buf_text: String = term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(buf_text.contains("Core 1") || buf_text.contains("核心 1"));
+    assert!(buf_text.contains("(14d)") || buf_text.contains("(13d)"));
     app.pop_modal();
 
     app.push_modal(Modal::CocoJobs {
@@ -4169,5 +4212,138 @@ fn design_a_modals_visual_svgs_dump() {
         test_draw(&mut term, &mut app);
         let svg = render_buffer_to_svg(term.backend().buffer(), 140, 36, &app.palette);
         std::fs::write(out_dir.join("new_session_open_folder_dark_zh.svg"), svg).unwrap();
+    }
+}
+
+#[test]
+fn coco_bubble_conversation_svg_preview_export() {
+    use crate::app::state::{BaseFocus, ChatFocus, CocoUiState};
+    use crate::core::i18n::UiLang;
+
+    let out_dir = match std::env::var("CORRAL_COCO_PREVIEW_DIR") {
+        Ok(d) if !d.is_empty() => std::path::PathBuf::from(d),
+        _ => return,
+    };
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let zh_messages = vec![
+        data::ConversationMessage::text_only(
+            "user",
+            "帮我把今天的安排理一下，顺便看看两个 Pi 会话恢复了没有。",
+            None,
+        ),
+        data::ConversationMessage::text_only(
+            "assistant",
+            "今天先看三件事：\n\n1. **两个 Pi 会话**的额度恢复情况，后台 watcher 已经在盯了\n2. 把 `corral-tui` 的 Coco 气泡改动跑完测试\n3. 晚上提醒你拍路由器照片\n\n参考文档：https://docs.example.com/corral/guides/coco-bubble-layout-guide-2026-12-27?section=theme&highlight=assistant-bubble",
+            None,
+        ),
+        data::ConversationMessage::text_only(
+            "user",
+            "顺便贴一下表格和代码块，看看窄一点会不会挤坏。",
+            None,
+        ),
+        data::ConversationMessage::text_only(
+            "assistant",
+            "| 主题 | 状态 | 说明 |\n| --- | --- | --- |\n| 深色 | 待验收 | `#20252C` 气泡 + 细描边 |\n| 浅色 | 待验收 | 白色气泡 + 灰描边 |\n\n```swift\nlet bubble = CocoBubble(text: message)\nbubble.maxWidth = columnWidth * 0.74\n```\n\n> 气泡只影响 Coco，普通 Chat 保持原来的干净排版。",
+            None,
+        ),
+        data::ConversationMessage::text_only(
+            "assistant",
+            "另外：后台任务还在跑，完成后我会在这里告诉你结果。",
+            None,
+        ),
+        data::ConversationMessage::text_only("user", "好的，辛苦啦～", None),
+    ];
+    let en_messages = vec![
+        data::ConversationMessage::text_only(
+            "user",
+            "Plan my day and check whether the two Pi sessions recovered.",
+            None,
+        ),
+        data::ConversationMessage::text_only(
+            "assistant",
+            "Three things for today:\n\n1. **Two Pi sessions** — the background watcher is waiting for their quota window\n2. Finish testing the `corral-tui` Coco bubble layout\n3. Remind you to photograph the router tonight\n\nReference: https://docs.example.com/corral/guides/coco-bubble-layout-guide-2026-12-27?section=theme&highlight=assistant-bubble",
+            None,
+        ),
+        data::ConversationMessage::text_only(
+            "user",
+            "Show me a table and a code block too — make sure nothing gets squeezed.",
+            None,
+        ),
+        data::ConversationMessage::text_only(
+            "assistant",
+            "| Theme | Status | Note |\n| --- | --- | --- |\n| Dark | Pending | `#20252C` bubble + hairline |\n| Light | Pending | white bubble + grey border |\n\n```swift\nlet bubble = CocoBubble(text: message)\nbubble.maxWidth = columnWidth * 0.74\n```\n\n> Bubbles only apply to Coco; ordinary Chat keeps its flat Markdown layout.",
+            None,
+        ),
+        data::ConversationMessage::text_only(
+            "assistant",
+            "Also: the background job is still running and I'll report back here when it finishes.",
+            None,
+        ),
+        data::ConversationMessage::text_only("user", "Great, thanks!", None),
+    ];
+
+    for (theme_name, pal) in [("dark", Palette::dark()), ("light", Palette::light())] {
+        for (lang_tag, lang, msgs) in [
+            ("zh", UiLang::Zh, zh_messages.clone()),
+            ("en", UiLang::En, en_messages.clone()),
+        ] {
+            let mut app = make_demo_app();
+            app.is_demo = false;
+            app.palette = pal;
+            app.lang = lang;
+            let mut effects = Vec::new();
+            app.open_coco(&mut effects);
+            app.coco = CocoUiState::demo();
+            app.coco.active = true;
+            app.coco.messages = msgs;
+            app.coco.summary.working = false;
+            app.coco.summary.active_jobs_count = 1;
+            app.coco.pending_user_text = None;
+            app.coco.error = None;
+            app.coco.chat_focus = ChatFocus::Composer;
+            app.base_focus = BaseFocus::Coco;
+            app.sidebar_visible = true;
+            let mut term = Terminal::new(TestBackend::new(150, 56)).unwrap();
+            test_draw(&mut term, &mut app);
+            let svg = render_buffer_to_svg(term.backend().buffer(), 150, 56, &app.palette);
+            std::fs::write(
+                out_dir.join(format!("coco_{theme_name}_{lang_tag}.svg")),
+                svg,
+            )
+            .unwrap();
+        }
+
+        // Streaming / working frame: the trailing reply grows at a fixed bubble width.
+        let mut app = make_demo_app();
+        app.is_demo = false;
+        app.palette = pal;
+        app.lang = UiLang::Zh;
+        let mut effects = Vec::new();
+        app.open_coco(&mut effects);
+        app.coco = CocoUiState::demo();
+        app.coco.active = true;
+        app.coco.messages = vec![
+            data::ConversationMessage::text_only("user", "帮我总结一下今天的进展", None),
+            data::ConversationMessage::text_only(
+                "assistant",
+                "今天完成了三件事：\n\n- 完成了 Coco 气泡的 Markdown 内嵌排版\n- 修好了长 URL 在窄气泡里的折行\n- 正在补充深浅色主题的截图验收，稍后把结果贴给你看",
+                None,
+            ),
+        ];
+        app.coco.summary.working = true;
+        app.coco.summary.active_jobs_count = 1;
+        app.coco.pending_user_text = None;
+        app.coco.chat_focus = ChatFocus::Composer;
+        app.base_focus = BaseFocus::Coco;
+        app.sidebar_visible = true;
+        let mut term = Terminal::new(TestBackend::new(150, 30)).unwrap();
+        test_draw(&mut term, &mut app);
+        let svg = render_buffer_to_svg(term.backend().buffer(), 150, 30, &app.palette);
+        std::fs::write(
+            out_dir.join(format!("coco_stream_{theme_name}_zh.svg")),
+            svg,
+        )
+        .unwrap();
     }
 }

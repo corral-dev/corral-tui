@@ -195,9 +195,6 @@ impl SessionModelInfo {
     }
 
     pub fn format_badge(&self, compact: bool) -> Option<String> {
-        if self.switching {
-            return Some("switching…".to_string());
-        }
         let (m, e) = self.display_parts();
         match (m, e) {
             (Some(model), Some(effort)) if !compact => Some(format!("{model} · {effort}")),
@@ -372,12 +369,110 @@ pub enum CompletionKind {
     File,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionAction {
+    OpenModelPicker,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatSlashCommand {
+    Model { filter: Option<String> },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionItem {
     pub name: String,
     pub detail: String,
     pub badge: String,
     pub insert_text: String,
+    pub action: Option<CompletionAction>,
+}
+
+/// Parses a standalone single-line chat slash command from composer text.
+pub fn parse_chat_slash_command(raw: &str) -> Option<ChatSlashCommand> {
+    if raw.contains('\n') || raw.contains('\r') {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (cmd, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    if cmd.eq_ignore_ascii_case("/model") {
+        let filter = (!rest.is_empty()).then(|| rest.to_string());
+        Some(ChatSlashCommand::Model { filter })
+    } else {
+        None
+    }
+}
+
+/// Returns built-in slash command completion items matching `query`.
+pub fn builtin_slash_command_items(
+    query: &str,
+    lang: crate::core::i18n::UiLang,
+    allow_model_picker: bool,
+) -> Vec<CompletionItem> {
+    if !allow_model_picker {
+        return Vec::new();
+    }
+    let desc = lang.chat_slash_model_desc();
+    let en_desc = crate::core::i18n::UiLang::En.chat_slash_model_desc();
+    let matched = corral_core::composer_completions::skill_match_tier("model", desc, query)
+        .is_some()
+        || corral_core::composer_completions::skill_match_tier("model", en_desc, query).is_some();
+    if matched {
+        vec![CompletionItem {
+            name: "model".into(),
+            detail: desc.into(),
+            badge: "command".into(),
+            insert_text: "/model ".into(),
+            action: Some(CompletionAction::OpenModelPicker),
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Merges built-in slash commands with discovered skill completions, deduplicating
+/// colliding names and keeping built-ins ahead of equal-tier skills.
+pub fn merge_builtin_slash_completions(
+    query: &str,
+    builtins: Vec<CompletionItem>,
+    skills: Vec<CompletionItem>,
+) -> Vec<CompletionItem> {
+    if builtins.is_empty() {
+        return skills;
+    }
+    let builtin_names: std::collections::HashSet<String> = builtins
+        .iter()
+        .map(|b| b.name.to_ascii_lowercase())
+        .collect();
+    let mut combined: Vec<(u8, u8, CompletionItem)> = builtins
+        .into_iter()
+        .map(|item| {
+            let tier = corral_core::composer_completions::skill_match_tier(
+                &item.name,
+                &item.detail,
+                query,
+            )
+            .unwrap_or(9);
+            (tier, 0u8, item)
+        })
+        .collect();
+    for item in skills {
+        if builtin_names.contains(&item.name.to_ascii_lowercase()) {
+            continue;
+        }
+        let tier =
+            corral_core::composer_completions::skill_match_tier(&item.name, &item.detail, query)
+                .unwrap_or(9);
+        combined.push((tier, 1u8, item));
+    }
+    combined.sort_by_key(|&(tier, prio, _)| (tier, prio));
+    combined.into_iter().map(|(_, _, item)| item).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -472,6 +567,7 @@ pub fn completions_from_json(kind: CompletionKind, values: &[Value]) -> Vec<Comp
                     name,
                     detail,
                     badge,
+                    action: None,
                 })
             })
             .collect(),
@@ -493,6 +589,7 @@ pub fn completions_from_json(kind: CompletionKind, values: &[Value]) -> Vec<Comp
                     name,
                     detail: dir,
                     badge: if is_dir { "dir".into() } else { String::new() },
+                    action: None,
                 })
             })
             .collect(),
@@ -535,6 +632,7 @@ pub fn demo_completions(kind: CompletionKind, query: &str) -> Vec<CompletionItem
             detail: d.into(),
             badge: b.into(),
             insert_text: format!("/{n} "),
+            action: None,
         })
         .collect::<Vec<_>>(),
         CompletionKind::File => vec![
@@ -553,6 +651,7 @@ pub fn demo_completions(kind: CompletionKind, query: &str) -> Vec<CompletionItem
             detail: d.into(),
             badge: String::new(),
             insert_text: format!("@{p} "),
+            action: None,
         })
         .collect::<Vec<_>>(),
     };
@@ -728,5 +827,77 @@ mod tests {
             items.first().map(|it| it.name.as_str()),
             Some("code-review")
         );
+    }
+
+    #[test]
+    fn parse_chat_slash_command_matches_only_standalone_single_line_model() {
+        assert_eq!(
+            parse_chat_slash_command("/model"),
+            Some(ChatSlashCommand::Model { filter: None })
+        );
+        assert_eq!(
+            parse_chat_slash_command("  /MODEL   "),
+            Some(ChatSlashCommand::Model { filter: None })
+        );
+        assert_eq!(
+            parse_chat_slash_command("/model sonnet"),
+            Some(ChatSlashCommand::Model {
+                filter: Some("sonnet".into())
+            })
+        );
+        assert_eq!(parse_chat_slash_command("/models"), None);
+        assert_eq!(parse_chat_slash_command("/model-eval"), None);
+        assert_eq!(parse_chat_slash_command("check /model"), None);
+        assert_eq!(parse_chat_slash_command("/model\nline2"), None);
+        assert_eq!(parse_chat_slash_command("/model\rline2"), None);
+        assert_eq!(parse_chat_slash_command(""), None);
+    }
+
+    #[test]
+    fn builtin_slash_command_items_and_merge_rank_model_first() {
+        use crate::core::i18n::UiLang;
+
+        assert!(builtin_slash_command_items("mod", UiLang::En, false).is_empty());
+        let zh_en_match = builtin_slash_command_items("switch", UiLang::Zh, true);
+        assert_eq!(zh_en_match.len(), 1);
+        assert_eq!(zh_en_match[0].name, "model");
+        assert_eq!(zh_en_match[0].detail, UiLang::Zh.chat_slash_model_desc());
+        assert_eq!(
+            zh_en_match[0].action,
+            Some(CompletionAction::OpenModelPicker)
+        );
+
+        let builtins = builtin_slash_command_items("model", UiLang::En, true);
+        let skills = vec![
+            CompletionItem {
+                name: "other-tool".into(),
+                detail: "Pick a model for evaluation".into(),
+                badge: "user".into(),
+                insert_text: "/other-tool ".into(),
+                action: None,
+            },
+            CompletionItem {
+                name: "model".into(),
+                detail: "Colliding skill".into(),
+                badge: "user".into(),
+                insert_text: "/model ".into(),
+                action: None,
+            },
+        ];
+        let merged = merge_builtin_slash_completions("model", builtins, skills);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].name, "model");
+        assert_eq!(merged[0].action, Some(CompletionAction::OpenModelPicker));
+        assert_eq!(merged[1].name, "other-tool");
+
+        let empty_q = merge_builtin_slash_completions(
+            "",
+            builtin_slash_command_items("", UiLang::En, true),
+            demo_completions(CompletionKind::Skill, ""),
+        );
+        assert_eq!(empty_q[0].name, "model");
+        assert_eq!(empty_q[0].action, Some(CompletionAction::OpenModelPicker));
+
+        assert!(builtin_slash_command_items("ux", UiLang::En, true).is_empty());
     }
 }

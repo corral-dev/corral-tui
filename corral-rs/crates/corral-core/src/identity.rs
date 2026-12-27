@@ -179,25 +179,39 @@ pub fn write_codex_claim_to(path: &Path, claim: &CodexClaim) -> Result<()> {
     atomic_write_private(path, &bytes)
 }
 
-pub(crate) fn codex_selection(id: &str) -> Option<(String, Option<String>)> {
-    let claim = if is_uuid_like(id) {
-        let c =
-            read_codex_claim_from(&cache_dir().join("codex-models").join(format!("{id}.json")))?;
+fn file_mtime_unix_secs(path: &Path) -> Option<f64> {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+}
+
+pub(crate) fn codex_selection_with_mtime(
+    id: &str,
+) -> Option<(String, Option<String>, Option<f64>)> {
+    let (path, claim) = if is_uuid_like(id) {
+        let p = cache_dir().join("codex-models").join(format!("{id}.json"));
+        let c = read_codex_claim_from(&p)?;
         if c.thread_id != id {
             return None;
         }
-        c
+        (p, c)
     } else {
-        read_codex_claim(id)?
+        let p = codex_claim_path_for(id)?;
+        let c = read_codex_claim_from(&p)?;
+        (p, c)
     };
     if !process_alive(claim.pid) {
         return None;
     }
+    let mtime = file_mtime_unix_secs(&path);
     Some((
         crate::model_switch::validate_switch_value(claim.model.as_deref(), "model").ok()??,
         crate::model_switch::validate_switch_value(claim.effort.as_deref(), "effort")
             .ok()
             .flatten(),
+        mtime,
     ))
 }
 
@@ -597,6 +611,68 @@ pub fn pi_claim_path_for(instance_id: &str, root: Option<&Path>) -> PathBuf {
     pi_claims_dir(root).join(format!("{instance_id}.json"))
 }
 
+/// Active single-writer owner lock recorded by `corral-session-identity` in
+/// `~/.pi/agent/corral-session-identity/owners/v1/<sha256(canonical_session_file)>.lock`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PiOwnerLock {
+    #[serde(rename = "canonicalSessionFile", default)]
+    pub canonical_session_file: String,
+    #[serde(rename = "instanceId", default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(rename = "tmuxSocket", default)]
+    pub tmux_socket: Option<String>,
+}
+
+pub fn pi_owners_dir(root: Option<&Path>) -> PathBuf {
+    pi_agent_dir(root)
+        .join(PI_IDENTITY_DIRNAME)
+        .join("owners")
+        .join("v1")
+}
+
+/// Canonicalizes `session_file` matching `corral-session-identity/index.ts::canonicalSessionFile`.
+fn canonical_pi_session_file(session_file: &str) -> String {
+    let path = Path::new(session_file);
+    if let Ok(real) = fs::canonicalize(path) {
+        return real.to_string_lossy().into_owned();
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(real_parent) = fs::canonicalize(parent) {
+            return real_parent.join(name).to_string_lossy().into_owned();
+        }
+    }
+    session_file.to_string()
+}
+
+pub fn pi_owner_lock_path(session_file: &str, root: Option<&Path>) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let canonical = canonical_pi_session_file(session_file);
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    pi_owners_dir(root).join(format!("{hex}.lock"))
+}
+
+/// Reads the Pi single-writer owner lock for `session_file` and returns it only
+/// when the recorded owner PID is currently alive.
+pub fn read_live_pi_owner_lock(session_file: &str, root: Option<&Path>) -> Option<PiOwnerLock> {
+    if session_file.trim().is_empty() {
+        return None;
+    }
+    let path = pi_owner_lock_path(session_file, root);
+    let raw = fs::read_to_string(path).ok()?;
+    let owner: PiOwnerLock = serde_json::from_str(&raw).ok()?;
+    let pid = owner.pid.filter(|&p| p > 1)?;
+    if !process_alive(pid) {
+        return None;
+    }
+    Some(owner)
+}
+
 pub fn new_pi_instance_id() -> String {
     generate_hex(16)
 }
@@ -641,7 +717,7 @@ pub fn verify_pi_extension_installed(root: Option<&Path>) -> Result<PiManifest> 
     Ok(manifest)
 }
 
-pub fn read_pi_claim_from(path: &Path, max_age_secs: f64) -> Option<PiClaim> {
+fn read_pi_claim_with_mtime_from(path: &Path, max_age_secs: f64) -> Option<(PiClaim, f64)> {
     let meta = fs::metadata(path).ok()?;
     if meta.len() > 65_536 {
         return None;
@@ -656,11 +732,15 @@ pub fn read_pi_claim_from(path: &Path, max_age_secs: f64) -> Option<PiClaim> {
         return None;
     }
     let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<PiClaim>(&raw).ok()
+    let claim = serde_json::from_str::<PiClaim>(&raw).ok()?;
+    Some((claim, mtime))
 }
 
-/// Loads fresh, non-shutdown Pi identity claims from `claims/v1/` (within `PI_CLAIM_TTL_SECS`).
-pub fn load_active_pi_claims(root: Option<&Path>) -> Vec<PiClaim> {
+pub fn read_pi_claim_from(path: &Path, max_age_secs: f64) -> Option<PiClaim> {
+    read_pi_claim_with_mtime_from(path, max_age_secs).map(|(claim, _)| claim)
+}
+
+fn load_active_pi_claims_with_mtime(root: Option<&Path>) -> Vec<(PiClaim, f64)> {
     let dir = pi_claims_dir(root);
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
@@ -672,15 +752,24 @@ pub fn load_active_pi_claims(root: Option<&Path>) -> Vec<PiClaim> {
         if !name_str.ends_with(".json") || name_str.starts_with('.') {
             continue;
         }
-        let Some(claim) = read_pi_claim_from(&entry.path(), PI_CLAIM_TTL_SECS) else {
+        let Some((claim, mtime)) = read_pi_claim_with_mtime_from(&entry.path(), PI_CLAIM_TTL_SECS)
+        else {
             continue;
         };
         if claim.state.as_deref() == Some("shutdown") {
             continue;
         }
-        claims.push(claim);
+        claims.push((claim, mtime));
     }
     claims
+}
+
+/// Loads fresh, non-shutdown Pi identity claims from `claims/v1/` (within `PI_CLAIM_TTL_SECS`).
+pub fn load_active_pi_claims(root: Option<&Path>) -> Vec<PiClaim> {
+    load_active_pi_claims_with_mtime(root)
+        .into_iter()
+        .map(|(claim, _)| claim)
+        .collect()
 }
 
 const PI_THINKING_LEVELS: [&str; 8] = [
@@ -791,23 +880,38 @@ fn pi_claim_selection(claim: &PiClaim) -> Option<(String, Option<String>)> {
     Some((format!("{provider}/{model}"), thinking))
 }
 
-fn active_pi_selection_in(
+fn active_pi_selection_with_mtime_in(
     root: Option<&Path>,
     session_id: &str,
-) -> Option<(String, Option<String>)> {
+) -> Option<(String, Option<String>, Option<f64>)> {
     let lookup = sanitize_pi_lookup_id(session_id)?;
-    let claims = load_active_pi_claims(root);
-    let mut matches = claims.iter().filter(|claim| {
+    let claims = load_active_pi_claims_with_mtime(root);
+    let mut matches = claims.iter().filter(|(claim, _)| {
         pi_claim_identity_eligible(claim)
             && ((!claim.instance_id.is_empty() && claim.instance_id == lookup)
                 || (!claim.session_id.is_empty() && claim.session_id == lookup))
     });
-    let claim = matches.next()?;
+    let (claim, mtime) = matches.next()?;
     if matches.next().is_some() {
         // Two live claims answer to the same exact ID: refuse to pick one.
         return None;
     }
-    pi_claim_selection(claim)
+    let (model, effort) = pi_claim_selection(claim)?;
+    Some((model, effort, Some(*mtime)))
+}
+
+#[cfg(test)]
+fn active_pi_selection_in(
+    root: Option<&Path>,
+    session_id: &str,
+) -> Option<(String, Option<String>)> {
+    active_pi_selection_with_mtime_in(root, session_id).map(|(m, e, _)| (m, e))
+}
+
+pub(crate) fn active_pi_selection_with_mtime(
+    session_id: &str,
+) -> Option<(String, Option<String>, Option<f64>)> {
+    active_pi_selection_with_mtime_in(None, session_id)
 }
 
 /// Resolves the active Pi model selection for an exact claim instance ID or canonical session ID.
@@ -817,7 +921,7 @@ fn active_pi_selection_in(
 /// malformed claims return `None`. The first tuple item is a validated
 /// `provider/model` pair and the second is the optional thinking level.
 pub fn active_pi_selection(session_id: &str) -> Option<(String, Option<String>)> {
-    active_pi_selection_in(None, session_id)
+    active_pi_selection_with_mtime(session_id).map(|(m, e, _)| (m, e))
 }
 
 /// Generates an RFC 4122 UUIDv4 whose leading 8 hex chars match `short_ident` when it is
@@ -1514,6 +1618,52 @@ mod tests {
         claim.model_provider = None;
         write_pi_claim_fixture(&root, &claim);
         assert_eq!(active_pi_selection_in(Some(&root), "inst-model"), None);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pi_owner_lock_resolves_live_pid_and_ignores_dead_pid() {
+        let root = std::env::temp_dir().join(format!(
+            "corral-pi-owner-test-{}-{}",
+            std::process::id(),
+            generate_hex(4)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let sess_file = root.join("2026-12-26T17-01-23-505Z_55698006.jsonl");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            &sess_file, "{}
+",
+        )
+        .unwrap();
+        let sess_str = sess_file.to_string_lossy().to_string();
+
+        let lock_path = pi_owner_lock_path(&sess_str, Some(&root));
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+
+        // Live PID (current test process) must be returned.
+        let live_payload = serde_json::json!({
+            "protocolVersion": 1,
+            "canonicalSessionFile": sess_str,
+            "instanceId": "fc0a3356776a",
+            "pid": std::process::id(),
+            "tmuxSocket": "/private/tmp/tmux-501/corral-keepalive"
+        });
+        fs::write(&lock_path, live_payload.to_string()).unwrap();
+        let owner = read_live_pi_owner_lock(&sess_str, Some(&root)).expect("live owner");
+        assert_eq!(owner.pid, Some(std::process::id()));
+        assert_eq!(owner.instance_id, "fc0a3356776a");
+
+        // Dead PID must be ignored.
+        let dead_payload = serde_json::json!({
+            "protocolVersion": 1,
+            "canonicalSessionFile": sess_str,
+            "instanceId": "fc0a3356776a",
+            "pid": 999_999_999u32
+        });
+        fs::write(&lock_path, dead_payload.to_string()).unwrap();
+        assert!(read_live_pi_owner_lock(&sess_str, Some(&root)).is_none());
 
         let _ = fs::remove_dir_all(root);
     }

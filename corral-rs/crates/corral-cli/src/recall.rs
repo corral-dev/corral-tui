@@ -193,7 +193,7 @@ pub fn cmd_recall(
             print_json(&env, compact);
         }
         OutFmt::Tsv => {
-            println!("rank\tscore\treasons\tsession_key\ttitle\tsnippet\tnext_command");
+            println!("rank\tscore\treasons\tsession_key\ttitle\tsnippet\tnext_command\tlink");
             for (idx, h) in resp.hits.iter().enumerate() {
                 let snippet = h
                     .top_chunks
@@ -201,14 +201,15 @@ pub fn cmd_recall(
                     .map(|c| c.snippet.as_str())
                     .unwrap_or("");
                 println!(
-                    "{}\t{:.4}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}",
                     idx + 1,
                     h.score,
                     h.match_reasons.join(","),
                     tsv_cell(&h.session_key),
                     tsv_cell(&truncate_chars(&h.title, 70)),
                     tsv_cell(&truncate_chars(snippet, 120)),
-                    tsv_cell(&h.next_command)
+                    tsv_cell(&h.next_command),
+                    tsv_cell(&h.link),
                 );
             }
         }
@@ -248,6 +249,9 @@ pub fn cmd_recall(
                             tag,
                             truncate_chars(&ch.snippet, 180)
                         );
+                    }
+                    if !h.link.is_empty() {
+                        println!("   link: {}", h.link);
                     }
                     println!("   next: {}", h.next_command);
                 }

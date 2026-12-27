@@ -362,3 +362,200 @@ fn cursor_working_tool_and_idle_assistant_reply() {
     drop(conn);
     let _ = std::fs::remove_file(db_path);
 }
+
+fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_field_varint(field: u64, v: u64, out: &mut Vec<u8>) {
+    pb_varint(field << 3, out);
+    pb_varint(v, out);
+}
+
+fn pb_field_bytes(field: u64, payload: &[u8], out: &mut Vec<u8>) {
+    pb_varint((field << 3) | 2, out);
+    pb_varint(payload.len() as u64, out);
+    out.extend_from_slice(payload);
+}
+
+#[test]
+fn antigravity_leaked_not_fully_idle_settles_idle_while_real_bg_task_stays_working() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("corral-sig-ag-nfi-{nanos}"));
+    let cid = "04e17e26-308d-47da-8634-327318f9de9e";
+    let logs = root.join("brain").join(cid).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let transcript = logs.join("transcript_full.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            "{\"step_index\":413,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-26T06:16:41Z\",\"content\":\"<USER_REQUEST>\\n/repomem-sync\\n</USER_REQUEST>\"}\n",
+            "{\"step_index\":442,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-26T06:18:33Z\",\"content\":\"Synced.\"}\n"
+        ),
+    )
+    .unwrap();
+
+    // Real bg task: field 21 (not_fully_idle)=1, field 26 (has_activity)=1, field 29 (bg_count)=1
+    let mut raw_bg = Vec::new();
+    pb_field_bytes(1, b"Investigate SQL approval", &mut raw_bg);
+    pb_field_varint(5, 1, &mut raw_bg);
+    pb_field_varint(21, 1, &mut raw_bg);
+    pb_field_varint(26, 1, &mut raw_bg);
+    pb_field_varint(29, 1, &mut raw_bg);
+
+    // Leaked not_fully_idle: field 21=1, field 26=1, zero bg/children/subagents/waiting
+    let mut raw_leaked = Vec::new();
+    pb_field_bytes(1, b"Investigate SQL approval", &mut raw_leaked);
+    pb_field_varint(5, 1, &mut raw_leaked);
+    pb_field_varint(21, 1, &mut raw_leaked);
+    pb_field_varint(26, 1, &mut raw_leaked);
+
+    // Active subagent: field 30=1
+    let mut raw_subagent = raw_leaked.clone();
+    pb_field_varint(30, 1, &mut raw_subagent);
+
+    let db_path = root.join("conversation_summaries.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            step_count INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT '',
+            not_fully_idle INTEGER NOT NULL DEFAULT 0,
+            killed INTEGER NOT NULL DEFAULT 0,
+            last_modified_time TEXT NOT NULL DEFAULT '',
+            has_waiting_steps INTEGER NOT NULL DEFAULT 0,
+            raw_summary BLOB
+         );",
+    )
+    .unwrap();
+
+    // 1) Control: genuine background_task_count = 1 MUST stay working (background_only = true).
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, 443, 'CASCADE_RUN_STATUS_IDLE', 1, 0, '2026-12-26 06:18:43.106488+00:00', 0, ?2)",
+        rusqlite::params![cid, &raw_bg],
+    )
+    .unwrap();
+    let s = stub_session("antigravity", cid, &transcript, true);
+    let sig_bg = evidence_cache_sig(&s).unwrap();
+    let ev_bg = inspect_antigravity(&s);
+    assert_eq!(ev_bg.phase, "working");
+    assert!(ev_bg.background_only);
+
+    // 2) Leaked not_fully_idle = 1 with zero concrete activity MUST invalidate cache sig and settle idle.
+    conn.execute(
+        "UPDATE conversation_summaries SET raw_summary = ?1 WHERE conversation_id = ?2",
+        rusqlite::params![&raw_leaked, cid],
+    )
+    .unwrap();
+    let sig_leaked = evidence_cache_sig(&s).unwrap();
+    assert_ne!(
+        sig_bg, sig_leaked,
+        "evidence cache signature must change when background_task_count flips 1 -> 0"
+    );
+    let ev_leaked = inspect_antigravity(&s);
+    assert_eq!(ev_leaked.phase, "idle");
+    assert!(!ev_leaked.background_only);
+
+    // 3) Active subagent (field 30 = 1) keeps working.
+    conn.execute(
+        "UPDATE conversation_summaries SET raw_summary = ?1 WHERE conversation_id = ?2",
+        rusqlite::params![&raw_subagent, cid],
+    )
+    .unwrap();
+    let ev_sub = inspect_antigravity(&s);
+    assert_eq!(ev_sub.phase, "working");
+    assert!(ev_sub.background_only);
+
+    // 4) SQL has_waiting_steps = 1 keeps working even with leaked raw_summary.
+    conn.execute(
+        "UPDATE conversation_summaries SET has_waiting_steps = 1, raw_summary = ?1 WHERE conversation_id = ?2",
+        rusqlite::params![&raw_leaked, cid],
+    )
+    .unwrap();
+    let ev_wait = inspect_antigravity(&s);
+    assert_eq!(ev_wait.phase, "working");
+
+    // 5) Legacy NULL raw_summary conservatively keeps working.
+    conn.execute(
+        "UPDATE conversation_summaries SET has_waiting_steps = 0, raw_summary = NULL WHERE conversation_id = ?1",
+        [cid],
+    )
+    .unwrap();
+    let ev_legacy = inspect_antigravity(&s);
+    assert_eq!(ev_legacy.phase, "working");
+
+    drop(conn);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn antigravity_canceled_bg_task_in_companion_db_clears_pending_async_and_working() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("corral-sig-ag-bgdb-{nanos}"));
+    let cid = "379c013c-cc0c-4058-a430-184cd000efe1";
+    let logs = root.join("brain").join(cid).join(".system_generated/logs");
+    let convs = root.join("conversations");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::create_dir_all(&convs).unwrap();
+
+    let transcript = logs.join("transcript_full.jsonl");
+    std::fs::write(
+        &transcript,
+        format!(
+            concat!(
+                "{{\"step_index\":249,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-26T05:53:05Z\",\"content\":\"<USER_REQUEST>\\nbuild ios\\n</USER_REQUEST>\"}}\n",
+                "{{\"step_index\":250,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-26T05:53:10Z\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"xcodebuild\"}}}}]}}\n",
+                "{{\"step_index\":251,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"RUNNING\",\"created_at\":\"2026-12-26T05:53:17Z\",\"content\":\"Created At: 2026-12-26T13:53:17+08:00\\nTool is running as a background task with task id: {cid}/task-251\"}}\n",
+                "{{\"step_index\":252,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-26T05:53:28Z\",\"content\":\"Building IPA now.\"}}\n"
+            ),
+            cid = cid
+        ),
+    )
+    .unwrap();
+
+    let cdb = Connection::open(convs.join(format!("{cid}.db"))).unwrap();
+    cdb.execute_batch(
+        "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB);
+         INSERT INTO steps VALUES (251, 132, 2, X''), (252, 15, 3, X'');",
+    )
+    .unwrap();
+
+    let s = stub_session("antigravity", cid, &transcript, true);
+    assert!(antigravity_pending_async(&s).contains(&format!("{cid}/task-251")));
+    let ev_running = inspect_antigravity(&s);
+    assert_eq!(ev_running.phase, "working");
+    assert!(ev_running.background_only);
+
+    // Companion DB cancels step 251 (status = 6) with NO new JSONL SYSTEM_MESSAGE:
+    // both antigravity_pending_async and inspect_antigravity must immediately settle idle.
+    cdb.execute("UPDATE steps SET status = 6 WHERE idx = 251", [])
+        .unwrap();
+    assert!(antigravity_pending_async(&s).is_empty());
+    let ev_canceled = inspect_antigravity(&s);
+    assert_eq!(ev_canceled.phase, "idle");
+    assert!(!ev_canceled.background_only);
+    assert_eq!(
+        ev_canceled.activity_token,
+        make_token("antigravity", "done", "252")
+    );
+
+    drop(cdb);
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -1,5 +1,7 @@
 use super::*;
-use seshkit_core::parsers::antigravity::{merge_turn_errors, AntigravityTurnTracker};
+use seshkit_core::parsers::antigravity::{
+    decode_raw_summary_activity, merge_turn_errors, AntigravityTurnTracker, SummaryActivityDetail,
+};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -34,6 +36,7 @@ pub(super) struct AntigravitySummaryRow {
     pub(super) killed: bool,
     pub(super) last_modified_time: Option<Value>,
     pub(super) step_count: Option<i64>,
+    pub(super) activity_detail: SummaryActivityDetail,
 }
 
 pub(super) type AntigravitySummaryCacheMap =
@@ -65,6 +68,53 @@ pub(super) fn load_antigravity_summary_map(
     let mut map = HashMap::new();
     if let Some(conn) = open_sqlite_ro(&db, false) {
         if let Ok(mut stmt) = conn.prepare(
+            "SELECT conversation_id, status, not_fully_idle, killed, last_modified_time, step_count, has_waiting_steps, raw_summary \
+             FROM conversation_summaries",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                let cid: String = r.get(0)?;
+                let lmt = r
+                    .get::<_, Option<String>>(4)
+                    .ok()
+                    .flatten()
+                    .map(Value::String)
+                    .or_else(|| {
+                        r.get::<_, Option<f64>>(4)
+                            .ok()
+                            .flatten()
+                            .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
+                    });
+                let step_count = r.get::<_, Option<i64>>(5).ok().flatten();
+                let has_waiting = r.get::<_, Option<i64>>(6).ok().flatten().unwrap_or(0) != 0;
+                let raw_summary = r.get::<_, Option<Vec<u8>>>(7).ok().flatten();
+                let mut activity_detail = raw_summary
+                    .as_deref()
+                    .and_then(decode_raw_summary_activity)
+                    .unwrap_or_default();
+                if has_waiting {
+                    activity_detail.has_waiting_steps = true;
+                }
+                Ok((
+                    cid,
+                    AntigravitySummaryRow {
+                        status: r
+                            .get::<_, Option<String>>(1)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                        not_fully_idle: r.get::<_, i64>(2).unwrap_or(0) != 0,
+                        killed: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                        last_modified_time: lmt,
+                        step_count,
+                        activity_detail,
+                    },
+                ))
+            }) {
+                for (cid, row) in rows.flatten() {
+                    map.insert(cid, row);
+                }
+            }
+        } else if let Ok(mut stmt) = conn.prepare(
             "SELECT conversation_id, status, not_fully_idle, killed, last_modified_time, step_count \
              FROM conversation_summaries",
         ) {
@@ -94,6 +144,7 @@ pub(super) fn load_antigravity_summary_map(
                         killed: r.get::<_, i64>(3).unwrap_or(0) != 0,
                         last_modified_time: lmt,
                         step_count,
+                        activity_detail: SummaryActivityDetail::default(),
                     },
                 ))
             }) {
@@ -130,6 +181,7 @@ pub(super) fn load_antigravity_summary_map(
                         killed: r.get::<_, i64>(3).unwrap_or(0) != 0,
                         last_modified_time: lmt,
                         step_count: None,
+                        activity_detail: SummaryActivityDetail::default(),
                     },
                 ))
             }) {
@@ -189,6 +241,7 @@ pub fn antigravity_pending_async(session: &SnapshotSession) -> HashSet<String> {
     for (idx, entry) in merge_turn_errors(path, raw_entries.into_iter()).enumerate() {
         tracker.observe(&entry, idx + 1);
     }
+    tracker.reconcile_pending_async_with_db(path);
     if let Some(proc_start) = effective_process_start_secs(session) {
         tracker.prune_async_before(proc_start - PROCESS_BIRTH_SLACK_SECS);
     }
@@ -226,9 +279,13 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
     let mut last_entry: Option<&Value> = None;
     let mut last_user_was_compact = false;
     let mut tail_compact_checkpoint = false;
+    let mut working_only_due_to_async = false;
+    let mut tail_done_token: Option<String> = None;
 
     for (idx, entry) in entries.iter().enumerate() {
         last_entry = Some(entry);
+        working_only_due_to_async = false;
+        tail_done_token = None;
         tracker.observe(entry, idx + 1);
         let etype = entry.get("type").and_then(Value::as_str).unwrap_or("");
         let status = entry
@@ -307,6 +364,20 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
                     }
                 } else if has_real_async {
                     phase = "working";
+                    if status == "DONE" {
+                        working_only_due_to_async = true;
+                        tail_done_token = native
+                            .as_deref()
+                            .and_then(|n| make_token("antigravity", "done", n));
+                    } else if matches!(
+                        status.as_str(),
+                        "ERROR" | "INVALID" | "CANCELED" | "CANCELLED"
+                    ) {
+                        working_only_due_to_async = true;
+                        tail_done_token = native
+                            .as_deref()
+                            .and_then(|n| make_token("antigravity", "error", n));
+                    }
                     if let Some(tok) = native
                         .as_deref()
                         .and_then(|n| make_token("antigravity", "async_pending", n))
@@ -382,6 +453,8 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
                 tail_compact_checkpoint = true;
                 if !tracker.has_real_pending_async_since(proc_birth_cutoff) {
                     phase = "idle";
+                } else {
+                    working_only_due_to_async = true;
                 }
             } else {
                 tail_compact_checkpoint = false;
@@ -401,10 +474,17 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
         }
     }
 
+    tracker.reconcile_pending_async_with_db(path);
     if let Some(cutoff) = proc_birth_cutoff {
         tracker.prune_async_before(cutoff);
     }
     let has_pending_async = tracker.has_real_pending_async();
+    if working_only_due_to_async && !has_pending_async {
+        phase = "idle";
+        if let Some(tok) = tail_done_token {
+            activity_token = Some(tok);
+        }
+    }
     let tail_ended = tail_compact_checkpoint
         || last_entry.is_some_and(|e| {
             let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
@@ -470,7 +550,7 @@ pub fn inspect_antigravity(session: &SnapshotSession) -> AttentionEvidence {
                 activity_token = make_token("antigravity", "db_running", &db_native);
             }
         } else if row.status == "CASCADE_RUN_STATUS_IDLE" {
-            if row.not_fully_idle {
+            if row.not_fully_idle && row.activity_detail.corroborates_not_fully_idle() {
                 phase = "working";
                 background_only = tail_ended;
                 if activity_token.is_none() {

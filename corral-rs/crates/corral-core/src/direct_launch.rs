@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 
-use crate::control::build_create_argv;
+use crate::custom_runtimes::{plan_runtime_create, resolve_runtime_target};
 use crate::identity::hosted_identity_bindings;
 use crate::paths::KEEPALIVE_SOCKET;
 
@@ -33,18 +33,25 @@ pub fn canonical_direct_runtime(alias: &str) -> Option<&'static str> {
 }
 
 pub fn direct_launch_help_text(alias: &str) -> Option<String> {
-    let canonical = canonical_direct_runtime(alias)?;
-    let display = match canonical {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "opencode" => "OpenCode",
-        "cursor" => "Cursor",
-        "pi" => "Pi",
-        "antigravity" => "Antigravity",
-        _ => canonical,
-    };
-    Some(format!(
-        "Launch a {display} session directly via Corral.\n\n\
+    direct_launch_help_text_with_config(alias, None)
+}
+
+pub fn direct_launch_help_text_with_config(
+    alias: &str,
+    config_path: Option<&Path>,
+) -> Option<String> {
+    if let Some(canonical) = canonical_direct_runtime(alias) {
+        let display = match canonical {
+            "claude" => "Claude Code",
+            "codex" => "Codex",
+            "opencode" => "OpenCode",
+            "cursor" => "Cursor",
+            "pi" => "Pi",
+            "antigravity" => "Antigravity",
+            _ => canonical,
+        };
+        return Some(format!(
+            "Launch a {display} session directly via Corral.\n\n\
 Usage: corral {alias} [OPTIONS] [--] [ARGS...]\n\n\
 Options:\n\
   --no-keepalive    Run directly in the current terminal without a tmux keepalive session\n\
@@ -54,6 +61,38 @@ Options:\n\
   -h, --help        Print this help message\n\n\
 An optional `--` separates Corral options from `{canonical}` arguments (consumed by Corral).\n\
 Any remaining arguments are forwarded verbatim to the `{canonical}` runtime."
+        ));
+    }
+    let custom = crate::custom_runtimes::find_custom_runtime(config_path, alias)
+        .ok()
+        .flatten()?;
+    let effort_line = custom
+        .effort
+        .as_deref()
+        .map(|e| format!("  effort      : {e}\n"))
+        .unwrap_or_default();
+    let args_line = if custom.extra_args.is_empty() {
+        String::new()
+    } else {
+        format!("  extra_args  : {}\n", custom.extra_args.join(" "))
+    };
+    let label = custom.display_name();
+    Some(format!(
+        "Launch custom runtime `{}` ({label}) via Corral.\n\n\
+Preset:\n\
+  base_runtime: {}\n\
+  model       : {}\n\
+{effort_line}{args_line}\n\
+Usage: corral {} [OPTIONS] [--] [ARGS...]\n\n\
+Options:\n\
+  --no-keepalive    Run directly in the current terminal without a tmux keepalive session\n\
+  --cwd <DIR>       Working directory for the session (defaults to current directory)\n\
+  --project <NAME>  Fuzzy-match a project directory from recent starts or ~/Codes\n\
+  --dry-run         Print the resolved launch command and identity bindings without executing\n\
+  -h, --help        Print this help message\n\n\
+An optional `--` separates Corral options from `{}` arguments (consumed by Corral).\n\
+Passing `--model`/`--effort`/`--thinking` after `--` overrides the preset value.",
+        custom.id, custom.base_runtime, custom.model, custom.id, custom.base_runtime
     ))
 }
 
@@ -61,6 +100,9 @@ Any remaining arguments are forwarded verbatim to the `{canonical}` runtime."
 pub struct DirectLaunchPlan {
     pub alias: String,
     pub runtime: String,
+    pub custom_runtime: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub cwd: PathBuf,
     pub ident: String,
     pub keepalive_name: String,
@@ -214,12 +256,18 @@ pub fn plan_direct_launch(
     raw_args: &[String],
     default_cwd: &Path,
 ) -> Result<(DirectLaunchPlan, bool)> {
-    let Some(runtime) = canonical_direct_runtime(alias) else {
-        bail!(
-            "unsupported direct-launch runtime '{alias}' (supported: {})",
-            DIRECT_LAUNCH_SUBCOMMANDS.join(", ")
-        );
-    };
+    plan_direct_launch_with_config(alias, raw_args, default_cwd, None)
+}
+
+pub fn plan_direct_launch_with_config(
+    alias: &str,
+    raw_args: &[String],
+    default_cwd: &Path,
+    config_path: Option<&Path>,
+) -> Result<(DirectLaunchPlan, bool)> {
+    let resolved = resolve_runtime_target(config_path, alias)?;
+    let runtime = resolved.base_runtime.as_str();
+    let is_custom = resolved.custom.is_some();
 
     let mut use_keepalive = !crate::paths::corral_env_disabled("KEEPALIVE");
     let mut dry_run = false;
@@ -270,7 +318,7 @@ pub fn plan_direct_launch(
         && passthrough.len() == 1
         && !passthrough[0].starts_with('-')
         && !passthrough[0].contains(' ')
-        && !is_runtime_subcommand(runtime, &passthrough[0])
+        && (is_custom || !is_runtime_subcommand(runtime, &passthrough[0]))
     {
         let candidates = collect_candidate_projects();
         if let Some(matched) = resolve_project_query_in(&passthrough[0], &candidates) {
@@ -286,25 +334,29 @@ pub fn plan_direct_launch(
     };
     let cwd_str = cwd_abs.to_string_lossy().to_string();
 
-    let is_subcommand = passthrough
-        .first()
-        .is_some_and(|first| is_runtime_subcommand(runtime, first));
+    let is_subcommand = !is_custom
+        && passthrough
+            .first()
+            .is_some_and(|first| is_runtime_subcommand(runtime, first));
     if is_subcommand {
         use_keepalive = false;
     }
-    let base_argv = if is_subcommand {
+    let (base_argv, custom_runtime, model, effort) = if is_subcommand {
         let bin = match runtime {
             "antigravity" => "agy",
             other => other,
         };
         let mut v = vec![bin.to_string()];
         v.extend(passthrough);
-        v
+        (v, None, None, None)
     } else {
-        let mut v = build_create_argv(runtime, &cwd_str)
-            .with_context(|| format!("runtime '{runtime}' is not available on PATH"))?;
-        v.extend(passthrough);
-        v
+        let planned = plan_runtime_create(config_path, alias, &cwd_str, None, None, &passthrough)?;
+        (
+            planned.argv,
+            planned.custom_runtime,
+            planned.model,
+            planned.effort,
+        )
     };
 
     let ident = new_short_ident();
@@ -319,6 +371,9 @@ pub fn plan_direct_launch(
         DirectLaunchPlan {
             alias: alias.to_string(),
             runtime: runtime.to_string(),
+            custom_runtime,
+            model,
+            effort,
             cwd: cwd_abs,
             ident,
             keepalive_name,
@@ -352,18 +407,27 @@ pub fn dispatch_direct_launch_with_prepare(
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let (plan, dry_run) = plan_direct_launch(alias, args, &cwd)?;
     if dry_run {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "alias": plan.alias,
-                "runtime": plan.runtime,
-                "cwd": plan.cwd,
-                "keepalive_name": plan.keepalive_name,
-                "use_keepalive": plan.use_keepalive,
-                "argv": plan.argv,
-                "tmux_env": plan.tmux_env,
-            }))?
-        );
+        let mut obj = serde_json::json!({
+            "alias": plan.alias,
+            "runtime": plan.runtime,
+            "cwd": plan.cwd,
+            "keepalive_name": plan.keepalive_name,
+            "use_keepalive": plan.use_keepalive,
+            "argv": plan.argv,
+            "tmux_env": plan.tmux_env,
+        });
+        if let Some(map) = obj.as_object_mut() {
+            if let Some(ref c) = plan.custom_runtime {
+                map.insert("custom_runtime".into(), serde_json::json!(c));
+            }
+            if let Some(ref m) = plan.model {
+                map.insert("model".into(), serde_json::json!(m));
+            }
+            if let Some(ref e) = plan.effort {
+                map.insert("effort".into(), serde_json::json!(e));
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&obj)?);
         return Ok(0);
     }
 
@@ -583,5 +647,31 @@ mod tests {
             tail,
             &["--dry-run", "--cwd", "/runtime-cwd", "--", "-prompt"]
         );
+    }
+
+    #[test]
+    fn direct_launch_builtin_ignores_remembered_runtime_defaults() {
+        let cwd = std::env::temp_dir();
+        let cfg = cwd.join(format!("corral-dl-no-default-{}.json", std::process::id()));
+        let _ = std::fs::write(&cfg, "{\"schema_version\": 1, \"runtimes\": []}");
+        for alias in ["agy", "claude", "codex", "pi", "cursor", "opencode"] {
+            let Ok((plan, _)) = plan_direct_launch_with_config(alias, &[], &cwd, Some(&cfg)) else {
+                continue;
+            };
+            assert_eq!(
+                plan.model, None,
+                "{alias}: CLI direct launch must not inject remembered default model"
+            );
+            assert_eq!(
+                plan.effort, None,
+                "{alias}: CLI direct launch must not inject remembered default effort"
+            );
+            assert!(
+                !plan.argv.iter().any(|a| a == "--model" || a == "-m"),
+                "{alias}: CLI direct launch argv must not inject --model/-m: {:?}",
+                plan.argv
+            );
+        }
+        let _ = std::fs::remove_file(&cfg);
     }
 }

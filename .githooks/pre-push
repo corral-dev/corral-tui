@@ -5,6 +5,15 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
+# Hooks inherit repository-local GIT_* variables (e.g. GIT_DIR) from the push
+# invocation; clear them so temporary fixture repos cannot mutate the linked
+# worktree HEAD or parent config.
+while IFS= read -r git_env_var; do
+  if [ -n "$git_env_var" ]; then
+    unset "$git_env_var"
+  fi
+done < <(git rev-parse --local-env-vars)
+
 if [ "${CORRAL_SKIP_PUSH_GATE:-0}" = "1" ]; then
   echo "==> 跳过推送门禁（CORRAL_SKIP_PUSH_GATE=1）"
   exit 0

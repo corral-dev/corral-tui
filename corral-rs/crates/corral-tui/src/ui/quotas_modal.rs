@@ -17,6 +17,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, BorderType, Borders, Clear};
 use ratatui::Frame;
+use std::collections::HashMap;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug)]
@@ -247,24 +248,49 @@ fn format_updated_label(
     }
 }
 
-// Subswap status v1 omits pool semantics. Only Cursor declares parallel product pools.
+fn window_exhausted(q: &QuotaWindow, snapshot: &SubswapSnapshot) -> bool {
+    q.limit > 0.0
+        && matches!(
+            q.severity(snapshot.warn_pct, snapshot.exhausted_pct),
+            QuotaSeverity::Exhausted
+        )
+}
+
+fn pool_exhausted(windows: &[&QuotaWindow], snapshot: &SubswapSnapshot) -> bool {
+    windows
+        .iter()
+        .filter(|q| q.window != "reset_credits")
+        .any(|q| window_exhausted(q, snapshot))
+}
+
+/// Aligns with `SubswapQuotaCore` (`AccountSnapshot.isQuotaUnavailable`) and daemon push rules:
+/// - Cursor pools are parallel (exhausted only when every gating window is exhausted).
+/// - Multi-named-pool providers (e.g. Antigravity `Gemini` vs `Claude/GPT`) stack serially within
+///   each pool and run in parallel across pools (account is exhausted only when every pool is).
+/// - Single-pool providers (Claude / Codex / OpenCode / etc.) stack serially across all windows.
 fn account_exhausted(provider: &str, windows: &[QuotaWindow], snapshot: &SubswapSnapshot) -> bool {
-    let parallel = provider == "cursor"
-        && windows
-            .iter()
-            .any(|q| matches!(q.window.as_str(), "first_party_models" | "credits" | "api"));
-    let exhausted = |q: &QuotaWindow| {
-        q.limit > 0.0
-            && matches!(
-                q.severity(snapshot.warn_pct, snapshot.exhausted_pct),
-                QuotaSeverity::Exhausted
-            )
-    };
-    let mut gates = windows.iter().filter(|q| q.window != "reset_credits");
-    if parallel {
-        gates.all(exhausted)
+    let gating: Vec<&QuotaWindow> = windows
+        .iter()
+        .filter(|q| q.window != "reset_credits")
+        .collect();
+    if gating.is_empty() {
+        return false;
+    }
+    if provider == "cursor" {
+        return gating.iter().all(|q| window_exhausted(q, snapshot));
+    }
+    let mut pools: HashMap<String, Vec<&QuotaWindow>> = HashMap::new();
+    for q in &gating {
+        pools
+            .entry(q.pool_key().unwrap_or_default())
+            .or_default()
+            .push(*q);
+    }
+    let named_parallel = pools.keys().filter(|k| !k.is_empty()).count() >= 2;
+    if named_parallel {
+        pools.values().all(|group| pool_exhausted(group, snapshot))
     } else {
-        gates.any(exhausted)
+        gating.iter().any(|q| window_exhausted(q, snapshot))
     }
 }
 
@@ -304,6 +330,118 @@ fn subswap_quotas_account_exhaustion_and_meter_colors() {
     assert!(account_exhausted("cursor", &windows, &snapshot));
     windows[1].status = "unknown".into();
     assert!(!account_exhausted("cursor", &windows, &snapshot));
+    assert!(!account_exhausted("cursor", &[], &snapshot));
+}
+
+#[test]
+fn subswap_quotas_multi_pool_antigravity_only_dims_exhausted_pool() {
+    let mut snapshot = crate::infra::quotas::demo_quotas_snapshot();
+    // Mirror real Antigravity account: Gemini available (85% / 27%), Claude/GPT 7d exhausted (100% / 0%).
+    let agy = &mut snapshot.accounts[0];
+    assert_eq!(agy.provider, "antigravity");
+    agy.quotas[0].used = 15.0; // gemini_5h -> 85% ok
+    agy.quotas[0].status = "ok".into();
+    agy.quotas[1].used = 73.0; // gemini_7d -> 27% ok
+    agy.quotas[1].status = "ok".into();
+    agy.quotas[2].used = 0.0; // claude_5h -> 100% ok
+    agy.quotas[2].status = "ok".into();
+    agy.quotas[3].used = 100.0; // claude_7d -> 0% exhausted
+    agy.quotas[3].status = "exhausted".into();
+
+    assert!(
+        !account_exhausted(
+            &snapshot.accounts[0].provider,
+            &snapshot.accounts[0].quotas,
+            &snapshot
+        ),
+        "Antigravity with available Gemini pool must not be treated as account-wide exhausted"
+    );
+
+    let rows = build_ledger_rows(crate::core::i18n::UiLang::Zh, &snapshot, Utc::now());
+    let agy_meters: Vec<(&str, bool, QuotaSeverity)> = rows
+        .iter()
+        .filter_map(|row| match row {
+            LedgerRow::MeterRow {
+                pct_str,
+                unavailable,
+                severity,
+                ..
+            } => Some((pct_str.as_str(), *unavailable, *severity)),
+            _ => None,
+        })
+        .take(4)
+        .collect();
+    assert_eq!(
+        agy_meters,
+        vec![
+            ("85%", false, QuotaSeverity::Ok),
+            ("27%", false, QuotaSeverity::Ok),
+            ("100%", true, QuotaSeverity::Ok),
+            ("0%", true, QuotaSeverity::Exhausted),
+        ]
+    );
+
+    // Render Gemini 85% and Claude/GPT 100% in both themes to verify actual cell foreground colors.
+    let area = Rect::new(0, 0, 96, 1);
+    let grid = QuotaGrid::compute(area);
+    let meter_rows: Vec<&LedgerRow> = rows
+        .iter()
+        .filter(|r| matches!(r, LedgerRow::MeterRow { .. }))
+        .take(4)
+        .collect();
+    for pal in [Palette::dark(), Palette::light()] {
+        let mut buf_gemini = Buffer::empty(area);
+        draw_ledger_row(
+            &mut buf_gemini,
+            0,
+            area,
+            &grid,
+            meter_rows[0],
+            &pal,
+            pal.surface,
+        );
+        assert_eq!(
+            buf_gemini[(grid.bar_x, 0)].fg,
+            pal.success,
+            "Available Gemini 5h gauge must stay green"
+        );
+
+        let mut buf_claude = Buffer::empty(area);
+        draw_ledger_row(
+            &mut buf_claude,
+            0,
+            area,
+            &grid,
+            meter_rows[2],
+            &pal,
+            pal.surface,
+        );
+        assert_eq!(
+            buf_claude[(grid.bar_x, 0)].fg,
+            pal.muted,
+            "Blocked Claude/GPT 5h gauge must be muted when its 7d window is exhausted"
+        );
+    }
+
+    // When BOTH pools are exhausted, the whole account becomes unavailable and every row dims.
+    snapshot.accounts[0].quotas[1].used = 100.0;
+    snapshot.accounts[0].quotas[1].status = "exhausted".into();
+    assert!(account_exhausted(
+        &snapshot.accounts[0].provider,
+        &snapshot.accounts[0].quotas,
+        &snapshot
+    ));
+    let rows_all_exhausted =
+        build_ledger_rows(crate::core::i18n::UiLang::Zh, &snapshot, Utc::now());
+    let all_unavailable: Vec<bool> = rows_all_exhausted
+        .iter()
+        .filter_map(|row| match row {
+            LedgerRow::MeterRow { unavailable, .. } => Some(*unavailable),
+            _ => None,
+        })
+        .take(4)
+        .collect();
+    assert_eq!(all_unavailable, vec![true, true, true, true]);
 }
 
 fn meter_row_from_window(
@@ -340,11 +478,10 @@ fn meter_row_from_window(
 }
 
 fn build_ledger_rows(
-    app: &AppState,
+    lang: crate::core::i18n::UiLang,
     snapshot: &SubswapSnapshot,
     now: DateTime<Utc>,
 ) -> Vec<LedgerRow> {
-    let lang = app.lang;
     let providers = snapshot.visible_providers();
     if providers.is_empty() {
         return vec![
@@ -428,7 +565,7 @@ fn build_ledger_rows(
                 continue;
             }
 
-            let unavailable = account_exhausted(&acct.provider, &acct.quotas, snapshot);
+            let acct_unavailable = account_exhausted(&acct.provider, &acct.quotas, snapshot);
             let mut pool_order: Vec<Option<String>> = Vec::new();
             for q in &acct.quotas {
                 let pk = q.pool_key();
@@ -447,7 +584,7 @@ fn build_ledger_rows(
                     };
                     rows.push(meter_row_from_window(
                         acct.active,
-                        unavailable,
+                        acct_unavailable,
                         left,
                         q,
                         snapshot.warn_pct,
@@ -469,6 +606,8 @@ fn build_ledger_rows(
                         .iter()
                         .filter(|q| &q.pool_key() == pool_key)
                         .collect();
+                    let row_unavailable = acct_unavailable
+                        || (pool_key.is_some() && pool_exhausted(&pool_windows, snapshot));
                     for (w_idx, q) in pool_windows.iter().enumerate() {
                         let left = if w_idx == 0 {
                             let name = q
@@ -482,7 +621,7 @@ fn build_ledger_rows(
                         };
                         rows.push(meter_row_from_window(
                             acct.active,
-                            unavailable,
+                            row_unavailable,
                             left,
                             q,
                             snapshot.warn_pct,
@@ -505,7 +644,7 @@ fn build_state_rows(
     let lang = app.lang;
     if let Some(ref snap) = app.quotas_snapshot {
         let has_accounts = !snap.visible_providers().is_empty();
-        return (build_ledger_rows(app, snap, now), has_accounts);
+        return (build_ledger_rows(lang, snap, now), has_accounts);
     }
     if app.quotas_loading {
         let mut skel = Vec::new();

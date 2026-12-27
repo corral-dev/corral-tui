@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { DagCanvas, type PositionedNode } from '@caozc/grove-dag-canvas';
   import { DEMO_SNAPSHOT, postBridgeAction } from './bridge';
+  import DeliverableView from './DeliverableView.svelte';
   import type { E2eCase, NodeStatus, PlanNode, PlanSnapshot } from './types';
 
   let snapshot = $state<PlanSnapshot>(DEMO_SNAPSHOT);
@@ -34,8 +35,34 @@
     snapshot.e2e_cases.filter((c) => c.passes).length,
   );
   const isRunning = $derived(snapshot.summary.status === 'running');
+  const hasWaitingReview = $derived(
+    nodes.some(
+      (n) =>
+        statusOf(n.id) === 'awaiting_review' ||
+        (n.kind === 'gate' && statusOf(n.id) === 'blocked'),
+    ),
+  );
+  const hasRealBlock = $derived(
+    nodes.some(
+      (n) =>
+        statusOf(n.id) === 'failed' ||
+        (statusOf(n.id) === 'blocked' && n.kind !== 'gate'),
+    ),
+  );
+  const headerStatusClass = $derived(
+    snapshot.summary.status === 'blocked' && hasWaitingReview && !hasRealBlock
+      ? 'awaiting_review'
+      : snapshot.summary.status,
+  );
+  const headerStatusLabel = $derived(
+    headerStatusClass === 'awaiting_review'
+      ? 'awaiting review'
+      : snapshot.summary.status,
+  );
   const isWaitingGate = $derived(
-    selectedNode?.kind === 'gate' && statusOf(selectedNode.id) === 'blocked',
+    selectedNode != null &&
+      (statusOf(selectedNode.id) === 'awaiting_review' ||
+        (selectedNode.kind === 'gate' && statusOf(selectedNode.id) === 'blocked')),
   );
   const selectedSlotRecord = $derived(
     selectedNode?.session_slot
@@ -135,7 +162,7 @@
 <div class="shell" class:compact={isCompact}>
   <header class="topbar">
     <div class="title-group">
-      <span class={`status-pill status-${snapshot.summary.status}`}>{snapshot.summary.status}</span>
+      <span class={`status-pill status-${headerStatusClass}`}>{headerStatusLabel}</span>
       <h1>{snapshot.summary.title}</h1>
       <span class="meta">
         {totalPassedNodes}/{nodes.length} nodes · {totalPassedCases}/{snapshot.e2e_cases.length} E2E
@@ -172,6 +199,11 @@
             <div class="node-head">
               <span class={`dot dot-${st}`} aria-hidden="true"></span>
               <span class="role">{node.role || node.kind}</span>
+              {#if st === 'awaiting_review' || node.review_gate}
+                <span class="review-badge" class:waiting={st === 'awaiting_review'}>
+                  {st === 'awaiting_review' ? 'REVIEW NOW' : 'REVIEW'}
+                </span>
+              {/if}
               {#if ratio}
                 <span class="e2e-badge">{ratio}</span>
               {/if}
@@ -229,7 +261,7 @@
 
         {#if isWaitingGate}
           <div class="section gate-box">
-            <h3>Human Review Gate</h3>
+            <h3>Human Review Checkpoint</h3>
             <textarea
               class="gate-input"
               rows="3"
@@ -255,6 +287,13 @@
                 Request Changes
               </button>
             </div>
+          </div>
+        {/if}
+
+        {#if selectedArtifacts?.deliverable_md}
+          <div class="section deliverable-card">
+            <h3>Deliverable Report</h3>
+            <DeliverableView markdown={selectedArtifacts.deliverable_md} />
           </div>
         {/if}
 
@@ -350,11 +389,21 @@
           </div>
         {/if}
 
+        {#if selectedArtifacts?.handoff_md}
+          <details class="section fold-section">
+            <summary>Worker Handoff (Technical)</summary>
+            <pre class="diag">{selectedArtifacts.handoff_md}</pre>
+          </details>
+        {/if}
+
         {#if selectedRun?.last_error || selectedArtifacts?.audit_md}
-          <div class="section">
-            <h3>Audit / Diagnostics</h3>
+          <details
+            class="section fold-section"
+            open={statusOf(selectedNode.id) === 'blocked' || statusOf(selectedNode.id) === 'failed'}
+          >
+            <summary>Audit / Diagnostics</summary>
             <pre class="diag">{selectedArtifacts?.audit_md ?? selectedRun?.last_error}</pre>
-          </div>
+          </details>
         {/if}
       </aside>
     {/if}
@@ -447,6 +496,7 @@
     color: var(--muted);
   }
   .status-running { background: rgba(34, 197, 94, 0.14); color: #16a34a; }
+  .status-awaiting_review { background: rgba(245, 158, 11, 0.18); color: #d97706; }
   .status-completed { background: rgba(59, 130, 246, 0.14); color: #2563eb; }
   .status-blocked, .status-aborted { background: rgba(239, 68, 68, 0.14); color: #dc2626; }
 
@@ -514,6 +564,10 @@
   .node-card.st-blocked, .node-card.st-failed {
     border-color: rgba(239, 68, 68, 0.55);
   }
+  .node-card.st-awaiting_review {
+    border-color: rgba(245, 158, 11, 0.72);
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.14);
+  }
   .node-card.st-running {
     border-color: rgba(34, 197, 94, 0.65);
   }
@@ -531,6 +585,20 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .review-badge {
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--surface-muted);
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  .review-badge.waiting {
+    background: rgba(245, 158, 11, 0.18);
+    color: #d97706;
   }
   .e2e-badge {
     margin-left: auto;
@@ -550,6 +618,7 @@
     background: #94a3b8;
   }
   .dot-running, .dot-ci_gate { background: #22c55e; }
+  .dot-awaiting_review { background: #f59e0b; }
   .dot-passed { background: #2563eb; }
   .dot-failed, .dot-blocked { background: #ef4444; }
 
@@ -631,7 +700,7 @@
   }
 
   .inspector {
-    width: 340px;
+    width: 372px;
     flex-shrink: 0;
     border-left: 1px solid var(--border);
     background: var(--surface);
@@ -640,6 +709,24 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+  }
+
+  .deliverable-card {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+
+  .fold-section summary {
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    user-select: none;
+    margin-bottom: 6px;
   }
 
   .compact .inspector {

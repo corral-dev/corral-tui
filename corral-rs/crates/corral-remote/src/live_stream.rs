@@ -30,13 +30,19 @@ pub fn global_live_stream_broker() -> &'static Arc<LiveStreamBroker> {
     })
 }
 
-/// Starts the global daemon live-stream socket (`live-stream.sock`) and lazy flush lifecycle.
+/// Starts the global daemon live-stream socket (`live-stream.sock`), lazy flush
+/// lifecycle, and pre-warms default-enabled ACP runtimes (`antigravity`) in background.
 pub fn start_global_live_stream_service() {
     global_live_stream_broker().start();
+    crate::acp_chat::global_acp_chat_manager().warm_default_runtimes_in_background();
 }
 
-/// Stops the global daemon live-stream socket, flush loop, and OpenCode SSE observer cleanly.
+/// Stops the global daemon live-stream socket and flush loop.
+/// In independent persistent ACP broker mode, only disconnects the local broker
+/// client so running ACP turns and child processes survive `corral serve` restarts
+/// completely uninterrupted; in local fallback mode, shuts down in-process children.
 pub fn stop_global_live_stream_service() {
+    crate::acp_chat::global_acp_chat_manager().disconnect_or_shutdown();
     if let Some(broker) = GLOBAL_BROKER.get() {
         broker.stop();
     }

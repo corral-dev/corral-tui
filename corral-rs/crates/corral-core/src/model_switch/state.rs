@@ -4,8 +4,43 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::OverrideEntry;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+#[derive(Default)]
+struct PendingKeysCache {
+    loaded: bool,
+    stamp: Option<FileStamp>,
+    keys: HashSet<String>,
+}
 
 pub(super) fn overrides_path() -> PathBuf {
     crate::paths::config_state_dir().join("model-overrides.json")
@@ -24,17 +59,21 @@ pub(super) fn state_file_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn pending_switch_keys_cache() -> &'static Mutex<Option<HashSet<String>>> {
-    static KEYS: OnceLock<Mutex<Option<HashSet<String>>>> = OnceLock::new();
-    KEYS.get_or_init(|| Mutex::new(None))
+fn pending_switch_keys_cache() -> &'static Mutex<PendingKeysCache> {
+    static KEYS: OnceLock<Mutex<PendingKeysCache>> = OnceLock::new();
+    KEYS.get_or_init(|| Mutex::new(PendingKeysCache::default()))
 }
 
-fn ensure_pending_keys_loaded_locked(slot: &mut Option<HashSet<String>>) -> &mut HashSet<String> {
-    if slot.is_none() {
-        let map = load_overrides_from(&pending_switches_path());
-        *slot = Some(map.into_keys().collect());
+fn ensure_pending_keys_loaded_locked(slot: &mut PendingKeysCache) -> &mut HashSet<String> {
+    let path = pending_switches_path();
+    let cur_stamp = file_stamp(&path);
+    if !slot.loaded || slot.stamp != cur_stamp {
+        let map = load_overrides_from(&path);
+        slot.keys = map.into_keys().collect();
+        slot.stamp = cur_stamp;
+        slot.loaded = true;
     }
-    slot.as_mut().unwrap()
+    &mut slot.keys
 }
 
 fn canonical_switch_key(runtime: &str, session_id: &str) -> String {
@@ -43,6 +82,14 @@ fn canonical_switch_key(runtime: &str, session_id: &str) -> String {
         runtime.trim().to_ascii_lowercase(),
         session_id.trim()
     )
+}
+
+pub fn has_any_pending_switches() -> bool {
+    let _io_guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = pending_switch_keys_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    !ensure_pending_keys_loaded_locked(&mut guard).is_empty()
 }
 
 pub fn has_pending_switch(canonical_key: &str) -> bool {
@@ -102,17 +149,15 @@ pub fn record_pending_switch(
     effort: Option<&str>,
 ) {
     let _io_guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let key = record_pending_switch_to_locked(
-        &pending_switches_path(),
-        runtime,
-        session_id,
-        model,
-        effort,
-    );
+    let path = pending_switches_path();
+    let key = record_pending_switch_to_locked(&path, runtime, session_id, model, effort);
     let mut guard = pending_switch_keys_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    ensure_pending_keys_loaded_locked(&mut guard).insert(key);
+    if guard.loaded {
+        guard.keys.insert(key);
+        guard.stamp = file_stamp(&path);
+    }
 }
 
 pub fn load_pending_switch_from(
@@ -150,13 +195,105 @@ pub fn clear_pending_switch_from(path: &Path, runtime: &str, session_id: &str) {
 
 pub fn clear_pending_switch(runtime: &str, session_id: &str) {
     let _io_guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let key = clear_pending_switch_from_locked(&pending_switches_path(), runtime, session_id);
+    let path = pending_switches_path();
+    let key = clear_pending_switch_from_locked(&path, runtime, session_id);
     let mut guard = pending_switch_keys_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(keys) = guard.as_mut() {
-        keys.remove(&key);
+    if guard.loaded {
+        guard.keys.remove(&key);
+        guard.stamp = file_stamp(&path);
     }
+}
+
+/// Resolves a pending switch for `(runtime, session_id)`, also checking the
+/// provisional ident parsed from `pane_name` (e.g. `corral-antigravity-a1b2c3d4`)
+/// so switches queued before provisional→canonical promotion still converge.
+pub fn find_pending_switch_id_from(
+    path: &Path,
+    runtime: &str,
+    session_id: &str,
+    pane_name: Option<&str>,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let _io_guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let map = load_overrides_from(path);
+    let primary_key = canonical_switch_key(runtime, session_id);
+    if let Some(entry) = map.get(&primary_key) {
+        return Some((
+            session_id.trim().to_string(),
+            entry.model.clone(),
+            entry.effort.clone(),
+        ));
+    }
+    if let Some(pane) = pane_name {
+        if let Some((pane_rt, prov_id)) = crate::scanner::parse_hosted_session_name(pane) {
+            if pane_rt.eq_ignore_ascii_case(runtime.trim())
+                && !prov_id.is_empty()
+                && prov_id != session_id.trim()
+            {
+                let prov_key = canonical_switch_key(runtime, &prov_id);
+                if let Some(entry) = map.get(&prov_key) {
+                    return Some((prov_id, entry.model.clone(), entry.effort.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn find_pending_switch_id(
+    runtime: &str,
+    session_id: &str,
+    pane_name: Option<&str>,
+) -> Option<(String, Option<String>, Option<String>)> {
+    if !has_any_pending_switches() {
+        return None;
+    }
+    find_pending_switch_id_from(&pending_switches_path(), runtime, session_id, pane_name)
+}
+
+/// Returns a recorded per-session model override only when it is strictly fresher
+/// than `history_path` (or `history_path` has no file yet), preventing stale
+/// historical overrides from clobbering later in-TUI switches on resume.
+pub fn load_fresh_switch_override_from(
+    path: &Path,
+    runtime: &str,
+    session_id: &str,
+    history_path: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let _io_guard = state_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let key = canonical_switch_key(runtime, session_id);
+    let map = load_overrides_from(path);
+    let entry = map.get(&key)?;
+    if entry.model.is_none() && entry.effort.is_none() {
+        return None;
+    }
+    let history_mtime = if history_path.trim().is_empty() {
+        None
+    } else {
+        fs::metadata(history_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+    };
+    let is_stale = match (entry.updated_at, history_mtime) {
+        (Some(ts), Some(mt)) => mt > ts + 0.5,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if is_stale {
+        return None;
+    }
+    Some((entry.model.clone(), entry.effort.clone()))
+}
+
+pub fn load_fresh_switch_override(
+    runtime: &str,
+    session_id: &str,
+    history_path: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    load_fresh_switch_override_from(&overrides_path(), runtime, session_id, history_path)
 }
 
 pub fn load_runtime_default_from(path: &Path, runtime: &str) -> (Option<String>, Option<String>) {

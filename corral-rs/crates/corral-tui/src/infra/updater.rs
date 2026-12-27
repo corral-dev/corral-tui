@@ -389,7 +389,7 @@ fn resolve_bundled_plugins_share_dir(install_dir: &Path) -> Option<PathBuf> {
     if install_dir
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "bin")
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
     {
         if let Some(prefix) = install_dir.parent() {
             return Some(prefix.join("share/corral/plugins"));
@@ -689,7 +689,7 @@ pub fn stage_update_blocking(version: &str) -> Result<PathBuf, String> {
 }
 
 pub(super) fn find_staged_cli(dir: &Path, target: &str) -> Option<PathBuf> {
-    let cli_name = if target.ends_with("windows-msvc") {
+    let cli_name = if target.contains("windows") {
         "corral.exe"
     } else {
         "corral-rs"
@@ -1011,6 +1011,11 @@ pub fn apply_staged_dir(staged_dir: &Path, target_exe: &Path) -> Result<Vec<Path
         )
     })?;
     let mut installed = Vec::new();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
 
     let is_windows_bundle = find_file_in_dir(staged_dir, "corral-tui-rs.exe").is_some();
     if is_windows_bundle {
@@ -1035,12 +1040,6 @@ pub fn apply_staged_dir(staged_dir: &Path, target_exe: &Path) -> Result<Vec<Path
         let tui_src = find_file_in_dir(staged_dir, "corral-tui-rs")
             .ok_or_else(|| "staged update is missing corral-tui-rs".to_string())?;
         let cli_src = find_file_in_dir(staged_dir, "corral-rs");
-
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
 
         let tui_dst = install_dir.join("corral-tui-rs");
         let tui_backup = if tui_dst.exists() {
@@ -1089,34 +1088,34 @@ pub fn apply_staged_dir(staged_dir: &Path, target_exe: &Path) -> Result<Vec<Path
         if let Some(bak) = tui_backup {
             let _ = std::fs::remove_file(&bak);
         }
+    }
 
-        // Sync bundled official plugins (e.g. `smartlist`) into `<prefix>/share/corral/plugins`
-        // so the restarted TUI/CLI automatically upgrades `~/.config/corral/plugins/`.
-        if let Some(plugins_src) = find_dir_in_dir(staged_dir, "plugins") {
-            if let Some(plugins_dst) = resolve_bundled_plugins_share_dir(install_dir) {
-                if let Some(parent) = plugins_dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                    let staging_plugins = parent.join(format!("plugins.new.{pid}.{nanos}"));
-                    if copy_dir_tree(&plugins_src, &staging_plugins).is_ok() {
-                        let backup_plugins = parent.join(format!("plugins.old.{pid}.{nanos}"));
-                        let had_old = plugins_dst.exists();
+    // Sync bundled official plugins (e.g. `smartlist`) into `<prefix>/share/corral/plugins`
+    // on both Windows and Unix so the restarted TUI/CLI automatically upgrades plugins.
+    if let Some(plugins_src) = find_dir_in_dir(staged_dir, "plugins") {
+        if let Some(plugins_dst) = resolve_bundled_plugins_share_dir(install_dir) {
+            if let Some(parent) = plugins_dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+                let staging_plugins = parent.join(format!("plugins.new.{pid}.{nanos}"));
+                if copy_dir_tree(&plugins_src, &staging_plugins).is_ok() {
+                    let backup_plugins = parent.join(format!("plugins.old.{pid}.{nanos}"));
+                    let had_old = plugins_dst.exists();
+                    if had_old {
+                        let _ = std::fs::rename(&plugins_dst, &backup_plugins);
+                    }
+                    if std::fs::rename(&staging_plugins, &plugins_dst).is_ok() {
                         if had_old {
-                            let _ = std::fs::rename(&plugins_dst, &backup_plugins);
+                            let _ = std::fs::remove_dir_all(&backup_plugins);
                         }
-                        if std::fs::rename(&staging_plugins, &plugins_dst).is_ok() {
-                            if had_old {
-                                let _ = std::fs::remove_dir_all(&backup_plugins);
-                            }
-                            installed.push(plugins_dst);
-                        } else {
-                            let _ = std::fs::remove_dir_all(&staging_plugins);
-                            if had_old {
-                                let _ = std::fs::rename(&backup_plugins, &plugins_dst);
-                            }
-                        }
+                        installed.push(plugins_dst);
                     } else {
                         let _ = std::fs::remove_dir_all(&staging_plugins);
+                        if had_old {
+                            let _ = std::fs::rename(&backup_plugins, &plugins_dst);
+                        }
                     }
+                } else {
+                    let _ = std::fs::remove_dir_all(&staging_plugins);
                 }
             }
         }
@@ -1536,6 +1535,20 @@ mod tests {
             .unwrap()
             .contains("0.2.0"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_staged_cli_matches_windows_gnu_target() {
+        let root = unique_temp_dir("win-gnu-cli");
+        std::fs::create_dir_all(&root).unwrap();
+        let cli = root.join("corral.exe");
+        std::fs::write(&cli, b"cli").unwrap();
+        assert_eq!(
+            find_staged_cli(&root, "x86_64-pc-windows-gnu"),
+            Some(cli.clone())
+        );
+        assert_eq!(find_staged_cli(&root, "x86_64-pc-windows-msvc"), Some(cli));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

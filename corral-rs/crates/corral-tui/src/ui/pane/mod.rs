@@ -660,7 +660,7 @@ fn render_single_pane(
                 .map_or(0, Vec::len);
             let has_empty_transcript = is_chat
                 && msg_count == 0
-                && app.panes[idx].chat_optimistic_msgs.is_empty()
+                && app.optimistic_msgs_for(&session_key_owned).is_empty()
                 && app.panes[idx].chat_streaming_text.is_empty();
             let conv_gen = app
                 .conv_generations
@@ -679,8 +679,9 @@ fn render_single_pane(
                             && s.hosted_tmux_name.is_some()
                             && s.dot == AttentionDot::Working)));
             let is_tool_working = is_working_for_fold || (s.live && s.dot == AttentionDot::Working);
-            let opt_sig =
-                crate::app::state::optimistic_msgs_signature(&app.panes[idx].chat_optimistic_msgs);
+            let opt_sig = crate::app::state::optimistic_msgs_signature(
+                app.optimistic_msgs_for(&session_key_owned),
+            );
             let stream_hash =
                 crate::app::chat_stream::streaming_text_hash(&app.panes[idx].chat_streaming_text);
             let img_gen = app.chat_images.generation;
@@ -705,8 +706,10 @@ fn render_single_pane(
                     .conversations
                     .get(&session_key_owned)
                     .map_or(&[], Vec::as_slice);
-                let opt_msgs: &[crate::app::state::OptimisticChatMessage] =
-                    &app.panes[idx].chat_optimistic_msgs;
+                let opt_msgs: &[crate::app::state::OptimisticChatMessage] = app
+                    .chat_optimistic_msgs
+                    .get(&session_key_owned)
+                    .map_or(&[], Vec::as_slice);
                 let stream_text: &str = app.panes[idx].chat_streaming_text.as_str();
                 let mut image_blocks: Vec<ChatImageBlock> = Vec::new();
                 let allow_img_enqueue = !app.dragging_resizer;
@@ -1321,6 +1324,20 @@ fn render_single_pane(
                     );
                 }
             }
+        }
+    }
+
+    if !is_terminal && app.panes.len() > 1 && !is_active_pane {
+        let body_h = bar_rect.y.saturating_sub(area.y);
+        if body_h > 0 && area.width > 0 {
+            crate::core::vt::apply_inactive_pane_veil(
+                Rect::new(area.x, area.y, area.width, body_h),
+                frame.buffer_mut(),
+                pal.foreground,
+                pal.background,
+                norm_sel,
+                content_rect,
+            );
         }
     }
 

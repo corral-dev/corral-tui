@@ -40,7 +40,8 @@ pub use handlers::{handle_session_action_rpc, handles_session_action_method};
 #[allow(unused_imports)]
 use spawn::*;
 pub(crate) use spawn::{
-    assert_cwd_allowed, auto_resume_hosted_session, clone_cursor_session_dir, input_submit_key,
-    is_pane_initial_prompt_busy, mark_pane_initial_prompt_busy, per_key_resume_lock,
-    spawn_hosted_tmux_fast,
+    assert_cwd_allowed, auto_resume_hosted_session, clone_cursor_session_dir,
+    disambiguated_tmux_ident, input_submit_key, is_pane_initial_prompt_busy, is_pane_input_busy,
+    mark_pane_initial_prompt_busy, per_key_resume_lock, spawn_hosted_tmux_fast,
+    spawn_session_with_options, spawn_tmux_for_empty_acp_handover,
 };

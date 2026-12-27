@@ -261,6 +261,9 @@ mod tests {
 
     #[test]
     fn disabled_coco_gates_memory_list() {
+        let _lock = crate::rpc::coco_timeline::COCO_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = RestoreCocoEnv(std::env::var_os("CORRAL_COCO_ENABLED"));
         std::env::set_var("CORRAL_COCO_ENABLED", "0");
 

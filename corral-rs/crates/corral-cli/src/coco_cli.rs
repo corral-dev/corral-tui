@@ -1,8 +1,11 @@
 //! CLI commands for Coco's canonical timeline, loop rotation, and full-autonomy
 //! concurrent background sub-loop jobs (`corral coco ...`).
 
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chrono::DateTime;
@@ -88,6 +91,15 @@ pub enum CocoCommands {
     /// Ask Coco's fast front-office directly (non-blocking dispatch to background jobs)
     Ask {
         prompt: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Inspect structured front-office agent loop traces (context stats, tool calls, latency, tokens)
+    Trace {
+        #[arg(short = 'n', long, default_value_t = 10)]
+        limit: usize,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -385,8 +397,7 @@ pub fn run_coco_command(sub: CocoCommands) -> Result<()> {
             compact,
         } => {
             let settings = corral_core::coco_frontoffice::set_coco_enabled(true)?;
-            let model =
-                corral_core::llm_gateway::LlmGatewayConfig::load().map(|c| c.resolve_coco_model(5));
+            let model = corral_core::llm_gateway::resolve_coco_llm_display(5);
             if as_json || compact {
                 emit_json(
                     &json!({
@@ -427,8 +438,7 @@ pub fn run_coco_command(sub: CocoCommands) -> Result<()> {
         } => {
             let enabled = corral_core::coco_frontoffice::coco_enabled();
             let fo_avail = corral_core::coco_frontoffice::frontoffice_available();
-            let model =
-                corral_core::llm_gateway::LlmGatewayConfig::load().map(|c| c.resolve_coco_model(5));
+            let model = corral_core::llm_gateway::resolve_coco_llm_display(5);
             let settings = corral_core::coco_frontoffice::load_coco_settings();
             if as_json || compact {
                 emit_json(
@@ -472,15 +482,75 @@ pub fn run_coco_command(sub: CocoCommands) -> Result<()> {
                 emit_json(&json!({ "ok": true, "outcome": outcome }), compact);
             } else {
                 println!("{}", outcome.reply);
+                let trace_hint = outcome
+                    .trace_id
+                    .as_deref()
+                    .map(|t| format!(" · trace={t}"))
+                    .unwrap_or_default();
+                let tok_hint = if outcome.total_tokens > 0 {
+                    format!(" · tokens={}", outcome.total_tokens)
+                } else {
+                    String::new()
+                };
                 if !outcome.spawned_job_ids.is_empty() {
                     eprintln!(
-                        "[coco] {}ms · model={} · spawned_jobs={}",
+                        "[coco] {}ms · model={}{tok_hint}{trace_hint} · spawned_jobs={}",
                         outcome.latency_ms,
                         outcome.model,
                         outcome.spawned_job_ids.join(",")
                     );
                 } else {
-                    eprintln!("[coco] {}ms · model={}", outcome.latency_ms, outcome.model);
+                    eprintln!(
+                        "[coco] {}ms · model={}{tok_hint}{trace_hint}",
+                        outcome.latency_ms, outcome.model
+                    );
+                }
+            }
+            Ok(())
+        }
+        CocoCommands::Trace {
+            limit,
+            json: as_json,
+            compact,
+        } => {
+            let tl = CocoTimelineStore::open_default()?;
+            let traces = tl.list_traces(DEFAULT_THREAD_ID, limit)?;
+            if as_json || compact {
+                emit_json(
+                    &json!({ "ok": true, "count": traces.len(), "traces": traces }),
+                    compact,
+                );
+            } else if traces.is_empty() {
+                println!("No Coco front-office traces recorded yet.");
+            } else {
+                for t in traces {
+                    let ts = DateTime::from_timestamp_millis(t.created_at_ms)
+                        .map(|dt| {
+                            dt.with_timezone(&chrono::Local)
+                                .format("%m-%d %H:%M:%S")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| t.created_at_ms.to_string());
+                    let corr = if t.correction_triggered {
+                        " [corrected]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "- {} [{}] {} · {}ms · {}r · {} tok · model={} (req={}){corr}",
+                        t.trace_id,
+                        t.status,
+                        ts,
+                        t.latency_ms,
+                        t.rounds,
+                        t.total_tokens,
+                        t.model_actual,
+                        t.model_requested
+                    );
+                    println!("  ctx: {}", t.context_stats_json);
+                    if t.steps_json != "[]" {
+                        println!("  steps: {}", t.steps_json);
+                    }
                 }
             }
             Ok(())
@@ -581,16 +651,13 @@ fn run_job_command(sub: CocoJobCommands) -> Result<()> {
             json: as_json,
             compact,
         } => {
-            let mut tl = CocoTimelineStore::open_default()?;
-            let existing = tl.get_job(&job_id)?;
-            if let Some(ref j) = existing {
-                if j.is_active() {
-                    if let Some(pid) = j.worker_pid {
-                        terminate_pid(pid);
-                    }
-                }
-            }
-            let updated = tl.finish_job(&job_id, "canceled", "Canceled by user.", "coco-cli")?;
+            let coco_dir = corral_core::paths::coco_workspace_dir();
+            let updated = corral_core::coco_frontoffice::cancel_coco_job(
+                &coco_dir,
+                &job_id,
+                "Canceled by user.",
+                "coco-cli",
+            )?;
             if as_json || compact {
                 emit_json(&json!({ "ok": updated.is_some(), "job": updated }), compact);
             } else if let Some(j) = updated {
@@ -600,6 +667,42 @@ fn run_job_command(sub: CocoJobCommands) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+fn coco_job_timeout_secs() -> u64 {
+    std::env::var("CORRAL_COCO_JOB_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(15, 7200))
+        .unwrap_or(600)
+}
+
+fn prepare_job_log_path(job_id: &str) -> Option<PathBuf> {
+    let dir = corral_core::paths::coco_workspace_dir().join("job-logs");
+    fs::create_dir_all(&dir).ok()?;
+    let safe_id: String = job_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if safe_id.is_empty() {
+        return None;
+    }
+    Some(dir.join(format!("{safe_id}.log")))
+}
+
+fn append_job_log(log_path: Option<&Path>, line: &str) {
+    let Some(path) = log_path else {
+        return;
+    };
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(f, "[{ts}] {line}");
     }
 }
 
@@ -619,6 +722,19 @@ fn run_job_worker(job_id: &str) -> Result<()> {
             .display()
             .to_string()
     };
+    let log_path = prepare_job_log_path(job_id);
+    if let Some(ref lp) = log_path {
+        let _ = tl.set_job_log_path(job_id, &lp.display().to_string());
+    }
+    append_job_log(
+        log_path.as_deref(),
+        &format!(
+            "worker started pid={pid} title={:?} cwd={} timeout={}s",
+            job.title,
+            workdir,
+            coco_job_timeout_secs()
+        ),
+    );
 
     // Inject Coco core memory into the worker prompt so every sub-loop respects user preferences.
     let mut full_prompt = String::new();
@@ -644,20 +760,62 @@ fn run_job_worker(job_id: &str) -> Result<()> {
     }
     full_prompt.push_str(&job.prompt);
 
+    let timeout = Duration::from_secs(coco_job_timeout_secs());
     let candidates = resolve_worker_runtime_candidates(job.runtime.as_deref());
-    let mut last_err: Option<anyhow::Error> = None;
-    for (idx, chosen_rt) in candidates.iter().enumerate() {
-        let note = if idx == 0 {
-            format!("Running on {chosen_rt}")
+    let pi_worker_models = corral_core::llm_gateway::resolve_coco_pi_worker_models();
+    let mut attempts: Vec<(String, Option<String>)> = Vec::new();
+    for chosen_rt in candidates {
+        if chosen_rt == "pi" && !pi_worker_models.is_empty() {
+            for m in &pi_worker_models {
+                attempts.push(("pi".to_string(), Some(m.clone())));
+            }
         } else {
-            format!("Failover to {chosen_rt}")
+            attempts.push((chosen_rt, None));
+        }
+    }
+    let mut last_err: Option<anyhow::Error> = None;
+    for (idx, (chosen_rt, pi_model)) in attempts.iter().enumerate() {
+        let label = match pi_model.as_deref() {
+            Some(m) => format!("{chosen_rt} ({m})"),
+            None => chosen_rt.clone(),
+        };
+        let note = if idx == 0 {
+            format!("Running on {label}")
+        } else {
+            format!("Failover to {label}")
         };
         let _ = tl.set_job_running(job_id, Some(pid), Some(&note));
+        append_job_log(
+            log_path.as_deref(),
+            &format!("attempt #{}: {note}", idx + 1),
+        );
         if idx == 0 {
             corral_core::attention::notify_daemon_wake();
         }
-        match run_runtime_headless(chosen_rt, &workdir, &full_prompt) {
-            Ok(output) => {
+        let attempt_t0 = Instant::now();
+        match run_runtime_headless(
+            chosen_rt,
+            pi_model.as_deref(),
+            &workdir,
+            &full_prompt,
+            timeout,
+            |elapsed_secs| {
+                let _ = tl
+                    .update_job_progress(job_id, &format!("Running on {label} ({elapsed_secs}s)"));
+            },
+        ) {
+            Ok((output, stderr_out)) => {
+                let elapsed = attempt_t0.elapsed().as_secs();
+                append_job_log(
+                    log_path.as_deref(),
+                    &format!(
+                        "completed on {label} in {elapsed}s (stdout={}B stderr={}B)\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                        output.len(),
+                        stderr_out.len(),
+                        output,
+                        stderr_out
+                    ),
+                );
                 let summary = if output.trim().is_empty() {
                     "Finished with no text output.".to_string()
                 } else {
@@ -668,17 +826,27 @@ fn run_job_worker(job_id: &str) -> Result<()> {
                 return Ok(());
             }
             Err(err) => {
+                let elapsed = attempt_t0.elapsed().as_secs();
+                append_job_log(
+                    log_path.as_deref(),
+                    &format!("failed on {label} after {elapsed}s: {err}"),
+                );
                 let retryable = is_failover_eligible(&err.to_string());
                 last_err = Some(err);
-                if !retryable || idx + 1 >= candidates.len() {
+                if !retryable || idx + 1 >= attempts.len() {
                     break;
                 }
             }
         }
     }
-    let msg = last_err
+    let raw_msg = last_err
         .map(|e| e.to_string())
         .unwrap_or_else(|| "No runtime available for background job.".to_string());
+    let msg = corral_core::coco_frontoffice::format_failure_with_checkpoint(
+        std::path::Path::new(&workdir),
+        &raw_msg,
+    );
+    append_job_log(log_path.as_deref(), &format!("final status=failed: {msg}"));
     let _ = tl.finish_job(job_id, "failed", &msg, "coco-worker");
     corral_core::attention::notify_daemon_wake();
     Ok(())
@@ -704,20 +872,7 @@ fn resolve_worker_runtime_candidates(requested: Option<&str>) -> Vec<String> {
 }
 
 fn is_failover_eligible(err_text: &str) -> bool {
-    let lower = err_text.to_ascii_lowercase();
-    [
-        "usage limit",
-        "quota",
-        "rate limit",
-        "too many requests",
-        "429",
-        "overloaded",
-        "capacity",
-        "credit balance",
-        "exhausted",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    corral_core::coco_frontoffice::is_failover_eligible(err_text)
 }
 
 fn cli_exists(bin: &str) -> bool {
@@ -730,7 +885,17 @@ fn cli_exists(bin: &str) -> bool {
     false
 }
 
-fn run_runtime_headless(runtime: &str, workdir: &str, prompt: &str) -> Result<String> {
+fn run_runtime_headless<P>(
+    runtime: &str,
+    pi_model: Option<&str>,
+    workdir: &str,
+    prompt: &str,
+    timeout: Duration,
+    mut on_heartbeat: P,
+) -> Result<(String, String)>
+where
+    P: FnMut(u64),
+{
     let mut cmd = match runtime {
         "claude" => {
             let mut c = Command::new("claude");
@@ -754,7 +919,11 @@ fn run_runtime_headless(runtime: &str, workdir: &str, prompt: &str) -> Result<St
         }
         _ => {
             let mut c = Command::new("pi");
-            c.args(["--no-session", "--print", prompt]);
+            c.arg("--no-session");
+            if let Some(model) = pi_model.map(str::trim).filter(|s| !s.is_empty()) {
+                c.args(["--model", model]);
+            }
+            c.args(["--print", prompt]);
             c
         }
     };
@@ -763,39 +932,72 @@ fn run_runtime_headless(runtime: &str, workdir: &str, prompt: &str) -> Result<St
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("failed to execute runtime '{runtime}'"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !output.status.success() {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let mut next_heartbeat = Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    bail!(
+                        "{runtime} timed out after {}s (set CORRAL_COCO_JOB_TIMEOUT_SECS to adjust)",
+                        timeout.as_secs()
+                    );
+                }
+                if elapsed >= next_heartbeat {
+                    on_heartbeat(elapsed.as_secs());
+                    next_heartbeat += Duration::from_secs(30);
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+    if !status.success() {
         let detail = if !stderr.is_empty() {
             stderr
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("exited with status {}", output.status)
+            format!("exited with status {status}")
         };
         bail!("{runtime} failed: {detail}");
     }
     if stdout.is_empty() && !stderr.is_empty() {
-        Ok(stderr)
+        Ok((stderr.clone(), stderr))
     } else {
-        Ok(stdout)
+        Ok((stdout, stderr))
     }
 }
-
-#[cfg(unix)]
-fn terminate_pid(pid: i64) {
-    if pid > 0 {
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn terminate_pid(_pid: i64) {}
 
 fn print_jobs(jobs: &[CocoJob]) {
     if jobs.is_empty() {
@@ -1231,9 +1433,10 @@ fn run_proactive_command(sub: CocoProactiveCommands) -> Result<()> {
                 allow_llm && gateway_cfg.is_some(),
                 &cfg,
                 |prompt| {
-                    gateway_cfg
-                        .as_ref()
-                        .and_then(|g| corral_daemon::titlegen::call_gateway_chat(g, prompt, 12))
+                    gateway_cfg.as_ref().and_then(|g| {
+                        corral_daemon::titlegen::call_gateway_chat_with_budget(g, prompt, 2048, 20)
+                            .ok()
+                    })
                 },
             );
             let events_json: Vec<serde_json::Value> = emitted

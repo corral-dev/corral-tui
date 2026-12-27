@@ -177,7 +177,9 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
     if snap_sess.viewed_at.is_none() {
         snap_sess.viewed_at = views_map.get(&snap_sess.key()).copied();
     }
-    let live = snap_sess.live || snap_sess.keepalive_name.is_some();
+    let acp_mgr = crate::acp_chat::global_acp_chat_manager();
+    let acp_active = acp_mgr.has_active_turn(&canonical);
+    let live = snap_sess.live || snap_sess.keepalive_name.is_some() || acp_active;
     let attention_map = corral_core::attention::load_attention_map(&att_db);
     let active_runs = corral_core::control::load_active_runs();
     let now = corral_core::attention::now_unix_f64();
@@ -191,6 +193,16 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
             .or_else(|| active_runs.get(&short_key)),
         now,
     );
+    let effective_attention = if acp_active {
+        "working"
+    } else {
+        resolved.attention
+    };
+    let effective_marker = if acp_active {
+        "working"
+    } else {
+        resolved.marker
+    };
 
     let (cur_model, cur_effort, model_catalog) = crate::model_switch::resolve_session_model_state(
         &snap_sess.source,
@@ -208,8 +220,8 @@ pub fn build_messages_page(key: &str, params: &Value) -> Result<Value, (&'static
         "has_more": has_more,
         "total": total,
         "live": live,
-        "attention": resolved.attention,
-        "marker": resolved.marker,
+        "attention": effective_attention,
+        "marker": effective_marker,
         "model": cur_model,
         "reasoning_level": cur_effort,
         "model_catalog": model_catalog,
@@ -225,7 +237,8 @@ fn build_coco_main_messages_page(
 ) -> Result<Value, (&'static str, String)> {
     let coco_dir = corral_core::paths::coco_workspace_dir();
     let tid = corral_core::coco_timeline::DEFAULT_THREAD_ID;
-    let is_working = corral_core::coco_frontoffice::CocoTurnRegistry::global().is_working(tid);
+    let is_working =
+        corral_core::coco_frontoffice::CocoTurnRegistry::global().is_working_in_dir(&coco_dir, tid);
     let (items, _latest_seq, gen_i64) =
         corral_core::coco_frontoffice::project_coco_conversation(&coco_dir, tid, 500)
             .map_err(|e| ("unavailable", e.to_string()))?;
@@ -334,6 +347,14 @@ fn build_coco_main_messages_page(
                 .unwrap_or(0);
             (slice, start > 0, "tail", oldest, newest)
         };
+    let cleared_streams = crate::live_stream::global_live_stream_broker()
+        .reconcile_official(corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY, &page);
+    for sid in cleared_streams {
+        crate::push::broadcast_global_stream_event(
+            corral_core::coco_frontoffice::COCO_MAIN_SESSION_KEY,
+            json!({ "op": "clear", "stream_id": sid }),
+        );
+    }
     let snap = corral_core::coco_frontoffice::coco_summary_snapshot(&coco_dir, is_working);
     let attention = if is_working {
         "working"
@@ -407,6 +428,34 @@ pub fn handles_sessions_method(method: &str) -> bool {
     )
 }
 
+fn build_empty_live_watch_snapshot(
+    canonical: &str,
+    effective_live: bool,
+    effective_attention: &str,
+    effective_marker: &str,
+) -> Value {
+    let (rt, sid) = canonical.split_once(':').unwrap_or(("agent", canonical));
+    let (cur_model, cur_effort, model_catalog) =
+        crate::model_switch::resolve_session_model_state(rt, sid, "", false);
+    json!({
+        "version": 1,
+        "kind": "snapshot",
+        "resume": "tail",
+        "generation": 1,
+        "oldest_seq": 0,
+        "newest_seq": 0,
+        "has_more": false,
+        "total": 0,
+        "live": effective_live,
+        "attention": effective_attention,
+        "marker": effective_marker,
+        "model": cur_model,
+        "reasoning_level": cur_effort,
+        "model_catalog": model_catalog,
+        "messages": [],
+    })
+}
+
 pub fn handle_sessions_rpc_with_delivery(
     req_id: Value,
     method: &str,
@@ -478,39 +527,32 @@ pub fn handle_sessions_rpc_with_delivery(
                             }
                         }
                         Err((code, msg)) => {
-                            if code == "not_found" && find_hosted_pane_for_key(key).is_some() {
+                            let warm_acp = crate::acp_chat::global_acp_chat_manager()
+                                .warm_session_meta(&canonical);
+                            let is_hosted_tmux = find_hosted_pane_for_key(key).is_some()
+                                || find_hosted_pane_for_key(&canonical).is_some();
+                            if code == "not_found" && (is_hosted_tmux || warm_acp.is_some()) {
+                                let acp_active = warm_acp.as_ref().is_some_and(|m| m.active);
+                                let effective_live = is_hosted_tmux || acp_active;
+                                let effective_attention =
+                                    if acp_active { "working" } else { "none" };
+                                let effective_marker = if acp_active { "working" } else { "" };
                                 c.hub.watch_session(
                                     &ctrl_ch,
                                     key.to_string(),
                                     0,
                                     0,
                                     0,
-                                    true,
-                                    "none".to_string(),
-                                    String::new(),
+                                    effective_live,
+                                    effective_attention.to_string(),
+                                    effective_marker.to_string(),
                                 );
-                                let (rt, sid) = key.split_once(':').unwrap_or(("agent", key));
-                                let (cur_model, cur_effort, model_catalog) =
-                                    crate::model_switch::resolve_session_model_state(
-                                        rt, sid, "", false,
-                                    );
-                                let mut page = json!({
-                                    "version": 1,
-                                    "kind": "snapshot",
-                                    "resume": "tail",
-                                    "generation": 1,
-                                    "oldest_seq": 0,
-                                    "newest_seq": 0,
-                                    "has_more": false,
-                                    "total": 0,
-                                    "live": true,
-                                    "attention": "none",
-                                    "marker": "",
-                                    "model": cur_model,
-                                    "reasoning_level": cur_effort,
-                                    "model_catalog": model_catalog,
-                                    "messages": [],
-                                });
+                                let mut page = build_empty_live_watch_snapshot(
+                                    &canonical,
+                                    effective_live,
+                                    effective_attention,
+                                    effective_marker,
+                                );
                                 attach_active_streams(&mut page);
                                 let resp = ok_response(req_id, page.clone());
                                 if baseline.deliver_response_and_flush(
@@ -602,7 +644,31 @@ pub fn handle_sessions_rpc(
                         include_missing_cwd: true,
                         home: corral_core::paths::home_dir(),
                     };
-                    seshkit_core::commands::resolve_ref(&key, &opts).map_err(|e| e.message)
+                    seshkit_core::commands::resolve_ref(&key, &opts).or_else(|e| {
+                        if corral_core::corral_id::looks_like_corral_id(&key) {
+                            let runtime_hint = key
+                                .split_once(':')
+                                .map(|(rt, _)| rt.trim().to_ascii_lowercase());
+                            for parser in seshkit_core::parsers::registered_parsers() {
+                                if runtime_hint
+                                    .as_deref()
+                                    .is_some_and(|h| !h.is_empty() && h != parser.id())
+                                {
+                                    continue;
+                                }
+                                if let Ok(items) = parser.scan_projected(&opts, false) {
+                                    if let Some(hit) = items.into_iter().find(|s| {
+                                        corral_core::corral_id::matches_corral_id(
+                                            &s.source, &s.id, &key,
+                                        )
+                                    }) {
+                                        return Ok(hit);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e.message)
+                    })
                 });
             match resolved {
                 Ok(raw_info) => {
@@ -730,6 +796,61 @@ pub fn handle_sessions_rpc(
                         }
                         return ok_response(req_id, payload);
                     }
+                    let canonical = crate::rpc::resolve_canonical_session_key(&key);
+                    if let Some(meta) =
+                        crate::acp_chat::global_acp_chat_manager().warm_session_meta(&canonical)
+                    {
+                        let short: String = meta.native_id.chars().take(8).collect();
+                        let cwd_display = crate::rpc::cwd_display_for(&meta.cwd);
+                        let (cur_model, cur_effort, catalog) =
+                            crate::model_switch::resolve_session_model_state(
+                                &meta.runtime,
+                                &meta.native_id,
+                                "",
+                                false,
+                            );
+                        let mut payload = json!({
+                            "key": meta.canonical_key,
+                            "runtime": meta.runtime,
+                            "runtime_name": runtime_display_name(&meta.runtime),
+                            "id": meta.native_id,
+                            "short_id": short,
+                            "corral_id": format!("{}:{}", meta.runtime, short),
+                            "title": format!("{} · 新会话", runtime_display_name(&meta.runtime)),
+                            "cwd": meta.cwd,
+                            "cwd_display": cwd_display,
+                            "mtime": meta.created_at,
+                            "time": "just now",
+                            "size_kb": 0.0,
+                            "status": if meta.active { "🔄思考中" } else { "⏳待回复" },
+                            "status_tag": if meta.active { "🔄思考中" } else { "⏳待回复" },
+                            "live": meta.active,
+                            "hosted": meta.active,
+                            "backend": "acp",
+                            "attention": if meta.active { "working" } else { "none" },
+                            "marker": if meta.active { "working" } else { "" },
+                            "needs_attention": meta.active,
+                            "last_user": "",
+                            "last_agent": "",
+                            "completion_id": "",
+                            "rich": true,
+                            "pinned": false,
+                            "resumable": true,
+                            "history_path": "",
+                        });
+                        if let Some(ref m) = cur_model {
+                            payload["model"] = json!(m);
+                        }
+                        if let Some(ref e) = cur_effort {
+                            payload["reasoning_level"] = json!(e);
+                        }
+                        if catalog["can_switch_model"].as_bool() == Some(true)
+                            || catalog["can_switch_effort"].as_bool() == Some(true)
+                        {
+                            payload["model_catalog"] = catalog;
+                        }
+                        return ok_response(req_id, payload);
+                    }
                     err_response(req_id, "not_found", &e)
                 }
             }
@@ -772,7 +893,16 @@ pub fn handle_sessions_rpc(
                     ok_response(req_id, page)
                 }
                 Err((code, msg)) => {
-                    if code == "not_found" && find_hosted_pane_for_key(key).is_some() {
+                    let canonical = crate::rpc::resolve_canonical_session_key(key);
+                    let warm_acp =
+                        crate::acp_chat::global_acp_chat_manager().warm_session_meta(&canonical);
+                    let is_hosted_tmux = find_hosted_pane_for_key(key).is_some()
+                        || find_hosted_pane_for_key(&canonical).is_some();
+                    if code == "not_found" && (is_hosted_tmux || warm_acp.is_some()) {
+                        let acp_active = warm_acp.as_ref().is_some_and(|m| m.active);
+                        let effective_live = is_hosted_tmux || acp_active;
+                        let effective_attention = if acp_active { "working" } else { "none" };
+                        let effective_marker = if acp_active { "working" } else { "" };
                         if method == "session.watch" {
                             if let Some(c) = ctx {
                                 c.hub.watch_session(
@@ -781,34 +911,20 @@ pub fn handle_sessions_rpc(
                                     0,
                                     0,
                                     0,
-                                    true,
-                                    "none".to_string(),
-                                    String::new(),
+                                    effective_live,
+                                    effective_attention.to_string(),
+                                    effective_marker.to_string(),
                                 );
                             }
                         }
-                        let (rt, sid) = key.split_once(':').unwrap_or(("agent", key));
-                        let (cur_model, cur_effort, model_catalog) =
-                            crate::model_switch::resolve_session_model_state(rt, sid, "", false);
                         return ok_response(
                             req_id,
-                            json!({
-                                "version": 1,
-                                "kind": "snapshot",
-                                "resume": "tail",
-                                "generation": 1,
-                                "oldest_seq": 0,
-                                "newest_seq": 0,
-                                "has_more": false,
-                                "total": 0,
-                                "live": true,
-                                "attention": "none",
-                                "marker": "",
-                                "model": cur_model,
-                                "reasoning_level": cur_effort,
-                                "model_catalog": model_catalog,
-                                "messages": [],
-                            }),
+                            build_empty_live_watch_snapshot(
+                                &canonical,
+                                effective_live,
+                                effective_attention,
+                                effective_marker,
+                            ),
                         );
                     }
                     err_response(req_id, code, &msg)
@@ -886,8 +1002,8 @@ pub fn handle_sessions_rpc(
                         let _ = tl.mark_thread_read(tid, thread.latest_seq);
                     }
                 }
-                let is_working =
-                    corral_core::coco_frontoffice::CocoTurnRegistry::global().is_working(tid);
+                let is_working = corral_core::coco_frontoffice::CocoTurnRegistry::global()
+                    .is_working_in_dir(&coco_dir, tid);
                 let attention = if is_working { "working" } else { "none" };
                 return ok_response(
                     req_id,
@@ -1055,6 +1171,14 @@ pub fn handle_sessions_rpc(
                 .map(str::to_string)
                 .or_else(|| {
                     let key = params.get("key").and_then(Value::as_str)?;
+                    let canonical = crate::rpc::resolve_canonical_session_key(key);
+                    if let Some(meta) =
+                        crate::acp_chat::global_acp_chat_manager().warm_session_meta(&canonical)
+                    {
+                        if !meta.cwd.trim().is_empty() {
+                            return Some(meta.cwd);
+                        }
+                    }
                     if let Ok(info) = global_message_cache().resolve_session_info(key) {
                         if !info.cwd.trim().is_empty() {
                             return Some(info.cwd);
@@ -1090,6 +1214,14 @@ pub fn handle_sessions_rpc(
                 .map(str::to_string)
                 .or_else(|| {
                     let key = params.get("key").and_then(Value::as_str)?;
+                    let canonical = crate::rpc::resolve_canonical_session_key(key);
+                    if let Some(meta) =
+                        crate::acp_chat::global_acp_chat_manager().warm_session_meta(&canonical)
+                    {
+                        if !meta.cwd.trim().is_empty() {
+                            return Some(meta.cwd);
+                        }
+                    }
                     if let Ok(info) = global_message_cache().resolve_session_info(key) {
                         if !info.cwd.trim().is_empty() {
                             return Some(info.cwd);
@@ -1197,6 +1329,15 @@ fn resolve_switch_target(key: &str) -> Result<Option<SwitchTarget>, (&'static st
                 .or_else(|| active_runs.get(&short_key)),
             corral_core::attention::now_unix_f64(),
         );
+        let input_busy = pane
+            .as_deref()
+            .is_some_and(crate::rpc::session_actions::is_pane_input_busy)
+            || crate::acp_chat::global_acp_chat_manager().has_active_turn(&skey);
+        let effective_attention = if input_busy {
+            "working".to_string()
+        } else {
+            resolved_att.attention.to_string()
+        };
         let cwd = if std::path::Path::new(&info.cwd).is_dir() {
             info.cwd.clone()
         } else {
@@ -1209,7 +1350,7 @@ fn resolve_switch_target(key: &str) -> Result<Option<SwitchTarget>, (&'static st
                 id: info.id,
                 path: info.path,
                 pane,
-                attention: resolved_att.attention.to_string(),
+                attention: effective_attention,
             },
             cwd,
             is_persisted: true,
@@ -1225,10 +1366,18 @@ fn resolve_switch_target(key: &str) -> Result<Option<SwitchTarget>, (&'static st
             .map(|h| h.cwd.clone())
             .filter(|c| !c.is_empty() && std::path::Path::new(c).is_dir())
             .unwrap_or_else(|| corral_core::paths::home_dir().display().to_string());
+        let att_db = corral_core::paths::attention_db_path();
+        let attention_map = corral_core::attention::load_attention_map(&att_db);
         let active_runs = corral_core::control::load_active_runs();
         let short_id: String = sid.chars().take(8).collect();
         let short_key = format!("{rt}:{short_id}");
-        let is_busy = crate::rpc::session_actions::is_pane_initial_prompt_busy(&pane)
+        let db_working = attention_map
+            .get(key)
+            .or_else(|| attention_map.get(&short_key))
+            .is_some_and(|row| row.phase == "working");
+        let is_busy = db_working
+            || crate::rpc::session_actions::is_pane_input_busy(&pane)
+            || crate::acp_chat::global_acp_chat_manager().has_active_turn(key)
             || active_runs.contains_key(key)
             || active_runs.contains_key(&short_key);
         Ok(Some(SwitchTarget {
@@ -1241,6 +1390,21 @@ fn resolve_switch_target(key: &str) -> Result<Option<SwitchTarget>, (&'static st
                 attention: if is_busy { "working" } else { "none" }.to_string(),
             },
             cwd,
+            is_persisted: false,
+        }))
+    } else if let Some(meta) = crate::acp_chat::global_acp_chat_manager()
+        .warm_session_meta(&crate::rpc::resolve_canonical_session_key(key))
+    {
+        Ok(Some(SwitchTarget {
+            session: crate::model_switch::SwitchSession {
+                key: meta.canonical_key,
+                runtime: meta.runtime,
+                id: meta.native_id,
+                path: String::new(),
+                pane: None,
+                attention: if meta.active { "working" } else { "none" }.to_string(),
+            },
+            cwd: meta.cwd,
             is_persisted: false,
         }))
     } else {
@@ -1286,7 +1450,7 @@ fn make_switch_restart_fn<'a>(
         };
         if let Some(p) = switch_sess.pane.as_deref() {
             let socket = corral_core::paths::socket_for_session_name(p);
-            let _ = corral_core::scanner::kill_tmux_session_and_reap(&socket, p);
+            let _ = corral_core::scanner::kill_tmux_session_and_reap_fast(&socket, p);
         }
         let argv = crate::model_switch::apply_switch_argv_to_plan(
             &switch_sess.runtime,
@@ -1317,6 +1481,45 @@ pub(crate) fn apply_session_model_switch(
     let Some(target) = resolve_switch_target(key)? else {
         return Err(("not_found", "session not found".into()));
     };
+    // Unhosted ACP-eligible sessions (Antigravity default-on): switch model/effort
+    // live over ACP (~10 ms) when warm, or record the override for the next ACP turn
+    // without spawning a tmux PTY just to apply a model choice.
+    if target.session.pane.is_none()
+        && crate::acp_chat::is_eligible_for_chat_acp(&target.session.runtime)
+    {
+        let catalog = crate::model_switch::get_catalog(&target.session.runtime, false);
+        let (effective_model, effective_effort) = crate::model_switch::normalize_selection(
+            &target.session.runtime,
+            model,
+            effort,
+            &catalog,
+        );
+        if effective_model.is_none() && effective_effort.is_none() {
+            return Err(("usage_error", "missing model or effort".into()));
+        }
+        let acp_mgr = crate::acp_chat::global_acp_chat_manager();
+        let applied_live = acp_mgr
+            .apply_model_override(
+                &target.session.key,
+                effective_model.as_deref(),
+                effective_effort.as_deref(),
+            )
+            .unwrap_or(false);
+        crate::model_switch::clear_pending_switch(&target.session.runtime, &target.session.id);
+        crate::model_switch::record_switch_override(
+            &target.session.runtime,
+            &target.session.id,
+            effective_model.as_deref(),
+            effective_effort.as_deref(),
+        );
+        return Ok(json!({
+            "ok": true,
+            "model": effective_model,
+            "reasoning_level": effective_effort,
+            "applied": if applied_live { "immediate" } else { "next_turn" },
+            "backend": "acp",
+        }));
+    }
     let restart_fn = make_switch_restart_fn(&target, theme);
     crate::model_switch::set_session_model(&target.session, model, effort, &restart_fn)
 }
@@ -1326,24 +1529,51 @@ pub(crate) fn apply_session_model_switch(
 /// `input.text`/`input.image`/`input.file`; acquires and drops `per_key_resume_lock`.
 pub(crate) fn flush_pending_model_switch_if_idle(key: &str, theme: Option<&[u8]>) -> bool {
     let canonical = crate::rpc::resolve_canonical_session_key(key);
-    if !crate::model_switch::has_pending_switch(&canonical) {
+    let Some((rt, sid)) = canonical.split_once(':') else {
+        return false;
+    };
+    if !crate::model_switch::has_any_pending_switches() {
         return false;
     }
-    let Some((rt, sid)) = canonical.split_once(':') else {
+    let pane_hint = crate::rpc::find_hosted_pane_for_key(&canonical);
+    let Some((matched_id, _, _)) =
+        crate::model_switch::find_pending_switch_id(rt, sid, pane_hint.as_deref())
+    else {
         return false;
     };
     let key_lock = crate::rpc::session_actions::per_key_resume_lock(&canonical);
     let _switch_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((pending_model, pending_effort)) = crate::model_switch::load_pending_switch(rt, sid)
+    let Some((pending_model, pending_effort)) =
+        crate::model_switch::load_pending_switch(rt, &matched_id)
     else {
         return false;
     };
     let Ok(Some(target)) = resolve_switch_target(&canonical) else {
-        crate::model_switch::clear_pending_switch(rt, sid);
+        crate::model_switch::clear_pending_switch(rt, &matched_id);
         return false;
     };
     if target.session.attention == "working" {
         return false;
+    }
+    if target.session.pane.is_none()
+        && crate::acp_chat::is_eligible_for_chat_acp(&target.session.runtime)
+    {
+        let _ = crate::acp_chat::global_acp_chat_manager().apply_model_override(
+            &target.session.key,
+            pending_model.as_deref(),
+            pending_effort.as_deref(),
+        );
+        crate::model_switch::clear_pending_switch(rt, &matched_id);
+        if matched_id != target.session.id {
+            crate::model_switch::clear_pending_switch(rt, &target.session.id);
+        }
+        crate::model_switch::record_switch_override(
+            &target.session.runtime,
+            &target.session.id,
+            pending_model.as_deref(),
+            pending_effort.as_deref(),
+        );
+        return true;
     }
     let restart_fn = make_switch_restart_fn(&target, theme);
     match crate::model_switch::set_session_model(
@@ -1352,9 +1582,14 @@ pub(crate) fn flush_pending_model_switch_if_idle(key: &str, theme: Option<&[u8]>
         pending_effort.as_deref(),
         &restart_fn,
     ) {
-        Ok(_) => true,
+        Ok(_) => {
+            if matched_id != target.session.id {
+                crate::model_switch::clear_pending_switch(rt, &matched_id);
+            }
+            true
+        }
         Err(("usage_error" | "not_found", _)) => {
-            crate::model_switch::clear_pending_switch(rt, sid);
+            crate::model_switch::clear_pending_switch(rt, &matched_id);
             false
         }
         Err(_) => false,

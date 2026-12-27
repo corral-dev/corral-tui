@@ -9,6 +9,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use model2vec_rs::model::{StaticModel, StaticTokenizer};
@@ -251,11 +252,40 @@ fn pool_f32_rows_from_file(
     Ok(sum)
 }
 
+type CachedTokenizerEntry = Option<(PathBuf, Arc<StaticTokenizer>)>;
+static CACHED_TOKENIZER: OnceLock<Mutex<CachedTokenizerEntry>> = OnceLock::new();
+
+fn load_cached_tokenizer(dir: &Path) -> Result<Arc<StaticTokenizer>> {
+    let cache = CACHED_TOKENIZER.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref cached_dir, ref tok)) = *guard {
+            if cached_dir == dir {
+                return Ok(Arc::clone(tok));
+            }
+        }
+    }
+    let tok = Arc::new(
+        StaticTokenizer::from_file(dir.join("tokenizer.json"))
+            .with_context(|| format!("failed to load tokenizer.json in {}", dir.display()))?,
+    );
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((dir.to_path_buf(), Arc::clone(&tok)));
+    }
+    Ok(tok)
+}
+
 impl LocalModel2VecProvider {
-    /// Fast single-query embedding path that reads only the queried token rows from
-    /// `model.safetensors` (~10 KB I/O instead of deserializing the full 244 MB table).
-    /// Strictly offline: returns `Ok(None)` if the model is not cached locally.
-    pub fn embed_query_fast(cfg: &RecallEmbeddingConfig, text: &str) -> Result<Option<Vec<f32>>> {
+    /// Fast batch embedding path that reads only the queried token rows from
+    /// `model.safetensors` (~10 KB I/O per text instead of deserializing the full 256 MB table)
+    /// and caches `tokenizer.json` once per process.
+    /// Strictly offline: returns `Ok(None)` if the model is disabled or not cached locally.
+    pub fn embed_texts_fast(
+        cfg: &RecallEmbeddingConfig,
+        texts: &[&str],
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        if texts.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let Some(dir) = resolve_cached_model_dir(cfg) else {
             return Ok(None);
         };
@@ -264,7 +294,8 @@ impl LocalModel2VecProvider {
             .with_context(|| format!("failed to open model.safetensors in {}", dir.display()))?;
         let Some(hdr) = parse_f32_embeddings_header(&mut file)? else {
             let full = Self::load_from_dir(&cfg.model_id, &dir)?;
-            return full.embed_query(text).map(Some);
+            let owned: Vec<String> = texts.iter().map(|s| (*s).to_string()).collect();
+            return full.embed_batch(&owned).map(Some);
         };
 
         let cfg_bytes = std::fs::read(dir.join("config.json"))
@@ -277,11 +308,19 @@ impl LocalModel2VecProvider {
             .map(|v| v as usize)
             .or(Some(512));
 
-        let tokenizer = StaticTokenizer::from_file(dir.join("tokenizer.json"))
-            .with_context(|| format!("failed to load tokenizer.json in {}", dir.display()))?;
-        let token_ids = tokenizer.tokenize(text, max_length);
-        let vec = pool_f32_rows_from_file(&mut file, &hdr, &token_ids)?;
-        Ok(Some(vec))
+        let tokenizer = load_cached_tokenizer(&dir)?;
+        let mut out = Vec::with_capacity(texts.len());
+        for text in texts {
+            let token_ids = tokenizer.tokenize(text, max_length);
+            out.push(pool_f32_rows_from_file(&mut file, &hdr, &token_ids)?);
+        }
+        Ok(Some(out))
+    }
+
+    /// Fast single-query embedding path delegating to `embed_texts_fast`.
+    /// Strictly offline: returns `Ok(None)` if the model is not cached locally.
+    pub fn embed_query_fast(cfg: &RecallEmbeddingConfig, text: &str) -> Result<Option<Vec<f32>>> {
+        Ok(Self::embed_texts_fast(cfg, &[text])?.and_then(|mut v| v.pop()))
     }
 
     /// Attempts to load the local model from Corral's cache directory.
@@ -443,5 +482,28 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embed_texts_fast_returns_normalized_batch_when_model_cached() {
+        let cfg = RecallEmbeddingConfig::load();
+        if resolve_cached_model_dir(&cfg).is_none() {
+            return;
+        }
+        let batch = LocalModel2VecProvider::embed_texts_fast(
+            &cfg,
+            &[
+                "右膝盖轻伤，近期跑步单次不超过 10 公里",
+                "明天去公园慢跑 15km 合适吗",
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].len(), batch[1].len());
+        for vec in &batch {
+            let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
+        }
     }
 }

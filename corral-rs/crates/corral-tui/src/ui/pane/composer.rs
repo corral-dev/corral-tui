@@ -239,7 +239,15 @@ pub(super) fn render_composer_completion_popup(
     let inner_w = popup_w.saturating_sub(2) as usize;
     let title = match comp.kind {
         crate::app::chat_features::CompletionKind::Skill => {
-            format!(" / Skills ({}) ", comp.items.len())
+            let any_cmd = comp.items.iter().any(|i| i.action.is_some());
+            let all_cmd = any_cmd && comp.items.iter().all(|i| i.action.is_some());
+            if all_cmd {
+                format!(" / Commands ({}) ", comp.items.len())
+            } else if any_cmd {
+                format!(" / Commands & Skills ({}) ", comp.items.len())
+            } else {
+                format!(" / Skills ({}) ", comp.items.len())
+            }
         }
         crate::app::chat_features::CompletionKind::File => {
             format!(" @ Files ({}) ", comp.items.len())
@@ -265,7 +273,15 @@ pub(super) fn render_composer_completion_popup(
         border_st,
     );
 
-    let hint = " ↑↓ Select · Tab/Enter Insert · Esc Close ";
+    let hint = if comp
+        .items
+        .get(comp.cursor)
+        .is_some_and(|i| i.action.is_some())
+    {
+        " ↑↓ Select · Enter Open · Tab Complete · Esc Close "
+    } else {
+        " ↑↓ Select · Tab/Enter Insert · Esc Close "
+    };
     let clipped_hint = truncate_ellipsis(hint, inner_w.saturating_sub(2));
     let bot_dash = inner_w.saturating_sub(clipped_hint.width() + 1);
     let mut bx = draw_str(buf, px, py + popup_h - 1, px + popup_w, "╰─", border_st);

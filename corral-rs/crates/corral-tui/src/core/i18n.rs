@@ -588,9 +588,9 @@ impl UiLang {
 
     pub fn plugins_title(self) -> &'static str {
         match self {
-            Self::En => "Plugins (F8)",
-            Self::Zh => "插件管理 (F8)",
-            Self::Ja => "プラグイン (F8)",
+            Self::En => "Plugins",
+            Self::Zh => "插件管理",
+            Self::Ja => "プラグイン",
         }
     }
 
@@ -1161,6 +1161,14 @@ impl UiLang {
         }
     }
 
+    pub fn chat_slash_model_desc(self) -> &'static str {
+        match self {
+            Self::En => "Switch model & reasoning effort",
+            Self::Zh => "切换模型与推理强度",
+            Self::Ja => "モデルと推論強度を切り替え",
+        }
+    }
+
     pub fn chat_stop_btn(self) -> &'static str {
         match self {
             Self::En => "■ Stop",
@@ -1579,6 +1587,254 @@ impl UiLang {
             Self::En => "+ Open Folder…",
             Self::Zh => "+ 打开目录…",
             Self::Ja => "+ フォルダを開く…",
+        }
+    }
+
+    pub fn new_session_add_runtime_label(self) -> &'static str {
+        match self {
+            Self::En => "+ Custom runtime…",
+            Self::Zh => "+ 自定义运行时…",
+            Self::Ja => "+ カスタムランタイム…",
+        }
+    }
+
+    pub fn new_session_hint_custom_runtime(self) -> &'static str {
+        match self {
+            Self::En => "Custom",
+            Self::Zh => "自定义",
+            Self::Ja => "カスタム",
+        }
+    }
+
+    pub fn custom_runtime_title(self) -> &'static str {
+        match self {
+            Self::En => "Custom runtime",
+            Self::Zh => "自定义运行时",
+            Self::Ja => "カスタムランタイム",
+        }
+    }
+
+    pub fn custom_runtime_field_id(self) -> &'static str {
+        match self {
+            Self::En => "Short name",
+            Self::Zh => "短名",
+            Self::Ja => "ショート名",
+        }
+    }
+
+    pub fn custom_runtime_field_base(self) -> &'static str {
+        match self {
+            Self::En => "Base",
+            Self::Zh => "底层",
+            Self::Ja => "ベース",
+        }
+    }
+
+    pub fn custom_runtime_field_model(self) -> &'static str {
+        match self {
+            Self::En => "Model",
+            Self::Zh => "模型",
+            Self::Ja => "モデル",
+        }
+    }
+
+    pub fn custom_runtime_field_effort(self) -> &'static str {
+        match self {
+            Self::En => "Effort",
+            Self::Zh => "思考",
+            Self::Ja => "推論",
+        }
+    }
+
+    pub fn custom_runtime_field_name(self) -> &'static str {
+        match self {
+            Self::En => "Label",
+            Self::Zh => "显示名",
+            Self::Ja => "表示名",
+        }
+    }
+
+    pub fn custom_runtime_field_args(self) -> &'static str {
+        match self {
+            Self::En => "Args",
+            Self::Zh => "参数",
+            Self::Ja => "引数",
+        }
+    }
+
+    pub fn custom_runtime_save_label(self) -> &'static str {
+        match self {
+            Self::En => "Save",
+            Self::Zh => "保存",
+            Self::Ja => "保存",
+        }
+    }
+
+    pub fn custom_runtime_effort_default(self) -> &'static str {
+        match self {
+            Self::En => "Default",
+            Self::Zh => "默认",
+            Self::Ja => "デフォルト",
+        }
+    }
+
+    pub fn custom_runtime_hint_field(self) -> &'static str {
+        match self {
+            Self::En => "Field",
+            Self::Zh => "切换项",
+            Self::Ja => "項目",
+        }
+    }
+
+    pub fn custom_runtime_hint_pick(self) -> &'static str {
+        match self {
+            Self::En => "Pick",
+            Self::Zh => "选择",
+            Self::Ja => "選択",
+        }
+    }
+
+    pub fn custom_runtime_hint_fill(self) -> &'static str {
+        match self {
+            Self::En => "Fill",
+            Self::Zh => "填入",
+            Self::Ja => "補完",
+        }
+    }
+
+    pub fn custom_runtime_hint_delete(self) -> &'static str {
+        match self {
+            Self::En => "Delete",
+            Self::Zh => "删除",
+            Self::Ja => "削除",
+        }
+    }
+
+    pub fn custom_runtime_optional_placeholder(self) -> &'static str {
+        match self {
+            Self::En => "optional",
+            Self::Zh => "可选",
+            Self::Ja => "任意",
+        }
+    }
+
+    pub fn custom_runtime_edit_title(self) -> &'static str {
+        match self {
+            Self::En => "Edit custom runtime",
+            Self::Zh => "编辑自定义运行时",
+            Self::Ja => "カスタムランタイムを編集",
+        }
+    }
+
+    pub fn custom_runtime_step_base_title(self) -> &'static str {
+        match self {
+            Self::En => "Choose runtime",
+            Self::Zh => "选择底层运行时",
+            Self::Ja => "ランタイムを選択",
+        }
+    }
+
+    pub fn custom_runtime_step_model_title(self) -> &'static str {
+        match self {
+            Self::En => "Choose model",
+            Self::Zh => "选择模型与思考强度",
+            Self::Ja => "モデルと推論を選択",
+        }
+    }
+
+    pub fn custom_runtime_step_name_title(self) -> &'static str {
+        match self {
+            Self::En => "Name custom runtime",
+            Self::Zh => "命名自定义运行时",
+            Self::Ja => "ショート名を設定",
+        }
+    }
+
+    pub fn custom_runtime_filter_placeholder(self) -> &'static str {
+        match self {
+            Self::En => "Filter or type model ID…",
+            Self::Zh => "筛选或输入模型 ID…",
+            Self::Ja => "モデルを検索または入力…",
+        }
+    }
+
+    pub fn custom_runtime_reasoning_header(self) -> &'static str {
+        match self {
+            Self::En => "Reasoning",
+            Self::Zh => "思考强度",
+            Self::Ja => "推論",
+        }
+    }
+
+    pub fn custom_runtime_use_custom_model(self) -> &'static str {
+        match self {
+            Self::En => "Use model",
+            Self::Zh => "使用模型",
+            Self::Ja => "モデルを使用",
+        }
+    }
+
+    pub fn custom_runtime_empty_model_hint(self) -> &'static str {
+        match self {
+            Self::En => "Type a model ID and press Enter",
+            Self::Zh => "输入模型 ID 后按 Enter",
+            Self::Ja => "モデル ID を入力して Enter",
+        }
+    }
+
+    pub fn custom_runtime_loading_models(self) -> &'static str {
+        match self {
+            Self::En => "Loading models… (or type a model ID)",
+            Self::Zh => "正在加载模型…（也可直接输入模型 ID）",
+            Self::Ja => "モデルを読み込み中…（直接入力可）",
+        }
+    }
+
+    pub fn custom_runtime_hint_next(self) -> &'static str {
+        match self {
+            Self::En => "Next",
+            Self::Zh => "下一步",
+            Self::Ja => "次へ",
+        }
+    }
+
+    pub fn custom_runtime_hint_back(self) -> &'static str {
+        match self {
+            Self::En => "Back",
+            Self::Zh => "返回",
+            Self::Ja => "戻る",
+        }
+    }
+
+    pub fn custom_runtime_hint_column(self) -> &'static str {
+        match self {
+            Self::En => "Column",
+            Self::Zh => "切列",
+            Self::Ja => "列切替",
+        }
+    }
+
+    pub fn custom_runtime_hint_clear(self) -> &'static str {
+        match self {
+            Self::En => "Clear",
+            Self::Zh => "清空",
+            Self::Ja => "クリア",
+        }
+    }
+
+    pub fn custom_runtime_hint_next_or_done(self) -> &'static str {
+        match self {
+            Self::En => "Confirm",
+            Self::Zh => "确认",
+            Self::Ja => "決定",
+        }
+    }
+
+    pub fn new_session_hint_edit_runtime(self) -> &'static str {
+        match self {
+            Self::En => "Edit",
+            Self::Zh => "编辑",
+            Self::Ja => "編集",
         }
     }
 

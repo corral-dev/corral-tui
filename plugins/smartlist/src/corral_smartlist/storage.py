@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import copy
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 import json
 import os
 import tempfile
@@ -75,6 +82,7 @@ def empty_state(now: float | None = None) -> dict[str, Any]:
         "order_group_ts": {},
         "order_member_ts": {},
         "order_rebased_at": 0.0,
+        "active_session_keys": [],
         "assignments": {},
         "unassigned_since": {},
         "unassigned_fp": {},
@@ -144,6 +152,14 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
         else {}
     )
     out["order_rebased_at"] = float(raw.get("order_rebased_at") or 0.0)
+    raw_active_keys = raw.get("active_session_keys")
+    if isinstance(raw_active_keys, list):
+        seen_a: set[str] = set()
+        out["active_session_keys"] = [
+            skey
+            for item in raw_active_keys
+            if isinstance(item, str) and (skey := item.strip()) and not (skey in seen_a or seen_a.add(skey))
+        ]
     out["assignments"] = dict(raw.get("assignments") or {}) if isinstance(raw.get("assignments"), dict) else {}
     out["unassigned_since"] = (
         {str(k): float(v) for k, v in raw.get("unassigned_since", {}).items() if isinstance(v, (int, float))}
@@ -225,10 +241,18 @@ class SmartlistStore:
         _ensure_dir(self.root)
         fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                if os.lseek(fd, 0, os.SEEK_END) == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             return True
-        except BlockingIOError:
+        except (BlockingIOError, OSError):
             return False
         finally:
             os.close(fd)
@@ -251,18 +275,38 @@ class SmartlistStore:
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         acquired = False
         try:
-            flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
-            try:
-                fcntl.flock(fd, flags)
+            if fcntl is not None:
+                flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+                try:
+                    fcntl.flock(fd, flags)
+                    acquired = True
+                except BlockingIOError:
+                    yield False
+                    return
+            elif msvcrt is not None:
+                if os.lseek(fd, 0, os.SEEK_END) == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
+                try:
+                    msvcrt.locking(fd, mode, 1)
+                    acquired = True
+                except OSError:
+                    if nonblocking:
+                        yield False
+                        return
+                    raise
+            else:
                 acquired = True
-            except BlockingIOError:
-                yield False
-                return
             yield True
         finally:
             if acquired:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    elif msvcrt is not None:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
                 except OSError:
                     pass
             os.close(fd)

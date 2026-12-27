@@ -119,22 +119,297 @@ pub(super) fn render_startup_failure_banner(
     }
 }
 
+fn render_update_panel(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    use crate::app::updates::UpdatePanel;
+    use crate::infra::interactive_update::UpdatePhase;
+    let Some(panel) = &app.update_panel else {
+        return;
+    };
+    let tr = |en: &'static str, zh: &'static str, ja: &'static str| match app.lang {
+        UiLang::En => en,
+        UiLang::Zh => zh,
+        UiLang::Ja => ja,
+    };
+    if area.width < 20 || area.height < 8 {
+        return;
+    }
+    let (title, detail, primary, secondary, bad) = match panel {
+        UpdatePanel::Confirm(offer) => (
+            format!(
+                "{} v{}",
+                tr("Update Corral", "更新 Corral", "Corral を更新"),
+                offer.latest
+            ),
+            tr(
+                "Running agent sessions will stay open.",
+                "正在运行的助手会话不会关闭。",
+                "実行中のエージェントは継続します。",
+            )
+            .to_owned(),
+            Some(tr("Enter Install", "Enter 安装", "Enter インストール")),
+            Some(tr("Esc Later", "Esc 稍后", "Esc 後で")),
+            false,
+        ),
+        UpdatePanel::Running {
+            offer,
+            gate,
+            phase,
+            started,
+        } => {
+            let text = if gate.cancelled() {
+                tr("Cancelling…", "正在取消…", "キャンセル中…")
+            } else {
+                match phase {
+                    UpdatePhase::Check => tr(
+                        "Checking installation…",
+                        "正在检查已安装版本…",
+                        "インストールを確認中…",
+                    ),
+                    UpdatePhase::Download => tr(
+                        "Downloading update…",
+                        "正在下载更新…",
+                        "更新をダウンロード中…",
+                    ),
+                    UpdatePhase::VerifyFiles => tr(
+                        "Verifying update files…",
+                        "正在校验更新文件…",
+                        "更新ファイルを検証中…",
+                    ),
+                    UpdatePhase::Install => tr(
+                        "Installing update…",
+                        "正在安装更新…",
+                        "更新をインストール中…",
+                    ),
+                    UpdatePhase::SlowInstall => tr(
+                        "Installer is still running…",
+                        "安装比平时慢，仍在运行…",
+                        "インストールはまだ実行中…",
+                    ),
+                    UpdatePhase::VerifyInstalled => tr(
+                        "Checking installed version…",
+                        "正在验证实际安装版本…",
+                        "インストール済みバージョンを確認中…",
+                    ),
+                }
+            };
+            (
+                format!("{text} v{}", offer.latest),
+                format!(
+                    "{}s · {}",
+                    started.elapsed().as_secs(),
+                    if gate.committing() {
+                        tr(
+                            "Keep Corral open until installation finishes.",
+                            "安装完成前请不要关闭 Corral。",
+                            "完了まで Corral を閉じないでください。",
+                        )
+                    } else {
+                        tr(
+                            "No installed files have changed.",
+                            "尚未改动已安装文件。",
+                            "インストール済みファイルは未変更です。",
+                        )
+                    }
+                ),
+                None,
+                (!gate.committing() && !gate.cancelled()).then_some(tr(
+                    "Esc Cancel",
+                    "Esc 取消",
+                    "Esc キャンセル",
+                )),
+                false,
+            )
+        }
+        UpdatePanel::Failed { offer, error } => {
+            let lower = error.to_ascii_lowercase();
+            let detail = if lower.contains("sha-256") || lower.contains("sha256sums") {
+                tr(
+                    "Checksum failed. Retry the download.",
+                    "文件校验失败，请重试下载。",
+                    "チェックサム不一致。再ダウンロードしてください。",
+                )
+            } else if lower.contains("bundle contains") || lower.contains("missing its tui") {
+                tr(
+                    "Wrong package version. Nothing installed.",
+                    "安装包版本不符，未安装。",
+                    "更新パッケージのバージョンが不正です。",
+                )
+            } else if lower.contains("still at") && offer.channel == "brew" {
+                tr(
+                    "Version unchanged. Run brew update, then retry.",
+                    "版本未变。运行 brew update 后重试。",
+                    "バージョンは未変更です。brew update の後に再試行してください。",
+                )
+            } else if lower.contains("homebrew") {
+                tr(
+                    "Homebrew failed. Run brew upgrade x0c/tap/corral.",
+                    "Homebrew 失败。请运行 brew upgrade x0c/tap/corral。",
+                    "Homebrew が失敗しました。brew upgrade x0c/tap/corral を実行してください。",
+                )
+            } else if lower.contains("download") || lower.contains("timed out") {
+                tr(
+                    "Download or verification failed. Check your network and retry.",
+                    "下载或验证失败，请检查网络后重试。",
+                    "通信または検証に失敗しました。通信を確認して再試行してください。",
+                )
+            } else if lower.contains("another corral") {
+                tr(
+                    "Another Corral is updating. Wait, then retry.",
+                    "另一 Corral 正在更新，请稍后重试。",
+                    "別の Corral が更新中です。時間をおいて再試行してください。",
+                )
+            } else {
+                tr(
+                    "Installation not verified. See last-update-error.txt.",
+                    "未能验证安装。详情见 last-update-error.txt。",
+                    "インストールを確認できませんでした。last-update-error.txt を参照してください。",
+                )
+            };
+            (
+                format!(
+                    "{} v{}",
+                    tr("Update failed", "更新未完成", "更新に失敗"),
+                    offer.latest
+                ),
+                detail.to_owned(),
+                Some(tr("Enter Retry", "Enter 重试", "Enter 再試行")),
+                Some(tr("Esc Close", "Esc 关闭", "Esc 閉じる")),
+                true,
+            )
+        }
+        UpdatePanel::Ready(ready) => {
+            let drafts = app.has_unsent_update_drafts();
+            (
+                format!(
+                    "{} v{}",
+                    tr("Installed", "已安装", "インストール済み"),
+                    ready.version
+                ),
+                if drafts {
+                    tr(
+                        "Unsent drafts: send or copy them before restarting.",
+                        "有未发送草稿，请先发送或复制再重启。",
+                        "未送信の下書きを送信またはコピーしてください。",
+                    )
+                } else {
+                    tr(
+                        "Restart Corral to use the new build.",
+                        "重开 Corral 后使用新版本。",
+                        "Corral の再起動で更新が適用されます。",
+                    )
+                }
+                .to_owned(),
+                (!drafts).then_some(tr("Enter Restart", "Enter 重开", "Enter 再起動")),
+                Some(tr("Esc Later", "Esc 稍后", "Esc 後で")),
+                false,
+            )
+        }
+    };
+    let w = area.width.saturating_sub(2).min(66);
+    let h = 7;
+    let x = area.x + area.width.saturating_sub(w + 1);
+    let y = area.y + area.height.saturating_sub(h + 1);
+    let panel_rect = Rect::new(x, y, w, h);
+    app.hits.update_panel_rect = panel_rect;
+    let pal = app.palette;
+    let buf = frame.buffer_mut();
+    for row in y..y + h {
+        fill_row(buf, x, row, w, pal.foreground, pal.panel);
+    }
+    let title_style = CellStyle::bold(if bad { pal.error } else { pal.primary }, pal.panel);
+    let right = x + w - 1;
+    draw_str(
+        buf,
+        x + 2,
+        y + 1,
+        right,
+        &truncate_ellipsis(&title, (w - 3) as usize),
+        title_style,
+    );
+    let mut remaining = detail.as_str();
+    for row in y + 2..y + 4 {
+        if remaining.is_empty() {
+            break;
+        }
+        let mut end = remaining.len();
+        let budget = (w - 3) as usize;
+        let mut used = 0;
+        for (idx, ch) in remaining.char_indices() {
+            used += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used > budget {
+                end = idx;
+                break;
+            }
+        }
+        let line = &remaining[..end];
+        draw_str(
+            buf,
+            x + 2,
+            row,
+            right,
+            line,
+            CellStyle::plain(pal.foreground, pal.panel),
+        );
+        remaining = remaining[end..].trim_start();
+    }
+    let row = panel_rect.y + panel_rect.height - 2;
+    let mut next = x + 2;
+    if let Some(label) = primary {
+        let width = label.width().min(right.saturating_sub(next) as usize) as u16;
+        app.hits.update_panel_primary_rect = Rect::new(next, row, width, 1);
+        draw_str(
+            buf,
+            next,
+            row,
+            right,
+            label,
+            CellStyle::bold(pal.primary, pal.panel),
+        );
+        next = next.saturating_add(width + 2);
+    }
+    if let Some(label) = secondary {
+        if next < right {
+            let width = label.width().min(right.saturating_sub(next) as usize) as u16;
+            app.hits.update_panel_secondary_rect = Rect::new(next, row, width, 1);
+            draw_str(
+                buf,
+                next,
+                row,
+                right,
+                label,
+                CellStyle::plain(pal.foreground, pal.panel),
+            );
+        }
+    }
+}
+
 pub fn render_update_toast(frame: &mut Frame, area: Rect, app: &mut AppState) {
     app.hits.update_toast_rect = Rect::default();
     app.hits.update_toast_close_rect = Rect::default();
-    if app.update_dismissed {
+    app.hits.update_panel_rect = Rect::default();
+    app.hits.update_panel_primary_rect = Rect::default();
+    app.hits.update_panel_secondary_rect = Rect::default();
+    if app.update_panel_visible {
+        render_update_panel(frame, area, app);
         return;
     }
-    let Some(offer) = app.update_offer.as_ref() else {
-        return;
-    };
-    if area.width < 32 || area.height < 4 {
+    if !app.update_toast_visible() || area.width < 32 || area.height < 4 {
         return;
     }
-    let label = if offer.ready {
-        app.lang.update_ready_label(&offer.latest)
+    let label = if let Some(crate::app::updates::UpdatePanel::Ready(ready)) = &app.update_panel {
+        match app.lang {
+            UiLang::En => format!("Installed v{} · Restart", ready.version),
+            UiLang::Zh => format!("已安装 v{} · 重开", ready.version),
+            UiLang::Ja => format!("v{} インストール済み · 再起動", ready.version),
+        }
+    } else if let Some(offer) = &app.update_offer {
+        if offer.ready {
+            app.lang.update_ready_label(&offer.latest)
+        } else {
+            app.lang.update_available_label(&offer.latest)
+        }
     } else {
-        app.lang.update_available_label(&offer.latest)
+        return;
     };
     let close_txt = " × ";
     let toast_w =
@@ -150,7 +425,7 @@ pub fn render_update_toast(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
     let pal = app.palette;
     let buf = frame.buffer_mut();
-    fill_row(buf, toast_x, toast_y, toast_w, pal.foreground, pal.surface);
+    fill_row(buf, toast_x, toast_y, toast_w, pal.foreground, pal.panel);
     let body_budget = close_x.saturating_sub(toast_x + 1) as usize;
     let clipped = truncate_ellipsis(&label, body_budget);
     draw_str(
@@ -159,7 +434,7 @@ pub fn render_update_toast(frame: &mut Frame, area: Rect, app: &mut AppState) {
         toast_y,
         close_x,
         &clipped,
-        CellStyle::bold(pal.primary, pal.surface),
+        CellStyle::bold(pal.primary, pal.panel),
     );
     draw_str(
         buf,
@@ -167,7 +442,7 @@ pub fn render_update_toast(frame: &mut Frame, area: Rect, app: &mut AppState) {
         toast_y,
         toast_x + toast_w,
         close_txt,
-        CellStyle::plain(pal.muted, pal.surface),
+        CellStyle::plain(pal.muted, pal.panel),
     );
 }
 

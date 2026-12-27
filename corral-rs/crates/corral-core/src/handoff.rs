@@ -19,10 +19,9 @@ use serde::{Deserialize, Serialize};
 use seshkit_core::models::ConversationMessage;
 use seshkit_core::parsers::{registered_parsers, ScanOptions};
 
-use crate::control::build_create_argv;
+use crate::custom_runtimes::{plan_runtime_create, resolve_runtime_target};
 use crate::identity::hosted_identity_bindings;
 use crate::paths::{cache_dir, home_dir};
-use crate::scanner::ACTIVE_RUNTIMES;
 
 const USER_MESSAGE_LIMIT: usize = 4_000;
 const USER_SECTION_BUDGET: usize = 24_000;
@@ -347,6 +346,14 @@ pub struct HandoffPlan {
     pub source_runtime: String,
     pub source_id: String,
     pub target_runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_custom_runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_extra_args: Vec<String>,
     pub cwd: String,
     pub package_path: PathBuf,
     pub inline_prompt: String,
@@ -361,13 +368,8 @@ pub fn prepare_handoff(
     target_runtime_raw: &str,
     cwd_override: Option<&str>,
 ) -> Result<HandoffPlan> {
-    let Some(target_runtime) = normalize_target_runtime(target_runtime_raw) else {
-        bail!(
-            "unsupported target runtime '{}' (active allowlist: {})",
-            target_runtime_raw,
-            ACTIVE_RUNTIMES.join(", ")
-        );
-    };
+    let resolved = resolve_runtime_target(None, target_runtime_raw)?;
+    let target_runtime = resolved.base_runtime.as_str();
     let Some((src_rt, src_id)) = source_key.split_once(':') else {
         bail!("source session key must be in <runtime>:<id> format, got '{source_key}'");
     };
@@ -411,22 +413,32 @@ pub fn prepare_handoff(
         cwd
     );
 
-    let base_argv = build_create_argv(target_runtime, &cwd).with_context(|| {
-        format!("failed building create plan for target runtime '{target_runtime}'")
-    })?;
+    let planned = plan_runtime_create(None, target_runtime_raw, &cwd, None, None, &[])
+        .with_context(|| {
+            format!("failed building create plan for target runtime '{target_runtime_raw}'")
+        })?;
     let pkg_dir = package_path
         .parent()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let base_argv = apply_handoff_flags(base_argv, target_runtime, &pkg_dir, &inline_prompt);
+    let base_argv = apply_handoff_flags(planned.argv, target_runtime, &pkg_dir, &inline_prompt);
     let ident: String = info.short_id.chars().take(8).collect();
     let (argv, tmux_env) = hosted_identity_bindings(target_runtime, &base_argv, &cwd, &ident);
+    let target_extra_args = resolved
+        .custom
+        .as_ref()
+        .map(|c| c.extra_args.clone())
+        .unwrap_or_default();
 
     Ok(HandoffPlan {
         source_key: format!("{}:{}", info.source, info.id),
         source_runtime: info.source,
         source_id: info.id,
         target_runtime: target_runtime.to_string(),
+        target_custom_runtime: planned.custom_runtime,
+        target_model: planned.model,
+        target_effort: planned.effort,
+        target_extra_args,
         cwd,
         package_path,
         inline_prompt,

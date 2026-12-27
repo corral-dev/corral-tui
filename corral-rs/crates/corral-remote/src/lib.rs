@@ -7,6 +7,8 @@
 //! RPC helpers (`rpc_helpers`), outbound relay client (`relay_client`), and direct
 //! `corral-core` RPC worker (`worker`).
 
+#[cfg(unix)]
+pub mod acp_broker;
 pub mod acp_chat;
 pub mod command_receipts;
 pub use corral_core::composer_completions;

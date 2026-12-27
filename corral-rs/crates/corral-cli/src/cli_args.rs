@@ -133,6 +133,9 @@ pub(crate) struct RunCreateArgs {
     /// Optional model identifier for the runtime (not supported on opencode)
     #[arg(long)]
     pub(crate) model: Option<String>,
+    /// Optional reasoning effort / thinking level (forwarded per runtime)
+    #[arg(long)]
+    pub(crate) effort: Option<String>,
     /// Inline initial prompt (mutually exclusive with --prompt-file)
     #[arg(long)]
     pub(crate) prompt: Option<String>,
@@ -707,6 +710,49 @@ pub(crate) enum Commands {
         #[arg(long)]
         compact: bool,
     },
+    /// Build a clickable corral://session/... deep link for a session reference
+    Link {
+        /// Session reference (<runtime>:<corral_id>, <runtime>:<id>, or existing corral:// URL)
+        session_ref: String,
+        /// Omit the ?host=<8-char> query parameter
+        #[arg(long)]
+        no_host: bool,
+        /// Optional target view hint: chat or terminal
+        #[arg(long)]
+        view: Option<String>,
+        /// Request opening in a split pane on macOS
+        #[arg(long)]
+        split: bool,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Open a session or corral:// deep link in the Corral app
+    Open {
+        /// Session reference (e.g. codex:nk5wt3ph) or corral:// URL
+        target: String,
+        /// Omit the ?host=<8-char> query parameter when resolving a session reference
+        #[arg(long)]
+        no_host: bool,
+        /// Optional target view hint: chat or terminal
+        #[arg(long)]
+        view: Option<String>,
+        /// Request opening in a split pane on macOS
+        #[arg(long)]
+        split: bool,
+        /// Print the resolved URL without launching the system handler
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
     /// Export filtered sessions as JSONL/JSON (read-only)
     Export(ExportArgs),
     /// Summarize active peers and recent sessions for a project, or single-session handoff context
@@ -895,6 +941,12 @@ pub(crate) enum Commands {
         #[arg(long)]
         compact: bool,
     },
+    /// Run or inspect the independent persistent ACP keepalive broker (`corral acp-broker`)
+    #[command(name = "acp-broker", hide = true)]
+    AcpBroker {
+        #[command(subcommand)]
+        action: AcpBrokerAction,
+    },
     /// Run the unified all-in-one pure-Rust Corral host service (daemon + gateway + encrypted worker + relay)
     Serve {
         #[arg(long, default_value = "0.0.0.0")]
@@ -1008,9 +1060,120 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         sub: ModelsCommands,
     },
+    /// Manage user-defined custom runtimes (base runtime + model/effort/args + short name)
+    #[command(visible_alias = "runtimes")]
+    Runtime {
+        #[command(subcommand)]
+        sub: RuntimeCommands,
+    },
     /// Dynamic routing for installed external plugins (e.g. smartlist, sl, quotas)
     #[command(external_subcommand)]
     External(Vec<String>),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum RuntimeCommands {
+    /// List configured custom runtimes (and optionally built-in active runtimes)
+    #[command(visible_alias = "ls")]
+    List {
+        /// Include built-in runtimes plus disabled/uninstalled custom runtimes
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Add a new custom runtime preset (fails on conflict unless --force is passed)
+    Add {
+        /// Short alias name (e.g. ds, opus, oc-gpt5)
+        id: String,
+        /// Base active runtime (claude, codex, opencode, cursor, pi, antigravity)
+        #[arg(long)]
+        base: String,
+        /// Model identifier passed to the base runtime
+        #[arg(long)]
+        model: String,
+        /// Optional human-readable display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional reasoning/thinking effort level
+        #[arg(long)]
+        effort: Option<String>,
+        /// Repeatable extra argument appended on launch
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Save as disabled
+        #[arg(long)]
+        disabled: bool,
+        /// Overwrite existing entry with the same ID
+        #[arg(long)]
+        force: bool,
+        /// Validate and preview the resolved launch argv without writing
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+        /// Extra arguments appended verbatim after `--`
+        #[arg(last = true, allow_hyphen_values = true, value_name = "EXTRA_ARGS")]
+        extra_args: Vec<String>,
+    },
+    /// Create or update a custom runtime preset
+    Set {
+        /// Short alias name (e.g. ds, opus, oc-gpt5)
+        id: String,
+        /// Base active runtime (claude, codex, opencode, cursor, pi, antigravity)
+        #[arg(long)]
+        base: String,
+        /// Model identifier passed to the base runtime
+        #[arg(long)]
+        model: String,
+        /// Optional human-readable display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional reasoning/thinking effort level
+        #[arg(long)]
+        effort: Option<String>,
+        /// Repeatable extra argument appended on launch
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Save as disabled
+        #[arg(long)]
+        disabled: bool,
+        /// Validate and preview the resolved launch argv without writing
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+        /// Extra arguments appended verbatim after `--`
+        #[arg(last = true, allow_hyphen_values = true, value_name = "EXTRA_ARGS")]
+        extra_args: Vec<String>,
+    },
+    /// Inspect a custom runtime preset and preview its resolved launch argv
+    Show {
+        id: String,
+        #[arg(long, default_value = ".")]
+        cwd: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Remove a custom runtime preset by short ID
+    #[command(visible_alias = "rm")]
+    Remove {
+        id: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1076,6 +1239,46 @@ pub(crate) enum ModelsCommands {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AcpBrokerAction {
+    /// Run the independent persistent ACP broker Unix-socket server
+    Serve {
+        #[arg(long)]
+        socket: Option<std::path::PathBuf>,
+        #[arg(long)]
+        no_warm: bool,
+    },
+    /// Query broker liveness, PID, warm sessions, and active turns
+    Status {
+        #[arg(long)]
+        socket: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Ensure the independent ACP broker is running and print its PID
+    Ensure {
+        #[arg(long)]
+        socket: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Stop the independent ACP broker (refuses while turns are active unless --force)
+    Stop {
+        #[arg(long)]
+        socket: Option<std::path::PathBuf>,
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
         #[arg(long)]

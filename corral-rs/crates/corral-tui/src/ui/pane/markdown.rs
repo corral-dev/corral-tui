@@ -71,6 +71,36 @@ fn render_turn_fold_divider(
     }
 }
 
+/// Computes the insertion slot in `messages` for an unconfirmed optimistic user
+/// bubble.
+///
+/// - Mid-turn steering / queued sends (`sent_while_working`) and pre-baseline
+///   sends stay pinned at the trailing end (`messages.len()`) until the runtime
+///   actually consumes and persists them, so ongoing output from the active turn
+///   never shoves the queued bubble up off-screen or splits the active turn.
+/// - Idle sends stay anchored at `after_msg_count` (preserving their position
+///   ahead of an early new-turn assistant reply), while still advancing past any
+///   late-arriving persisted messages that share `anchor_turn_id`.
+pub(super) fn optimistic_render_slot(
+    opt: &crate::app::state::OptimisticChatMessage,
+    messages: &[ConversationMessage],
+) -> usize {
+    if opt.sent_while_working || !opt.baseline_known {
+        return messages.len();
+    }
+    let mut slot = opt.after_msg_count.min(messages.len());
+    if let Some(anchor_tid) = opt.anchor_turn_id {
+        while let Some(m) = messages.get(slot) {
+            if m.role != "user" && m.turn_id == Some(anchor_tid) {
+                slot += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    slot
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_chat_lines(
     _session: &SessionItem,
@@ -145,17 +175,21 @@ pub(super) fn build_chat_lines(
         return (out, anchors, tool_groups, turn_folds);
     }
 
+    let opt_slots: Vec<usize> = unconfirmed_opts
+        .iter()
+        .map(|opt| optimistic_render_slot(opt, messages))
+        .collect();
     let mut ordered: Vec<&ConversationMessage> = Vec::with_capacity(total_msgs);
     for (slot, m) in messages.iter().enumerate() {
-        for opt in &unconfirmed_opts {
-            if opt.after_msg_count.min(messages.len()) == slot {
+        for (opt, &target_slot) in unconfirmed_opts.iter().zip(opt_slots.iter()) {
+            if target_slot == slot {
                 ordered.push(&opt.message);
             }
         }
         ordered.push(m);
     }
-    for opt in &unconfirmed_opts {
-        if opt.after_msg_count.min(messages.len()) == messages.len() {
+    for (opt, &target_slot) in unconfirmed_opts.iter().zip(opt_slots.iter()) {
+        if target_slot == messages.len() {
             ordered.push(&opt.message);
         }
     }
@@ -1126,14 +1160,111 @@ pub(super) fn render_markdown_into(
                 continue;
             }
         }
-        for wrapped_spans in
-            wrap_styled_spans(parse_inline_md_spans(raw_line, fg_style, pal), body_w)
-        {
-            let mut spans = vec![Span::raw(indent.clone())];
-            spans.extend(wrapped_spans);
-            out.push(Line::from(spans));
+        for br_seg in split_html_br_segments(raw_line) {
+            if br_seg.is_empty() {
+                out.push(Line::raw(""));
+                continue;
+            }
+            for wrapped_spans in
+                wrap_styled_spans(parse_inline_md_spans(&br_seg, fg_style, pal), body_w)
+            {
+                let mut spans = vec![Span::raw(indent.clone())];
+                spans.extend(wrapped_spans);
+                out.push(Line::from(spans));
+            }
         }
     }
+}
+
+/// Splits a Markdown line or table cell on inline HTML `<br>`, `<br/>`, `<br />`
+/// tags (case-insensitive) while preserving inline `` `...` `` code spans and
+/// backslash-escaped `\<br>`.
+pub(super) fn split_html_br_segments(input: &str) -> Vec<String> {
+    if !input.contains('<') {
+        return vec![input.to_string()];
+    }
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::with_capacity(n);
+    let mut i = 0usize;
+    let mut saw_br = false;
+
+    while i < n {
+        // Backslash escape of `<` (e.g. `\<br>`): drop backslash and keep `<` literal.
+        if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'<' {
+            cur.push('<');
+            i += 2;
+            continue;
+        }
+        // Inline code span: copy verbatim until matching backtick run.
+        if bytes[i] == b'`' {
+            let mut run_end = i;
+            while run_end < n && bytes[run_end] == b'`' {
+                run_end += 1;
+            }
+            let tick_count = run_end - i;
+            let mut j = run_end;
+            let mut close_end = None;
+            while j < n {
+                if bytes[j] == b'`' {
+                    let mut end = j;
+                    while end < n && bytes[end] == b'`' {
+                        end += 1;
+                    }
+                    if end - j == tick_count {
+                        close_end = Some(end);
+                        break;
+                    }
+                    j = end;
+                } else {
+                    j += 1;
+                }
+            }
+            let stop = close_end.unwrap_or(run_end);
+            cur.push_str(&input[i..stop]);
+            i = stop;
+            continue;
+        }
+        // Match `<br>`, `<br/>`, `<br />` (case-insensitive).
+        if bytes[i] == b'<' && i + 3 < n {
+            let b = bytes[i + 1];
+            let r = bytes[i + 2];
+            if (b == b'b' || b == b'B') && (r == b'r' || r == b'R') {
+                let mut j = i + 3;
+                while j < n && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'/' {
+                    j += 1;
+                    while j < n && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                        j += 1;
+                    }
+                }
+                if j < n && bytes[j] == b'>' {
+                    while cur.ends_with(' ') || cur.ends_with('\t') {
+                        cur.pop();
+                    }
+                    segments.push(std::mem::take(&mut cur));
+                    saw_br = true;
+                    i = j + 1;
+                    while i < n && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !saw_br {
+        return vec![input.to_string()];
+    }
+    segments.push(cur);
+    segments
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1266,18 +1397,19 @@ pub(super) fn render_md_table_into(
     let header_style = fg_style.add_modifier(Modifier::BOLD);
     let col_align = |c: usize| aligns.get(c).copied().unwrap_or(MdTableAlign::Left);
 
-    // Measure rendered inline-Markdown display widths (excluding raw `**`/` markers).
+    // Measure rendered inline-Markdown display widths (splitting `<br>` into lines
+    // and excluding raw `**`/` markers).
     let mut natural_w = vec![3usize; ncols];
     for (c, nw) in natural_w.iter_mut().enumerate() {
-        let hw = spans_display_width(&parse_inline_md_spans(
-            table_cell(header, c),
-            header_style,
-            pal,
-        ));
-        *nw = (*nw).max(hw);
+        for seg in split_html_br_segments(table_cell(header, c)) {
+            let hw = spans_display_width(&parse_inline_md_spans(&seg, header_style, pal));
+            *nw = (*nw).max(hw);
+        }
         for row in rows {
-            let cw = spans_display_width(&parse_inline_md_spans(table_cell(row, c), fg_style, pal));
-            *nw = (*nw).max(cw);
+            for seg in split_html_br_segments(table_cell(row, c)) {
+                let cw = spans_display_width(&parse_inline_md_spans(&seg, fg_style, pal));
+                *nw = (*nw).max(cw);
+            }
         }
     }
 
@@ -1362,8 +1494,19 @@ pub(super) fn render_md_table_into(
     let render_row_cells = |row: &[String], base_style: Style| -> Vec<Vec<Vec<Span<'static>>>> {
         (0..ncols)
             .map(|c| {
-                let spans = parse_inline_md_spans(table_cell(row, c), base_style, pal);
-                wrap_styled_spans(spans, col_widths[c])
+                let mut cell_lines: Vec<Vec<Span<'static>>> = Vec::new();
+                for seg in split_html_br_segments(table_cell(row, c)) {
+                    if seg.is_empty() {
+                        cell_lines.push(Vec::new());
+                    } else {
+                        let spans = parse_inline_md_spans(&seg, base_style, pal);
+                        cell_lines.extend(wrap_styled_spans(spans, col_widths[c]));
+                    }
+                }
+                if cell_lines.is_empty() {
+                    cell_lines.push(Vec::new());
+                }
+                cell_lines
             })
             .collect()
     };
@@ -1452,21 +1595,22 @@ pub(super) fn render_md_table_as_list(
         let first_val = table_cell(row, 0).trim();
         let start_col = if !first_val.is_empty() {
             let title_w = body_w.saturating_sub(2).max(8);
-            for (li, wl) in
-                wrap_styled_spans(parse_inline_md_spans(first_val, title_style, pal), title_w)
-                    .into_iter()
-                    .enumerate()
-            {
-                let mut spans = vec![
-                    Span::raw(indent.to_string()),
-                    if li == 0 {
-                        Span::styled("▸ ", bullet_style)
-                    } else {
-                        Span::raw("  ")
-                    },
-                ];
-                spans.extend(wl);
-                out.push(Line::from(spans));
+            let mut first_line = true;
+            for seg in split_html_br_segments(first_val) {
+                for wl in wrap_styled_spans(parse_inline_md_spans(&seg, title_style, pal), title_w)
+                {
+                    let mut spans = vec![
+                        Span::raw(indent.to_string()),
+                        if first_line {
+                            first_line = false;
+                            Span::styled("▸ ", bullet_style)
+                        } else {
+                            Span::raw("  ")
+                        },
+                    ];
+                    spans.extend(wl);
+                    out.push(Line::from(spans));
+                }
             }
             1
         } else {
@@ -1479,16 +1623,18 @@ pub(super) fn render_md_table_as_list(
                 continue;
             }
             let key = table_cell(header, c).trim();
-            let mut kv_spans: Vec<Span<'static>> = Vec::new();
-            if !key.is_empty() {
-                kv_spans.push(Span::styled(format!("{key}: "), key_style));
-            }
-            kv_spans.extend(parse_inline_md_spans(val, fg_style, pal));
             let kv_w = body_w.saturating_sub(2).max(8);
-            for wl in wrap_styled_spans(kv_spans, kv_w) {
-                let mut spans = vec![Span::raw(indent.to_string()), Span::raw("  ")];
-                spans.extend(wl);
-                out.push(Line::from(spans));
+            for (si, seg) in split_html_br_segments(val).into_iter().enumerate() {
+                let mut kv_spans: Vec<Span<'static>> = Vec::new();
+                if si == 0 && !key.is_empty() {
+                    kv_spans.push(Span::styled(format!("{key}: "), key_style));
+                }
+                kv_spans.extend(parse_inline_md_spans(&seg, fg_style, pal));
+                for wl in wrap_styled_spans(kv_spans, kv_w) {
+                    let mut spans = vec![Span::raw(indent.to_string()), Span::raw("  ")];
+                    spans.extend(wl);
+                    out.push(Line::from(spans));
+                }
             }
         }
     }

@@ -63,8 +63,9 @@ fn real_pi_jumps_accurately_to_oldest_middle_repeated_and_newest_prompts_with_dr
         .unwrap()
         .as_nanos();
     let socket = format!("corral-nav-accept-pi-{}-{nanos}", std::process::id());
-    let tmp_dir = std::env::temp_dir().join(format!("corral-pi-accept-{nanos}"));
+    let tmp_dir = std::env::temp_dir().join(format!("corral-e2e-nav-pi-{nanos}"));
     std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _ = std::fs::write(tmp_dir.join(".seshkit-ignore"), "");
     let sess_path = tmp_dir.join("session.jsonl");
 
     let prompts: Vec<String> = vec![
@@ -446,10 +447,11 @@ fn real_codex_jumps_idle_backtrack_and_drafted_scroll_fallback() {
         .unwrap()
         .as_nanos();
     let socket = format!("corral-nav-accept-codex-{}-{nanos}", std::process::id());
-    let tmp_dir = std::env::temp_dir().join(format!("corral-codex-accept-{nanos}"));
+    let tmp_dir = std::env::temp_dir().join(format!("corral-e2e-nav-codex-{nanos}"));
     let native = tmp_dir.join("codex");
     let work = tmp_dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
+    let _ = std::fs::write(tmp_dir.join(".seshkit-ignore"), "");
     std::fs::create_dir_all(native.join("sessions/2026/12/06")).unwrap();
 
     let sid = format!(
@@ -877,10 +879,11 @@ fn real_opencode_jumps_via_timeline_including_short_prompt() {
         .unwrap()
         .as_nanos();
     let socket = format!("corral-nav-accept-oc-{}-{nanos}", std::process::id());
-    let tmp_dir = std::env::temp_dir().join(format!("corral-oc-accept-{nanos}"));
+    let tmp_dir = std::env::temp_dir().join(format!("corral-e2e-nav-oc-{nanos}"));
     let xdg_data = tmp_dir.join("share");
     let oc_data = xdg_data.join("opencode");
     std::fs::create_dir_all(&oc_data).unwrap();
+    let _ = std::fs::write(tmp_dir.join(".seshkit-ignore"), "");
     let src_dir = PathBuf::from(std::env::var("HOME").unwrap()).join(".local/share/opencode");
     for name in [
         "opencode.db",

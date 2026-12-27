@@ -375,11 +375,25 @@ pub fn bound_asc_backend(tmux_name: &str) -> seshctl_core::terminal::TmuxBackend
     seshctl_core::terminal::TmuxBackend::new(control_root(), "corral", Some(binding))
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeDescriptor {
     pub id: String,
     pub name: String,
     pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom: bool,
 }
 
 fn runtime_display_name(id: &str) -> &'static str {
@@ -449,6 +463,11 @@ pub fn list_runtime_descriptors() -> Vec<RuntimeDescriptor> {
             available: by_id
                 .remove(id)
                 .unwrap_or_else(|| runtime_binary_available(id)),
+            base_runtime: None,
+            model: None,
+            effort: None,
+            extra_args: Vec::new(),
+            custom: false,
         })
         .collect();
     if let Ok(mut guard) = cache.lock() {
@@ -466,6 +485,32 @@ pub fn installed_runtime_descriptors() -> Vec<RuntimeDescriptor> {
         .into_iter()
         .filter(|rt| rt.available)
         .collect()
+}
+
+/// Returns installed built-in runtimes followed by enabled user-defined custom runtimes
+/// whose `base_runtime` is installed locally.
+pub fn installed_launch_runtime_descriptors() -> Vec<RuntimeDescriptor> {
+    let mut out = installed_runtime_descriptors();
+    let installed_map: HashMap<String, bool> =
+        out.iter().map(|rt| (rt.id.clone(), rt.available)).collect();
+    if let Ok(customs) =
+        crate::custom_runtimes::load_effective_custom_runtimes(None, Some(&installed_map), false)
+    {
+        for entry in customs {
+            let rt = entry.runtime;
+            out.push(RuntimeDescriptor {
+                name: rt.display_name(),
+                id: rt.id,
+                available: entry.available,
+                base_runtime: Some(rt.base_runtime),
+                model: Some(rt.model),
+                effort: rt.effort,
+                extra_args: rt.extra_args,
+                custom: true,
+            });
+        }
+    }
+    out
 }
 
 pub fn installed_runtime_ids(

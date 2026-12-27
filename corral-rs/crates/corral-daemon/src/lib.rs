@@ -64,7 +64,7 @@ impl Default for DaemonConfig {
             reclaim_pass_path: cache_dir().join("reclaim-pass.json"),
             interval: Duration::from_secs(5),
             reclaim_interval: Some(Duration::from_secs(reclaim::DEFAULT_RECLAIM_INTERVAL_SECS)),
-            titlegen_interval: Some(Duration::from_secs(30)),
+            titlegen_interval: Some(Duration::from_secs(10)),
             recall_index_interval: Some(Duration::from_secs(
                 recall_indexer::configured_recall_index_interval_secs(),
             )),
@@ -490,7 +490,12 @@ where
                 // so gateway HTTP requests (up to 20s timeout) never freeze session scans or pushes.
                 if cfg.enable_titlegen {
                     if let Some(t_int) = cfg.titlegen_interval {
-                        let due = last_titlegen.is_none_or(|t| t.elapsed() >= t_int);
+                        let effective_interval = if artifacts.stats.snapshot_written {
+                            t_int.min(Duration::from_secs(3))
+                        } else {
+                            t_int
+                        };
+                        let due = last_titlegen.is_none_or(|t| t.elapsed() >= effective_interval);
                         if due
                             && titlegen_running
                                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

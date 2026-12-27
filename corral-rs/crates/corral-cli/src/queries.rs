@@ -3,7 +3,7 @@
 //! and embedded `seshkit-core`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -16,6 +16,10 @@ use corral_core::control::{
     DelegatedRunInfo,
 };
 use corral_core::corral_id::{derive_corral_id, equivalent_session_refs, normalize_corral_id};
+use corral_core::deep_link::{
+    build_session_link, local_host_id, local_host_prefix, osc8_hyperlink, parse_session_link,
+    session_link, session_link_from_ref, SessionLinkOptions,
+};
 use corral_core::handoff::prepare_handoff;
 use corral_core::paths::{
     attention_db_path, cache_dir, control_root, hidden_sessions_db_path, home_dir,
@@ -157,7 +161,7 @@ fn infer_origin_from_text(
     if let Some(sender) = parse_agent_header(first_user) {
         return ("agent", Some(sender), "high", vec!["corral.agent_header"]);
     }
-    if first_user.contains("[Corral run=") || active_run.is_some() {
+    if seshctl_core::correlation::has_marker(first_user, "Corral") || active_run.is_some() {
         return (
             "agent",
             active_run.map(|r| r.actor.clone()),
@@ -189,7 +193,7 @@ fn classify_message_origin(role: &str, text: &str) -> &'static str {
         return "unknown";
     }
     if parse_agent_header(trimmed).is_some()
-        || trimmed.contains("[Corral run=")
+        || seshctl_core::correlation::has_marker(trimmed, "Corral")
         || trimmed.starts_with("[from unknown · peer, not user]")
         || trimmed.starts_with("[Corral]")
     {
@@ -202,7 +206,9 @@ pub(crate) fn resolve_session_ref(
     raw_ref: &str,
     opts: &ScanOptions,
 ) -> Result<SessionInfo, CliError> {
-    let trimmed = raw_ref.trim();
+    let trimmed_input = raw_ref.trim();
+    let unwrapped = parse_session_link(trimmed_input).map(|p| p.session_ref);
+    let trimmed = unwrapped.as_deref().unwrap_or(trimmed_input).trim();
     let norm_cid = normalize_corral_id(trimmed);
     let primary = seshkit_core::commands::resolve_ref(trimmed, opts);
     if let Ok(ref info) = primary {
@@ -398,6 +404,7 @@ fn session_to_json(
 ) -> Value {
     let key = s.key();
     let cid = derive_corral_id(&s.source, &s.id);
+    let link = session_link(&s.source, &s.id);
     let preferred_ref = if cid.is_empty() {
         key.clone()
     } else {
@@ -413,6 +420,7 @@ fn session_to_json(
         "ref": preferred_ref,
         "key": key,
         "corral_id": cid,
+        "link": link,
         "id": s.id,
         "short_id": s.short_id,
         "runtime": s.source,
@@ -684,8 +692,10 @@ pub fn cmd_peers(
         } else {
             Vec::new()
         };
+        let link = session_link(&s.source, &s.id);
         peers.push(json!({
             "ref": preferred_ref,
+            "link": link,
             "state": state,
             "reachable": reachable,
             "control": control,
@@ -719,7 +729,7 @@ pub fn cmd_peers(
             print_json(&env, compact);
         }
         OutFmt::Tsv => {
-            println!("ref\tstate\tsame_project\tproject\ttitle\tfiles");
+            println!("ref\tstate\tsame_project\tproject\ttitle\tfiles\tlink");
             for p in &peers {
                 let files = p["files"]
                     .as_array()
@@ -732,13 +742,14 @@ pub fn cmd_peers(
                     })
                     .unwrap_or_default();
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     tsv_cell(p["ref"].as_str().unwrap_or("")),
                     tsv_cell(p["state"].as_str().unwrap_or("")),
                     p["same_project"].as_bool().unwrap_or(false),
                     tsv_cell(p["project"].as_str().unwrap_or("")),
                     truncate_chars(p["title"].as_str().unwrap_or(""), 72),
                     truncate_chars(&files, 100),
+                    tsv_cell(p["link"].as_str().unwrap_or("")),
                 );
             }
             println!("# returned={} potentially_limited=false", peers.len());
@@ -747,6 +758,7 @@ pub fn cmd_peers(
             if peers.is_empty() {
                 println!("No active peers found.");
             } else {
+                let is_tty = std::io::stdout().is_terminal();
                 for p in &peers {
                     let reach = if p["reachable"].as_bool().unwrap_or(false) {
                         "reachable"
@@ -768,9 +780,13 @@ pub fn cmd_peers(
                     } else {
                         format!("  files={files}")
                     };
+                    let raw_ref = p["ref"].as_str().unwrap_or("");
+                    let padded_ref = format!("{raw_ref:<36}");
+                    let rendered_ref =
+                        osc8_hyperlink(&padded_ref, p["link"].as_str().unwrap_or(""), is_tty);
                     println!(
-                        "{:<36}  {:<7}  {:<9}  {:<24}  {}{}",
-                        p["ref"].as_str().unwrap_or(""),
+                        "{}  {:<7}  {:<9}  {:<24}  {}{}",
+                        rendered_ref,
                         p["state"].as_str().unwrap_or(""),
                         reach,
                         truncate_chars(p["project"].as_str().unwrap_or(""), 24),
@@ -957,16 +973,18 @@ pub fn cmd_list(
             print_json(&ok_envelope(data, None), compact);
         }
         OutFmt::Tsv => {
-            println!("ref\tlive\tupdated\tproject\ttitle");
+            println!("ref\tlive\tupdated\tproject\ttitle\tlink");
             for s in &rows {
                 let r = preferred_session_ref(&s.source, &s.id, &s.key());
+                let link = session_link(&s.source, &s.id);
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     tsv_cell(&r),
                     s.live,
                     tsv_cell(&s.display_time),
                     tsv_cell(&s.cwd_display),
                     truncate_chars(&s.display_title(), 90),
+                    tsv_cell(&link),
                 );
             }
             println!(
@@ -976,8 +994,10 @@ pub fn cmd_list(
             );
         }
         OutFmt::Text | OutFmt::Jsonl => {
+            let is_tty = std::io::stdout().is_terminal();
             for s in &rows {
                 let key = s.key();
+                let link = session_link(&s.source, &s.id);
                 let live_mark = if s.keepalive_name.is_some() {
                     "●"
                 } else if s.live {
@@ -989,10 +1009,11 @@ pub fn cmd_list(
                     .get(&key)
                     .map(|r| format!(" [{}]", r.badge_label()))
                     .unwrap_or_default();
+                let ident = format!("{:<11} {:<8}", s.source, s.short_id);
+                let rendered_ident = osc8_hyperlink(&ident, &link, is_tty);
                 println!(
-                    "{live_mark} {:<11} {:<8} {:<24} {}{a2a}",
-                    s.source,
-                    s.short_id,
+                    "{live_mark} {} {:<24} {}{a2a}",
+                    rendered_ident,
                     truncate_chars(&s.cwd_display, 24),
                     truncate_chars(&s.display_title(), 80),
                 );
@@ -1400,16 +1421,18 @@ pub fn cmd_search(
             print_json(&ok_envelope(data, None), compact);
         }
         OutFmt::Tsv => {
-            println!("ref\tupdated\tmatched_fields\tproject\ttitle");
+            println!("ref\tupdated\tmatched_fields\tproject\ttitle\tlink");
             for h in &hits {
                 let r = preferred_session_ref(&h.session.source, &h.session.id, &h.session.key());
+                let link = session_link(&h.session.source, &h.session.id);
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     tsv_cell(&r),
                     tsv_cell(&h.session.display_time),
                     tsv_cell(&h.matched_fields.join(",")),
                     tsv_cell(&h.session.cwd_display),
                     truncate_chars(&h.session.display_title(), 90),
+                    tsv_cell(&link),
                 );
             }
             println!(
@@ -1419,11 +1442,14 @@ pub fn cmd_search(
             );
         }
         OutFmt::Text | OutFmt::Jsonl => {
+            let is_tty = std::io::stdout().is_terminal();
             for h in &hits {
+                let link = session_link(&h.session.source, &h.session.id);
+                let ident = format!("{:<11} {:<8}", h.session.source, h.session.short_id);
+                let rendered_ident = osc8_hyperlink(&ident, &link, is_tty);
                 println!(
-                    "{:<11} {:<8} [{}] {}",
-                    h.session.source,
-                    h.session.short_id,
+                    "{} [{}] {}",
+                    rendered_ident,
                     h.matched_fields.join(","),
                     truncate_chars(&h.session.display_title(), 80)
                 );
@@ -1614,6 +1640,7 @@ pub fn cmd_show(
     } else if compact {
         let compact_fields: Vec<String> = [
             "ref",
+            "link",
             "title",
             "cwd_display",
             "status",
@@ -1651,12 +1678,16 @@ pub fn cmd_show(
             );
         }
         OutFmt::Text | OutFmt::Jsonl => {
+            let link = session_link(&snap_sess.source, &snap_sess.id);
             println!(
                 "{} ({}) — {}",
                 key,
                 session_control_mode(&snap_sess),
                 snap_sess.display_title()
             );
+            if !link.is_empty() {
+                println!("link: {link}");
+            }
             for m in &all_msgs[start..] {
                 println!("[{}] {}", m.role, truncate_chars(&m.text, 240));
             }
@@ -2056,6 +2087,7 @@ pub fn cmd_context(
         }
         let key = info.key();
         let cid = derive_corral_id(&info.source, &info.id);
+        let link = session_link(&info.source, &info.id);
         let plan = prepare_handoff(&key, &info.source, None)
             .map_err(|e| CliError::not_found(format!("history unavailable for {key}: {e}")))?;
         let resume_command = build_resume_argv(&info.source, &info.id, &info.path, &info.cwd)
@@ -2067,6 +2099,7 @@ pub fn cmd_context(
         let data = json!({
             "ref": if cid.is_empty() { key.clone() } else { cid.clone() },
             "corral_id": cid,
+            "link": link,
             "runtime": info.source,
             "runtime_name": plan.target_runtime,
             "id": info.id,
@@ -2085,18 +2118,22 @@ pub fn cmd_context(
         match fmt {
             OutFmt::Json => print_json(&ok_envelope(data, None), compact),
             OutFmt::Tsv => {
-                println!("ref\truntime\tstatus\tcwd\ttitle");
+                println!("ref\truntime\tstatus\tcwd\ttitle\tlink");
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     tsv_cell(&key),
                     tsv_cell(&info.source),
                     normalize_status_enum(&info.status_tag),
                     tsv_cell(&info.cwd),
                     truncate_chars(&snap_sess.display_title(), 90),
+                    tsv_cell(&link),
                 );
             }
             OutFmt::Text | OutFmt::Jsonl => {
                 println!("Session: {} ({})", key, snap_sess.display_title());
+                if !link.is_empty() {
+                    println!("Link: {link}");
+                }
                 println!("CWD: {}", info.cwd);
                 println!("Handoff package: {}", plan.package_path.display());
                 println!("\n{}", plan.inline_prompt);
@@ -2163,20 +2200,23 @@ pub fn cmd_context(
             );
         }
         OutFmt::Tsv => {
-            println!("ref\truntime\tlive\tupdated\ttitle");
+            println!("ref\truntime\tlive\tupdated\ttitle\tlink");
             for s in &rows {
+                let link = session_link(&s.source, &s.id);
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     tsv_cell(&s.key()),
                     tsv_cell(&s.source),
                     s.live,
                     tsv_cell(&s.display_time),
                     truncate_chars(&s.display_title(), 90),
+                    tsv_cell(&link),
                 );
             }
             println!("# returned={} potentially_limited=false", rows.len());
         }
         OutFmt::Text | OutFmt::Jsonl => {
+            let is_tty = std::io::stdout().is_terminal();
             println!(
                 "Project context: {} ({} active, {} shown)",
                 resolved,
@@ -2184,9 +2224,12 @@ pub fn cmd_context(
                 rows.len()
             );
             for s in &rows {
+                let link = session_link(&s.source, &s.id);
+                let padded_key = format!("{:<36}", s.key());
+                let rendered_key = osc8_hyperlink(&padded_key, &link, is_tty);
                 println!(
-                    "  {:<36}  {:<8}  {}",
-                    s.key(),
+                    "  {}  {:<8}  {}",
+                    rendered_key,
                     if s.live { "live" } else { "idle" },
                     truncate_chars(&s.display_title(), 72)
                 );
@@ -2293,10 +2336,14 @@ pub fn cmd_describe(
     }
 
     let all_commands: Vec<Value> = specs.values().cloned().collect();
+    let custom_runtimes =
+        corral_core::custom_runtimes::load_effective_custom_runtimes(None, None, false)
+            .unwrap_or_default();
     let data = json!({
         "commands": all_commands,
         "plugins": plugin_summaries,
         "active_runtimes": ACTIVE_RUNTIMES,
+        "custom_runtimes": custom_runtimes,
     });
     if fmt.is_json() {
         print_json(&ok_envelope(data, None), compact);
@@ -2462,6 +2509,268 @@ pub fn cmd_diagnose(
     Ok(())
 }
 
+fn validate_link_view(view: Option<&str>) -> Result<Option<String>, CliError> {
+    let Some(raw) = view.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower == "chat" || lower == "terminal" {
+        Ok(Some(lower))
+    } else {
+        Err(CliError::usage(format!(
+            "invalid --view '{raw}' (expected chat or terminal)"
+        )))
+    }
+}
+
+struct ResolvedLink {
+    preferred_ref: String,
+    key: String,
+    corral_id: String,
+    host_prefix: Option<String>,
+    link: String,
+}
+
+fn resolve_link_target(
+    raw_target: &str,
+    no_host: bool,
+    view: Option<&str>,
+    split: bool,
+) -> Result<ResolvedLink, CliError> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::usage("session reference cannot be empty"));
+    }
+    let validated_view = validate_link_view(view)?;
+    let local_host = if no_host { None } else { local_host_id() };
+
+    if trimmed.eq_ignore_ascii_case("coco") || trimmed.eq_ignore_ascii_case("coco:main") {
+        let host_pref = local_host
+            .as_deref()
+            .and_then(corral_core::deep_link::host_prefix);
+        let link = build_session_link(
+            "coco:main",
+            &SessionLinkOptions {
+                host: local_host.as_deref(),
+                view: validated_view.as_deref(),
+                split,
+            },
+        );
+        return Ok(ResolvedLink {
+            preferred_ref: "coco:main".to_string(),
+            key: "coco:main".to_string(),
+            corral_id: "coco:main".to_string(),
+            host_prefix: host_pref,
+            link,
+        });
+    }
+
+    if let Some(parsed) = parse_session_link(trimmed) {
+        let effective_host = if no_host {
+            None
+        } else {
+            parsed.host.clone().or_else(local_host_id)
+        };
+        let effective_view = validated_view.or(parsed.view);
+        let effective_split = split || parsed.split;
+        let host_pref = effective_host
+            .as_deref()
+            .and_then(corral_core::deep_link::host_prefix);
+        let ref_str = parsed.session_ref;
+        let opts = ScanOptions {
+            limit: 500,
+            include_missing_cwd: true,
+            home: home_dir(),
+        };
+        if let Ok(info) = resolve_session_ref(&ref_str, &opts) {
+            let key = info.key();
+            let cid = derive_corral_id(&info.source, &info.id);
+            let target_ref = if cid.is_empty() {
+                key.clone()
+            } else {
+                cid.clone()
+            };
+            let link = build_session_link(
+                &target_ref,
+                &SessionLinkOptions {
+                    host: effective_host.as_deref(),
+                    view: effective_view.as_deref(),
+                    split: effective_split,
+                },
+            );
+            return Ok(ResolvedLink {
+                preferred_ref: target_ref,
+                key,
+                corral_id: cid,
+                host_prefix: host_pref,
+                link,
+            });
+        }
+        let link = build_session_link(
+            &ref_str,
+            &SessionLinkOptions {
+                host: effective_host.as_deref(),
+                view: effective_view.as_deref(),
+                split: effective_split,
+            },
+        );
+        if link.is_empty() {
+            return Err(CliError::usage(format!(
+                "cannot build deep link for '{trimmed}'"
+            )));
+        }
+        let cid = if corral_core::corral_id::looks_like_corral_id(&ref_str) {
+            normalize_corral_id(&ref_str)
+        } else {
+            String::new()
+        };
+        return Ok(ResolvedLink {
+            preferred_ref: ref_str.clone(),
+            key: ref_str,
+            corral_id: cid,
+            host_prefix: host_pref,
+            link,
+        });
+    }
+
+    let opts = ScanOptions {
+        limit: 500,
+        include_missing_cwd: true,
+        home: home_dir(),
+    };
+    let info = resolve_session_ref(trimmed, &opts)?;
+    let key = info.key();
+    let cid = derive_corral_id(&info.source, &info.id);
+    if cid.is_empty() {
+        return Err(CliError::usage(format!(
+            "session '{key}' does not support a deep link"
+        )));
+    }
+    let host_pref = if no_host { None } else { local_host_prefix() };
+    let link = build_session_link(
+        &cid,
+        &SessionLinkOptions {
+            host: local_host.as_deref(),
+            view: validated_view.as_deref(),
+            split,
+        },
+    );
+    Ok(ResolvedLink {
+        preferred_ref: cid.clone(),
+        key,
+        corral_id: cid,
+        host_prefix: host_pref,
+        link,
+    })
+}
+
+pub fn cmd_link(
+    session_ref: String,
+    no_host: bool,
+    view: Option<String>,
+    split: bool,
+    format: Option<String>,
+    as_json: bool,
+    compact: bool,
+) -> Result<(), CliError> {
+    let want_json = as_json
+        || compact
+        || format
+            .as_deref()
+            .is_some_and(|f| f.trim().eq_ignore_ascii_case("json"));
+    if let Some(ref f) = format {
+        let lower = f.trim().to_ascii_lowercase();
+        if !lower.is_empty() && lower != "json" && lower != "text" {
+            return Err(CliError::usage(format!(
+                "invalid --format '{f}' (expected json or text)"
+            )));
+        }
+    }
+    let resolved = resolve_link_target(&session_ref, no_host, view.as_deref(), split)?;
+    if want_json {
+        let data = json!({
+            "ref": resolved.preferred_ref,
+            "key": resolved.key,
+            "corral_id": resolved.corral_id,
+            "host": resolved.host_prefix,
+            "link": resolved.link,
+        });
+        print_json(&ok_envelope(data, None), compact);
+    } else {
+        println!("{}", resolved.link);
+    }
+    Ok(())
+}
+
+fn launch_system_url(url: &str) -> Result<(), CliError> {
+    #[cfg(target_os = "macos")]
+    let status = Command::new("/usr/bin/open").arg(url).status();
+    #[cfg(target_os = "linux")]
+    let status = Command::new("xdg-open").arg(url).status();
+    #[cfg(target_os = "windows")]
+    let status = Command::new("cmd").args(["/C", "start", "", url]).status();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let status: std::io::Result<std::process::ExitStatus> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "opening URLs is not supported on this platform",
+    ));
+
+    match status {
+        Ok(st) if st.success() => Ok(()),
+        Ok(st) => Err(CliError::usage(format!(
+            "system URL opener exited with status {st}"
+        ))),
+        Err(e) => Err(CliError::usage(format!("failed to launch URL opener: {e}"))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_open(
+    target: String,
+    no_host: bool,
+    view: Option<String>,
+    split: bool,
+    dry_run: bool,
+    format: Option<String>,
+    as_json: bool,
+    compact: bool,
+) -> Result<(), CliError> {
+    let want_json = as_json
+        || compact
+        || format
+            .as_deref()
+            .is_some_and(|f| f.trim().eq_ignore_ascii_case("json"));
+    if let Some(ref f) = format {
+        let lower = f.trim().to_ascii_lowercase();
+        if !lower.is_empty() && lower != "json" && lower != "text" {
+            return Err(CliError::usage(format!(
+                "invalid --format '{f}' (expected json or text)"
+            )));
+        }
+    }
+    let resolved = resolve_link_target(&target, no_host, view.as_deref(), split)?;
+    if !dry_run {
+        launch_system_url(&resolved.link)?;
+    }
+    if want_json {
+        let data = json!({
+            "target": target,
+            "ref": resolved.preferred_ref,
+            "corral_id": resolved.corral_id,
+            "host": resolved.host_prefix,
+            "link": resolved.link,
+            "opened": !dry_run,
+            "dry_run": dry_run,
+        });
+        print_json(&ok_envelope(data, None), compact);
+    } else if dry_run {
+        println!("{}", resolved.link);
+    } else {
+        println!("Opened {}", resolved.link);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2559,5 +2868,39 @@ mod tests {
         assert_eq!(normalize_status_enum("已中断"), "aborted");
         assert_eq!(normalize_status_enum(""), "unknown");
         assert_eq!(normalize_status_enum("random"), "unknown");
+    }
+
+    #[test]
+    fn origin_classification_accepts_compact_and_legacy_corral_markers() {
+        let run_id = "run_17b3c837d04d488d9d3c2f98a2704c30";
+        let compact =
+            seshctl_core::correlation::wire_prompt(run_id, "initial", "check build", "Corral");
+        assert!(compact.ends_with("\n\n[corral:17b3c837]"));
+        let (init, _, conf, ev) = infer_origin_from_text(&compact, None);
+        assert_eq!(
+            (init, conf, ev),
+            ("agent", "medium", vec!["corral.run_marker"])
+        );
+        assert_eq!(classify_message_origin("user", &compact), "agent");
+
+        let steer =
+            seshctl_core::correlation::wire_prompt(run_id, "msg_a1b2", "follow up", "Corral");
+        assert!(steer.ends_with("\n\n[corral:17b3c837.msg_a1b2]"));
+        assert_eq!(classify_message_origin("user", &steer), "agent");
+
+        let legacy = format!("old brief\n\n[Corral run={run_id} message=initial]");
+        let (init_l, _, conf_l, ev_l) = infer_origin_from_text(&legacy, None);
+        assert_eq!(
+            (init_l, conf_l, ev_l),
+            ("agent", "medium", vec!["corral.run_marker"])
+        );
+        assert_eq!(classify_message_origin("user", &legacy), "agent");
+
+        let (init_h, _, _, _) = infer_origin_from_text("hello human prompt", None);
+        assert_eq!(init_h, "human");
+        assert_eq!(
+            classify_message_origin("user", "hello human prompt"),
+            "human"
+        );
     }
 }

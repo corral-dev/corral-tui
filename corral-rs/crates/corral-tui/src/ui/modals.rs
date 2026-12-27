@@ -821,6 +821,821 @@ fn render_new_session_modal(
     clear_modal_surface(frame.buffer_mut(), rect, pal.foreground, pal.surface);
     frame.render_widget(block, rect);
 
+    if let Some(ref form) = ns.custom_runtime_form {
+        use crate::app::modal::CustomRuntimeStep;
+        let r_title = Rect::new(inner.x, inner.y, inner.width, 1);
+        let r_rule = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+        let r_body = Rect::new(
+            inner.x,
+            inner.y + 2,
+            inner.width,
+            inner.height.saturating_sub(4),
+        );
+        let r_foot_rule = Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(2),
+            inner.width,
+            1,
+        );
+        let r_foot = Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width,
+            1,
+        );
+        app.hits.ns_cr_back_rect = r_title;
+
+        let is_editing = form.editing_id.is_some();
+        let (step_title, step_badge) = match form.step {
+            CustomRuntimeStep::PickBase => (lang.custom_runtime_title().to_string(), "1/3"),
+            CustomRuntimeStep::PickModel => {
+                let prefix = if is_editing {
+                    lang.custom_runtime_edit_title()
+                } else {
+                    lang.custom_runtime_step_model_title()
+                };
+                (
+                    format!("{} · {prefix}", runtime_display_name(form.base_runtime())),
+                    if is_editing { "1/2" } else { "2/3" },
+                )
+            }
+            CustomRuntimeStep::ConfirmName => (
+                lang.custom_runtime_step_name_title().to_string(),
+                if is_editing { "2/2" } else { "3/3" },
+            ),
+        };
+        let del_lbl = lang.custom_runtime_hint_delete();
+        let del_section = if is_editing {
+            format!("{del_lbl}   ")
+        } else {
+            String::new()
+        };
+        let right_txt = format!("{del_section}{step_badge}   Esc  ");
+        let title_txt =
+            truncate_ellipsis(&step_title, iw.saturating_sub(4 + right_txt.width() + 1));
+        let t_gap = iw.saturating_sub(4 + title_txt.width() + right_txt.width());
+        let mut title_spans = vec![
+            Span::styled(
+                "  ← ",
+                Style::default()
+                    .fg(pal.primary)
+                    .bg(pal.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                title_txt.clone(),
+                Style::default()
+                    .fg(pal.foreground)
+                    .bg(pal.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ".repeat(t_gap), Style::default().bg(pal.surface)),
+        ];
+        if is_editing {
+            let del_x = r_title.x + (4 + title_txt.width() + t_gap) as u16;
+            let del_rect = Rect::new(del_x, r_title.y, del_lbl.width() as u16, 1);
+            app.hits.ns_cr_delete_rects.push(del_rect);
+            app.hits.ns_cr_back_rect =
+                Rect::new(r_title.x, r_title.y, del_x.saturating_sub(r_title.x), 1);
+            let del_hovered = is_rect_hovered(hovered_cell, del_rect);
+            title_spans.push(Span::styled(
+                del_lbl,
+                Style::default()
+                    .fg(pal.error)
+                    .bg(pal.surface)
+                    .add_modifier(if del_hovered {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ));
+            title_spans.push(Span::styled("   ", Style::default().bg(pal.surface)));
+        } else {
+            app.hits.ns_cr_back_rect = r_title;
+        }
+        title_spans.push(Span::styled(
+            format!("{step_badge}   "),
+            Style::default().fg(pal.muted).bg(pal.surface),
+        ));
+        title_spans.push(Span::styled(
+            "Esc  ",
+            Style::default().fg(pal.dim).bg(pal.surface),
+        ));
+        frame.render_widget(Paragraph::new(Line::from(title_spans)), r_title);
+        frame.render_widget(Paragraph::new(modal_hairline(iw, &pal)), r_rule);
+
+        app.hits.modal_cursor = None;
+        let inset = usize::from(iw >= 8);
+        let pill_x = r_body.x + inset as u16;
+        let pill_w = iw.saturating_sub(inset * 2);
+
+        match form.step {
+            CustomRuntimeStep::PickBase => {
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                lines.push(Line::from(Span::styled(
+                    fit_cell(&format!("  {}", lang.custom_runtime_step_base_title()), iw),
+                    Style::default().fg(pal.muted).bg(pal.surface),
+                )));
+                if r_body.height > 2 {
+                    lines.push(modal_hairline(iw, &pal));
+                }
+                let list_start_row = lines.len();
+                let cap = (r_body.height as usize).saturating_sub(list_start_row);
+                let vis = visible_items(form.base_runtimes.len(), form.base_idx, cap.max(1));
+                for (row_off, bi) in vis.enumerate() {
+                    let y = r_body.y + (list_start_row + row_off) as u16;
+                    if y >= r_body.y + r_body.height {
+                        break;
+                    }
+                    let rt_id = form.base_runtimes[bi];
+                    let hit_rect = Rect::new(pill_x, y, pill_w as u16, 1);
+                    app.hits.ns_cr_base_rects.push((hit_rect, bi));
+                    let focused = bi == form.base_idx;
+                    let hovered = !focused && is_rect_hovered(hovered_cell, hit_rect);
+                    let bg = if focused {
+                        pal.selection_bg
+                    } else if hovered {
+                        hover_bg
+                    } else {
+                        pal.surface
+                    };
+                    let marker = if focused { "▎ " } else { "  " };
+                    let dot_col = runtime_color(rt_id, pal.is_dark);
+                    let rt_name =
+                        truncate_ellipsis(runtime_display_name(rt_id), pill_w.saturating_sub(8));
+                    let cue = if focused { "↵ " } else { "" };
+                    let content_w = 2 + 2 + rt_name.width() + cue.width();
+                    let gap = pill_w.saturating_sub(content_w);
+                    let spans = vec![
+                        Span::styled(
+                            marker,
+                            Style::default()
+                                .fg(pal.primary)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("● ", Style::default().fg(dot_col).bg(bg)),
+                        Span::styled(
+                            rt_name,
+                            Style::default()
+                                .fg(if focused { pal.foreground } else { pal.soft })
+                                .bg(bg)
+                                .add_modifier(if focused {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(" ".repeat(gap), Style::default().bg(bg)),
+                        Span::styled(cue, Style::default().fg(pal.accent_dim).bg(bg)),
+                    ];
+                    lines.push(fill_inset_row(pal.surface, bg, spans, pill_w, pill_w));
+                }
+                while lines.len() < r_body.height as usize {
+                    lines.push(Line::from(Span::styled(
+                        " ".repeat(iw),
+                        Style::default().bg(pal.surface),
+                    )));
+                }
+                frame.render_widget(Paragraph::new(lines), r_body);
+                frame.render_widget(Paragraph::new(modal_hairline(iw, &pal)), r_foot_rule);
+                frame.render_widget(
+                    Paragraph::new(modal_footer_line(
+                        &[
+                            ("↑↓", lang.modal_hint_select()),
+                            ("Enter", lang.custom_runtime_hint_next()),
+                            ("Esc", lang.new_session_hint_cancel()),
+                        ],
+                        None,
+                        iw,
+                        &pal,
+                    )),
+                    r_foot,
+                );
+            }
+            CustomRuntimeStep::PickModel => {
+                // Directly mirrors `render_model_picker_modal` two-column geometry.
+                let filtered = filtered_model_indices(&form.models, &form.model_filter);
+                let custom_row = form.custom_filter_model(&filtered);
+                let total_left = filtered.len() + usize::from(custom_row.is_some());
+                let clamped_mc = if total_left == 0 {
+                    0
+                } else {
+                    form.model_cursor.min(total_left - 1)
+                };
+                let efforts = form.effort_choices_for_current(&filtered);
+                let has_efforts = !efforts.is_empty();
+                let left_active = form.model_column == 0 || !has_efforts;
+                let right_active = form.model_column == 1 && has_efforts;
+
+                let right_col_w = (((r_body.width as u32 * 34) / 100) as u16)
+                    .clamp(18, 24)
+                    .min(r_body.width.saturating_sub(20).max(12));
+                let left_col_w = r_body.width.saturating_sub(right_col_w);
+                let cols = [
+                    Rect::new(r_body.x, r_body.y, left_col_w, r_body.height),
+                    Rect::new(r_body.x + left_col_w, r_body.y, right_col_w, r_body.height),
+                ];
+                app.hits.model_picker_columns = cols;
+
+                let list_cap = r_body.height.saturating_sub(2) as usize;
+                let vis_left = visible_items(total_left, clamped_mc, list_cap.max(1));
+
+                // Left column: borderless `/ Filter` + hairline + scrollable models + optional custom row
+                let left_w = cols[0].width as usize;
+                let filter_prefix = "  / ";
+                let count_badge = if total_left > list_cap && list_cap > 0 {
+                    let up = if vis_left.start > 0 { "▲" } else { "" };
+                    let dn = if vis_left.end < total_left { "▼" } else { "" };
+                    format!("{}/{}{}{}  ", clamped_mc + 1, total_left, up, dn)
+                } else if total_left > 0 {
+                    format!("{total_left}  ")
+                } else {
+                    "  ".to_string()
+                };
+                let input_avail = left_w
+                    .saturating_sub(filter_prefix.width() + count_badge.width() + 1)
+                    .max(1);
+                let visible_filter = tail_fit_input(&form.model_filter, input_avail);
+                if left_active {
+                    app.hits.modal_cursor = Some((
+                        (cols[0].x + filter_prefix.width() as u16 + visible_filter.width() as u16)
+                            .min(cols[0].x + cols[0].width.saturating_sub(2)),
+                        cols[0].y,
+                    ));
+                }
+                let f_bg = if left_active {
+                    pal.primary_muted
+                } else {
+                    pal.panel
+                };
+                let mut l_hdr = vec![Span::styled(
+                    filter_prefix,
+                    Style::default()
+                        .fg(if left_active { pal.primary } else { pal.muted })
+                        .bg(f_bg)
+                        .add_modifier(if left_active {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                )];
+                let drawn_f_w = if form.model_filter.is_empty() {
+                    let ph =
+                        truncate_ellipsis(lang.custom_runtime_filter_placeholder(), input_avail);
+                    let w_ph = ph.width();
+                    l_hdr.push(Span::styled(ph, Style::default().fg(pal.muted).bg(f_bg)));
+                    w_ph
+                } else {
+                    let w_f = visible_filter.width();
+                    l_hdr.push(Span::styled(
+                        visible_filter,
+                        Style::default()
+                            .fg(pal.foreground)
+                            .bg(f_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    w_f
+                };
+                let f_gap =
+                    left_w.saturating_sub(filter_prefix.width() + drawn_f_w + count_badge.width());
+                l_hdr.push(Span::styled(" ".repeat(f_gap), Style::default().bg(f_bg)));
+                l_hdr.push(Span::styled(
+                    count_badge,
+                    Style::default().fg(pal.dim).bg(f_bg),
+                ));
+                let mut left_lines = vec![Line::from(l_hdr)];
+                left_lines.push(Line::from(vec![
+                    Span::styled(" ", Style::default().bg(pal.surface)),
+                    Span::styled(
+                        "─".repeat(left_w.saturating_sub(1)),
+                        Style::default().fg(pal.rule).bg(pal.surface),
+                    ),
+                ]));
+
+                if total_left == 0 {
+                    let hint = if form.models.is_empty() && form.has_model_catalog() {
+                        lang.custom_runtime_loading_models()
+                    } else {
+                        lang.custom_runtime_empty_model_hint()
+                    };
+                    left_lines.push(Line::from(Span::styled(
+                        fit_cell(&format!("  {hint}"), left_w),
+                        Style::default().fg(pal.muted).bg(pal.surface),
+                    )));
+                } else {
+                    for (row_idx, fi) in vis_left.enumerate() {
+                        let row_y = cols[0].y + 2 + row_idx as u16;
+                        if row_y >= cols[0].y + cols[0].height {
+                            break;
+                        }
+                        let hit_rect = Rect::new(cols[0].x, row_y, cols[0].width, 1);
+                        app.hits.model_picker_model_rects.push((hit_rect, fi));
+                        let is_selected = fi == clamped_mc;
+                        let is_focused = is_selected && left_active;
+                        let hovered = !is_selected && is_rect_hovered(hovered_cell, hit_rect);
+                        let bg = if is_focused {
+                            pal.selection_bg
+                        } else if is_selected {
+                            pal.split_active
+                        } else if hovered {
+                            hover_bg
+                        } else {
+                            pal.surface
+                        };
+                        let marker = if is_focused {
+                            "▎ "
+                        } else if is_selected {
+                            "✓ "
+                        } else {
+                            "  "
+                        };
+                        if let Some(&mi) = filtered.get(fi) {
+                            let opt = &form.models[mi];
+                            let is_cur = is_editing
+                                && !form.model.is_empty()
+                                && opt.id.eq_ignore_ascii_case(&form.model);
+                            let dot = if is_cur { "● " } else { "  " };
+                            let raw_label = if opt.label.trim().is_empty() {
+                                crate::app::chat_features::shorten_model_label(&opt.id)
+                            } else {
+                                crate::app::chat_features::shorten_model_label(&opt.label)
+                            };
+                            let right_pad = usize::from(left_w >= 5);
+                            let content_budget = left_w.saturating_sub(4 + right_pad);
+                            let label_txt = truncate_ellipsis(&raw_label, content_budget);
+                            let label_w = label_txt.width();
+                            let rem_w = content_budget.saturating_sub(label_w);
+                            let show_id = !raw_label.eq_ignore_ascii_case(&opt.id) && rem_w >= 6;
+                            let id_txt = if show_id {
+                                format!("  {}", truncate_ellipsis(&opt.id, rem_w - 2))
+                            } else {
+                                String::new()
+                            };
+                            let tail_pad =
+                                content_budget.saturating_sub(label_w + id_txt.width()) + right_pad;
+                            let mut spans = vec![
+                                Span::styled(
+                                    marker,
+                                    Style::default()
+                                        .fg(pal.primary)
+                                        .bg(bg)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    dot,
+                                    Style::default()
+                                        .fg(if is_cur { pal.primary } else { pal.muted })
+                                        .bg(bg),
+                                ),
+                                Span::styled(
+                                    label_txt,
+                                    Style::default().fg(pal.foreground).bg(bg).add_modifier(
+                                        if is_selected || is_cur {
+                                            Modifier::BOLD
+                                        } else {
+                                            Modifier::empty()
+                                        },
+                                    ),
+                                ),
+                            ];
+                            if !id_txt.is_empty() {
+                                spans.push(Span::styled(
+                                    id_txt,
+                                    Style::default()
+                                        .fg(if is_focused { pal.soft } else { pal.muted })
+                                        .bg(bg),
+                                ));
+                            }
+                            if tail_pad > 0 {
+                                spans.push(Span::styled(
+                                    " ".repeat(tail_pad),
+                                    Style::default().bg(bg),
+                                ));
+                            }
+                            left_lines.push(Line::from(spans));
+                        } else if let Some(ref custom_id) = custom_row {
+                            let label = format!(
+                                "+ {}: {custom_id}",
+                                lang.custom_runtime_use_custom_model()
+                            );
+                            let clipped = truncate_ellipsis(&label, left_w.saturating_sub(3));
+                            let tail_pad = left_w.saturating_sub(2 + clipped.width());
+                            left_lines.push(Line::from(vec![
+                                Span::styled(
+                                    marker,
+                                    Style::default()
+                                        .fg(pal.primary)
+                                        .bg(bg)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    clipped,
+                                    Style::default().fg(pal.primary).bg(bg).add_modifier(
+                                        if is_selected {
+                                            Modifier::BOLD
+                                        } else {
+                                            Modifier::empty()
+                                        },
+                                    ),
+                                ),
+                                Span::styled(" ".repeat(tail_pad), Style::default().bg(bg)),
+                            ]));
+                        }
+                    }
+                }
+                while left_lines.len() < cols[0].height as usize {
+                    left_lines.push(Line::from(Span::styled(
+                        fit_cell("", left_w),
+                        Style::default().bg(pal.surface),
+                    )));
+                }
+                frame.render_widget(Paragraph::new(left_lines), cols[0]);
+
+                // Right column: Reasoning effort list (`0 = Default`, `1..=efforts.len()`)
+                let right_w = cols[1].width as usize;
+                let r_hdr_bg = if right_active {
+                    pal.primary_muted
+                } else {
+                    pal.panel
+                };
+                let r_hdr_fg = if right_active { pal.primary } else { pal.muted };
+                let mut right_lines = vec![Line::from(vec![
+                    Span::styled("│", Style::default().fg(pal.rule).bg(r_hdr_bg)),
+                    Span::styled(
+                        fit_cell(
+                            &format!("  {}", lang.custom_runtime_reasoning_header()),
+                            right_w.saturating_sub(1),
+                        ),
+                        Style::default()
+                            .fg(r_hdr_fg)
+                            .bg(r_hdr_bg)
+                            .add_modifier(if right_active {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                ])];
+                right_lines.push(Line::from(vec![
+                    Span::styled("┼", Style::default().fg(pal.rule).bg(pal.surface)),
+                    Span::styled(
+                        "─".repeat(right_w.saturating_sub(2)),
+                        Style::default().fg(pal.rule).bg(pal.surface),
+                    ),
+                    Span::styled(" ", Style::default().bg(pal.surface)),
+                ]));
+
+                if !has_efforts {
+                    right_lines.push(Line::from(vec![
+                        Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
+                        Span::styled(
+                            fit_cell(
+                                &format!("   {}", lang.custom_runtime_effort_default()),
+                                right_w.saturating_sub(1),
+                            ),
+                            Style::default().fg(pal.muted).bg(pal.surface),
+                        ),
+                    ]));
+                } else {
+                    let total_eff = 1 + efforts.len();
+                    let clamped_ec = form.effort_cursor.min(efforts.len());
+                    for (row_idx, ei) in
+                        visible_items(total_eff, clamped_ec, list_cap.max(1)).enumerate()
+                    {
+                        let row_y = cols[1].y + 2 + row_idx as u16;
+                        if row_y >= cols[1].y + cols[1].height {
+                            break;
+                        }
+                        let hit_rect = Rect::new(cols[1].x, row_y, cols[1].width, 1);
+                        app.hits.model_effort_rects.push((hit_rect, ei));
+                        let is_selected = ei == clamped_ec;
+                        let is_focused = is_selected && right_active;
+                        let hovered = !is_selected && is_rect_hovered(hovered_cell, hit_rect);
+                        let bg = if is_focused {
+                            pal.selection_bg
+                        } else if is_selected {
+                            pal.split_active
+                        } else if hovered {
+                            hover_bg
+                        } else {
+                            pal.surface
+                        };
+                        let marker = if is_focused {
+                            "▎ "
+                        } else if is_selected {
+                            "✓ "
+                        } else {
+                            "  "
+                        };
+                        let raw_eff = if ei == 0 {
+                            lang.custom_runtime_effort_default().to_string()
+                        } else {
+                            crate::app::chat_features::format_effort_label(&efforts[ei - 1])
+                        };
+                        let lbl_budget = right_w.saturating_sub(4);
+                        let eff_lbl = truncate_ellipsis(&raw_eff, lbl_budget);
+                        let tail_pad = lbl_budget.saturating_sub(eff_lbl.width());
+                        right_lines.push(Line::from(vec![
+                            Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
+                            Span::styled(
+                                marker,
+                                Style::default()
+                                    .fg(pal.primary)
+                                    .bg(bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                eff_lbl,
+                                Style::default().fg(pal.foreground).bg(bg).add_modifier(
+                                    if is_selected {
+                                        Modifier::BOLD
+                                    } else {
+                                        Modifier::empty()
+                                    },
+                                ),
+                            ),
+                            Span::styled(" ".repeat(tail_pad), Style::default().bg(bg)),
+                        ]));
+                    }
+                }
+                while right_lines.len() < cols[1].height as usize {
+                    right_lines.push(Line::from(vec![
+                        Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
+                        Span::styled(
+                            fit_cell("", right_w.saturating_sub(1)),
+                            Style::default().bg(pal.surface),
+                        ),
+                    ]));
+                }
+                frame.render_widget(Paragraph::new(right_lines), cols[1]);
+
+                frame.render_widget(Paragraph::new(modal_hairline(iw, &pal)), r_foot_rule);
+                let mut hints = vec![
+                    ("←→", lang.custom_runtime_hint_column()),
+                    ("↑↓", lang.modal_hint_select()),
+                    ("Enter", lang.custom_runtime_hint_next_or_done()),
+                ];
+                if is_editing {
+                    hints.push(("^D", lang.custom_runtime_hint_delete()));
+                }
+                hints.push(("Esc", lang.custom_runtime_hint_back()));
+                frame.render_widget(
+                    Paragraph::new(modal_footer_line(&hints, None, iw, &pal)),
+                    r_foot,
+                );
+            }
+            CustomRuntimeStep::ConfirmName => {
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                let base_rt = form.base_runtime();
+                let short_model = form.model.rsplit('/').next().unwrap_or(&form.model);
+                let summary_parts = match form.effort.as_deref() {
+                    Some(eff) if form.supports_effort() && !eff.is_empty() => {
+                        format!(
+                            "{}  ·  {short_model}  ·  {}",
+                            runtime_display_name(base_rt),
+                            crate::app::chat_features::format_effort_label(eff)
+                        )
+                    }
+                    _ => format!("{}  ·  {short_model}", runtime_display_name(base_rt)),
+                };
+                let summary_clipped = truncate_ellipsis(&summary_parts, pill_w.saturating_sub(4));
+                lines.push(Line::from(Span::styled(
+                    " ".repeat(iw),
+                    Style::default().bg(pal.surface),
+                )));
+                lines.push(fill_inset_row(
+                    pal.surface,
+                    pal.surface,
+                    vec![
+                        Span::styled("  ", Style::default().bg(pal.surface)),
+                        Span::styled(
+                            "● ",
+                            Style::default()
+                                .fg(runtime_color(base_rt, pal.is_dark))
+                                .bg(pal.surface),
+                        ),
+                        Span::styled(
+                            summary_clipped.clone(),
+                            Style::default().fg(pal.soft).bg(pal.surface),
+                        ),
+                    ],
+                    4 + summary_clipped.width(),
+                    pill_w,
+                ));
+                lines.push(Line::from(Span::styled(
+                    " ".repeat(iw),
+                    Style::default().bg(pal.surface),
+                )));
+
+                // Short name input pill (focused when creating; read-only when editing)
+                let label_col = 10usize.min(pill_w / 3);
+                let lbl_txt = fit_cell(lang.custom_runtime_field_id(), label_col);
+                let id_y = r_body.y + lines.len() as u16;
+                let id_bg = if is_editing {
+                    pal.panel
+                } else {
+                    pal.primary_muted
+                };
+                let marker = if is_editing { "  " } else { "▎ " };
+                let val_avail = pill_w.saturating_sub(2 + label_col + 2 + 1);
+                let placeholder = form.suggested_id_placeholder();
+                let shown = if form.id.is_empty() && is_editing {
+                    truncate_ellipsis(&placeholder, val_avail)
+                } else {
+                    tail_fit_input(&form.id, val_avail)
+                };
+                if !is_editing {
+                    app.hits.modal_cursor = Some((
+                        (pill_x + 2 + label_col as u16 + 2 + shown.width() as u16)
+                            .min(pill_x + pill_w.saturating_sub(1) as u16),
+                        id_y,
+                    ));
+                }
+                let id_spans = vec![
+                    Span::styled(
+                        marker,
+                        Style::default()
+                            .fg(pal.primary)
+                            .bg(id_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        lbl_txt,
+                        Style::default()
+                            .fg(if is_editing { pal.muted } else { pal.primary })
+                            .bg(id_bg)
+                            .add_modifier(if is_editing {
+                                Modifier::empty()
+                            } else {
+                                Modifier::BOLD
+                            }),
+                    ),
+                    Span::styled("  ", Style::default().bg(id_bg)),
+                    Span::styled(
+                        shown.clone(),
+                        Style::default()
+                            .fg(if is_editing { pal.soft } else { pal.foreground })
+                            .bg(id_bg)
+                            .add_modifier(if is_editing {
+                                Modifier::empty()
+                            } else {
+                                Modifier::BOLD
+                            }),
+                    ),
+                ];
+                lines.push(fill_inset_row(
+                    pal.surface,
+                    id_bg,
+                    id_spans,
+                    2 + label_col + 2 + shown.width(),
+                    pill_w,
+                ));
+
+                // Quiet launch command preview
+                lines.push(Line::from(Span::styled(
+                    " ".repeat(iw),
+                    Style::default().bg(pal.surface),
+                )));
+                let preview = truncate_ellipsis(&form.command_preview(), pill_w.saturating_sub(2));
+                lines.push(fill_inset_row(
+                    pal.surface,
+                    pal.surface,
+                    vec![
+                        Span::styled("  ", Style::default().bg(pal.surface)),
+                        Span::styled(
+                            preview.clone(),
+                            Style::default().fg(pal.dim).bg(pal.surface),
+                        ),
+                    ],
+                    2 + preview.width(),
+                    pill_w,
+                ));
+                lines.push(Line::from(Span::styled(
+                    " ".repeat(iw),
+                    Style::default().bg(pal.surface),
+                )));
+
+                // Save action pill
+                if (lines.len() as u16) < r_body.height {
+                    let y = r_body.y + lines.len() as u16;
+                    let save_rect = Rect::new(pill_x, y, pill_w as u16, 1);
+                    app.hits.ns_cr_save_rect = save_rect;
+                    let hovered = is_rect_hovered(hovered_cell, save_rect);
+                    let bg = if hovered { hover_bg } else { pal.selection_bg };
+                    let lbl = lang.custom_runtime_save_label();
+                    let cue = "↵ ";
+                    let gap = pill_w.saturating_sub(2 + lbl.width() + cue.width());
+                    lines.push(fill_inset_row(
+                        pal.surface,
+                        bg,
+                        vec![
+                            Span::styled(
+                                "▎ ",
+                                Style::default()
+                                    .fg(pal.primary)
+                                    .bg(bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                lbl,
+                                Style::default()
+                                    .fg(pal.primary)
+                                    .bg(bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(" ".repeat(gap), Style::default().bg(bg)),
+                            Span::styled(cue, Style::default().fg(pal.accent_dim).bg(bg)),
+                        ],
+                        pill_w,
+                        pill_w,
+                    ));
+                }
+
+                if is_editing && (lines.len() as u16) < r_body.height {
+                    if (lines.len() as u16) + 1 < r_body.height {
+                        lines.push(Line::from(Span::styled(
+                            " ".repeat(iw),
+                            Style::default().bg(pal.surface),
+                        )));
+                    }
+                    let y = r_body.y + lines.len() as u16;
+                    let del_rect = Rect::new(pill_x, y, pill_w as u16, 1);
+                    app.hits.ns_cr_delete_rects.push(del_rect);
+                    let del_hovered = is_rect_hovered(hovered_cell, del_rect);
+                    let bg = if del_hovered { hover_bg } else { pal.panel };
+                    let lbl = lang.custom_runtime_hint_delete();
+                    let cue = "^D ";
+                    let gap = pill_w.saturating_sub(2 + lbl.width() + cue.width());
+                    lines.push(fill_inset_row(
+                        pal.surface,
+                        bg,
+                        vec![
+                            Span::styled("  ", Style::default().bg(bg)),
+                            Span::styled(
+                                lbl,
+                                Style::default().fg(pal.error).bg(bg).add_modifier(
+                                    if del_hovered {
+                                        Modifier::BOLD
+                                    } else {
+                                        Modifier::empty()
+                                    },
+                                ),
+                            ),
+                            Span::styled(" ".repeat(gap), Style::default().bg(bg)),
+                            Span::styled(
+                                cue,
+                                Style::default()
+                                    .fg(if del_hovered { pal.soft } else { pal.dim })
+                                    .bg(bg),
+                            ),
+                        ],
+                        pill_w,
+                        pill_w,
+                    ));
+                }
+
+                if let Some(ref err) = form.error {
+                    if (lines.len() as u16) < r_body.height {
+                        lines.push(Line::from(Span::styled(
+                            " ".repeat(iw),
+                            Style::default().bg(pal.surface),
+                        )));
+                        lines.push(Line::from(Span::styled(
+                            fit_cell(&format!("  ⚠ {err}"), iw),
+                            Style::default()
+                                .fg(pal.error)
+                                .bg(pal.surface)
+                                .add_modifier(Modifier::BOLD),
+                        )));
+                    }
+                }
+                while lines.len() < r_body.height as usize {
+                    lines.push(Line::from(Span::styled(
+                        " ".repeat(iw),
+                        Style::default().bg(pal.surface),
+                    )));
+                }
+                frame.render_widget(Paragraph::new(lines), r_body);
+                frame.render_widget(Paragraph::new(modal_hairline(iw, &pal)), r_foot_rule);
+                let mut hints = vec![];
+                if !is_editing {
+                    hints.push(("^U", lang.custom_runtime_hint_clear()));
+                }
+                if is_editing {
+                    hints.push(("^D", lang.custom_runtime_hint_delete()));
+                }
+                hints.push(("Enter", lang.custom_runtime_save_label()));
+                hints.push(("Esc", lang.custom_runtime_hint_back()));
+                frame.render_widget(
+                    Paragraph::new(modal_footer_line(&hints, None, iw, &pal)),
+                    r_foot,
+                );
+            }
+        }
+        return;
+    }
+
     if ns.custom_dir_mode {
         let r_title = Rect::new(inner.x, inner.y, inner.width, 1);
         let r_rule = Rect::new(inner.x, inner.y + 1, inner.width, 1);
@@ -1149,7 +1964,7 @@ fn render_new_session_modal(
     let preview_combo = filtered
         .get(ns.project_cursor)
         .zip(ns.runtimes.get(ns.runtime_cursor))
-        .map(|((plbl, _), rt)| (plbl.as_str(), runtime_display_name(rt)));
+        .map(|((plbl, _), rt)| (plbl.as_str(), rt.label.as_str()));
     let title_lbl = lang.new_session();
     let title_used = 4 + title_lbl.width();
     let combo_w = preview_combo.map_or(0, |(p, r)| p.width() + 3 + r.width() + 2);
@@ -1598,7 +2413,10 @@ fn render_new_session_modal(
         ]));
     }
 
-    let capacity = cols[1].height.saturating_sub(hdr_rows as u16) as usize;
+    let show_add_rt = !ns.runtimes.is_empty() && cols[1].height > hdr_rows as u16 + 1;
+    let capacity = cols[1]
+        .height
+        .saturating_sub(hdr_rows as u16 + u16::from(show_add_rt)) as usize;
     for (row, i) in visible_items(ns.runtimes.len(), ns.runtime_cursor, capacity).enumerate() {
         let rt = &ns.runtimes[i];
         let row_y = cols[1].y + hdr_rows as u16 + row as u16;
@@ -1625,22 +2443,13 @@ fn render_new_session_modal(
         } else {
             "  "
         };
-        let name = runtime_display_name(rt);
-        let name_txt = truncate_ellipsis(name, right_pill_w.saturating_sub(4));
-        let dot_col = runtime_color(rt, pal.is_dark);
-        let enter_cue = if is_focused && right_pill_w >= 4 + name_txt.width() + 3 {
-            "↵ "
-        } else {
-            ""
-        };
+        let dot_col = runtime_color(&rt.base_runtime, pal.is_dark);
         let name_fg = if is_selected {
             pal.foreground
         } else {
             pal.soft
         };
-        let content_w = 2 + 2 + name_txt.width() + enter_cue.width();
-        let gap = right_pill_w.saturating_sub(content_w);
-        right_lines.push(Line::from(vec![
+        let mut row_spans = vec![
             Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
             Span::styled(" ", Style::default().bg(pal.surface)),
             Span::styled(
@@ -1651,8 +2460,23 @@ fn render_new_session_modal(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled("● ", Style::default().fg(dot_col).bg(bg)),
-            Span::styled(
-                name_txt,
+        ];
+        if rt.is_custom {
+            let edit_lbl = format!("{} ", lang.new_session_hint_edit_runtime());
+            let edit_w = edit_lbl.width();
+            let hit_w = (edit_w + 1).min(right_pill_w) as u16;
+            let edit_x = cols[1].x + 2 + right_pill_w.saturating_sub(hit_w as usize) as u16;
+            let edit_rect = Rect::new(edit_x, row_y, hit_w, 1);
+            if row_y < cols[1].y + cols[1].height {
+                app.hits.ns_rt_edit_rects.push((edit_rect, i));
+            }
+            let edit_hovered = is_rect_hovered(hovered_cell, edit_rect);
+            let label_txt =
+                truncate_ellipsis(&rt.label, right_pill_w.saturating_sub(4 + edit_w + 1));
+            let content_w = 2 + 2 + label_txt.width() + edit_w;
+            let gap = right_pill_w.saturating_sub(content_w);
+            row_spans.push(Span::styled(
+                label_txt,
                 Style::default()
                     .fg(name_fg)
                     .bg(bg)
@@ -1661,11 +2485,143 @@ fn render_new_session_modal(
                     } else {
                         Modifier::empty()
                     }),
-            ),
-            Span::styled(" ".repeat(gap), Style::default().bg(bg)),
-            Span::styled(enter_cue, Style::default().fg(pal.accent_dim).bg(bg)),
-            Span::styled(" ", Style::default().bg(pal.surface)),
-        ]));
+            ));
+            row_spans.push(Span::styled(" ".repeat(gap), Style::default().bg(bg)));
+            row_spans.push(Span::styled(
+                edit_lbl,
+                Style::default()
+                    .fg(if edit_hovered {
+                        pal.primary
+                    } else if is_focused {
+                        pal.soft
+                    } else {
+                        pal.muted
+                    })
+                    .bg(bg)
+                    .add_modifier(if edit_hovered {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ));
+        } else {
+            let enter_cue = if is_focused { "↵ " } else { "" };
+            let label_txt = truncate_ellipsis(
+                &rt.label,
+                right_pill_w.saturating_sub(4 + enter_cue.width()),
+            );
+            let content_w = 2 + 2 + label_txt.width() + enter_cue.width();
+            let gap = right_pill_w.saturating_sub(content_w);
+            row_spans.push(Span::styled(
+                label_txt,
+                Style::default()
+                    .fg(name_fg)
+                    .bg(bg)
+                    .add_modifier(if is_selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ));
+            row_spans.push(Span::styled(" ".repeat(gap), Style::default().bg(bg)));
+            row_spans.push(Span::styled(
+                enter_cue,
+                Style::default().fg(pal.accent_dim).bg(bg),
+            ));
+        }
+        row_spans.push(Span::styled(" ", Style::default().bg(pal.surface)));
+        right_lines.push(Line::from(row_spans));
+    }
+    if show_add_rt {
+        // Anchor `+ Custom runtime… ^R` to the bottom row of the right column with a quiet hairline above it.
+        let target_before_add = cols[1].height.saturating_sub(1) as usize;
+        if right_lines.len() + 1 < target_before_add {
+            while right_lines.len() + 1 < target_before_add {
+                right_lines.push(Line::from(vec![
+                    Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
+                    Span::styled(
+                        fit_cell("", right_w.saturating_sub(1)),
+                        Style::default().bg(pal.surface),
+                    ),
+                ]));
+            }
+            right_lines.push(Line::from(vec![
+                Span::styled("├", Style::default().fg(pal.rule).bg(pal.surface)),
+                Span::styled(
+                    "─".repeat(right_w.saturating_sub(2)),
+                    Style::default().fg(pal.rule).bg(pal.surface),
+                ),
+                Span::styled(" ", Style::default().bg(pal.surface)),
+            ]));
+        } else {
+            while right_lines.len() < target_before_add {
+                right_lines.push(Line::from(vec![
+                    Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
+                    Span::styled(
+                        fit_cell("", right_w.saturating_sub(1)),
+                        Style::default().bg(pal.surface),
+                    ),
+                ]));
+            }
+        }
+        let add_y = cols[1].y + right_lines.len() as u16;
+        if add_y < cols[1].y + cols[1].height {
+            let add_rect = Rect::new(cols[1].x + 1, add_y, right_w.saturating_sub(2) as u16, 1);
+            app.hits.ns_add_runtime_rect = add_rect;
+            let add_selected = ns.runtime_cursor >= ns.runtimes.len();
+            let add_focused = add_selected && right_active;
+            let hovered = !add_selected && is_rect_hovered(hovered_cell, add_rect);
+            let bg = if add_focused {
+                pal.selection_bg
+            } else if add_selected {
+                pal.split_active
+            } else if hovered {
+                hover_bg
+            } else {
+                pal.surface
+            };
+            let marker = if add_focused {
+                "▎ "
+            } else if add_selected {
+                "✓ "
+            } else {
+                "  "
+            };
+            let shortcut = "^R ";
+            let lbl_avail = right_pill_w.saturating_sub(2 + shortcut.width() + 1);
+            let add_lbl = truncate_ellipsis(lang.new_session_add_runtime_label(), lbl_avail);
+            let gap = right_pill_w.saturating_sub(2 + add_lbl.width() + shortcut.width());
+            right_lines.push(Line::from(vec![
+                Span::styled("│", Style::default().fg(pal.rule).bg(pal.surface)),
+                Span::styled(" ", Style::default().bg(pal.surface)),
+                Span::styled(
+                    marker,
+                    Style::default()
+                        .fg(pal.primary)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    add_lbl,
+                    Style::default()
+                        .fg(pal.primary)
+                        .bg(bg)
+                        .add_modifier(if add_selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(" ".repeat(gap), Style::default().bg(bg)),
+                Span::styled(
+                    shortcut,
+                    Style::default()
+                        .fg(if add_focused { pal.soft } else { pal.dim })
+                        .bg(bg),
+                ),
+                Span::styled(" ", Style::default().bg(pal.surface)),
+            ]));
+        }
     }
     while right_lines.len() < cols[1].height as usize {
         right_lines.push(Line::from(vec![
@@ -1692,18 +2648,24 @@ fn render_new_session_modal(
     }
 
     frame.render_widget(Paragraph::new(modal_hairline(iw, &pal)), r_foot_rule);
+    let selected_is_custom = ns.column == 1
+        && ns
+            .runtimes
+            .get(ns.runtime_cursor)
+            .is_some_and(|r| r.is_custom);
+    let mut footer_hints = vec![
+        ("←→", lang.new_session_hint_column()),
+        ("^O", lang.new_session_hint_folder()),
+        ("^R", lang.new_session_hint_custom_runtime()),
+    ];
+    if selected_is_custom {
+        footer_hints.push(("e", lang.new_session_hint_edit_runtime()));
+        footer_hints.push(("^D", lang.custom_runtime_hint_delete()));
+    }
+    footer_hints.push(("Enter", lang.new_session_hint_launch()));
+    footer_hints.push(("Esc", lang.new_session_hint_cancel()));
     frame.render_widget(
-        Paragraph::new(modal_footer_line(
-            &[
-                ("←→", lang.new_session_hint_column()),
-                ("^O", lang.new_session_hint_folder()),
-                ("Enter", lang.new_session_hint_launch()),
-                ("Esc", lang.new_session_hint_cancel()),
-            ],
-            None,
-            iw,
-            &pal,
-        )),
+        Paragraph::new(modal_footer_line(&footer_hints, None, iw, &pal)),
         r_foot,
     );
 }
@@ -1878,6 +2840,48 @@ fn render_actions_modal(
                     Span::styled(format!("{desc} "), Style::default().fg(pal.muted).bg(bg)),
                 ]));
             }
+            ActionChoice::CopySessionLink {
+                link,
+                available,
+                unavailable_text,
+            } => {
+                let lbl = "  Copy Session Link";
+                let desc = if *available {
+                    link.as_str()
+                } else {
+                    unavailable_text.as_deref().unwrap_or("unavailable")
+                };
+                let fg = if *available {
+                    pal.foreground
+                } else {
+                    pal.muted
+                };
+                let max_desc = inner_w.saturating_sub(lbl.width() + 2);
+                let desc_shown = if desc.width() > max_desc && max_desc > 1 {
+                    let mut out = String::new();
+                    for ch in desc.chars() {
+                        if out.width() + unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+                            >= max_desc
+                        {
+                            break;
+                        }
+                        out.push(ch);
+                    }
+                    format!("{out}…")
+                } else {
+                    desc.to_string()
+                };
+                let pad = inner_w.saturating_sub(lbl.width() + desc_shown.width() + 1);
+                lines.push(Line::from(vec![
+                    Span::styled(rail, Style::default().fg(pal.primary).bg(bg)),
+                    Span::styled(lbl, Style::default().fg(fg).bg(bg)),
+                    Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+                    Span::styled(
+                        format!("{desc_shown} "),
+                        Style::default().fg(pal.muted).bg(bg),
+                    ),
+                ]));
+            }
             ActionChoice::DeleteSession => {
                 let lbl = "  Delete session";
                 let desc = "remove from history";
@@ -2014,8 +3018,8 @@ fn render_plugins_modal(
     status: &str,
 ) {
     let pal = app.palette;
-    let w = (area.width * 7 / 10)
-        .clamp(58, 84)
+    let w = (area.width * 78 / 100)
+        .clamp(64, 92)
         .min(area.width.saturating_sub(2));
     let h = (area.height * 6 / 10)
         .clamp(12, 22)
@@ -2349,7 +3353,7 @@ fn render_new_pane_menu(frame: &mut Frame, area: Rect, app: &mut AppState, curso
 
     let mut lines = Vec::with_capacity(items.len() + 1);
     for i in visible_items(items.len(), cursor, inner.height.saturating_sub(1) as usize) {
-        let (rt_id, lbl) = items[i];
+        let (rt_id, base_rt, lbl) = &items[i];
         let focused = i == cursor;
         let bg = if focused {
             pal.selection_bg
@@ -2367,11 +3371,17 @@ fn render_new_pane_menu(frame: &mut Frame, area: Rect, app: &mut AppState, curso
                 .bg(bg)
                 .add_modifier(Modifier::BOLD)
         } else {
-            runtime_label_style(rt_id, pal.is_dark).bg(bg)
+            runtime_label_style(base_rt, pal.is_dark).bg(bg)
         };
         lines.push(Line::from(vec![
             Span::styled(rail, Style::default().fg(pal.primary).bg(bg)),
-            Span::styled(fit_cell(&format!(" {lbl}"), iw.saturating_sub(1)), st),
+            Span::styled(
+                fit_cell(
+                    &truncate_ellipsis(&format!(" {lbl}"), iw.saturating_sub(1)),
+                    iw.saturating_sub(1),
+                ),
+                st,
+            ),
         ]));
     }
     lines.push(Line::from(Span::styled(
@@ -3253,10 +4263,18 @@ fn render_coco_memory_modal(
     app.hits.modal_rect = modal_rect;
     frame.render_widget(Clear, modal_rect);
 
-    let title = if lang.is_zh() {
-        " ✦ Coco 记忆 "
+    let core_count = records.iter().filter(|r| r.pinned).count();
+    let recall_count = records.len().saturating_sub(core_count);
+    let title = if records.is_empty() {
+        if lang.is_zh() {
+            " ✦ Coco 记忆 ".to_string()
+        } else {
+            " ✦ Coco Memory ".to_string()
+        }
+    } else if lang.is_zh() {
+        format!(" ✦ Coco 记忆（核心 {core_count} · 按需 {recall_count}） ")
     } else {
-        " ✦ Coco Memory "
+        format!(" ✦ Coco Memory (Core {core_count} · Recall {recall_count}) ")
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -3338,6 +4356,7 @@ fn render_coco_memory_modal(
         let sel = cursor.min(filtered.len().saturating_sub(1));
         let start = if sel >= vis { sel + 1 - vis } else { 0 };
         let mut lines = Vec::new();
+        let now_ms = corral_core::coco_memory::now_unix_ms();
         for (i, rec) in filtered.iter().enumerate().skip(start).take(vis) {
             let is_sel = i == sel;
             let bg = if is_sel {
@@ -3346,8 +4365,21 @@ fn render_coco_memory_modal(
                 pal.surface
             };
             let pin = if rec.pinned { "★ " } else { "  " };
+            let ttl_tag = rec
+                .expires_at
+                .map(|exp| {
+                    let rem_ms = exp.saturating_sub(now_ms);
+                    let days = rem_ms / 86_400_000;
+                    if days >= 1 {
+                        format!(" ({days}d)")
+                    } else {
+                        let hours = (rem_ms / 3_600_000).max(1);
+                        format!(" ({hours}h)")
+                    }
+                })
+                .unwrap_or_default();
             let row_str = format!(
-                "{pin}[{}] {}: {}",
+                "{pin}[{}]{ttl_tag} {}: {}",
                 rec.kind.as_str(),
                 rec.id,
                 rec.content.replace('\n', " ")

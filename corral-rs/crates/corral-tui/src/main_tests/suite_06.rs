@@ -134,6 +134,7 @@ fn chat_completion_wheel_owns_popup_edges_and_clicks_the_scrolled_item() {
                 insert_text: format!("{sigil}item{i} "),
                 detail: String::new(),
                 badge: String::new(),
+                action: None,
             })
             .collect();
         let mut term = Terminal::new(TestBackend::new(110, 28)).unwrap();
@@ -612,6 +613,24 @@ fn model_picker_effort_pill_click_and_switch_result_handling() {
         .status_toast
         .as_deref()
         .is_some_and(|t| t.contains("boom")));
+
+    // Optimistic display invariant: while a switch is in flight (`switching == true`),
+    // `format_badge` must render the selected model immediately and never show "switching…".
+    let optimistic = crate::app::chat_features::SessionModelInfo {
+        model: Some("gpt-5.4-mini".into()),
+        effort: Some("high".into()),
+        catalog: None,
+        switching: true,
+    };
+    let badge = optimistic.format_badge(false).unwrap_or_default();
+    assert!(
+        !badge.contains("switching"),
+        "badge must not show synthetic switching placeholder, got: {badge}"
+    );
+    assert!(
+        badge.contains("5.4") && badge.contains("High"),
+        "expected optimistic model + effort badge, got: {badge}"
+    );
 }
 
 #[test]
@@ -1351,7 +1370,7 @@ fn chat_mode_never_scrapes_vt_text_and_renders_structured_history() {
     if let Some(s) = app.data.sessions.get_mut(&sk) {
         s.dot = data::AttentionDot::Working;
     }
-    app.panes[0].chat_optimistic_msgs.clear();
+    app.chat_optimistic_msgs.remove(&sk);
     app.panes[0].chat_sending = false;
 
     // Exact leaked Antigravity VT output: internal thinking block + exemption text.
@@ -1530,7 +1549,7 @@ fn chat_matching_a_previous_prompt_requires_a_new_echo() {
         data::ConversationMessage::text_only("assistant", "ok", None),
     ];
     app.conversations.insert(sk.into(), messages.clone());
-    app.panes[0].push_optimistic_message(prompt.clone(), 1, messages.len(), true);
+    app.push_optimistic_message(sk, prompt.clone(), 1, messages.len(), None, false, true);
     for pending in [true, false] {
         app.update(Action::ConversationLoaded {
             key: sk.into(),
@@ -1538,10 +1557,7 @@ fn chat_matching_a_previous_prompt_requires_a_new_echo() {
             stamp: SessionConvStamp::default(),
             file_fp: 0,
         });
-        assert_eq!(
-            app.panes[0].chat_optimistic_msgs.len(),
-            usize::from(pending)
-        );
+        assert_eq!(app.optimistic_msgs_for(sk).len(), usize::from(pending));
         messages.push(prompt.clone());
     }
     assert!(crate::app::chat_stream::current_reply(&app.conversations[sk]).is_none());
@@ -1607,7 +1623,7 @@ fn chat_multiline_cr_paste_tabs_and_attachments_never_duplicate_bubbles_across_r
             "{rt}: wire text must not contain CR"
         );
         let sent_text_owned = sent_text.to_string();
-        assert_eq!(app.panes[0].chat_optimistic_msgs.len(), 1);
+        assert_eq!(app.optimistic_msgs_for(&sk).len(), 1);
         app.update(Action::ChatMessageSent {
             key: sk.clone(),
             tmux_name: format!("corral-{rt}-dupguard"),
@@ -1631,7 +1647,7 @@ fn chat_multiline_cr_paste_tabs_and_attachments_never_duplicate_bubbles_across_r
             file_fp: 1,
         });
         assert!(
-            app.panes[0].chat_optimistic_msgs.is_empty(),
+            app.optimistic_msgs_for(&sk).is_empty(),
             "{rt}: persisted LF turn must consume optimistic bubble"
         );
 
@@ -1696,7 +1712,7 @@ fn chat_multiline_cr_paste_tabs_and_attachments_never_duplicate_bubbles_across_r
             "/Users/me/proj/.corral-pastes/paste-abc123.jpg fn\tmain()\r\tcheck()".into(),
         ));
         app.update(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.panes[0].chat_optimistic_msgs.len(), 1);
+        assert_eq!(app.optimistic_msgs_for(&sk).len(), 1);
         msgs.push(data::ConversationMessage::text_only(
             "user",
             "fn    main()\n    check()\n/Users/me/.gemini/antigravity-cli/brain/id/.user_uploaded/uploaded_media_1.jpg",
@@ -1709,7 +1725,7 @@ fn chat_multiline_cr_paste_tabs_and_attachments_never_duplicate_bubbles_across_r
             file_fp: 2,
         });
         assert!(
-            app.panes[0].chat_optimistic_msgs.is_empty(),
+            app.optimistic_msgs_for(&sk).is_empty(),
             "{rt}: tab-expanded + rewritten attachment path must consume optimistic bubble"
         );
     }
@@ -1725,6 +1741,7 @@ fn chat_optimistic_watermark_survives_stale_reload_and_exact_failure_rollback() 
     s.runtime = "antigravity".into();
     s.id = "watermark-race".into();
     s.live = true;
+    s.dot = data::AttentionDot::None;
     s.hosted_tmux_name = Some("corral-antigravity-wm".into());
     app.data.sessions.insert(sk.into(), s);
     app.data.order.insert(0, sk.into());
@@ -1759,7 +1776,7 @@ fn chat_optimistic_watermark_survives_stale_reload_and_exact_failure_rollback() 
         })
         .expect("opt_id_2");
     assert_ne!(opt_id_1, opt_id_2);
-    assert_eq!(app.panes[0].chat_optimistic_msgs.len(), 2);
+    assert_eq!(app.optimistic_msgs_for(sk).len(), 2);
 
     // If send #2 fails, only opt_id_2 is removed; opt_id_1 remains.
     app.update(Action::ChatSendFailed {
@@ -1768,8 +1785,8 @@ fn chat_optimistic_watermark_survives_stale_reload_and_exact_failure_rollback() 
         text: "继续".into(),
         error: "busy".into(),
     });
-    assert_eq!(app.panes[0].chat_optimistic_msgs.len(), 1);
-    assert_eq!(app.panes[0].chat_optimistic_msgs[0].id, opt_id_1);
+    assert_eq!(app.optimistic_msgs_for(sk).len(), 1);
+    assert_eq!(app.optimistic_msgs_for(sk)[0].id, opt_id_1);
 
     // Stale reload with an unrelated assistant reply arrives before user turn persists:
     // the optimistic user bubble must stay anchored BEFORE that later assistant reply,
@@ -1786,7 +1803,7 @@ fn chat_optimistic_watermark_survives_stale_reload_and_exact_failure_rollback() 
         stamp: SessionConvStamp::default(),
         file_fp: 10,
     });
-    assert_eq!(app.panes[0].chat_optimistic_msgs.len(), 1);
+    assert_eq!(app.optimistic_msgs_for(sk).len(), 1);
     let mut term = Terminal::new(TestBackend::new(112, 30)).unwrap();
     term.draw(|f| {
         ui::render(f, &mut app);
@@ -1820,12 +1837,283 @@ fn chat_optimistic_watermark_survives_stale_reload_and_exact_failure_rollback() 
         stamp: SessionConvStamp::default(),
         file_fp: 11,
     });
-    assert!(app.panes[0].chat_optimistic_msgs.is_empty());
+    assert!(app.optimistic_msgs_for(sk).is_empty());
 
     // Single-line paste normalization in FilterInput collapses bare CR/LF to spaces.
     app.base_focus = crate::app::state::BaseFocus::FilterInput;
     app.update(Action::Paste("alpha\rbeta\r\ngamma".into()));
     assert_eq!(app.filter_query, "alpha beta gamma");
+}
+
+#[test]
+fn chat_queued_steering_messages_stay_visible_through_active_turn_and_pane_switches() {
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    let sk = "codex:steering-live";
+    let other_sk = "claude:demo-login";
+    let mut s = app.data.sessions.values().next().unwrap().clone();
+    s.key = sk.into();
+    s.runtime = "codex".into();
+    s.id = "steering-live".into();
+    s.live = true;
+    s.dot = data::AttentionDot::Working;
+    s.hosted_tmux_name = Some("corral-codex-steer".into());
+    app.data.sessions.insert(sk.into(), s);
+    app.data.order.insert(0, sk.into());
+
+    // Turn 1 is actively running on disk (partial commentary, no final answer yet).
+    let mut turn1_msgs = vec![
+        data::ConversationMessage {
+            role: "user".into(),
+            text: "先查一下登录接口".into(),
+            turn_id: Some(1),
+            ..Default::default()
+        },
+        data::ConversationMessage {
+            role: "assistant".into(),
+            text: "正在检查登录接口实现…".into(),
+            turn_id: Some(1),
+            phase: Some("commentary".into()),
+            ..Default::default()
+        },
+    ];
+    app.conversations.insert(sk.into(), turn1_msgs.clone());
+    app.open_single_pane(sk, true);
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.base_focus = crate::app::state::BaseFocus::Pane(0);
+
+    // 1. User sends two queued steering messages while Turn 1 is still working.
+    app.update(Action::Paste("顺便把 token 过期逻辑也看看".into()));
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.update(Action::ChatMessageSent {
+        key: sk.into(),
+        tmux_name: "corral-codex-steer".into(),
+        text: "顺便把 token 过期逻辑也看看".into(),
+    });
+    app.update(Action::Paste("改完跑一下单测".into()));
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.update(Action::ChatMessageSent {
+        key: sk.into(),
+        tmux_name: "corral-codex-steer".into(),
+        text: "改完跑一下单测".into(),
+    });
+    assert_eq!(app.optimistic_msgs_for(sk).len(), 2);
+    assert!(app.optimistic_msgs_for(sk)[0].sent_while_working);
+    assert!(app.optimistic_msgs_for(sk)[1].sent_while_working);
+
+    // 2. While both steering messages are still queued (not yet persisted on disk),
+    //    Turn 1 emits a long multi-line final answer. The queued messages must stay
+    //    pinned at the bottom (visible in viewport), never pushed up into Turn 1,
+    //    and Working dot must stay active.
+    let long_reply = (1..=28)
+        .map(|i| format!("Turn 1 analysis line {i:02}: inspected login handler"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    turn1_msgs.push(data::ConversationMessage {
+        role: "assistant".into(),
+        text: long_reply,
+        turn_id: Some(1),
+        phase: Some("final".into()),
+        ..Default::default()
+    });
+    app.update(Action::ConversationLoaded {
+        key: sk.into(),
+        messages: turn1_msgs.clone(),
+        stamp: SessionConvStamp::default(),
+        file_fp: 20,
+    });
+    assert_eq!(app.optimistic_msgs_for(sk).len(), 2);
+    assert_eq!(
+        app.data.sessions[sk].dot,
+        data::AttentionDot::Working,
+        "finishing Turn 1 must not clear Working while steering messages are still queued"
+    );
+
+    let mut term = Terminal::new(TestBackend::new(112, 26)).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let compact_screen = |buf: &ratatui::buffer::Buffer| -> String {
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .filter(|s| !s.trim().is_empty())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let visible_screen = compact_screen(term.backend().buffer());
+    assert!(
+        visible_screen.contains("顺便把token过期逻辑也看看"),
+        "first queued steering bubble must stay visible at the bottom viewport, not scrolled off-screen; got:\n{visible_screen}"
+    );
+    assert!(
+        visible_screen.contains("改完跑一下单测"),
+        "second queued steering bubble must stay visible at the bottom viewport; got:\n{visible_screen}"
+    );
+    let cached_all: String = app.panes[0]
+        .preview_cached_lines
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let turn1_end = cached_all
+        .find("Turn 1 analysis line 28")
+        .expect("turn 1 final line");
+    let steer1_pos = cached_all
+        .find("顺便把 token 过期逻辑也看看")
+        .expect("steer 1");
+    let steer2_pos = cached_all.find("改完跑一下单测").expect("steer 2");
+    assert!(
+        turn1_end < steer1_pos && steer1_pos < steer2_pos,
+        "queued steering bubbles must stay ordered strictly after Turn 1's ongoing/final output"
+    );
+
+    // 3. Re-clicking the same session or switching away to another session and back
+    //    must never lose queued optimistic bubbles.
+    app.open_single_pane(sk, true);
+    assert_eq!(app.optimistic_msgs_for(sk).len(), 2);
+    app.open_single_pane(other_sk, false);
+    assert_eq!(app.optimistic_msgs_for(sk).len(), 2);
+    app.open_single_pane(sk, true);
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    assert_eq!(app.optimistic_msgs_for(sk).len(), 2);
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let after_switch_screen = compact_screen(term.backend().buffer());
+    assert!(
+        after_switch_screen.contains("顺便把token过期逻辑也看看")
+            && after_switch_screen.contains("改完跑一下单测"),
+        "returning to session must still render queued steering messages; got:\n{after_switch_screen}"
+    );
+
+    // 4. First steering message persists while user is viewing another session ->
+    //    background ConversationLoaded still reconciles steer 1 and keeps steer 2.
+    app.open_single_pane(other_sk, false);
+    turn1_msgs.push(data::ConversationMessage {
+        role: "user".into(),
+        text: "顺便把 token 过期逻辑也看看".into(),
+        turn_id: Some(2),
+        ..Default::default()
+    });
+    turn1_msgs.push(data::ConversationMessage {
+        role: "assistant".into(),
+        text: "已检查 token 过期逻辑".into(),
+        turn_id: Some(2),
+        phase: Some("final".into()),
+        ..Default::default()
+    });
+    app.update(Action::ConversationLoaded {
+        key: sk.into(),
+        messages: turn1_msgs.clone(),
+        stamp: SessionConvStamp::default(),
+        file_fp: 21,
+    });
+    assert_eq!(app.optimistic_msgs_for(sk).len(), 1);
+    assert_eq!(
+        app.optimistic_msgs_for(sk)[0].message.text,
+        "改完跑一下单测"
+    );
+
+    // 5. Second steering message persists -> fully reconciled with zero duplicates.
+    turn1_msgs.push(data::ConversationMessage {
+        role: "user".into(),
+        text: "改完跑一下单测".into(),
+        turn_id: Some(3),
+        ..Default::default()
+    });
+    app.update(Action::ConversationLoaded {
+        key: sk.into(),
+        messages: turn1_msgs,
+        stamp: SessionConvStamp::default(),
+        file_fp: 22,
+    });
+    assert!(app.optimistic_msgs_for(sk).is_empty());
+}
+
+#[test]
+fn chat_idle_send_advances_past_late_same_turn_messages_and_migrates_key() {
+    let mut app = make_demo_app();
+    app.is_demo = false;
+    let old_key = "claude:__hosted__:provisional-1";
+    let new_key = "claude:canonical-1";
+    let mut s = app.data.sessions.values().next().unwrap().clone();
+    s.key = old_key.into();
+    s.runtime = "claude".into();
+    s.id = "__hosted__-1".into();
+    s.live = true;
+    s.dot = data::AttentionDot::None;
+    s.hosted_tmux_name = Some("corral-claude-prov1".into());
+    app.data.sessions.insert(old_key.into(), s);
+    app.data.order.insert(0, old_key.into());
+
+    let mut msgs = vec![
+        data::ConversationMessage {
+            role: "user".into(),
+            text: "第一问".into(),
+            turn_id: Some(1),
+            ..Default::default()
+        },
+        data::ConversationMessage {
+            role: "assistant".into(),
+            text: "第一段输出".into(),
+            turn_id: Some(1),
+            ..Default::default()
+        },
+    ];
+    app.conversations.insert(old_key.into(), msgs.clone());
+    app.open_single_pane(old_key, true);
+    app.panes[0].view_mode = data::PaneViewMode::Chat;
+    app.base_focus = crate::app::state::BaseFocus::Pane(0);
+
+    // Send when dot appeared idle (`sent_while_working == false`, `anchor_turn_id == Some(1)`).
+    app.update(Action::Paste("第二问".into()));
+    app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.optimistic_msgs_for(old_key).len(), 1);
+    assert!(!app.optimistic_msgs_for(old_key)[0].sent_while_working);
+    assert_eq!(app.optimistic_msgs_for(old_key)[0].anchor_turn_id, Some(1));
+
+    // Late Turn-1 message arrives with the same turn_id=1 -> optimistic bubble stays AFTER it.
+    msgs.push(data::ConversationMessage {
+        role: "assistant".into(),
+        text: "第一问的补全收尾".into(),
+        turn_id: Some(1),
+        phase: Some("final".into()),
+        ..Default::default()
+    });
+    app.update(Action::ConversationLoaded {
+        key: old_key.into(),
+        messages: msgs,
+        stamp: SessionConvStamp::default(),
+        file_fp: 30,
+    });
+    let mut term = Terminal::new(TestBackend::new(112, 24)).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let rendered: String = app.panes[0]
+        .preview_cached_lines
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.find("第一问的补全收尾").expect("late turn1")
+            < rendered.find("第二问").expect("opt prompt"),
+        "optimistic bubble must stay after late-arriving messages from the same anchor_turn_id"
+    );
+
+    // Provisional -> canonical key migration preserves queued optimistic bubbles.
+    app.migrate_session_chat_state(old_key, new_key);
+    assert!(app.optimistic_msgs_for(old_key).is_empty());
+    assert_eq!(app.optimistic_msgs_for(new_key).len(), 1);
+    assert_eq!(app.optimistic_msgs_for(new_key)[0].message.text, "第二问");
 }
 
 #[test]
@@ -1982,4 +2270,304 @@ fn pi_chat_uses_structured_history_without_vt_body_or_tool_leakage() {
     let screen = snapshot(&mut app, 2, &raw_vt);
     assert_eq!(screen.matches("雨后的花园").count(), 1);
     assert!(app.panes[0].chat_streaming_text.is_empty());
+}
+
+#[test]
+fn chat_slash_model_opens_picker_via_completion_direct_submit_filter_and_click() {
+    use crate::app::chat_features::{CompletionAction, CompletionItem, CompletionKind};
+
+    let mut app = make_demo_app();
+    app.lang = crate::core::i18n::UiLang::En;
+    let sk = app.panes[0].session_key.clone();
+    app.base_focus = crate::app::state::BaseFocus::Pane(0);
+    app.panes[0].chat_focus = crate::app::state::ChatFocus::Composer;
+    let initial_msg_count = app.conversations.get(&sk).map_or(0, Vec::len);
+
+    // 1. Typing `/m` shows built-in `/model` at index 0; Enter opens ModelPicker and clears draft
+    for ch in ['/', 'm'] {
+        let _ = app.update(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let comp = app
+        .composer_completion
+        .as_ref()
+        .expect("typing /m should open completion popup");
+    assert_eq!(comp.items[0].name, "model");
+    assert_eq!(comp.items[0].badge, "command");
+    assert_eq!(
+        comp.items[0].action,
+        Some(CompletionAction::OpenModelPicker)
+    );
+
+    let mut term = Terminal::new(TestBackend::new(110, 28)).unwrap();
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let popup_text: String = {
+        let buf = term.backend().buffer();
+        let popup = app.hits.chat_completion_popup.expect("popup hit").0;
+        let mut s = String::new();
+        for y in popup.y..popup.y + popup.height {
+            for x in popup.x..popup.x + popup.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    };
+    assert!(
+        popup_text.contains("Commands") && popup_text.contains("Enter Open"),
+        "popup should advertise built-in command action; got:\n{popup_text}"
+    );
+
+    let _ = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(app.modals.last(), Some(Modal::ModelPicker { .. })),
+        "Enter on /model completion should open ModelPicker"
+    );
+    assert!(app.composer_completion.is_none());
+    assert_eq!(
+        app.chat_drafts
+            .get(&sk)
+            .map(|d| d.text.as_str())
+            .unwrap_or(""),
+        ""
+    );
+    assert_eq!(
+        app.conversations.get(&sk).map_or(0, Vec::len),
+        initial_msg_count,
+        "running /model must not append a user chat message"
+    );
+    app.pop_modal();
+
+    // 2. Tab completes `/model ` without opening; pressing Enter executes it
+    for ch in ['/', 'm'] {
+        let _ = app.update(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let _ = app.update(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(app.modals.is_empty(), "Tab should only complete text");
+    assert_eq!(
+        app.chat_drafts.get(&sk).map(|d| d.text.as_str()),
+        Some("/model ")
+    );
+    let _ = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modals.last(), Some(Modal::ModelPicker { .. })));
+    assert_eq!(
+        app.chat_drafts
+            .get(&sk)
+            .map(|d| d.text.as_str())
+            .unwrap_or(""),
+        ""
+    );
+    app.pop_modal();
+
+    // 3. `/model sonnet` + Enter opens ModelPicker pre-filtered to sonnet
+    for ch in "/model sonnet".chars() {
+        let _ = app.update(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let _ = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    match app.modals.last() {
+        Some(Modal::ModelPicker {
+            models,
+            model_filter,
+            model_cursor,
+            ..
+        }) => {
+            assert_eq!(model_filter, "sonnet");
+            let filtered = crate::app::state::filtered_model_indices(models, model_filter);
+            assert!(!filtered.is_empty());
+            let selected = &models[filtered[*model_cursor]];
+            assert!(selected.id.to_ascii_lowercase().contains("sonnet"));
+        }
+        other => panic!("expected filtered ModelPicker, got {other:?}"),
+    }
+    app.pop_modal();
+
+    // 4. Esc dismisses popup; pressing Enter still intercepts standalone `/model`
+    for ch in "/model".chars() {
+        let _ = app.update(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    assert!(app.composer_completion.is_some());
+    let _ = app.update(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.composer_completion.is_none());
+    let _ = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modals.last(), Some(Modal::ModelPicker { .. })));
+    app.pop_modal();
+
+    // 5. Clicking the `/model` row opens ModelPicker and clears draft
+    for ch in ['/', 'm'] {
+        let _ = app.update(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let click_rect = app.hits.chat_completion_rects[0].0;
+    let _ = app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: click_rect.x + 1,
+        row: click_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(matches!(app.modals.last(), Some(Modal::ModelPicker { .. })));
+    assert_eq!(
+        app.chat_drafts
+            .get(&sk)
+            .map(|d| d.text.as_str())
+            .unwrap_or(""),
+        ""
+    );
+    app.pop_modal();
+
+    // 6. Non-standalone `check /model` does not offer built-in `/model` and sends normally
+    for ch in "check /model".chars() {
+        let _ = app.update(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    assert!(
+        app.composer_completion
+            .as_ref()
+            .is_none_or(|c| c.items.iter().all(|it| it.action.is_none())),
+        "non-standalone /model must not surface built-in command"
+    );
+    let _ = app.update(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.modals.is_empty());
+    assert_eq!(
+        app.conversations.get(&sk).map_or(0, Vec::len),
+        initial_msg_count + 2,
+        "demo send should append user + assistant reply"
+    );
+
+    // 7. Live mode ComposerCompletionsLoaded keeps built-in `/model` ranked first over skill description match
+    app.is_demo = false;
+    app.chat_drafts
+        .entry(sk.clone())
+        .or_default()
+        .set_text_end("/model".into());
+    app.refresh_composer_completion(0, &mut Vec::new());
+    let _ = app.update(Action::ComposerCompletionsLoaded {
+        key: sk,
+        kind: CompletionKind::Skill,
+        query: "model".into(),
+        items: vec![CompletionItem {
+            name: "eval-helper".into(),
+            detail: "Pick a model for evals".into(),
+            badge: "user".into(),
+            insert_text: "/eval-helper ".into(),
+            action: None,
+        }],
+    });
+    let live_comp = app.composer_completion.as_ref().expect("live completion");
+    assert_eq!(live_comp.items[0].name, "model");
+    assert_eq!(
+        live_comp.items[0].action,
+        Some(CompletionAction::OpenModelPicker)
+    );
+}
+
+#[test]
+fn chat_split_panes_apply_subtle_inactive_contrast_veil_only_when_split() {
+    use ratatui::style::Modifier;
+
+    for pal in [Palette::dark(), Palette::light()] {
+        let mut app = make_demo_app();
+        app.palette = pal;
+        let keys: Vec<String> = app.data.order.iter().take(2).cloned().collect();
+        app.open_single_pane(&keys[0], false);
+        app.panes[0].view_mode = data::PaneViewMode::Chat;
+        app.base_focus = crate::app::state::BaseFocus::Sidebar;
+
+        let mut term = Terminal::new(TestBackend::new(136, 32)).unwrap();
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        {
+            let buf = term.backend().buffer();
+            let p0 = app.hits.pane_rects[0];
+            assert_eq!(
+                buf[(p0.x, p0.y)].bg,
+                pal.background,
+                "single Chat pane must stay unveiled even when sidebar has focus"
+            );
+        }
+
+        // Open a second Chat split pane and focus pane 0
+        app.add_split_pane(&keys[1]);
+        for p in &mut app.panes {
+            p.view_mode = data::PaneViewMode::Chat;
+        }
+        app.active_pane_idx = 0;
+        app.base_focus = crate::app::state::BaseFocus::Pane(0);
+        app.conversations.insert(
+            keys[0].clone(),
+            vec![data::ConversationMessage::text_only(
+                "assistant",
+                "Active pane text sample",
+                None,
+            )],
+        );
+        app.conversations.insert(
+            keys[1].clone(),
+            vec![data::ConversationMessage::text_only(
+                "assistant",
+                "Inactive pane text sample",
+                None,
+            )],
+        );
+
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        {
+            let buf = term.backend().buffer();
+            let p0 = app.hits.pane_rects[0];
+            let p1 = app.hits.pane_rects[1];
+            let bar_y = app.hits.pane_close_rects[0].0.y;
+            assert_eq!(buf[(p0.x, p0.y)].bg, pal.background);
+            assert_ne!(
+                buf[(p1.x, p1.y)].bg,
+                pal.background,
+                "inactive split Chat pane must receive subtle RGB veil background"
+            );
+            assert!(
+                matches!(buf[(p1.x, p1.y)].bg, ratatui::style::Color::Rgb(..)),
+                "inactive veil must use RGB color"
+            );
+            // Footer bars keep exact pane_active / footer_bg contrast
+            assert_eq!(buf[(p0.x, bar_y)].bg, pal.pane_active);
+            assert_eq!(buf[(p1.x, bar_y)].bg, pal.footer_bg);
+            // Find rendered assistant text cell in pane 1 and verify no harsh Modifier::DIM
+            let mut found_text = false;
+            for y in p1.y..p1.y + p1.height {
+                for x in p1.x..p1.x + p1.width {
+                    if buf[(x, y)].symbol() == "I" && buf[(x + 1, y)].symbol() == "n" {
+                        assert!(!buf[(x, y)].modifier.contains(Modifier::DIM));
+                        assert_ne!(buf[(x, y)].fg, pal.foreground);
+                        found_text = true;
+                        break;
+                    }
+                }
+                if found_text {
+                    break;
+                }
+            }
+            assert!(found_text, "expected assistant text in inactive pane 1");
+        }
+
+        // Switching active pane to 1 flips the veil to pane 0
+        app.active_pane_idx = 1;
+        app.base_focus = crate::app::state::BaseFocus::Pane(1);
+        term.draw(|f| {
+            ui::render(f, &mut app);
+        })
+        .unwrap();
+        {
+            let buf = term.backend().buffer();
+            let p0 = app.hits.pane_rects[0];
+            let p1 = app.hits.pane_rects[1];
+            assert_ne!(buf[(p0.x, p0.y)].bg, pal.background);
+            assert_eq!(buf[(p1.x, p1.y)].bg, pal.background);
+        }
+    }
 }

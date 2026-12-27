@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@caozc/grove-dag-canvas": "^0.1.0",
-    "@x0c/tokens": "https://github.com/x0c/web-ui-kit/releases/download/v0.5.5/x0c-tokens-0.5.5.tgz",
+    "@x0c/tokens": "https://github.com/x0c/web-ui-kit/releases/download/v0.6.0/x0c-tokens-0.6.0.tgz",
     "@xyflow/system": "^0.0.79"
   },
   "devDependencies": {

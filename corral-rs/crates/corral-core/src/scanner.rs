@@ -59,10 +59,19 @@ fn tmux_bin() -> &'static str {
 }
 
 pub fn parse_hosted_session_name(name: &str) -> Option<(String, String)> {
-    let rest = name
-        .strip_prefix("corral-")
-        .or_else(|| name.strip_prefix("pickup-"))
-        .or_else(|| name.strip_prefix("sc-"))?;
+    let rest = if let Some(after_seshctl) = name.strip_prefix("seshctl-") {
+        // SeshCtl hosted naming: `seshctl-<namespace>-<runtime>-<id8>`
+        // (e.g. `seshctl-corral-pi-fc0a3356` or `seshctl-default-codex-abcdef12`).
+        let (ns, after_ns) = after_seshctl.split_once('-')?;
+        if ns.is_empty() {
+            return None;
+        }
+        after_ns
+    } else {
+        name.strip_prefix("corral-")
+            .or_else(|| name.strip_prefix("pickup-"))
+            .or_else(|| name.strip_prefix("sc-"))?
+    };
     let (runtime, ident) = rest.split_once('-')?;
     if runtime.is_empty() || ident.is_empty() {
         return None;
@@ -406,6 +415,109 @@ pub fn kill_tmux_session_and_reap(socket: &str, tmux_name: &str) -> bool {
     killed
 }
 
+/// Non-blocking variant of [`kill_tmux_session_and_reap`] for interactive model-switch
+/// respawns: immediately kills the tmux session and sends `SIGTERM` to pane process
+/// groups, then escalates any stubborn descendants to `SIGKILL` on a background thread
+/// so the caller can spawn the replacement pane without waiting 380+ ms.
+pub fn kill_tmux_session_and_reap_fast(socket: &str, tmux_name: &str) -> bool {
+    if tmux_name.trim().is_empty() {
+        return false;
+    }
+    let pane_pids = query_tmux_session_pane_pids(socket, tmux_name);
+    let exact_target = format!("={tmux_name}");
+    let killed = Command::new(tmux_bin())
+        .args(["-L", socket, "kill-session", "-t", &exact_target])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !pane_pids.is_empty() {
+        terminate_process_trees_async(pane_pids);
+    }
+    killed
+}
+
+fn terminate_process_trees_async(root_pids: Vec<u32>) {
+    #[cfg(unix)]
+    {
+        use std::collections::HashSet;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let self_pid = std::process::id();
+        let valid_roots: Vec<u32> = root_pids
+            .into_iter()
+            .filter(|&p| p > 1 && p != self_pid)
+            .collect();
+        if valid_roots.is_empty() {
+            return;
+        }
+        // Immediately signal each pane's process group with SIGTERM so it begins
+        // exiting before the replacement tmux session starts.
+        for &root in &valid_roots {
+            // SAFETY: tmux places each pane root in its own session/process group (`pgid == root`).
+            unsafe {
+                let _ = libc::kill(-(root as i32), libc::SIGTERM);
+                let _ = libc::kill(root as i32, libc::SIGTERM);
+            }
+        }
+        let _ = thread::Builder::new()
+            .name("corral-reap".to_string())
+            .spawn(move || {
+                let collect_targets = |roots: &[u32]| -> Vec<u32> {
+                    let ppid_map = build_ppid_map();
+                    let mut set: HashSet<u32> = roots.iter().copied().collect();
+                    for &pid in ppid_map.keys() {
+                        if pid > 1
+                            && pid != self_pid
+                            && roots.iter().any(|&r| is_descendant_pid(pid, r, &ppid_map))
+                        {
+                            set.insert(pid);
+                        }
+                    }
+                    set.into_iter().collect()
+                };
+                let pid_alive = |pid: u32| -> bool {
+                    // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
+                    unsafe { libc::kill(pid as i32, 0) == 0 }
+                };
+
+                let targets = collect_targets(&valid_roots);
+                for &pid in &targets {
+                    if pid_alive(pid) {
+                        unsafe {
+                            let _ = libc::kill(pid as i32, libc::SIGTERM);
+                        }
+                    }
+                }
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < deadline {
+                    if !targets.iter().any(|&p| pid_alive(p)) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let survivors = collect_targets(&valid_roots);
+                for &root in &valid_roots {
+                    unsafe {
+                        let _ = libc::kill(-(root as i32), libc::SIGKILL);
+                    }
+                }
+                for &pid in &survivors {
+                    if pid_alive(pid) {
+                        unsafe {
+                            let _ = libc::kill(pid as i32, libc::SIGKILL);
+                        }
+                    }
+                }
+            });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root_pids;
+    }
+}
+
 fn is_descendant_pid(
     pid: u32,
     ancestor: u32,
@@ -581,8 +693,12 @@ fn record_pi_claim(
 }
 
 pub fn build_hosted_identity_index(hosted: &[HostedTmuxSession]) -> HostedIdentityIndex {
-    let empty_ppid = std::collections::HashMap::new();
-    build_hosted_identity_index_with_ppid(hosted, &empty_ppid)
+    let ppid_map = if hosted.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        build_ppid_map()
+    };
+    build_hosted_identity_index_with_ppid(hosted, &ppid_map)
 }
 
 fn build_hosted_identity_index_with_ppid(
@@ -778,6 +894,47 @@ pub fn find_hosted_pane_via_claims_or_snapshot(
                     }
                 }
             }
+        }
+    }
+    None
+}
+
+/// Resolves a live Pi session's single-writer owner lock (`owners/v1/<sha256>.lock`) to a
+/// hosted tmux pane on `corral-keepalive` when the owner process runs inside one of `hosted`.
+pub fn find_hosted_pane_via_owner_lock(
+    hosted: &[HostedTmuxSession],
+    runtime: &str,
+    history_path: &str,
+) -> Option<String> {
+    find_hosted_pane_via_owner_lock_in(hosted, runtime, history_path, None)
+}
+
+fn find_hosted_pane_via_owner_lock_in(
+    hosted: &[HostedTmuxSession],
+    runtime: &str,
+    history_path: &str,
+    pi_root: Option<&Path>,
+) -> Option<String> {
+    if runtime != "pi" || history_path.trim().is_empty() || hosted.is_empty() {
+        return None;
+    }
+    let owner = crate::identity::read_live_pi_owner_lock(history_path, pi_root)?;
+    let owner_pid = owner.pid?;
+    let ppid_map = build_ppid_map();
+    if let Some(h) = hosted.iter().find(|h| {
+        h.runtime == "pi"
+            && h.pane_pid
+                .is_some_and(|pp| owner_pid == pp || is_descendant_pid(owner_pid, pp, &ppid_map))
+    }) {
+        return Some(h.tmux_name.clone());
+    }
+    if !owner.instance_id.is_empty() {
+        if let Some(h) = hosted.iter().find(|h| {
+            h.runtime == "pi"
+                && (h.ident == owner.instance_id
+                    || (h.ident.len() >= 8 && owner.instance_id.starts_with(&h.ident)))
+        }) {
+            return Some(h.tmux_name.clone());
         }
     }
     None
@@ -1023,12 +1180,15 @@ fn shorten_cwd_display(cwd: &str) -> String {
     }
 }
 
-/// Mirrors SeshKit/Python `is_ephemeral_agent_cwd`: drops `oc-manager-*` automation
-/// directories and any directory (or ancestor) containing `.seshkit-ignore`.
-fn is_ephemeral_agent_cwd(cwd: &str) -> bool {
-    if std::env::var("SESHKIT_INCLUDE_EPHEMERAL").as_deref() == Ok("1") {
-        return false;
-    }
+/// Host-declared ephemeral automation / E2E workspace path-segment prefixes
+/// (per SeshKit `docs/CONTRACT.md`: never match generic `/tmp`).
+pub const EPHEMERAL_CWD_PREFIXES: &[&str] = &["oc-manager-", "corral-e2e-", "corral-6rt-e2e-"];
+
+/// Returns true when `cwd` carries an ephemeral automation / E2E workspace signal:
+/// any path segment starting with one of `EPHEMERAL_CWD_PREFIXES` (survives temp-dir
+/// deletion on teardown) or a `.seshkit-ignore` sentinel in `cwd` or an ancestor.
+/// Never matches generic `/tmp` paths.
+pub fn has_ephemeral_cwd_marker(cwd: &str) -> bool {
     let trimmed = cwd.trim();
     if trimmed.is_empty() {
         return false;
@@ -1036,7 +1196,10 @@ fn is_ephemeral_agent_cwd(cwd: &str) -> bool {
     let path = Path::new(trimmed);
     for comp in path.components() {
         if let Some(name) = comp.as_os_str().to_str() {
-            if name.starts_with("oc-manager-") {
+            if EPHEMERAL_CWD_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            {
                 return true;
             }
         }
@@ -1049,6 +1212,17 @@ fn is_ephemeral_agent_cwd(cwd: &str) -> bool {
         cur = dir.parent();
     }
     false
+}
+
+/// Mirrors SeshKit/Python `is_ephemeral_agent_cwd`: drops host-declared automation /
+/// E2E directories (`oc-manager-*`, `corral-e2e-*`, `corral-6rt-e2e-*`) and any directory
+/// (or ancestor) containing `.seshkit-ignore`, unless the current process opts in via
+/// `SESHKIT_INCLUDE_EPHEMERAL=1`.
+pub fn is_ephemeral_agent_cwd(cwd: &str) -> bool {
+    if std::env::var("SESHKIT_INCLUDE_EPHEMERAL").as_deref() == Ok("1") {
+        return false;
+    }
+    has_ephemeral_cwd_marker(cwd)
 }
 
 pub(crate) fn ident_matches_session_id(ident: &str, sid: &str) -> bool {
@@ -1840,6 +2014,16 @@ mod tests {
             parse_hosted_session_name("sc-pi-99aa"),
             Some(("pi".into(), "99aa".into()))
         );
+        assert_eq!(
+            parse_hosted_session_name("seshctl-corral-pi-fc0a3356"),
+            Some(("pi".into(), "fc0a3356".into()))
+        );
+        assert_eq!(
+            parse_hosted_session_name("seshctl-default-codex-abcdef12"),
+            Some(("codex".into(), "abcdef12".into()))
+        );
+        assert_eq!(parse_hosted_session_name("seshctl-corral-onlytwo"), None);
+        assert_eq!(parse_hosted_session_name("seshctl--pi-12345678"), None);
         assert_eq!(parse_hosted_session_name("random-tmux"), None);
     }
 
@@ -2733,5 +2917,92 @@ mod tests {
         assert!(is_benign_tmux_empty_error("can't find session: foo"));
         assert!(!is_benign_tmux_empty_error("server exited unexpectedly"));
         assert!(!is_benign_tmux_empty_error("Permission denied"));
+    }
+
+    #[test]
+    fn ephemeral_cwd_marker_matches_e2e_prefixes_and_ignore_file_without_matching_plain_tmp() {
+        // Path-segment prefixes survive temp-dir teardown (non-existent paths still match).
+        assert!(has_ephemeral_cwd_marker(
+            "/tmp/corral-e2e-apple-99999/claude"
+        ));
+        assert!(has_ephemeral_cwd_marker("/tmp/corral-6rt-e2e-codex-12345"));
+        assert!(has_ephemeral_cwd_marker("/tmp/oc-manager-job-1/work"));
+
+        // Generic /tmp workspaces must remain visible per SeshKit CONTRACT.
+        assert!(!has_ephemeral_cwd_marker("/tmp"));
+        assert!(!has_ephemeral_cwd_marker("/tmp/my-real-scratch-project"));
+        assert!(!has_ephemeral_cwd_marker(""));
+
+        // `.seshkit-ignore` sentinel in ancestor directory also matches.
+        let root = std::env::temp_dir().join(format!(
+            "corral-scanner-ignore-check-{}",
+            std::process::id()
+        ));
+        let nested = root.join("child");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(!has_ephemeral_cwd_marker(&nested.display().to_string()));
+        std::fs::write(root.join(".seshkit-ignore"), "").unwrap();
+        assert!(has_ephemeral_cwd_marker(&nested.display().to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_hosted_pane_via_owner_lock_matches_seshctl_prefixed_pi_pane() {
+        let root =
+            std::env::temp_dir().join(format!("corral-scanner-owner-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let sess_file = root.join("2026-12-26T17-01-23-505Z_55698006.jsonl");
+        std::fs::write(
+            &sess_file, "{}
+",
+        )
+        .unwrap();
+        let sess_str = sess_file.to_string_lossy().to_string();
+
+        let lock_path = crate::identity::pi_owner_lock_path(&sess_str, Some(&root));
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let payload = serde_json::json!({
+            "protocolVersion": 1,
+            "canonicalSessionFile": sess_str,
+            "instanceId": "fc0a3356776a",
+            "pid": std::process::id(),
+            "tmuxSocket": "/private/tmp/tmux-501/corral-keepalive"
+        });
+        std::fs::write(&lock_path, payload.to_string()).unwrap();
+
+        let hosted = vec![HostedTmuxSession {
+            tmux_name: "seshctl-corral-pi-fc0a3356".into(),
+            runtime: "pi".into(),
+            ident: "fc0a3356".into(),
+            cwd: "/tmp/voxlab".into(),
+            created_ts: 1.0,
+            activity_ts: 1.0,
+            pane_pid: Some(std::process::id()),
+        }];
+
+        // Matches by exact PID.
+        assert_eq!(
+            find_hosted_pane_via_owner_lock_in(&hosted, "pi", &sess_str, Some(&root)),
+            Some("seshctl-corral-pi-fc0a3356".into())
+        );
+
+        // Also matches by 8-char prefix of 12-char instanceId when pane_pid differs.
+        let hosted_prefix = vec![HostedTmuxSession {
+            tmux_name: "seshctl-corral-pi-fc0a3356".into(),
+            runtime: "pi".into(),
+            ident: "fc0a3356".into(),
+            cwd: "/tmp/voxlab".into(),
+            created_ts: 1.0,
+            activity_ts: 1.0,
+            pane_pid: None,
+        }];
+        assert_eq!(
+            find_hosted_pane_via_owner_lock_in(&hosted_prefix, "pi", &sess_str, Some(&root)),
+            Some("seshctl-corral-pi-fc0a3356".into())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

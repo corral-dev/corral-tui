@@ -504,44 +504,17 @@ pub fn load_real_workspace(tombstones: &HashSet<String>) -> WorkspaceData {
                 short_key.push_str(short_id_slice);
 
                 let is_provisional = raw.path.is_empty() && raw.first_user_msg.trim().is_empty();
-                let title = if is_provisional {
-                    let ft = raw.fallback_title.trim();
-                    if !ft.is_empty() {
-                        ft.to_string()
-                    } else {
-                        format!("{runtime} · 新会话")
-                    }
-                } else {
-                    titles
-                        .get(&key)
-                        .or_else(|| titles.get(&short_key))
-                        .cloned()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            let nt = raw.native_title.trim();
-                            if !nt.is_empty() {
-                                Some(nt.to_string())
-                            } else {
-                                None
-                            }
-                        })
-                        .or_else(|| {
-                            let ft = raw.fallback_title.trim();
-                            if !ft.is_empty() {
-                                Some(ft.to_string())
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or_else(|| {
-                            let fu = raw.first_user_msg.trim();
-                            if !fu.is_empty() {
-                                fu.lines().next().unwrap_or("Untitled").to_string()
-                            } else {
-                                format!("{runtime} session")
-                            }
-                        })
-                };
+                let title = resolve_tui_row_title(
+                    &runtime,
+                    &key,
+                    &short_key,
+                    is_provisional,
+                    &titles,
+                    &raw.native_title,
+                    &raw.fallback_title,
+                    &raw.first_user_msg,
+                    &raw.last_user_msg,
+                );
 
                 let hosted_match = hosted_index.find(
                     &hosted,
@@ -2366,6 +2339,66 @@ pub fn build_demo_workspace() -> (
     (data, convs, demo_ansi)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_tui_row_title(
+    runtime: &str,
+    key: &str,
+    short_key: &str,
+    is_provisional: bool,
+    titles: &HashMap<String, String>,
+    native_title: &str,
+    fallback_title: &str,
+    first_user_msg: &str,
+    last_user_msg: &str,
+) -> String {
+    if is_provisional {
+        let ft = fallback_title.trim();
+        return if !ft.is_empty() {
+            ft.to_string()
+        } else {
+            format!("{runtime} · 新会话")
+        };
+    }
+    let user_lang =
+        corral_core::snapshot::detect_user_prompt_language(first_user_msg, last_user_msg);
+    let user_fb = corral_core::snapshot::substantive_user_fallback(first_user_msg, last_user_msg);
+    let has_substantive_user = user_fb.as_deref().is_some_and(|s| s.chars().count() >= 4);
+    let lang_ok = |candidate: &str| {
+        !has_substantive_user
+            || corral_core::snapshot::title_matches_prompt_language(candidate, user_lang)
+    };
+    titles
+        .get(key)
+        .or_else(|| titles.get(short_key))
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let nt = native_title.trim();
+            if !nt.is_empty() && lang_ok(nt) {
+                Some(nt.to_string())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            let ft = fallback_title.trim();
+            if !ft.is_empty() && lang_ok(ft) {
+                Some(ft.to_string())
+            } else {
+                None
+            }
+        })
+        .or(user_fb)
+        .unwrap_or_else(|| {
+            let fu = first_user_msg.trim();
+            if !fu.is_empty() {
+                fu.lines().next().unwrap_or("Untitled").to_string()
+            } else {
+                format!("{runtime} session")
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2712,5 +2745,40 @@ mod tests {
                 "",
             )
             .is_none());
+    }
+
+    #[test]
+    fn resolve_tui_row_title_rejects_mismatched_english_placeholder_for_chinese_prompt() {
+        let empty_titles = HashMap::new();
+        let title = resolve_tui_row_title(
+            "antigravity",
+            "antigravity:8420d795-full",
+            "antigravity:8420d795",
+            false,
+            &empty_titles,
+            "Explain workflow metacognition presets",
+            "Explain workflow metacognition presets",
+            "关于编排工作流说是要预置一些元认知来着？",
+            "关于编排工作流说是要预置一些元认知来着？",
+        );
+        assert_eq!(title, "关于编排工作流说是要预置一些元认知来着？");
+
+        let mut titled = HashMap::new();
+        titled.insert(
+            "antigravity:8420d795-full".into(),
+            "🧠 编排工作流预置元认知".into(),
+        );
+        let gen_title = resolve_tui_row_title(
+            "antigravity",
+            "antigravity:8420d795-full",
+            "antigravity:8420d795",
+            false,
+            &titled,
+            "Explain workflow metacognition presets",
+            "Explain workflow metacognition presets",
+            "关于编排工作流说是要预置一些元认知来着？",
+            "关于编排工作流说是要预置一些元认知来着？",
+        );
+        assert_eq!(gen_title, "🧠 编排工作流预置元认知");
     }
 }

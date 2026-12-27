@@ -139,6 +139,47 @@ pub struct CocoJob {
     pub started_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CocoTraceRecord {
+    pub trace_id: String,
+    pub thread_id: String,
+    pub user_event_seq: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_event_seq: Option<i64>,
+    pub model_requested: String,
+    pub model_actual: String,
+    pub status: String,
+    pub rounds: i64,
+    pub latency_ms: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub correction_triggered: bool,
+    pub context_stats_json: String,
+    pub steps_json: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewCocoTrace<'a> {
+    pub thread_id: &'a str,
+    pub user_event_seq: i64,
+    pub assistant_event_seq: Option<i64>,
+    pub model_requested: &'a str,
+    pub model_actual: &'a str,
+    pub status: &'a str,
+    pub rounds: i64,
+    pub latency_ms: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub correction_triggered: bool,
+    pub context_stats_json: &'a str,
+    pub steps_json: &'a str,
 }
 
 impl CocoJob {
@@ -436,7 +477,19 @@ pub struct CocoTimelineStore {
     conn: Connection,
 }
 
+/// Parses an optional `CORRAL_COCO_NOW_MS` override (positive Unix epoch milliseconds).
+pub(crate) fn parse_coco_now_ms_override(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|ms| *ms > 0)
+}
+
+/// Returns current Unix timestamp in milliseconds, honoring optional
+/// `CORRAL_COCO_NOW_MS` for deterministic time-warp simulation and evaluation.
 pub fn now_unix_ms() -> i64 {
+    if let Some(ms) = parse_coco_now_ms_override(crate::paths::corral_env("COCO_NOW_MS").as_deref())
+    {
+        return ms;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -1346,7 +1399,20 @@ impl CocoTimelineStore {
             created_at_ms: now_ms,
             started_at_ms: None,
             finished_at_ms: None,
+            log_path: None,
         })
+    }
+
+    pub fn set_job_log_path(&mut self, job_id: &str, log_path: &str) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE coco_jobs SET log_path = ?2 WHERE job_id = ?1",
+            params![job_id, log_path.trim()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn set_job_running(
@@ -1424,7 +1490,7 @@ impl CocoTimelineStore {
             .query_row(
                 "SELECT job_id, thread_id, title, prompt, runtime, cwd, status, worker_pid,
                         progress_text, result_summary, announce_state, created_at_ms,
-                        started_at_ms, finished_at_ms
+                        started_at_ms, finished_at_ms, log_path
                  FROM coco_jobs WHERE job_id = ?1",
                 params![job_id],
                 row_to_job,
@@ -1493,7 +1559,7 @@ impl CocoTimelineStore {
             .query_row(
                 "SELECT job_id, thread_id, title, prompt, runtime, cwd, status, worker_pid,
                         progress_text, result_summary, announce_state, created_at_ms,
-                        started_at_ms, finished_at_ms
+                        started_at_ms, finished_at_ms, log_path
                  FROM coco_jobs WHERE job_id = ?1",
                 params![job_id],
                 row_to_job,
@@ -1513,14 +1579,14 @@ impl CocoTimelineStore {
         let sql = if active_only {
             "SELECT job_id, thread_id, title, prompt, runtime, cwd, status, worker_pid,
                     progress_text, result_summary, announce_state, created_at_ms,
-                    started_at_ms, finished_at_ms
+                    started_at_ms, finished_at_ms, log_path
              FROM coco_jobs
              WHERE thread_id = ?1 AND status IN ('queued', 'running')
              ORDER BY created_at_ms DESC LIMIT ?2"
         } else {
             "SELECT job_id, thread_id, title, prompt, runtime, cwd, status, worker_pid,
                     progress_text, result_summary, announce_state, created_at_ms,
-                    started_at_ms, finished_at_ms
+                    started_at_ms, finished_at_ms, log_path
              FROM coco_jobs
              WHERE thread_id = ?1
              ORDER BY created_at_ms DESC LIMIT ?2"
@@ -1544,7 +1610,7 @@ impl CocoTimelineStore {
         let mut stmt = self.conn.prepare(
             "SELECT job_id, thread_id, title, prompt, runtime, cwd, status, worker_pid,
                     progress_text, result_summary, announce_state, created_at_ms,
-                    started_at_ms, finished_at_ms
+                    started_at_ms, finished_at_ms, log_path
              FROM coco_jobs
              WHERE thread_id = ?1 AND status IN ('completed', 'failed') AND notified_at_ms IS NULL
              ORDER BY finished_at_ms ASC LIMIT ?2",
@@ -1555,6 +1621,233 @@ impl CocoTimelineStore {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Reaps crashed or stuck `queued`/`running` jobs whose worker process is no
+    /// longer alive (or failed to start within 120s), ensuring background jobs
+    /// never remain permanently stuck after crashes or reboots.
+    pub fn reap_stale_jobs_at(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+        actor: &str,
+    ) -> Result<Vec<CocoJob>> {
+        let active = self.list_jobs(thread_id, true, 50)?;
+        let mut reaped = Vec::new();
+        for job in active {
+            if job.status == "running" {
+                let started_ms = job.started_at_ms.unwrap_or(job.created_at_ms);
+                if now_ms - started_ms < 5_000 {
+                    continue;
+                }
+                if let Some(pid) = job.worker_pid {
+                    if !is_pid_alive_i64(pid) {
+                        if let Some(updated) = self.finish_job_at(
+                            &job.job_id,
+                            "failed",
+                            &format!("后台任务进程异常退出（PID {pid} 已不存在）"),
+                            actor,
+                            now_ms,
+                        )? {
+                            reaped.push(updated);
+                        }
+                    }
+                } else if now_ms - started_ms >= 120_000 {
+                    if let Some(updated) = self.finish_job_at(
+                        &job.job_id,
+                        "failed",
+                        "后台任务缺少进程信息且超过 120 秒无进展",
+                        actor,
+                        now_ms,
+                    )? {
+                        reaped.push(updated);
+                    }
+                }
+            } else if job.status == "queued" && now_ms - job.created_at_ms >= 120_000 {
+                if let Some(updated) = self.finish_job_at(
+                    &job.job_id,
+                    "failed",
+                    "后台任务启动超时（120 秒内未进入运行态）",
+                    actor,
+                    now_ms,
+                )? {
+                    reaped.push(updated);
+                }
+            }
+        }
+        Ok(reaped)
+    }
+
+    // MARK: - Structured Front-Office Traces & Cross-Process Active-Turn Lease
+
+    pub fn record_trace_at(
+        &mut self,
+        req: NewCocoTrace<'_>,
+        now_ms: i64,
+    ) -> Result<CocoTraceRecord> {
+        let tid = normalize_thread_id(req.thread_id);
+        let trace_id = mint_id(
+            "trc",
+            &format!("{tid}:{}:{}:{now_ms}", req.user_event_seq, req.model_actual),
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_thread_tx(&tx, &tid, now_ms)?;
+        tx.execute(
+            "INSERT INTO coco_traces (
+                trace_id, thread_id, user_event_seq, assistant_event_seq,
+                model_requested, model_actual, status, rounds, latency_ms,
+                prompt_tokens, completion_tokens, total_tokens,
+                correction_triggered, context_stats_json, steps_json, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                trace_id,
+                tid,
+                req.user_event_seq,
+                req.assistant_event_seq,
+                req.model_requested,
+                req.model_actual,
+                req.status,
+                req.rounds,
+                req.latency_ms,
+                req.prompt_tokens,
+                req.completion_tokens,
+                req.total_tokens,
+                i64::from(req.correction_triggered),
+                req.context_stats_json,
+                req.steps_json,
+                now_ms,
+            ],
+        )?;
+        // Retain at most the newest 200 traces per thread to bound disk footprint.
+        tx.execute(
+            "DELETE FROM coco_traces
+             WHERE thread_id = ?1
+               AND trace_id NOT IN (
+                   SELECT trace_id FROM coco_traces
+                   WHERE thread_id = ?1
+                   ORDER BY created_at_ms DESC, rowid DESC
+                   LIMIT 200
+               )",
+            params![tid],
+        )?;
+        tx.commit()?;
+        Ok(CocoTraceRecord {
+            trace_id,
+            thread_id: tid,
+            user_event_seq: req.user_event_seq,
+            assistant_event_seq: req.assistant_event_seq,
+            model_requested: req.model_requested.to_string(),
+            model_actual: req.model_actual.to_string(),
+            status: req.status.to_string(),
+            rounds: req.rounds,
+            latency_ms: req.latency_ms,
+            prompt_tokens: req.prompt_tokens,
+            completion_tokens: req.completion_tokens,
+            total_tokens: req.total_tokens,
+            correction_triggered: req.correction_triggered,
+            context_stats_json: req.context_stats_json.to_string(),
+            steps_json: req.steps_json.to_string(),
+            created_at_ms: now_ms,
+        })
+    }
+
+    pub fn list_traces(&self, thread_id: &str, limit: usize) -> Result<Vec<CocoTraceRecord>> {
+        let tid = normalize_thread_id(thread_id);
+        let cap = limit.clamp(1, 100) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT trace_id, thread_id, user_event_seq, assistant_event_seq,
+                    model_requested, model_actual, status, rounds, latency_ms,
+                    prompt_tokens, completion_tokens, total_tokens,
+                    correction_triggered, context_stats_json, steps_json, created_at_ms
+             FROM coco_traces
+             WHERE thread_id = ?1
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![tid, cap], |r| {
+            Ok(CocoTraceRecord {
+                trace_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                user_event_seq: r.get(2)?,
+                assistant_event_seq: r.get(3)?,
+                model_requested: r.get(4)?,
+                model_actual: r.get(5)?,
+                status: r.get(6)?,
+                rounds: r.get(7)?,
+                latency_ms: r.get(8)?,
+                prompt_tokens: r.get(9)?,
+                completion_tokens: r.get(10)?,
+                total_tokens: r.get(11)?,
+                correction_triggered: r.get::<_, i64>(12)? != 0,
+                context_stats_json: r.get(13)?,
+                steps_json: r.get(14)?,
+                created_at_ms: r.get(15)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Updates the cross-process active foreground turn lease (`corral serve` + `corral-tui`).
+    pub fn set_active_turn_lease(
+        &mut self,
+        thread_id: &str,
+        pid: Option<i64>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let tid = normalize_thread_id(thread_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_thread_tx(&tx, &tid, now_ms)?;
+        match pid {
+            Some(p) => {
+                tx.execute(
+                    "UPDATE coco_threads
+                     SET active_turn_pid = ?2, active_turn_started_at_ms = ?3
+                     WHERE thread_id = ?1",
+                    params![tid, p, now_ms],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE coco_threads
+                     SET active_turn_pid = NULL, active_turn_started_at_ms = NULL
+                     WHERE thread_id = ?1",
+                    params![tid],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns true if another (or current) live process holds a fresh active-turn lease (< 120s).
+    pub fn has_live_turn_lease(&self, thread_id: &str, now_ms: i64) -> bool {
+        let tid = normalize_thread_id(thread_id);
+        let row: Option<(Option<i64>, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT active_turn_pid, active_turn_started_at_ms
+                 FROM coco_threads WHERE thread_id = ?1",
+                params![tid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((Some(pid), Some(started_ms))) = row else {
+            return false;
+        };
+        if now_ms < started_ms || now_ms - started_ms >= 120_000 {
+            return false;
+        }
+        is_pid_alive_i64(pid)
     }
 
     pub fn mark_job_notified(&mut self, job_id: &str, now_ms: i64) -> Result<()> {
@@ -2031,6 +2324,28 @@ impl CocoTimelineStore {
         Ok(out)
     }
 
+    /// Lists active (`open` and `snoozed`) matters ordered by next due/nudge time.
+    pub fn list_active_matters(&self, thread_id: &str, limit: usize) -> Result<Vec<CocoMatter>> {
+        let tid = normalize_thread_id(thread_id);
+        let cap = limit.clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT matter_id, thread_id, kind, title, body, status, due_at_ms,
+                    next_nudge_at_ms, window_minutes, watch_session_key, watch_cwd_contains,
+                    action_cwd, action_runtime, dedupe_key, created_at_ms, updated_at_ms,
+                    completed_at_ms
+             FROM coco_matters
+             WHERE thread_id = ?1 AND status IN ('open', 'snoozed')
+             ORDER BY COALESCE(next_nudge_at_ms, due_at_ms, created_at_ms) ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![tid, cap], row_to_matter)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// Snoozes a matter ("later") while keeping `due_at_ms` strictly immutable.
     pub fn snooze_matter(
         &mut self,
@@ -2084,6 +2399,87 @@ impl CocoTimelineStore {
         matter.status = "snoozed".to_string();
         matter.next_nudge_at_ms = Some(next_nudge_at_ms);
         matter.updated_at_ms = now_ms;
+        Ok(Some(matter))
+    }
+
+    pub fn update_matter(
+        &mut self,
+        matter_id: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        due_at_ms: Option<i64>,
+        actor: &str,
+    ) -> Result<Option<CocoMatter>> {
+        self.update_matter_at(matter_id, title, body, due_at_ms, actor, now_unix_ms())
+    }
+
+    pub fn update_matter_at(
+        &mut self,
+        matter_id: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        due_at_ms: Option<i64>,
+        actor: &str,
+        now_ms: i64,
+    ) -> Result<Option<CocoMatter>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut matter) = tx
+            .query_row(
+                "SELECT matter_id, thread_id, kind, title, body, status, due_at_ms,
+                        next_nudge_at_ms, window_minutes, watch_session_key, watch_cwd_contains,
+                        action_cwd, action_runtime, dedupe_key, created_at_ms, updated_at_ms,
+                        completed_at_ms
+                 FROM coco_matters WHERE matter_id = ?1",
+                params![matter_id],
+                row_to_matter,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if let Some(new_title) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            matter.title = new_title.to_string();
+        }
+        if let Some(new_body) = body.map(str::trim) {
+            matter.body = new_body.to_string();
+        }
+        if let Some(new_due) = due_at_ms {
+            matter.due_at_ms = Some(new_due);
+            matter.next_nudge_at_ms = Some(new_due);
+        }
+        matter.updated_at_ms = now_ms;
+        tx.execute(
+            "UPDATE coco_matters
+             SET title = ?2, body = ?3, due_at_ms = ?4, next_nudge_at_ms = ?5, updated_at_ms = ?6
+             WHERE matter_id = ?1",
+            params![
+                matter_id,
+                matter.title,
+                matter.body,
+                matter.due_at_ms,
+                matter.next_nudge_at_ms,
+                now_ms
+            ],
+        )?;
+        write_audit_tx(
+            &tx,
+            actor,
+            "update_matter",
+            "coco_matters",
+            matter_id,
+            Some(
+                &serde_json::json!({
+                    "title": matter.title,
+                    "due_at_ms": matter.due_at_ms,
+                    "body_len": matter.body.len(),
+                })
+                .to_string(),
+            ),
+            now_ms,
+        )?;
+        tx.commit()?;
         Ok(Some(matter))
     }
 
@@ -2230,6 +2626,23 @@ impl CocoTimelineStore {
              ORDER BY created_at_ms DESC",
         )?;
         let rows = stmt.query_map(params![tid], row_to_mute)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Lists only currently active (unexpired) mutes at `now_ms`.
+    pub fn list_active_mutes_at(&self, thread_id: &str, now_ms: i64) -> Result<Vec<CocoMute>> {
+        let tid = normalize_thread_id(thread_id);
+        let mut stmt = self.conn.prepare(
+            "SELECT mute_id, thread_id, topic_pattern, reason, expires_at_ms, created_at_ms
+             FROM coco_mutes
+             WHERE thread_id = ?1 AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+             ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![tid, now_ms], row_to_mute)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -3551,10 +3964,38 @@ fn init_schema(conn: &Connection) -> Result<()> {
             last_consolidated_event_seq INTEGER NOT NULL DEFAULT 0,
             last_consolidated_at_ms INTEGER NOT NULL DEFAULT 0,
             updated_at_ms INTEGER NOT NULL DEFAULT 0
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS coco_traces (
+            trace_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            user_event_seq INTEGER NOT NULL,
+            assistant_event_seq INTEGER NULL,
+            model_requested TEXT NOT NULL,
+            model_actual TEXT NOT NULL,
+            status TEXT NOT NULL,
+            rounds INTEGER NOT NULL,
+            latency_ms INTEGER NOT NULL,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            correction_triggered INTEGER NOT NULL DEFAULT 0,
+            context_stats_json TEXT NOT NULL,
+            steps_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_coco_traces_thread_created
+            ON coco_traces (thread_id, created_at_ms DESC);",
     )?;
 
     ensure_column(conn, "coco_jobs", "notified_at_ms", "INTEGER NULL")?;
+    ensure_column(conn, "coco_jobs", "log_path", "TEXT NULL")?;
+    ensure_column(conn, "coco_threads", "active_turn_pid", "INTEGER NULL")?;
+    ensure_column(
+        conn,
+        "coco_threads",
+        "active_turn_started_at_ms",
+        "INTEGER NULL",
+    )?;
     ensure_column(conn, "coco_matters", "action_cwd", "TEXT NULL")?;
     ensure_column(conn, "coco_matters", "action_runtime", "TEXT NULL")?;
     ensure_column(
@@ -3958,7 +4399,25 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<CocoJob> {
         created_at_ms: r.get(11)?,
         started_at_ms: r.get(12)?,
         finished_at_ms: r.get(13)?,
+        log_path: r.get(14)?,
     })
+}
+
+#[cfg(unix)]
+fn is_pid_alive_i64(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive_i64(pid: i64) -> bool {
+    pid > 0
 }
 
 fn row_to_handoff(r: &rusqlite::Row<'_>) -> rusqlite::Result<CocoHandoff> {
@@ -3975,6 +4434,15 @@ fn row_to_handoff(r: &rusqlite::Row<'_>) -> rusqlite::Result<CocoHandoff> {
     })
 }
 
+fn normalize_reminder_cmp(s: &str) -> String {
+    s.trim()
+        .trim_end_matches(['。', '.', '！', '!', '；', ';', '，', ','])
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+}
+
 fn format_reminder_text(kind: &str, title: &str, body: &str) -> String {
     let t = title.trim();
     let lower = t.to_ascii_lowercase();
@@ -3989,6 +4457,13 @@ fn format_reminder_text(kind: &str, title: &str, body: &str) -> String {
     };
     let b = body.trim();
     if b.is_empty() {
+        return header;
+    }
+    let nt = normalize_reminder_cmp(t);
+    let nb = normalize_reminder_cmp(b);
+    let redundant_echo = !nt.is_empty()
+        && (nb == nt || (nb.contains(&nt) && nb.chars().count() <= nt.chars().count() + 14));
+    if redundant_echo {
         header
     } else {
         format!("{header}\n{b}")
@@ -5266,5 +5741,121 @@ mod tests {
             "待办提醒：回邮件\n给 Alex"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reap_stale_jobs_and_turn_lease_and_traces_work() {
+        let dir = temp_dir("reap-lease-traces");
+        let mut tl = CocoTimelineStore::open_in_dir(&dir).unwrap();
+        let now = now_unix_ms();
+
+        // 1) Dead PID running job and stuck queued job get reaped.
+        let j_dead = tl
+            .create_job_at(
+                DEFAULT_THREAD_ID,
+                "Dead worker",
+                "do work",
+                Some("pi"),
+                "/tmp",
+                "test",
+                now - 20_000,
+            )
+            .unwrap();
+        tl.set_job_running(&j_dead.job_id, Some(999_999_991), Some("running"))
+            .unwrap();
+        let j_stuck = tl
+            .create_job_at(
+                DEFAULT_THREAD_ID,
+                "Stuck queued",
+                "do work",
+                Some("pi"),
+                "/tmp",
+                "test",
+                now - 200_000,
+            )
+            .unwrap();
+        let reaped = tl
+            .reap_stale_jobs_at(DEFAULT_THREAD_ID, now + 10_000, "daemon-reap")
+            .unwrap();
+        assert_eq!(reaped.len(), 2);
+        assert_eq!(
+            tl.get_job(&j_dead.job_id).unwrap().unwrap().status,
+            "failed"
+        );
+        assert_eq!(
+            tl.get_job(&j_stuck.job_id).unwrap().unwrap().status,
+            "failed"
+        );
+
+        // 2) Cross-process active-turn lease respects live PID & clears cleanly.
+        assert!(!tl.has_live_turn_lease(DEFAULT_THREAD_ID, now));
+        tl.set_active_turn_lease(DEFAULT_THREAD_ID, Some(std::process::id() as i64), now)
+            .unwrap();
+        assert!(tl.has_live_turn_lease(DEFAULT_THREAD_ID, now + 1_000));
+        assert!(!tl.has_live_turn_lease(DEFAULT_THREAD_ID, now + 130_000));
+        tl.set_active_turn_lease(DEFAULT_THREAD_ID, None, now + 2_000)
+            .unwrap();
+        assert!(!tl.has_live_turn_lease(DEFAULT_THREAD_ID, now + 2_000));
+
+        // 3) Structured traces round-trip cleanly.
+        let tr = tl
+            .record_trace_at(
+                NewCocoTrace {
+                    thread_id: DEFAULT_THREAD_ID,
+                    user_event_seq: 1,
+                    assistant_event_seq: Some(2),
+                    model_requested: "chat-fast",
+                    model_actual: "openrouter-auto",
+                    status: "completed",
+                    rounds: 2,
+                    latency_ms: 1234,
+                    prompt_tokens: 200,
+                    completion_tokens: 50,
+                    total_tokens: 250,
+                    correction_triggered: false,
+                    context_stats_json: r#"{"recalled_memories":2}"#,
+                    steps_json: r#"[{"round":1}]"#,
+                },
+                now,
+            )
+            .unwrap();
+        let listed = tl.list_traces(DEFAULT_THREAD_ID, 5).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].trace_id, tr.trace_id);
+        assert_eq!(listed[0].total_tokens, 250);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coco_now_ms_override_parses_positive_epoch_only() {
+        assert_eq!(
+            parse_coco_now_ms_override(Some("1798186800000")),
+            Some(1_798_186_800_000)
+        );
+        assert_eq!(
+            parse_coco_now_ms_override(Some("  1798186800000 \n")),
+            Some(1_798_186_800_000)
+        );
+        assert_eq!(parse_coco_now_ms_override(Some("0")), None);
+        assert_eq!(parse_coco_now_ms_override(Some("-42")), None);
+        assert_eq!(parse_coco_now_ms_override(Some("not-a-number")), None);
+        assert_eq!(parse_coco_now_ms_override(None), None);
+    }
+
+    #[test]
+    fn reminder_text_suppresses_redundant_relative_date_body() {
+        assert_eq!(
+            format_reminder_text(
+                "reminder",
+                "给设计师发首页定稿",
+                "明天上午10点给设计师发首页定稿。"
+            ),
+            "提醒：给设计师发首页定稿"
+        );
+        assert_eq!(
+            format_reminder_text("reminder", "带爸妈去体检", "记得空腹，带上医保卡"),
+            "提醒：带爸妈去体检\n记得空腹，带上医保卡"
+        );
     }
 }

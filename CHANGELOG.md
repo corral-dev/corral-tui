@@ -6,6 +6,22 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.2.0
+
+### English
+
+- Create a session link with `corral link` and open one with `corral open`.
+- Add a custom runtime directly from New Session and launch it by its short name. Chat and delegated runs now keep the terminal available by default.
+- Smart List recovers subscriptions after a plugin restart. Coco distinguishes lasting preferences from temporary plans and keeps routine coding updates out of personal memory.
+- Review planner checkpoints and retry the affected steps. Terminal chat now respects line breaks in Markdown tables, and macOS packages include a signed Corral host.
+
+### 简体中文
+
+- 用 `corral link` 生成会话链接，用 `corral open` 打开。
+- 新建会话时可以直接添加自定义运行时，之后用简称启动。聊天和委派任务默认保留终端入口。
+- 智能列表会在插件重启后恢复订阅。Coco 区分长期偏好和临时计划，日常代码变更不再写入个人记忆。
+- 计划执行中可以分步检查结果，按需重试相关步骤。终端聊天支持 Markdown 表格内换行，macOS 安装包随附已签名的 Corral 主机程序。
+
 ## 1.1.5
 
 ### English

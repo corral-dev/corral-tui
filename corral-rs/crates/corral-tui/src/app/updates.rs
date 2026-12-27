@@ -116,6 +116,13 @@ impl AppState {
         false
     }
 
+    pub(crate) fn is_update_committing(&self) -> bool {
+        matches!(
+            &self.update_panel,
+            Some(UpdatePanel::Running { gate, .. }) if gate.committing()
+        )
+    }
+
     pub fn update_toast_visible(&self) -> bool {
         !self.update_panel_visible
             && (self.update_panel.is_some()

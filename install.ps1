@@ -209,6 +209,42 @@ function Resolve-LatestReleaseTag([string]$Repo) {
     return $rel.tag_name
 }
 
+function Install-BundledPlugins([string]$SourcePluginsDir, [string]$TargetBinDir) {
+    if (-not (Test-Path $SourcePluginsDir)) { return }
+    $prefixDir = Split-Path -Parent $TargetBinDir
+    if ([string]::IsNullOrWhiteSpace($prefixDir)) { return }
+    $sharePluginsDir = Join-Path $prefixDir "share\corral\plugins"
+    $stamp = "$PID.$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+    $parentDir = Split-Path -Parent $sharePluginsDir
+    New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+    $stagingDir = Join-Path $parentDir "plugins.new.$stamp"
+    $backupDir = Join-Path $parentDir "plugins.old.$stamp"
+    try {
+        New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
+        Get-ChildItem -Path $SourcePluginsDir -Directory | Where-Object {
+            Test-Path (Join-Path $_.FullName "plugin.json")
+        } | ForEach-Object {
+            $dstPlugin = Join-Path $stagingDir $_.Name
+            Copy-Item -Path $_.FullName -Destination $dstPlugin -Recurse -Force
+        }
+        $hadOld = Test-Path $sharePluginsDir
+        if ($hadOld) {
+            Move-Item -Path $sharePluginsDir -Destination $backupDir -Force
+        }
+        Move-Item -Path $stagingDir -Destination $sharePluginsDir -Force
+        if ($hadOld) {
+            Remove-Item -Recurse -Force $backupDir -ErrorAction SilentlyContinue
+        }
+        Write-Host "Synced official plugins -> $sharePluginsDir" -ForegroundColor Green
+    } catch {
+        Remove-Item -Recurse -Force $stagingDir -ErrorAction SilentlyContinue
+        if ((Test-Path $backupDir) -and -not (Test-Path $sharePluginsDir)) {
+            Move-Item -Path $backupDir -Destination $sharePluginsDir -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+
 function Install-CorralBinaries([string]$TargetDir) {
     if ($LocalBinDir -ne "") {
         Write-Step "Installing Corral binaries from $LocalBinDir..."
@@ -219,6 +255,10 @@ function Install-CorralBinaries([string]$TargetDir) {
                 Install-FileSafe -SourcePath $src -DestPath (Join-Path $TargetDir $name)
                 $copied++
             }
+        }
+        $localPlugins = Join-Path $LocalBinDir "plugins"
+        if (Test-Path $localPlugins) {
+            Install-BundledPlugins -SourcePluginsDir $localPlugins -TargetBinDir $TargetDir
         }
         if ($copied -eq 0) {
             throw "No corral-tui-rs.exe or corral.exe found in $LocalBinDir."
@@ -258,6 +298,14 @@ function Install-CorralBinaries([string]$TargetDir) {
         }
         if ($installed -eq 0) {
             throw "No Corral binaries found inside $archiveName."
+        }
+        $extractedPlugins = Get-ChildItem -Path $extractDir -Recurse -Directory -Filter "plugins" | Where-Object {
+            Get-ChildItem -Path $_.FullName -Directory -ErrorAction SilentlyContinue | Where-Object {
+                Test-Path (Join-Path $_.FullName "plugin.json")
+            }
+        } | Select-Object -First 1
+        if ($extractedPlugins) {
+            Install-BundledPlugins -SourcePluginsDir $extractedPlugins.FullName -TargetBinDir $TargetDir
         }
     } finally {
         Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue

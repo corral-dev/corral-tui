@@ -345,10 +345,41 @@ fn update_toast_renders_and_dismiss_triggers_effect_and_svg_renders_valid_xml() 
         modifiers: KeyModifiers::NONE,
     }));
     assert!(upgrade_eff2.is_empty());
-    let start = app.update(Action::Key(KeyEvent::new(
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-    )));
+    assert!(app.update_panel_visible);
+
+    // Rendering while update_panel_visible must draw the confirmation panel and register
+    // clickable Primary/Secondary button hit regions (regression: missing panel froze mouse UI).
+    term.draw(|f| {
+        ui::render(f, &mut app);
+    })
+    .unwrap();
+    let mut panel_text = String::new();
+    let buf = term.backend().buffer();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            panel_text.push_str(buf[(x, y)].symbol());
+        }
+        panel_text.push('\n');
+    }
+    assert!(
+        panel_text.contains("Update Corral v9.9.10"),
+        "expected update confirmation panel in rendered frame:\n{panel_text}"
+    );
+    assert!(
+        app.hits.update_panel_primary_rect.width > 0,
+        "expected clickable primary button rect on update panel"
+    );
+    assert!(
+        app.hits.update_panel_secondary_rect.width > 0,
+        "expected clickable secondary button rect on update panel"
+    );
+    let primary_r = app.hits.update_panel_primary_rect;
+    let start = app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: primary_r.x,
+        row: primary_r.y,
+        modifiers: KeyModifiers::NONE,
+    }));
     let gate = start
         .into_iter()
         .find_map(|effect| match effect {
@@ -1716,5 +1747,164 @@ fn smartlist_reclassified_selection_preserves_selection_focus_and_reveals_row() 
             |r| matches!(r, SidebarRow::SessionCard { session_key, .. } if session_key == &mover)
         ),
         "moved selected row must be revealed even when it lands past the collapsed preview"
+    );
+}
+
+#[test]
+fn tier0_update_panel_full_lifecycle_renders_handles_mouse_and_fails_open() {
+    let mut app = make_demo_app();
+    app.lang = core::i18n::UiLang::En;
+    let backend = TestBackend::new(120, 30);
+    let mut term = Terminal::new(backend).unwrap();
+
+    let render_text = |term: &mut Terminal<TestBackend>, app: &mut AppState| -> String {
+        term.draw(|f| {
+            ui::render(f, app);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    };
+
+    // 1. Toast visible -> click toast -> Confirm panel renders with clickable primary/secondary buttons.
+    app.update(Action::UpdateChecked(Some(infra::updater::UpdateOffer {
+        latest: "9.9.10".into(),
+        channel: "script".into(),
+        ready: false,
+    })));
+    let _ = render_text(&mut term, &mut app);
+    let toast_r = app.hits.update_toast_rect;
+    assert!(toast_r.width > 0);
+    app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: toast_r.x + 1,
+        row: toast_r.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(app.update_panel_visible);
+
+    let confirm_screen = render_text(&mut term, &mut app);
+    assert!(confirm_screen.contains("Update Corral v9.9.10"));
+    assert!(confirm_screen.contains("Enter Install"));
+    assert!(confirm_screen.contains("Esc Later"));
+    assert!(app.hits.update_panel_rect.width > 0 && app.hits.update_panel_rect.height > 0);
+    assert!(app.hits.update_panel_primary_rect.width > 0);
+    assert!(app.hits.update_panel_secondary_rect.width > 0);
+
+    // Clicking outside the panel dismisses Confirm cleanly.
+    app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(!app.update_panel_visible);
+
+    // Reopen and click rendered Primary button to start update.
+    let _ = render_text(&mut term, &mut app);
+    let toast_r = app.hits.update_toast_rect;
+    app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: toast_r.x + 1,
+        row: toast_r.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let _ = render_text(&mut term, &mut app);
+    let primary_r = app.hits.update_panel_primary_rect;
+    let start = app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: primary_r.x,
+        row: primary_r.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let gate = start
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartUpdate { gate, .. } => Some(gate),
+            _ => None,
+        })
+        .expect("clicking rendered primary button starts update");
+
+    // 2. Running state renders progress phase and clickable Cancel button.
+    app.update(Action::UpgradePhase {
+        job: gate.clone(),
+        phase: infra::interactive_update::UpdatePhase::Download,
+    });
+    let running_screen = render_text(&mut term, &mut app);
+    assert!(running_screen.contains("Downloading update… v9.9.10"));
+    assert!(running_screen.contains("Esc Cancel"));
+    assert!(app.hits.update_panel_secondary_rect.width > 0);
+
+    // 3. Failed state renders actionable error and Retry/Close buttons; Retry restarts worker.
+    app.update(Action::UpgradeFinished {
+        job: gate,
+        result: infra::interactive_update::UpdateResult::Failed("SHA-256 mismatch".into()),
+    });
+    let failed_screen = render_text(&mut term, &mut app);
+    assert!(failed_screen.contains("Update failed v9.9.10"));
+    assert!(failed_screen.contains("Checksum failed"));
+    assert!(failed_screen.contains("Enter Retry"));
+    let retry_r = app.hits.update_panel_primary_rect;
+    assert!(retry_r.width > 0);
+    let retry_effs = app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: retry_r.x,
+        row: retry_r.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let retry_gate = retry_effs
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartUpdate { gate, .. } => Some(gate),
+            _ => None,
+        })
+        .expect("clicking rendered Retry button starts a new worker");
+
+    // 4. Ready state renders Restart button and clicking it emits RestartUpdated.
+    let ready = infra::interactive_update::ReadyToRestart {
+        exe: std::path::PathBuf::from("corral-tui-rs.exe"),
+        version: "9.9.10".into(),
+    };
+    app.update(Action::UpgradeFinished {
+        job: retry_gate,
+        result: infra::interactive_update::UpdateResult::Installed(ready.clone()),
+    });
+    let ready_screen = render_text(&mut term, &mut app);
+    assert!(ready_screen.contains("Installed v9.9.10"));
+    assert!(ready_screen.contains("Enter Restart"));
+    let restart_r = app.hits.update_panel_primary_rect;
+    assert!(restart_r.width > 0);
+    let restart_effs = app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: restart_r.x,
+        row: restart_r.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(restart_effs
+        .iter()
+        .any(|e| matches!(e, Effect::RestartUpdated(r) if r == &ready)));
+
+    // 5. Anti-ghost-modal invariant: if update_panel_visible is true without a rendered panel rect,
+    // a mouse click must fail open instead of freezing the UI.
+    app.update_panel_visible = true;
+    app.hits.update_panel_rect = ratatui::layout::Rect::default();
+    app.hits.update_panel_primary_rect = ratatui::layout::Rect::default();
+    app.hits.update_panel_secondary_rect = ratatui::layout::Rect::default();
+    app.update(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 5,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(
+        !app.update_panel_visible,
+        "unrendered update panel must fail open on input instead of freezing the UI"
     );
 }

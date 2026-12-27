@@ -206,13 +206,17 @@ pub fn evidence_cache_sig(session: &SnapshotSession) -> Option<String> {
                         .map(Value::to_string)
                         .unwrap_or_default();
                     let sc = row.step_count.unwrap_or(-1);
+                    let d = &row.activity_detail;
                     sig.push_str(&format!(
-                        ":sum:{}:{}:{}:{}:{}",
+                        ":sum2:{}:{}:{}:{}:{}:{}:{}:{}",
                         row.status,
                         u8::from(row.not_fully_idle),
                         u8::from(row.killed),
                         lmt,
-                        sc
+                        sc,
+                        u8::from(d.has_raw_summary),
+                        u8::from(d.has_concrete_activity()),
+                        d.background_task_count
                     ));
                 }
             }

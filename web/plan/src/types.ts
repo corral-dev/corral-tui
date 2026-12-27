@@ -1,7 +1,14 @@
 export type NodeKind = 'agent' | 'shell' | 'gate';
 export type SessionMode = 'fresh' | 'slot';
 export type RunStatus = 'draft' | 'running' | 'completed' | 'blocked' | 'aborted';
-export type NodeStatus = 'pending' | 'running' | 'ci_gate' | 'passed' | 'failed' | 'blocked';
+export type NodeStatus =
+  | 'pending'
+  | 'running'
+  | 'ci_gate'
+  | 'awaiting_review'
+  | 'passed'
+  | 'failed'
+  | 'blocked';
 
 export interface NodeAcceptance {
   commands: string[];
@@ -29,6 +36,7 @@ export interface PlanNode {
   session_mode?: SessionMode;
   session_slot?: string;
   reset_session?: boolean;
+  review_gate?: boolean;
 }
 
 export interface PlanEdge {
@@ -82,6 +90,7 @@ export interface PlanSessionRecord {
 }
 
 export interface NodeArtifacts {
+  deliverable_md?: string;
   handoff_md?: string;
   audit_md?: string;
 }

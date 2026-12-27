@@ -113,6 +113,8 @@ pub struct RecallChunkHit {
 #[derive(Clone, Debug, Serialize)]
 pub struct RecallHit {
     pub session_key: String,
+    pub corral_id: String,
+    pub link: String,
     pub runtime: String,
     pub session_id: String,
     pub title: String,
@@ -623,8 +625,13 @@ impl RecallEngine {
                 reasons.push("pitfall".to_string());
             }
 
+            let corral_id = crate::corral_id::derive_corral_id(&sess.runtime, &sess.session_id);
+            let link = crate::deep_link::session_link(&sess.runtime, &sess.session_id);
+
             hits.push(RecallHit {
                 session_key: sess.session_key.clone(),
+                corral_id,
+                link,
                 runtime: sess.runtime.clone(),
                 session_id: sess.session_id.clone(),
                 title: sess.title.clone(),

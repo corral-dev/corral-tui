@@ -22,7 +22,6 @@ use corral_core::snapshot::SidebarSnapshot;
 use serde::Deserialize;
 
 use crate::push::{LocalNotificationEvent, KIND_COCO_PROACTIVE};
-use crate::titlegen;
 
 const MAX_NOTIFICATION_BODY_BYTES: usize = 320;
 const AUTONOMOUS_TOPIC_DEDUPE_MS: i64 = 12 * 3_600_000;
@@ -56,19 +55,15 @@ pub fn run_coco_proactive_tick_in_dir(
     let disable_autonomous = std::env::var("CORRAL_COCO_DISABLE_AUTONOMOUS")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let cfg = AutonomousPolicyConfig::from_env();
-    let gateway_cfg = if allow_tier1_llm && !disable_llm {
-        titlegen::GatewayConfig::load()
-    } else {
-        None
-    };
+    let llm_ready =
+        allow_tier1_llm && !disable_llm && corral_core::llm_gateway::coco_llm_available();
     let explicit_quiet_hours = std::env::var("CORRAL_COCO_QUIET_HOURS")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| {
             !s.is_empty() && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("none")
         });
-    let allow_auto =
-        allow_tier1_llm && !disable_llm && !disable_autonomous && gateway_cfg.is_some();
+    let allow_auto = llm_ready && !disable_autonomous;
     let disable_sleep = std::env::var("CORRAL_COCO_DISABLE_SLEEP_CONSOLIDATION")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let run_sleep = allow_auto && !disable_sleep;
@@ -79,14 +74,15 @@ pub fn run_coco_proactive_tick_in_dir(
         attention_map,
         now_ms,
         explicit_quiet_hours.as_deref(),
-        gateway_cfg.as_ref(),
+        llm_ready,
         allow_auto,
         run_sleep,
         &cfg,
         |prompt| {
-            gateway_cfg
-                .as_ref()
-                .and_then(|g| titlegen::call_gateway_chat(g, prompt, 12))
+            if !llm_ready {
+                return None;
+            }
+            corral_core::llm_gateway::call_coco_chat_with_budget(prompt, 2048, 20).ok()
         },
         corral_core::coco_frontoffice::spawn_detached_coco_worker,
     )
@@ -113,7 +109,7 @@ where
         attention_map,
         now_ms,
         None,
-        None,
+        false,
         allow_tier1_llm,
         false,
         cfg,
@@ -144,7 +140,7 @@ where
         attention_map,
         now_ms,
         None,
-        None,
+        false,
         allow_tier1_llm,
         false,
         cfg,
@@ -160,7 +156,7 @@ fn run_coco_proactive_tick_inner<F, S>(
     attention_map: &HashMap<String, AttentionRow>,
     now_ms: i64,
     explicit_quiet_hours: Option<&str>,
-    sleep_digest_gateway: Option<&titlegen::GatewayConfig>,
+    allow_sleep_digest_polish: bool,
     allow_autonomous_triage: bool,
     run_sleep_consolidation: bool,
     cfg: &AutonomousPolicyConfig,
@@ -231,6 +227,9 @@ where
             now_ms,
         );
     }
+
+    // Step B0: Reap crashed or stuck background worker jobs before notifying completions.
+    let _ = tl.reap_stale_jobs_at(DEFAULT_THREAD_ID, now_ms, "daemon-reap");
 
     // Step B: Emit proactive push events for newly finished background sub-loop jobs (UC-2).
     if let Ok(jobs) = tl.list_unnotified_finished_jobs(DEFAULT_THREAD_ID, 20) {
@@ -308,20 +307,20 @@ where
         }
     }
 
-    // Step D: Optional Tier-1 budget-chat polish for coalesced sleep digests only.
+    // Step D: Optional Tier-1 polish for coalesced sleep digests only.
     for mut cand in candidates {
-        if cand.source_kind == "sleep_digest" {
-            if let Some(cfg) = sleep_digest_gateway {
-                let prompt = format!(
-                    "Rewrite this short personal reminder summary into one warm, concise message (<= 140 chars, same language, preserve every item):\n{}",
-                    cand.body
-                );
-                if let Some(polished) = titlegen::call_gateway_chat(cfg, &prompt, 5) {
-                    let clean = polished.trim();
-                    if !clean.is_empty() {
-                        cand.body = clean.to_string();
-                        cand.tier = 1;
-                    }
+        if cand.source_kind == "sleep_digest" && allow_sleep_digest_polish {
+            let prompt = format!(
+                "Rewrite this short personal reminder summary into one warm, concise message (<= 140 chars, same language, preserve every item):\n{}",
+                cand.body
+            );
+            if let Ok(polished) =
+                corral_core::llm_gateway::call_coco_chat_with_budget(&prompt, 512, 8)
+            {
+                let clean = polished.trim();
+                if !clean.is_empty() {
+                    cand.body = clean.to_string();
+                    cand.tier = 1;
                 }
             }
         }
@@ -972,9 +971,11 @@ fn build_autonomous_triage_prompt(
     let mut prompt = String::from(
         "You are Coco, a restrained personal AI assistant deciding whether to proactively send ONE short message to the user right now inside their single continuous chat window.\n\
          Default decision is SILENCE: return `HEARTBEAT_OK` or `{\"action\":\"silent\",\"reason\":\"...\"}`.\n\
-         Speak ONLY when an unseen signal below is genuinely helpful or actionable right now (e.g., an important coding task finished or stalled waiting for user input, a failure/interruption needs attention, or an upcoming commitment needs a gentle heads-up) AND the value outweighs interrupting the user.\n\
+         Speak ONLY when an unseen signal below is genuinely high-value and actionable right now (a coding task failed/aborted or is stalled waiting for user input, an explicitly watched/awaited task finished, or an upcoming commitment needs a gentle heads-up) AND the value clearly outweighs interrupting the user.\n\
          Strict rules:\n\
          - Never narrate routine or trivial status updates.\n\
+         - For routine `status=completed` sessions that have NO error/blocker AND are NOT explicitly awaited in `[Open Matters]` or `[Recent Chat]`, default to `HEARTBEAT_OK` (you can mention them naturally next time the user talks to you instead of interrupting).\n\
+         - If `[Recent Chat]` shows the user already deferred or put off that topic (e.g. '晚点看' / '稍后再看' / '先不管'), strictly return `HEARTBEAT_OK` unless a critical failure occurs.\n\
          - NEVER report on tasks that are still actively running, waiting on a build/CI/gate/poll, or progressing normally without a blocker or final outcome. Always return `HEARTBEAT_OK` for healthy in-progress work.\n\
          - Never repeat anything already covered in Recent Chat.\n\
          - Never touch any Muted Topics.\n\
@@ -994,13 +995,14 @@ fn build_autonomous_triage_prompt(
             if !summary.trim().is_empty() {
                 prompt.push_str(&format!(
                     "\n[Thread Summary]\n{}\n",
-                    truncate_utf8(summary.trim(), 400)
+                    truncate_utf8(summary.trim(), 900)
                 ));
             }
         }
     }
 
-    if let Ok(mem) = CocoMemoryStore::open_in_dir(workspace_dir) {
+    if let Ok(Some(mem)) = CocoMemoryStore::open_read_only_in_dir(workspace_dir) {
+        let mut pinned_ids = std::collections::HashSet::new();
         if let Ok(pinned) = mem.list(&MemoryListFilter {
             pinned_only: true,
             limit: Some(15),
@@ -1009,12 +1011,42 @@ fn build_autonomous_triage_prompt(
             if !pinned.is_empty() {
                 prompt.push_str("\n[Pinned Memory]\n");
                 for rec in pinned {
+                    pinned_ids.insert(rec.id.clone());
                     prompt.push_str(&format!(
                         "- {} ({}): {}\n",
                         rec.id,
                         rec.kind.as_str(),
                         truncate_utf8(&rec.content.replace('\n', " "), 160)
                     ));
+                }
+            }
+        }
+        // Surface relevant unpinned memories (e.g. sleep-consolidated preferences/decisions)
+        // matching the current unseen signals so Tier-1 respects them without tool calls.
+        let sig_query: String = gate
+            .signals
+            .iter()
+            .take(4)
+            .map(|s| format!("{} {}", s.title, s.detail))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !sig_query.trim().is_empty() {
+            if let Ok(hits) = mem.search(&truncate_utf8(&sig_query, 160), None, 6) {
+                let relevant: Vec<_> = hits
+                    .into_iter()
+                    .filter(|r| !pinned_ids.contains(&r.id))
+                    .take(4)
+                    .collect();
+                if !relevant.is_empty() {
+                    prompt.push_str("\n[Relevant Memory]\n");
+                    for rec in relevant {
+                        prompt.push_str(&format!(
+                            "- {} ({}): {}\n",
+                            rec.id,
+                            rec.kind.as_str(),
+                            truncate_utf8(&rec.content.replace('\n', " "), 160)
+                        ));
+                    }
                 }
             }
         }

@@ -86,6 +86,48 @@ codesign_developer_id() {
   grep -q '^Authority=Developer ID Application:' <<<"$1"
 }
 
+verify_macos_bundle_continuity() {
+  local candidate="$1" existing="$2"
+  [ "$(uname -s)" = "Darwin" ] || return 0
+  if ! command -v codesign >/dev/null 2>&1; then
+    echo "错误：macOS 安装需要 codesign 校验签名连续性" >&2
+    exit 1
+  fi
+  local new_meta new_team new_id
+  new_meta="$(codesign_metadata "$candidate")"
+  new_team="$(codesign_team "$new_meta")"
+  new_id="$(codesign_identifier "$new_meta")"
+  if codesign_developer_id "$new_meta" && [ "$new_id" = "com.caozc.corral.host" ] && \
+     [ -n "$new_team" ] && \
+     /usr/bin/codesign --verify --deep --strict \
+       -R='identifier "com.caozc.corral.host" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' \
+       "$candidate" >/dev/null 2>&1; then
+    :
+  elif [ "${CORRAL_CLI_ALLOW_UNSIGNED:-0}" = "1" ]; then
+    echo "警告：CORRAL_CLI_ALLOW_UNSIGNED=1 允许安装未签名/ad-hoc 的 CorralHost.app；升级后 macOS 可能再次询问本地网络权限" >&2
+    return 0
+  else
+    echo "错误：macOS 安装包中的 CorralHost.app 必须由 Developer ID 签名且 identifier 为 com.caozc.corral.host（当前：${new_id:-未签名}），拒绝替换" >&2
+    exit 1
+  fi
+  [ -d "$existing" ] || return 0
+  local old_meta old_team old_req
+  old_meta="$(codesign_metadata "$existing")"
+  old_team="$(codesign_team "$old_meta")"
+  if codesign_developer_id "$old_meta"; then
+    if [ -n "$old_team" ] && [ "$old_team" != "$new_team" ]; then
+      echo "错误：拒绝用签名团队 ${new_team} 的 CorralHost.app 替换已安装的 ${old_team} 签名版本" >&2
+      exit 1
+    fi
+    old_req="$(/usr/bin/codesign -dr- "$existing" 2>&1 | sed -n 's/^designated => //p')"
+    if [ -n "$old_req" ] && \
+       ! /usr/bin/codesign --verify --deep --strict -R="$old_req" "$candidate" >/dev/null 2>&1; then
+      echo "错误：拒绝用不同 designated requirement 的 CorralHost.app 替换已安装版本" >&2
+      exit 1
+    fi
+  fi
+}
+
 verify_macos_signing_continuity() {
   local candidate="$1" existing="$2"
   [ "$(uname -s)" = "Darwin" ] || return 0
@@ -224,24 +266,58 @@ echo "校验通过，正在安装到 ${LOCAL_BIN} ..."
 mkdir -p "${TMP_DIR}/extract"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}/extract"
 
-CORRAL_BIN_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type f -name corral | head -n 1)"
-if [ -z "$CORRAL_BIN_SRC" ]; then
-  CORRAL_BIN_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type f -name corral-rs | head -n 1)"
-fi
+CORRAL_HOST_APP_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type d -name 'CorralHost.app' | head -n 1 || true)"
 CORRAL_TUI_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type f -name corral-tui-rs | head -n 1)"
-if [ -z "$CORRAL_BIN_SRC" ] || [ -z "$CORRAL_TUI_SRC" ]; then
-  echo "错误：压缩包 ${ARCHIVE} 缺少 corral 或 corral-tui-rs 二进制" >&2
+if [ -z "$CORRAL_TUI_SRC" ]; then
+  echo "错误：压缩包 ${ARCHIVE} 缺少 corral-tui-rs 二进制" >&2
   exit 1
 fi
 
-if [ "$SYSTEM" = "Darwin" ]; then
-  verify_macos_signing_continuity "$CORRAL_BIN_SRC" "${LOCAL_BIN}/corral"
+if [ "$SYSTEM" = "Darwin" ] && [ -n "$CORRAL_HOST_APP_SRC" ] && [ -f "${CORRAL_HOST_APP_SRC}/Contents/MacOS/corral" ]; then
+  HOST_APP_DEST="${CORRAL_HOST_APP_PATH:-${HOME}/Library/Application Support/Corral/CorralHost.app}"
+  verify_macos_bundle_continuity "$CORRAL_HOST_APP_SRC" "$HOST_APP_DEST"
+  HOST_APP_PARENT="$(dirname "$HOST_APP_DEST")"
+  mkdir -p "$HOST_APP_PARENT"
+  STAGE_HOST_DIR="$(mktemp -d "${HOST_APP_PARENT}/.CorralHost.stage.XXXXXX")"
+  BACKUP_HOST_APP="${HOST_APP_PARENT}/.CorralHost.prev.$$"
+  ditto "$CORRAL_HOST_APP_SRC" "${STAGE_HOST_DIR}/CorralHost.app"
+  chmod 755 "${STAGE_HOST_DIR}/CorralHost.app/Contents/MacOS/corral"
+  rm -rf "$BACKUP_HOST_APP"
+  if [ -e "$HOST_APP_DEST" ]; then
+    mv "$HOST_APP_DEST" "$BACKUP_HOST_APP"
+  fi
+  if ! mv "${STAGE_HOST_DIR}/CorralHost.app" "$HOST_APP_DEST"; then
+    [ -e "$BACKUP_HOST_APP" ] && mv "$BACKUP_HOST_APP" "$HOST_APP_DEST" || true
+    rm -rf "$STAGE_HOST_DIR"
+    echo "错误：无法将 CorralHost.app 原子替换到 ${HOST_APP_DEST}" >&2
+    exit 1
+  fi
+  rm -rf "$STAGE_HOST_DIR" "$BACKUP_HOST_APP"
+  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -f "$HOST_APP_DEST" >/dev/null 2>&1 || true
+  fi
+  rm -f "${LOCAL_BIN}/corral" "${LOCAL_BIN}/corral-rs"
+  ln -sf "${HOST_APP_DEST}/Contents/MacOS/corral" "${LOCAL_BIN}/corral"
+  ln -sf "${LOCAL_BIN}/corral" "${LOCAL_BIN}/corral-rs"
+  install -m 755 "$CORRAL_TUI_SRC" "${LOCAL_BIN}/corral-tui-rs"
+else
+  CORRAL_BIN_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type f -name corral | head -n 1)"
+  if [ -z "$CORRAL_BIN_SRC" ]; then
+    CORRAL_BIN_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type f -name corral-rs | head -n 1)"
+  fi
+  if [ -z "$CORRAL_BIN_SRC" ]; then
+    echo "错误：压缩包 ${ARCHIVE} 缺少 corral 二进制" >&2
+    exit 1
+  fi
+  if [ "$SYSTEM" = "Darwin" ]; then
+    verify_macos_signing_continuity "$CORRAL_BIN_SRC" "${LOCAL_BIN}/corral"
+  fi
+  rm -f "${LOCAL_BIN}/corral" "${LOCAL_BIN}/corral-rs"
+  install -m 755 "$CORRAL_BIN_SRC" "${LOCAL_BIN}/corral"
+  install -m 755 "$CORRAL_TUI_SRC" "${LOCAL_BIN}/corral-tui-rs"
+  ln -sf "${LOCAL_BIN}/corral" "${LOCAL_BIN}/corral-rs"
 fi
-
-rm -f "${LOCAL_BIN}/corral" "${LOCAL_BIN}/corral-rs"
-install -m 755 "$CORRAL_BIN_SRC" "${LOCAL_BIN}/corral"
-install -m 755 "$CORRAL_TUI_SRC" "${LOCAL_BIN}/corral-tui-rs"
-ln -sf "${LOCAL_BIN}/corral" "${LOCAL_BIN}/corral-rs"
 
 PLUGINS_SRC="$(find "${TMP_DIR}/extract" -maxdepth 2 -type d -name plugins | head -n 1 || true)"
 if [ -n "$PLUGINS_SRC" ] && [ -d "$PLUGINS_SRC" ]; then

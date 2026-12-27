@@ -9,6 +9,7 @@
 //!   and live `tmux` keepalive session matching.
 
 pub mod a2a;
+pub mod acp_mux;
 pub mod attention;
 pub mod attention_signals;
 pub mod chat_projection;
@@ -31,6 +32,7 @@ pub mod codex_proxy {
 }
 pub mod control;
 pub mod corral_id;
+pub mod deep_link;
 pub mod delete;
 pub mod direct_launch;
 pub mod external_deps;
@@ -113,5 +115,6 @@ pub mod smartlist;
 pub mod snapshot;
 
 pub mod composer_completions;
+pub mod custom_runtimes;
 pub mod model_profiles;
 pub mod model_switch;

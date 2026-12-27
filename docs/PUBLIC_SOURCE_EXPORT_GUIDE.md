@@ -107,6 +107,8 @@ recipe replacement targeting them is rejected before any mutation:
 - client shells: `*.swift` under `iOS/` or `macOS/`,
 - shared resources: anything under `Shared/Resources`.
 
+Keep inspection fixtures in those paths portable at the source: use `/Projects/<project>` for absolute project paths, including selected and recent projects. Even a synthetic home directory trips the personal-path check.
+
 Excluding such a file is allowed; editing one is not. `Shared/Core` stays transformable so an
 explicit recipe can redact non-UI details while views, shells and resources keep byte equality
 with the commit: the audit flow replaces the Keychain adapter carrying the hardcoded team

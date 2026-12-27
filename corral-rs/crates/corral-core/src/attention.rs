@@ -642,8 +642,11 @@ pub fn sync_from_snapshot_with_pi_claims(
             let current = existing.get(&key);
 
             // Match Python `reconcile` liveness & waiting-recovery rules.
+            // Treat sessions with an actively executing in-process ACP turn as live so
+            // daemon reconciliation never overwrites `working` back to `idle` mid-turn.
+            let is_live = s.live || crate::acp_mux::is_active_acp_key(&key);
             let mut suppress_synthetic_terminal = ev.stale_pre_birth;
-            if !s.live
+            if !is_live
                 && (matches!(ev.phase.as_str(), "working" | "waiting")
                     || current.is_some_and(|c| matches!(c.phase.as_str(), "working" | "waiting")))
             {
@@ -651,12 +654,12 @@ pub fn sync_from_snapshot_with_pi_claims(
                 ev.question_token = None;
                 ev.source = "history".to_string();
                 ev.observed_at = current_fact_time(ev.observed_at, current, now);
-            } else if s.live
+            } else if is_live
                 && ev.phase == "waiting"
                 && clean_token(ev.question_token.as_deref()).is_some()
             {
                 ev.observed_at = current_fact_time(ev.observed_at, current, now);
-            } else if s.live
+            } else if is_live
                 && current.is_some_and(|c| {
                     c.question_token
                         .as_deref()
@@ -667,7 +670,7 @@ pub fn sync_from_snapshot_with_pi_claims(
                 // A2A delegated run has settled; allow fresh history phase to supersede
                 // the previous A2A observer timestamp.
                 ev.observed_at = current_fact_time(ev.observed_at, current, now);
-            } else if s.live
+            } else if is_live
                 && current.is_some_and(|c| c.phase == "working" && c.source == "observer:submit")
                 && ev.source == "history"
             {
@@ -689,7 +692,7 @@ pub fn sync_from_snapshot_with_pi_claims(
                     // let history/working supersede `observer:submit` cleanly.
                     ev.observed_at = current_fact_time(ev.observed_at, current, now);
                 }
-            } else if s.live
+            } else if is_live
                 && current.is_some_and(|c| {
                     c.phase == "working"
                         && is_observer_source(&c.source)
@@ -707,7 +710,7 @@ pub fn sync_from_snapshot_with_pi_claims(
                 // green dot never stays permanently stuck.
                 ev.phase = "idle".to_string();
                 ev.observed_at = current_fact_time(ev.observed_at, current, now);
-            } else if s.live
+            } else if is_live
                 && current.is_some_and(|c| {
                     matches!(c.phase.as_str(), "working" | "waiting") && c.source == "history"
                 })
@@ -723,7 +726,7 @@ pub fn sync_from_snapshot_with_pi_claims(
                     ev.observed_at = cur_ts;
                     suppress_synthetic_terminal = true;
                 }
-            } else if s.live
+            } else if is_live
                 && current.is_some_and(|c| c.phase == "waiting" && c.question_token.is_some())
                 && clean_token(ev.question_token.as_deref()).is_none()
                 && ev.phase != "idle"

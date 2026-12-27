@@ -66,6 +66,8 @@ pub struct PlanNode {
     pub session_slot: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub reset_session: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub review_gate: bool,
 }
 
 impl PlanNode {
@@ -232,9 +234,206 @@ impl PlanGraph {
     }
 
     pub fn on_fail_target(&self, node_id: &str) -> Option<(String, u32)> {
+        self.on_fail_targets(node_id).into_iter().next()
+    }
+
+    /// Return all `on_fail` targets originating from `node_id` (preserving edge order).
+    pub fn on_fail_targets(&self, node_id: &str) -> Vec<(String, u32)> {
         self.edges
             .iter()
-            .find(|e| e.kind == EdgeKind::OnFail && e.from == node_id)
+            .filter(|e| e.kind == EdgeKind::OnFail && e.from == node_id)
             .map(|e| (e.to.clone(), e.max_retries.unwrap_or(3)))
+            .collect()
+    }
+
+    /// Return all nodes strictly between `start_id` and `end_id` along directed `depends_on` paths.
+    /// Used so cross-layer `on_fail` rejections (`A -> B -> verify` rejecting back to `A`)
+    /// cascade-reset stale intermediate nodes (`B`).
+    pub fn intermediate_nodes_between(&self, start_id: &str, end_id: &str) -> Vec<String> {
+        let mut forward = HashSet::new();
+        let mut q = VecDeque::new();
+        q.push_back(start_id.to_string());
+        while let Some(curr) = q.pop_front() {
+            for edge in &self.edges {
+                if edge.kind == EdgeKind::DependsOn
+                    && edge.from == curr
+                    && forward.insert(edge.to.clone())
+                {
+                    q.push_back(edge.to.clone());
+                }
+            }
+        }
+
+        let mut backward = HashSet::new();
+        q.push_back(end_id.to_string());
+        while let Some(curr) = q.pop_front() {
+            for edge in &self.edges {
+                if edge.kind == EdgeKind::DependsOn
+                    && edge.to == curr
+                    && backward.insert(edge.from.clone())
+                {
+                    q.push_back(edge.from.clone());
+                }
+            }
+        }
+
+        let mut out: Vec<String> = forward
+            .intersection(&backward)
+            .filter(|id| id.as_str() != start_id && id.as_str() != end_id)
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Return all transitive upstream `depends_on` ancestors of `node_id`.
+    pub fn upstream_ancestors(&self, node_id: &str) -> HashSet<String> {
+        let mut seen = HashSet::new();
+        let mut q = VecDeque::new();
+        q.push_back(node_id.to_string());
+        while let Some(curr) = q.pop_front() {
+            for edge in &self.edges {
+                if edge.kind == EdgeKind::DependsOn
+                    && edge.to == curr
+                    && seen.insert(edge.from.clone())
+                {
+                    q.push_back(edge.from.clone());
+                }
+            }
+        }
+        seen
+    }
+
+    /// Returns true if `node_id` has at least two downstream agent nodes that
+    /// can execute concurrently (neither is a transitive `depends_on` ancestor
+    /// of the other). Used so upstream single-node waves (e.g. `arch`) also
+    /// execute in an isolated worktree and merge committed outputs into `HEAD`
+    /// before downstream parallel worktrees branch off.
+    pub fn has_downstream_parallel_agents(&self, node_id: &str) -> bool {
+        let downstream_agents: Vec<String> = self
+            .downstream_dependents(node_id)
+            .into_iter()
+            .filter(|id| {
+                self.nodes
+                    .iter()
+                    .any(|n| n.id == *id && n.kind == NodeKind::Agent)
+            })
+            .collect();
+        if downstream_agents.len() < 2 {
+            return false;
+        }
+        let ancestors: HashMap<&str, HashSet<String>> = downstream_agents
+            .iter()
+            .map(|id| (id.as_str(), self.upstream_ancestors(id)))
+            .collect();
+        for i in 0..downstream_agents.len() {
+            for j in (i + 1)..downstream_agents.len() {
+                let a = downstream_agents[i].as_str();
+                let b = downstream_agents[j].as_str();
+                if !ancestors[a].contains(b) && !ancestors[b].contains(a) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Non-blocking engineering metacognition diagnostics:
+    /// 1. Every implementation plan should end with an independent acceptance-test node
+    ///    (not sharing `session_slot` with any implementation node) wired with `on_fail`.
+    /// 2. Backend implementation nodes should depend on an upstream architecture design node.
+    pub fn lint_metacognition(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let is_verifier = |n: &PlanNode| {
+            let r = n.role.to_ascii_lowercase();
+            let id = n.id.to_ascii_lowercase();
+            n.kind == NodeKind::Agent
+                && (r.contains("verif")
+                    || r.contains("eval")
+                    || r.contains("qa")
+                    || r.contains("audit")
+                    || r.contains("review")
+                    || r.contains("test")
+                    || id.contains("verif")
+                    || id.contains("accept"))
+        };
+        let is_architect = |n: &PlanNode| {
+            let r = n.role.to_ascii_lowercase();
+            let id = n.id.to_ascii_lowercase();
+            let t = n.title.to_ascii_lowercase();
+            r.contains("architect")
+                || id.contains("arch")
+                || t.contains("architect")
+                || t.contains("架构")
+        };
+        let is_backend_impl = |n: &PlanNode| {
+            let r = n.role.to_ascii_lowercase();
+            let id = n.id.to_ascii_lowercase();
+            n.kind == NodeKind::Agent
+                && !is_architect(n)
+                && !is_verifier(n)
+                && (r.contains("backend") || id.starts_with("backend"))
+        };
+
+        let agent_nodes: Vec<&PlanNode> = self
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Agent)
+            .collect();
+        let verifiers: Vec<&PlanNode> = agent_nodes
+            .iter()
+            .copied()
+            .filter(|n| is_verifier(n))
+            .collect();
+        let producers: Vec<&PlanNode> = agent_nodes
+            .iter()
+            .copied()
+            .filter(|n| !is_verifier(n))
+            .collect();
+
+        if !producers.is_empty() && verifiers.is_empty() {
+            warnings.push(
+                "missing independent acceptance-test agent node (expected at least one fresh verifier node with on_fail edges back to producers)".to_string(),
+            );
+        }
+
+        let producer_slots: HashSet<&str> = producers
+            .iter()
+            .filter_map(|n| n.effective_slot())
+            .collect();
+        for v in &verifiers {
+            if let Some(slot) = v.effective_slot() {
+                if producer_slots.contains(slot) {
+                    warnings.push(format!(
+                        "verifier node '{}' shares session_slot '{}' with a producer node; independent acceptance must run in a fresh or isolated slot",
+                        v.id, slot
+                    ));
+                }
+            }
+            if !producers.is_empty() && self.on_fail_targets(&v.id).is_empty() {
+                warnings.push(format!(
+                    "verifier node '{}' has no on_fail edge back to an implementation node",
+                    v.id
+                ));
+            }
+        }
+
+        for node in &producers {
+            if is_backend_impl(node) {
+                let ancestors = self.upstream_ancestors(&node.id);
+                let has_arch = self
+                    .nodes
+                    .iter()
+                    .any(|cand| ancestors.contains(&cand.id) && is_architect(cand));
+                if !has_arch {
+                    warnings.push(format!(
+                        "backend implementation node '{}' has no upstream architecture design dependency",
+                        node.id
+                    ));
+                }
+            }
+        }
+
+        warnings
     }
 }

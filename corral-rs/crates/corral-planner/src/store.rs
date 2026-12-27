@@ -1,7 +1,10 @@
 use crate::schema::{E2eCase, NodeKind, PlanGraph};
 use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use corral_core::model_profiles::EmpiricalFeedback;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -47,6 +50,7 @@ pub enum NodeStatus {
     Pending,
     Running,
     CiGate,
+    AwaitingReview,
     Passed,
     Failed,
     Blocked,
@@ -58,6 +62,7 @@ impl NodeStatus {
             Self::Pending => "pending",
             Self::Running => "running",
             Self::CiGate => "ci_gate",
+            Self::AwaitingReview => "awaiting_review",
             Self::Passed => "passed",
             Self::Failed => "failed",
             Self::Blocked => "blocked",
@@ -68,6 +73,7 @@ impl NodeStatus {
         match s {
             "running" => Self::Running,
             "ci_gate" => Self::CiGate,
+            "awaiting_review" => Self::AwaitingReview,
             "passed" => Self::Passed,
             "failed" => Self::Failed,
             "blocked" => Self::Blocked,
@@ -159,6 +165,8 @@ pub struct PlanSnapshot {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeArtifacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverable_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_md: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_md: Option<String>,
@@ -174,13 +182,26 @@ pub struct NodeRunPatch<'a> {
     pub gate_note: Option<Option<&'a str>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlanNotificationEvent {
+    pub id: i64,
+    pub plan_id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator_session_ref: Option<String>,
+    pub dedupe_key: String,
+    pub created_at: f64,
+}
+
 pub struct PlanStore {
     root_dir: PathBuf,
     db_path: PathBuf,
 }
 
 impl PlanStore {
-    pub fn default_root() -> Result<Self> {
+    pub fn default_root_dir() -> Result<PathBuf> {
         let base = std::env::var("XDG_CONFIG_HOME")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -191,7 +212,17 @@ impl PlanStore {
                     .map(|h| PathBuf::from(h).join(".config"))
             })
             .ok_or_else(|| anyhow!("unable to resolve HOME or XDG_CONFIG_HOME"))?;
-        Self::open(base.join("corral").join("plans"))
+        Ok(base.join("corral").join("plans"))
+    }
+
+    pub fn default_db_path() -> Option<PathBuf> {
+        Self::default_root_dir()
+            .ok()
+            .map(|dir| dir.join("state.sqlite3"))
+    }
+
+    pub fn default_root() -> Result<Self> {
+        Self::open(Self::default_root_dir()?)
     }
 
     pub fn open(root_dir: PathBuf) -> Result<Self> {
@@ -256,6 +287,25 @@ impl PlanStore {
                 busy_node_id TEXT,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (plan_id, slot_id)
+            );
+            CREATE TABLE IF NOT EXISTS plan_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                plan_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                initiator_session_ref TEXT,
+                dedupe_key TEXT NOT NULL UNIQUE,
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_plan_events_created_at ON plan_events(created_at);
+            CREATE TABLE IF NOT EXISTS profile_feedback (
+                profile_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                passed INTEGER NOT NULL DEFAULT 0,
+                rejected INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (profile_id, role)
             );",
         )?;
         Self::ensure_column(&conn, "plans", "owner_pid", "INTEGER")?;
@@ -949,7 +999,8 @@ impl PlanStore {
         Ok(targets)
     }
 
-    /// Approve a HITL `gate` node and mark it passed so downstream nodes unlock.
+    /// Approve a HITL `gate` node or a work node paused at `review_gate` (`awaiting_review`)
+    /// so downstream nodes unlock.
     pub fn approve_gate(
         &self,
         plan_id: &str,
@@ -962,8 +1013,15 @@ impl PlanStore {
             .iter()
             .find(|n| n.id == node_id)
             .ok_or_else(|| anyhow!("node '{}' not found in plan '{}'", node_id, plan_id))?;
-        if node.kind != NodeKind::Gate {
-            bail!("node '{}' is not a gate node", node_id);
+        let existing_runs = self.load_node_runs(plan_id)?;
+        let is_awaiting = existing_runs
+            .get(node_id)
+            .is_some_and(|r| r.status == NodeStatus::AwaitingReview);
+        if node.kind != NodeKind::Gate && !node.review_gate && !is_awaiting {
+            bail!(
+                "node '{}' is not a gate node or review_gate checkpoint",
+                node_id
+            );
         }
         let cleaned_note = note.map(str::trim).filter(|s| !s.is_empty());
         self.upsert_node_run(
@@ -986,8 +1044,9 @@ impl PlanStore {
             .ok_or_else(|| anyhow!("failed to load updated gate record '{}'", node_id))
     }
 
-    /// Reject a HITL `gate` node with feedback and route execution back to its
-    /// `on_fail` target (or upstream dependencies), preserving producer session slots.
+    /// Reject a HITL `gate` node (routing to `on_fail`/upstream producers) or a work node
+    /// paused at `review_gate` (routing directly back into the same node in-place),
+    /// preserving producer session slots so the same worker iterates with the feedback.
     pub fn reject_gate(&self, plan_id: &str, node_id: &str, note: &str) -> Result<Vec<String>> {
         let feedback = note.trim();
         if feedback.is_empty() {
@@ -999,13 +1058,23 @@ impl PlanStore {
             .iter()
             .find(|n| n.id == node_id)
             .ok_or_else(|| anyhow!("node '{}' not found in plan '{}'", node_id, plan_id))?;
-        if node.kind != NodeKind::Gate {
-            bail!("node '{}' is not a gate node", node_id);
+        let existing_runs = self.load_node_runs(plan_id)?;
+        let is_awaiting = existing_runs
+            .get(node_id)
+            .is_some_and(|r| r.status == NodeStatus::AwaitingReview);
+        if node.kind != NodeKind::Gate && !node.review_gate && !is_awaiting {
+            bail!(
+                "node '{}' is not a gate node or review_gate checkpoint",
+                node_id
+            );
         }
 
         let _ = self.write_node_artifact(plan_id, node_id, "audit.md", feedback);
 
-        let rollback_roots: Vec<String> = if let Some((target, _)) = graph.on_fail_target(node_id) {
+        let rollback_roots: Vec<String> = if node.kind != NodeKind::Gate {
+            // Work node with `review_gate`: iterate directly in-place on this same node & slot.
+            vec![node_id.to_string()]
+        } else if let Some((target, _)) = graph.on_fail_target(node_id) {
             vec![target]
         } else {
             let upstream = graph.upstream_dependencies(node_id);
@@ -1026,7 +1095,14 @@ impl PlanStore {
             }
         }
 
-        let err_msg = format!("Gate '{}' requested changes: {}", node_id, feedback);
+        let err_msg = if node.kind != NodeKind::Gate {
+            format!(
+                "Human review requested changes on '{}': {}",
+                node.title, feedback
+            )
+        } else {
+            format!("Gate '{}' requested changes: {}", node_id, feedback)
+        };
         for root in &rollback_roots {
             self.upsert_node_run(
                 plan_id,
@@ -1067,23 +1143,180 @@ impl PlanStore {
         Ok(path)
     }
 
+    pub fn read_node_artifact(
+        &self,
+        plan_id: &str,
+        node_id: &str,
+        filename: &str,
+    ) -> Option<String> {
+        let summary = self.get_summary(plan_id).ok()?;
+        let path = Path::new(&summary.plan_dir)
+            .join("nodes")
+            .join(node_id)
+            .join(filename);
+        fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn record_profile_outcome(&self, profile_id: &str, role: &str, passed: bool) -> Result<()> {
+        let pid = profile_id.trim();
+        if pid.is_empty() {
+            return Ok(());
+        }
+        let role_key = role.trim().to_ascii_lowercase();
+        let role_norm = if role_key.is_empty() {
+            "general".to_string()
+        } else {
+            role_key
+        };
+        let now = Utc::now().to_rfc3339();
+        let (p_inc, r_inc) = if passed { (1i64, 0i64) } else { (0i64, 1i64) };
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO profile_feedback (profile_id, role, passed, rejected, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(profile_id, role) DO UPDATE SET
+               passed = passed + excluded.passed,
+               rejected = rejected + excluded.rejected,
+               updated_at = excluded.updated_at",
+            params![pid, role_norm, p_inc, r_inc, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_profile_feedback(&self, role: &str) -> Result<HashMap<String, EmpiricalFeedback>> {
+        let conn = self.conn()?;
+        let role_norm = role.trim().to_ascii_lowercase();
+        let mut out: HashMap<String, EmpiricalFeedback> = HashMap::new();
+        let mut stmt = conn
+            .prepare("SELECT profile_id, passed, rejected FROM profile_feedback WHERE role = ?1")?;
+        let rows = stmt.query_map(params![role_norm], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?.max(0) as u32,
+                r.get::<_, i64>(2)?.max(0) as u32,
+            ))
+        })?;
+        for row in rows {
+            let (pid, passed, rejected) = row?;
+            out.insert(pid, EmpiricalFeedback { passed, rejected });
+        }
+        Ok(out)
+    }
+
+    pub fn record_notification_event(
+        &self,
+        plan_id: &str,
+        kind: &str,
+        title: &str,
+        body: &str,
+        initiator_session_ref: Option<&str>,
+        dedupe_key: &str,
+    ) -> Result<()> {
+        let now_unix = Utc::now().timestamp_millis() as f64 / 1000.0;
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO plan_events
+                (plan_id, kind, title, body, initiator_session_ref, dedupe_key, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                plan_id,
+                kind,
+                title,
+                body,
+                initiator_session_ref,
+                dedupe_key,
+                now_unix
+            ],
+        )?;
+        // Keep the outbox bounded to the latest 200 events.
+        let _ = conn.execute(
+            "DELETE FROM plan_events
+             WHERE id NOT IN (SELECT id FROM plan_events ORDER BY id DESC LIMIT 200)",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn list_recent_events_readonly_from(
+        db_path: &Path,
+        since_unix: f64,
+    ) -> Vec<PlanNotificationEvent> {
+        if !db_path.is_file() {
+            return Vec::new();
+        }
+        let Ok(conn) = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return Vec::new();
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(500));
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, plan_id, kind, title, body, initiator_session_ref, dedupe_key, created_at
+             FROM plan_events
+             WHERE created_at >= ?1
+             ORDER BY id ASC
+             LIMIT 64",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![since_unix], |r| {
+            Ok(PlanNotificationEvent {
+                id: r.get(0)?,
+                plan_id: r.get(1)?,
+                kind: r.get(2)?,
+                title: r.get(3)?,
+                body: r.get(4)?,
+                initiator_session_ref: r.get(5)?,
+                dedupe_key: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn default_recent_events_readonly(since_unix: f64) -> Vec<PlanNotificationEvent> {
+        Self::default_db_path()
+            .map(|p| Self::list_recent_events_readonly_from(&p, since_unix))
+            .unwrap_or_default()
+    }
+
     pub fn snapshot(&self, plan_id: &str) -> Result<PlanSnapshot> {
         let summary = self.get_summary(plan_id)?;
         let graph = self.load_graph(plan_id)?;
-        let spec_md =
-            fs::read_to_string(Path::new(&summary.plan_dir).join("spec.md")).unwrap_or_default();
+        let plan_dir = Path::new(&summary.plan_dir);
+        let repo_dir = Path::new(&graph.repo_path);
+        let spec_md = fs::read_to_string(plan_dir.join("spec.md")).unwrap_or_default();
         let e2e_cases = self.load_e2e_cases(plan_id)?;
         let node_runs = self.load_node_runs(plan_id)?;
         let plan_sessions = self.load_plan_sessions(plan_id)?;
         let mut node_artifacts = HashMap::new();
         for node in &graph.nodes {
-            let ndir = Path::new(&summary.plan_dir).join("nodes").join(&node.id);
-            let handoff_md = fs::read_to_string(ndir.join("handoff.md")).ok();
-            let audit_md = fs::read_to_string(ndir.join("audit.md")).ok();
-            if handoff_md.is_some() || audit_md.is_some() {
+            let ndir = plan_dir.join("nodes").join(&node.id);
+            let repo_ndir = repo_dir.join("nodes").join(&node.id);
+            let raw_deliverable = fs::read_to_string(ndir.join("deliverable.md"))
+                .ok()
+                .or_else(|| fs::read_to_string(repo_ndir.join("deliverable.md")).ok())
+                .filter(|s| !s.trim().is_empty());
+            let deliverable_md = raw_deliverable
+                .map(|md| inline_contained_markdown_images(&md, &ndir, plan_dir, repo_dir));
+            let handoff_md = fs::read_to_string(ndir.join("handoff.md"))
+                .ok()
+                .or_else(|| fs::read_to_string(repo_ndir.join("handoff.md")).ok())
+                .filter(|s| !s.trim().is_empty());
+            let audit_md = fs::read_to_string(ndir.join("audit.md"))
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            if deliverable_md.is_some() || handoff_md.is_some() || audit_md.is_some() {
                 node_artifacts.insert(
                     node.id.clone(),
                     NodeArtifacts {
+                        deliverable_md,
                         handoff_md,
                         audit_md,
                     },
@@ -1100,6 +1333,118 @@ impl PlanStore {
             plan_sessions,
         })
     }
+}
+
+const MAX_INLINE_IMAGE_BYTES: u64 = 512 * 1024;
+const MAX_INLINE_IMAGES_PER_NODE: usize = 6;
+
+fn image_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+/// Replaces local markdown image paths `![alt](target)` in `deliverable.md` with
+/// `data:<mime>;base64,...` URIs when the target resolves safely inside `plan_dir`
+/// or `repo_dir` and is within `MAX_INLINE_IMAGE_BYTES`, enabling Mac and remote
+/// iPhone `WKWebView`s to render worker screenshots offline and over P2P/Relay.
+pub(crate) fn inline_contained_markdown_images(
+    markdown: &str,
+    node_dir: &Path,
+    plan_dir: &Path,
+    repo_dir: &Path,
+) -> String {
+    let allowed_roots: Vec<PathBuf> = [plan_dir, repo_dir]
+        .iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
+    if allowed_roots.is_empty() {
+        return markdown.to_string();
+    }
+
+    let mut out = String::with_capacity(markdown.len());
+    let mut rest = markdown;
+    let mut inlined_count = 0usize;
+
+    while let Some(bang_idx) = rest.find("![") {
+        out.push_str(&rest[..bang_idx]);
+        let after_bang = &rest[bang_idx..];
+        let Some(close_bracket) = after_bang.find("](") else {
+            out.push_str(after_bang);
+            return out;
+        };
+        let after_paren = &after_bang[close_bracket + 2..];
+        let Some(close_paren) = after_paren.find(')') else {
+            out.push_str(after_bang);
+            return out;
+        };
+        let alt = &after_bang[2..close_bracket];
+        let raw_target = after_paren[..close_paren].trim();
+        let consumed = close_bracket + 2 + close_paren + 1;
+
+        let mut replacement: Option<String> = None;
+        if inlined_count < MAX_INLINE_IMAGES_PER_NODE
+            && !raw_target.is_empty()
+            && !raw_target.starts_with("data:")
+            && !raw_target.starts_with("http://")
+            && !raw_target.starts_with("https://")
+        {
+            let clean_target = raw_target
+                .strip_prefix("file://")
+                .unwrap_or(raw_target)
+                .trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'');
+            let target_path = Path::new(clean_target);
+            let candidates: Vec<PathBuf> = if target_path.is_absolute() {
+                vec![target_path.to_path_buf()]
+            } else {
+                vec![
+                    node_dir.join(target_path),
+                    plan_dir.join(target_path),
+                    repo_dir.join(target_path),
+                ]
+            };
+            for cand in candidates {
+                let Ok(canon) = fs::canonicalize(&cand) else {
+                    continue;
+                };
+                if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+                    continue;
+                }
+                let Some(ext) = canon.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                let Some(mime) = image_mime_for_ext(ext) else {
+                    continue;
+                };
+                let Ok(meta) = fs::metadata(&canon) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INLINE_IMAGE_BYTES {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&canon) {
+                    let b64 = BASE64_STD.encode(bytes);
+                    replacement = Some(format!("![{alt}](data:{mime};base64,{b64})"));
+                    inlined_count += 1;
+                    break;
+                }
+            }
+        }
+
+        if let Some(rep) = replacement {
+            out.push_str(&rep);
+        } else {
+            out.push_str(&after_bang[..consumed]);
+        }
+        rest = &after_bang[consumed..];
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(crate) fn is_pid_alive(pid: u32) -> bool {

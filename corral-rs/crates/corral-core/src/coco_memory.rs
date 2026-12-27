@@ -125,10 +125,7 @@ pub struct CocoMemoryStore {
 }
 
 pub fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    crate::coco_timeline::now_unix_ms()
 }
 
 /// Ensures Coco's isolated workspace, SQLite memory store, and derived `AGENTS.md`
@@ -337,6 +334,7 @@ impl CocoMemoryStore {
             deleted_at: None,
         };
         let _ = self.sync_workspace_agents_md();
+        self.sync_memory_embedding(&record.id, &record.content, &tags_joined, now_ms);
         Ok(record)
     }
 
@@ -380,6 +378,10 @@ impl CocoMemoryStore {
             "DELETE FROM memories_fts WHERE memory_id = ?1",
             params![norm_id],
         )?;
+        let _ = tx.execute(
+            "DELETE FROM memory_embeddings WHERE memory_id = ?1",
+            params![norm_id],
+        );
         tx.execute(
             "INSERT INTO memory_audit_log (memory_id, action, actor, old_content, new_content, timestamp_ms)
              VALUES (?1, 'delete', ?2, ?3, NULL, ?4)",
@@ -496,7 +498,9 @@ impl CocoMemoryStore {
         }
 
         let tokens: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
-        let mut scored: Vec<(i64, MemoryRecord)> = Vec::new();
+        let semantic_scores = self.semantic_scores_for_active(&q, &active, now_ms);
+        let mut lexical_hits: Vec<(i64, MemoryRecord)> = Vec::new();
+        let mut semantic_only: Vec<(f32, MemoryRecord)> = Vec::new();
 
         for rec in active {
             let id_l = rec.id.to_lowercase();
@@ -541,12 +545,37 @@ impl CocoMemoryStore {
                 }
             }
 
+            let cos = semantic_scores.get(&rec.id).copied().unwrap_or(0.0);
             if score > 0 {
+                if cos >= SEMANTIC_MIN_COSINE {
+                    score += (cos * 180.0).round() as i64;
+                }
                 if rec.pinned {
                     score += 50;
                 }
-                scored.push((score, rec));
+                lexical_hits.push((score, rec));
+            } else if cos >= SEMANTIC_MIN_COSINE {
+                semantic_only.push((cos, rec));
             }
+        }
+
+        // Keep only the top 5 pure-semantic candidates (matching front-office auto-recall cap)
+        // so unrelated queries never flood recall while larger corpora stay well covered.
+        semantic_only.sort_by(|(ca, a), (cb, b)| {
+            cb.partial_cmp(ca)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        semantic_only.truncate(5);
+
+        let mut scored = lexical_hits;
+        for (cos, rec) in semantic_only {
+            let mut score = ((cos - SEMANTIC_MIN_COSINE) * 400.0).round() as i64 + 60;
+            if rec.pinned {
+                score += 50;
+            }
+            scored.push((score, rec));
         }
 
         scored.sort_by(|(sa, a), (sb, b)| {
@@ -812,6 +841,15 @@ fn init_schema(conn: &Connection) -> Result<()> {
         CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
             memory_id UNINDEXED,
             body
+        );
+        CREATE TABLE IF NOT EXISTS memory_embeddings (
+            memory_id TEXT PRIMARY KEY,
+            model_id TEXT NOT NULL,
+            dim INTEGER NOT NULL,
+            vec_q8 BLOB NOT NULL,
+            scale REAL NOT NULL,
+            content_hash TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
         );",
     )?;
     // One-time backfill if FTS table is empty while active memories exist.
@@ -1030,6 +1068,195 @@ fn reject_secret_like_content(content: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Empirically calibrated on minishlab/blink-multilingual-64M (256-dim int8):
+// Chinese synonym pairs score ~0.23–0.39 while unrelated queries stay <= ~0.08.
+const SEMANTIC_MIN_COSINE: f32 = 0.18;
+#[cfg(feature = "recall")]
+const MAX_LAZY_MEMORY_EMBEDS_PER_SEARCH: usize = 128;
+
+#[cfg(any(feature = "recall", test))]
+fn embedding_text(id: &str, content: &str, tags: &str) -> String {
+    let tag_part = tags.replace(',', " ");
+    format!("{} {} {}", id.replace('.', " "), content, tag_part)
+        .trim()
+        .to_string()
+}
+
+#[cfg(any(feature = "recall", test))]
+fn embedding_content_hash(id: &str, content: &str, tags: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(id.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(content.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(tags.as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+impl CocoMemoryStore {
+    #[cfg(feature = "recall")]
+    fn sync_memory_embedding(&self, id: &str, content: &str, tags: &str, now_ms: i64) {
+        let cfg = crate::recall::embedder::RecallEmbeddingConfig::load();
+        if cfg.is_disabled() {
+            return;
+        }
+        let text = embedding_text(id, content, tags);
+        if text.is_empty() {
+            return;
+        }
+        let Ok(Some(vec)) =
+            crate::recall::embedder::LocalModel2VecProvider::embed_query_fast(&cfg, &text)
+        else {
+            return;
+        };
+        if vec.is_empty() {
+            return;
+        }
+        let (vec_q8, scale) = crate::recall::store::quantize_f32_to_q8(&vec);
+        let hash = embedding_content_hash(id, content, tags);
+        let _ = self.conn.execute(
+            "INSERT INTO memory_embeddings (memory_id, model_id, dim, vec_q8, scale, content_hash, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(memory_id) DO UPDATE SET
+               model_id = excluded.model_id,
+               dim = excluded.dim,
+               vec_q8 = excluded.vec_q8,
+               scale = excluded.scale,
+               content_hash = excluded.content_hash,
+               updated_at = excluded.updated_at",
+            params![
+                id,
+                cfg.model_id,
+                vec.len() as i64,
+                vec_q8,
+                scale as f64,
+                hash,
+                now_ms
+            ],
+        );
+    }
+
+    #[cfg(not(feature = "recall"))]
+    fn sync_memory_embedding(&self, _id: &str, _content: &str, _tags: &str, _now_ms: i64) {}
+
+    #[cfg(feature = "recall")]
+    fn semantic_scores_for_active(
+        &self,
+        query: &str,
+        active: &[MemoryRecord],
+        now_ms: i64,
+    ) -> std::collections::HashMap<String, f32> {
+        let mut scores = std::collections::HashMap::new();
+        if query.trim().is_empty() || active.is_empty() {
+            return scores;
+        }
+        let cfg = crate::recall::embedder::RecallEmbeddingConfig::load();
+        if cfg.is_disabled() {
+            return scores;
+        }
+
+        // Load existing cached embeddings gracefully (handles read-only legacy DBs without table).
+        let mut cached: std::collections::HashMap<String, (Vec<u8>, f32, String)> =
+            std::collections::HashMap::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT memory_id, vec_q8, scale, content_hash
+             FROM memory_embeddings
+             WHERE model_id = ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![cfg.model_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, f64>(2)? as f32,
+                    r.get::<_, String>(3)?,
+                ))
+            }) {
+                for (id, blob, scale, chash) in rows.flatten() {
+                    cached.insert(id, (blob, scale, chash));
+                }
+            }
+        }
+
+        // Backfill missing or stale embeddings (bounded per query; ignored on read-only DBs).
+        let mut missing: Vec<(&str, String, String)> = Vec::new();
+        for rec in active {
+            let tags_joined = rec.tags.join(",");
+            let chash = embedding_content_hash(&rec.id, &rec.content, &tags_joined);
+            let up_to_date = cached.get(&rec.id).is_some_and(|(_, _, h)| h == &chash);
+            if !up_to_date {
+                missing.push((
+                    rec.id.as_str(),
+                    embedding_text(&rec.id, &rec.content, &tags_joined),
+                    chash,
+                ));
+                if missing.len() >= MAX_LAZY_MEMORY_EMBEDS_PER_SEARCH {
+                    break;
+                }
+            }
+        }
+
+        let mut texts_to_embed: Vec<&str> = Vec::with_capacity(1 + missing.len());
+        texts_to_embed.push(query);
+        for (_, text, _) in &missing {
+            texts_to_embed.push(text.as_str());
+        }
+        let Ok(Some(mut vecs)) = crate::recall::embedder::LocalModel2VecProvider::embed_texts_fast(
+            &cfg,
+            &texts_to_embed,
+        ) else {
+            return scores;
+        };
+        if vecs.is_empty() {
+            return scores;
+        }
+        let q_vec = vecs.remove(0);
+        if q_vec.is_empty() {
+            return scores;
+        }
+
+        for ((id, _, chash), vec) in missing.into_iter().zip(vecs) {
+            if vec.is_empty() {
+                continue;
+            }
+            let (blob, scale) = crate::recall::store::quantize_f32_to_q8(&vec);
+            let _ = self.conn.execute(
+                "INSERT INTO memory_embeddings (memory_id, model_id, dim, vec_q8, scale, content_hash, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(memory_id) DO UPDATE SET
+                   model_id = excluded.model_id,
+                   dim = excluded.dim,
+                   vec_q8 = excluded.vec_q8,
+                   scale = excluded.scale,
+                   content_hash = excluded.content_hash,
+                   updated_at = excluded.updated_at",
+                params![id, cfg.model_id, vec.len() as i64, &blob, scale as f64, chash, now_ms],
+            );
+            cached.insert(id.to_string(), (blob, scale, chash));
+        }
+
+        for rec in active {
+            if let Some((blob, scale, _)) = cached.get(&rec.id) {
+                if blob.len() == q_vec.len() {
+                    let cos = crate::recall::store::dot_f32_q8(&q_vec, blob, *scale);
+                    scores.insert(rec.id.clone(), cos);
+                }
+            }
+        }
+        scores
+    }
+
+    #[cfg(not(feature = "recall"))]
+    fn semantic_scores_for_active(
+        &self,
+        _query: &str,
+        _active: &[MemoryRecord],
+        _now_ms: i64,
+    ) -> std::collections::HashMap<String, f32> {
+        std::collections::HashMap::new()
+    }
 }
 
 fn is_cjk(c: char) -> bool {
@@ -1336,5 +1563,127 @@ mod tests {
         assert_eq!(store2.list(&MemoryListFilter::default()).unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "recall")]
+    #[test]
+    fn hybrid_semantic_recall_surfaces_zero_overlap_chinese_synonyms() {
+        let cfg = crate::recall::embedder::RecallEmbeddingConfig::load();
+        if crate::recall::embedder::LocalModel2VecProvider::embed_query_fast(&cfg, "probe")
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return;
+        }
+        let dir = temp_dir("semantic-hybrid");
+        let mut store = CocoMemoryStore::open_in_dir(&dir).unwrap();
+        let now = now_unix_ms();
+        let seeds = [
+            (
+                "health.knee",
+                MemoryKind::Fact,
+                "右膝盖轻伤，近期跑步单次不超过 10 公里。",
+                vec!["health", "running"],
+            ),
+            (
+                "pref.drink",
+                MemoryKind::Preference,
+                "最近戒奶，平时改喝冰美式。",
+                vec!["coffee", "drink"],
+            ),
+            (
+                "fact.city",
+                MemoryKind::Fact,
+                "已搬到杭州西湖区常驻。",
+                vec!["location", "city"],
+            ),
+            (
+                "user.allergy",
+                MemoryKind::Profile,
+                "对花生严重过敏。",
+                vec!["health", "allergy"],
+            ),
+            (
+                "hist.rust",
+                MemoryKind::Note,
+                "Cargo workspace 启用 lld 链接器缩短编译时间。",
+                vec!["rust", "build"],
+            ),
+        ];
+        for (id, kind, content, tags) in seeds {
+            store
+                .upsert_at(
+                    MemoryUpsert {
+                        id: Some(id.to_string()),
+                        kind,
+                        pinned: Some(id == "user.allergy"),
+                        content: content.to_string(),
+                        tags: tags.into_iter().map(String::from).collect(),
+                        source: "test".into(),
+                        actor: "test".into(),
+                        expires_at: None,
+                        expected_revision: None,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        let active = store
+            .list_at(&MemoryListFilter::default(), now + 1000)
+            .unwrap();
+        for q in [
+            "明天去公园慢跑 15km 合适吗",
+            "下午犯困想点杯提神的饮品",
+            "周末附近适合散步",
+            "支付网关熔断临时负责人是谁",
+        ] {
+            let scores = store.semantic_scores_for_active(q, &active, now + 1000);
+            let mut ranked: Vec<_> = scores.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            eprintln!("SEMANTIC[{q}]: {ranked:?}");
+        }
+        let knee_hits = store
+            .search_at("明天去公园慢跑 15km 合适吗", None, 5, now + 1000)
+            .unwrap();
+        assert_eq!(
+            knee_hits.first().map(|r| r.id.as_str()),
+            Some("health.knee"),
+            "expected health.knee top hit, got {:?}",
+            knee_hits.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+
+        let drink_hits = store
+            .search_at("下午犯困想点杯提神的饮品", None, 5, now + 1000)
+            .unwrap();
+        assert_eq!(
+            drink_hits.first().map(|r| r.id.as_str()),
+            Some("pref.drink"),
+            "expected pref.drink top hit, got {:?}",
+            drink_hits.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+
+        let neg_hits = store
+            .search_at("支付网关熔断临时负责人是谁", None, 5, now + 1000)
+            .unwrap();
+        assert!(
+            neg_hits.is_empty(),
+            "expected no false positives for unrelated query, got {:?}",
+            neg_hits.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedding_helpers_are_deterministic_and_sensitive_to_changes() {
+        let t1 = embedding_text("health.knee", "右膝盖轻伤", "health,running");
+        assert!(t1.contains("health knee"));
+        assert!(t1.contains("running"));
+        let h1 = embedding_content_hash("health.knee", "右膝盖轻伤", "health,running");
+        let h2 = embedding_content_hash("health.knee", "右膝盖轻伤", "health,running");
+        let h3 = embedding_content_hash("health.knee", "左脚踝扭伤", "health,running");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
     }
 }

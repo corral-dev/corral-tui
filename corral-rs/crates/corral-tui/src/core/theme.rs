@@ -42,6 +42,10 @@ pub struct Palette {
     pub selection_bg: Color,
     pub chat_user_bg: Color,
     pub chat_user_fg: Color,
+    /// Coco assistant bubble surface and hairline outline (kept distinct from
+    /// the page canvas and from the right-aligned user bubble).
+    pub chat_assistant_bg: Color,
+    pub chat_assistant_border: Color,
     pub chat_code_bg: Color,
     pub chat_capsule_bg: Color,
     pub chat_capsule_active_bg: Color,
@@ -92,10 +96,12 @@ impl Palette {
             hud_stripe: Color::Rgb(35, 40, 48),   // #232830
             selection_bg: Color::Rgb(36, 59, 54), // #243B36 reserved strictly for selection/focus
             // Neutral elevated slate user card & recessed dark code surface
-            chat_user_bg: Color::Rgb(34, 41, 49),    // #222931
-            chat_user_fg: Color::Rgb(236, 240, 245), // #ECF0F5
-            chat_code_bg: Color::Rgb(20, 23, 27),    // #14171B
-            chat_capsule_bg: Color::Rgb(20, 23, 27), // #14171B
+            chat_user_bg: Color::Rgb(34, 41, 49),      // #222931
+            chat_user_fg: Color::Rgb(236, 240, 245),   // #ECF0F5
+            chat_assistant_bg: Color::Rgb(32, 37, 44), // #20252C elevated bubble on #191B1F canvas (distinct from inline-code `surface`)
+            chat_assistant_border: Color::Rgb(61, 69, 80), // #3D4550 hairline outline
+            chat_code_bg: Color::Rgb(20, 23, 27),      // #14171B
+            chat_capsule_bg: Color::Rgb(20, 23, 27),   // #14171B
             chat_capsule_active_bg: Color::Rgb(36, 59, 54), // #243B36
             time_tiers: [
                 Color::Rgb(180, 188, 199), // fresh (#B4BCC7)
@@ -142,6 +148,8 @@ impl Palette {
             selection_bg: Color::Rgb(207, 231, 220), // #CFE7DC
             chat_user_bg: Color::Rgb(229, 236, 241), // #E5ECF1 neutral elevated user card
             chat_user_fg: Color::Rgb(26, 33, 41),    // #1A2129
+            chat_assistant_bg: Color::Rgb(255, 255, 255), // #FFFFFF crisp card on #F8F9FA canvas
+            chat_assistant_border: Color::Rgb(212, 218, 226), // #D4DAE2 hairline outline
             chat_code_bg: Color::Rgb(240, 242, 245), // #F0F2F5
             chat_capsule_bg: Color::Rgb(240, 242, 245), // #F0F2F5
             chat_capsule_active_bg: Color::Rgb(207, 231, 220), // #CFE7DC

@@ -93,6 +93,24 @@ def run_lint(env: dict[str, str]) -> list[str]:
             CORRAL_RS,
         ),
     ]
+    try:
+        installed = subprocess.run(
+            ["rustup", "target", "list", "--installed"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if installed.returncode == 0 and "x86_64-pc-windows-gnu" in installed.stdout.splitlines():
+            steps.append(
+                (
+                    "corral-rs: cargo check --target x86_64-pc-windows-gnu -p corral-tui",
+                    ["cargo", "check", "--target", "x86_64-pc-windows-gnu", "-p", "corral-tui"],
+                    CORRAL_RS,
+                )
+            )
+    except (FileNotFoundError, subprocess.SubprocessError):
+        pass
     for label, argv, cwd in steps:
         rc, _ = _run_step(label, argv, cwd=cwd, env=env)
         if rc != 0:

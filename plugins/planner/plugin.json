@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "planner",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Upfront ATDD/TDD & critical-path DAG planner with context-isolated execution.",
   "core_api": ">=1.0,<2.0",
   "runtime": "executable",

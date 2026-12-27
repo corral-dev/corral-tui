@@ -100,6 +100,9 @@ pub fn resolve_tmux_bin() -> &'static str {
 }
 
 pub fn config_dir() -> PathBuf {
+    if let Some(dir) = corral_env("CONFIG_DIR") {
+        return PathBuf::from(dir);
+    }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
             return PathBuf::from(xdg).join("corral");
@@ -281,7 +284,10 @@ pub fn socket_for_session_name(tmux_name: &str) -> String {
     if let Some(explicit) = corral_env("TMUX_SOCKET") {
         return explicit;
     }
-    if tmux_name.starts_with("corral-") || tmux_name.starts_with("corralsh-") {
+    if tmux_name.starts_with("corral-")
+        || tmux_name.starts_with("corralsh-")
+        || tmux_name.starts_with("seshctl-")
+    {
         KEEPALIVE_SOCKET.to_string()
     } else if tmux_name.starts_with("pickup-") || tmux_name.starts_with("sc-") {
         LEGACY_KEEPALIVE_SOCKET.to_string()
@@ -351,6 +357,10 @@ mod tests {
             KEEPALIVE_SOCKET
         );
         assert_eq!(
+            socket_for_session_name("seshctl-corral-pi-fc0a3356"),
+            KEEPALIVE_SOCKET
+        );
+        assert_eq!(
             socket_for_session_name("pickup-codex-aabbccdd"),
             LEGACY_KEEPALIVE_SOCKET
         );
@@ -358,5 +368,27 @@ mod tests {
             socket_for_session_name("sc-pi-aabbccdd"),
             LEGACY_KEEPALIVE_SOCKET
         );
+    }
+
+    #[test]
+    fn config_dir_prefers_corral_config_dir_over_xdg() {
+        let prev_corral = std::env::var_os("CORRAL_CONFIG_DIR");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+
+        std::env::set_var("XDG_CONFIG_HOME", "/tmp/fake-xdg-config");
+        std::env::set_var("CORRAL_CONFIG_DIR", "/tmp/fake-corral-config");
+        assert_eq!(config_dir(), PathBuf::from("/tmp/fake-corral-config"));
+
+        std::env::set_var("CORRAL_CONFIG_DIR", "  ");
+        assert_eq!(config_dir(), PathBuf::from("/tmp/fake-xdg-config/corral"));
+
+        match prev_corral {
+            Some(v) => std::env::set_var("CORRAL_CONFIG_DIR", v),
+            None => std::env::remove_var("CORRAL_CONFIG_DIR"),
+        }
+        match prev_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
     }
 }

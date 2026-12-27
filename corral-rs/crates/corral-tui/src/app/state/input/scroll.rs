@@ -15,7 +15,26 @@ impl AppState {
                 return true;
             }
             if let Modal::NewSession(ns) = modal {
-                if ns.custom_dir_mode {
+                if let Some(ref mut form) = ns.custom_runtime_form {
+                    if form.step == crate::app::modal::CustomRuntimeStep::PickModel {
+                        if let Some(col) = self
+                            .hits
+                            .model_picker_columns
+                            .iter()
+                            .position(|&r| hit(r, x, y))
+                        {
+                            if col == 0 {
+                                form.model_column = 0;
+                            } else {
+                                let filtered =
+                                    filtered_model_indices(&form.models, &form.model_filter);
+                                if !form.effort_choices_for_current(&filtered).is_empty() {
+                                    form.model_column = 1;
+                                }
+                            }
+                        }
+                    }
+                } else if ns.custom_dir_mode {
                     if let Some(tree) = ns.dir_tree.as_mut() {
                         tree.focus_in_tree = true;
                     }

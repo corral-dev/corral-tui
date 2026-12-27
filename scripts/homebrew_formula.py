@@ -162,7 +162,11 @@ def build_formula(version: str, slots: dict[str, tuple[str, str, bool]], repo: s
     ]
     if has_source_fallback:
         install_lines += [
-            '    if File.exist?("corral") && !File.symlink?("corral") && File.exist?("corral-tui-rs")',
+            '    if OS.mac? && File.directory?("CorralHost.app") && File.exist?("corral-tui-rs")',
+            '      libexec.install "CorralHost.app"',
+            '      bin.install_symlink libexec/"CorralHost.app/Contents/MacOS/corral" => "corral"',
+            '      bin.install "corral-tui-rs"',
+            '    elsif File.exist?("corral") && !File.symlink?("corral") && File.exist?("corral-tui-rs")',
             '      bin.install "corral"',
             '      bin.install "corral-tui-rs"',
             '    elsif File.exist?("corral-rs") && File.exist?("corral-tui-rs")',
@@ -178,7 +182,10 @@ def build_formula(version: str, slots: dict[str, tuple[str, str, bool]], repo: s
         ]
     else:
         install_lines += [
-            '    if File.exist?("corral") && !File.symlink?("corral")',
+            '    if OS.mac? && File.directory?("CorralHost.app")',
+            '      libexec.install "CorralHost.app"',
+            '      bin.install_symlink libexec/"CorralHost.app/Contents/MacOS/corral" => "corral"',
+            '    elsif File.exist?("corral") && !File.symlink?("corral")',
             '      bin.install "corral"',
             "    else",
             '      bin.install "corral-rs" => "corral"',
@@ -189,9 +196,15 @@ def build_formula(version: str, slots: dict[str, tuple[str, str, bool]], repo: s
         ]
     install_lines += [
         "    if OS.mac?",
-        '      system "/usr/bin/codesign", "--verify", "--strict",',
-        '        "-R=identifier \\"com.caozc.corral.cli\\" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",',
-        '        (bin/"corral").to_s',
+        '      if (libexec/"CorralHost.app").directory?',
+        '        system "/usr/bin/codesign", "--verify", "--deep", "--strict",',
+        '          "-R=identifier \\"com.caozc.corral.host\\" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",',
+        '          (libexec/"CorralHost.app").to_s',
+        "      else",
+        '        system "/usr/bin/codesign", "--verify", "--strict",',
+        '          "-R=identifier \\"com.caozc.corral.cli\\" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",',
+        '          (bin/"corral").to_s',
+        "      end",
         "    end",
     ]
     install_lines.append("  end")

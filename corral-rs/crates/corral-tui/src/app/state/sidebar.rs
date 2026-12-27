@@ -126,6 +126,128 @@ impl AppState {
         self.rebuild_rows(keep_key);
     }
 
+    /// Returns true when background structural sidebar rebuilds must defer
+    /// because the pointer is hovering over the populated list viewport.
+    pub fn should_freeze_sidebar(&self) -> bool {
+        self.hovering_sidebar
+            && self.sidebar_visible
+            && self.modals.is_empty()
+            && !self.update_panel_visible
+            && !self.rows.is_empty()
+    }
+
+    /// Defers background structural sidebar rebuilds while the pointer hovers
+    /// inside the sidebar list so rows never shift under the user's cursor.
+    /// In-place session metadata (`self.data.sessions`) remains live and renders
+    /// fresh on each frame; deferred structural mutations flush on pointer exit
+    /// or immediately on any explicit user action.
+    pub fn rebuild_rows_background(&mut self, keep_key: Option<&str>, without_animation: bool) {
+        if self.should_freeze_sidebar() {
+            self.sidebar_rebuild_deferred = true;
+            if let Some(k) = keep_key {
+                self.sidebar_deferred_keep_key = Some(k.to_string());
+            }
+            return;
+        }
+        if without_animation {
+            self.rebuild_rows_without_animation(keep_key);
+        } else {
+            self.rebuild_rows(keep_key);
+        }
+    }
+
+    /// Substitutes a provisional key with its canonical key inside the currently
+    /// frozen `self.rows` slots so a migrated session never turns blank while
+    /// the pointer hovers over the sidebar.
+    pub(crate) fn migrate_frozen_row_key(&mut self, old_k: &str, new_k: &str) {
+        if old_k == new_k {
+            return;
+        }
+        if self.sidebar_deferred_keep_key.as_deref() == Some(old_k) {
+            self.sidebar_deferred_keep_key = Some(new_k.to_string());
+        }
+        for row in &mut self.rows {
+            match row {
+                SidebarRow::SessionCard { session_key, .. } => {
+                    if session_key == old_k {
+                        *session_key = new_k.to_string();
+                    }
+                }
+                SidebarRow::GroupCard { member_keys, .. } => {
+                    for k in member_keys.iter_mut() {
+                        if k == old_k {
+                            *k = new_k.to_string();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Updates pointer-hover state over the sidebar container and flushes any
+    /// deferred background structural rebuild when the pointer exits.
+    pub fn set_hovering_sidebar(&mut self, hovering: bool) -> bool {
+        if hovering == self.hovering_sidebar {
+            return false;
+        }
+        self.hovering_sidebar = hovering;
+        if !hovering && self.sidebar_rebuild_deferred {
+            self.sidebar_rebuild_deferred = false;
+            let keep = self.sidebar_deferred_keep_key.take();
+            let deferred_scroll = self.sidebar_deferred_scroll_to_selected;
+            self.sidebar_deferred_scroll_to_selected = false;
+            self.rebuild_rows(keep.as_deref());
+            if deferred_scroll {
+                self.scroll_to_selected = true;
+            }
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Updates pointer-hover state over `Modal::Search` result items and flushes
+    /// any deferred disk-search re-sorting when the pointer exits.
+    pub fn set_hovering_search_results(&mut self, hovering: bool) -> bool {
+        if hovering == self.hovering_search_results {
+            return false;
+        }
+        self.hovering_search_results = hovering;
+        if !hovering {
+            return self.flush_deferred_search_results();
+        }
+        false
+    }
+
+    pub(crate) fn flush_deferred_search_results(&mut self) -> bool {
+        let Some(deferred) = self.deferred_search_results.take() else {
+            return false;
+        };
+        if let Some(Modal::Search {
+            query,
+            hits,
+            cursor,
+            searching_disk,
+            total_matched,
+            index_progress,
+        }) = self.modals.last_mut()
+        {
+            if query.trim() == deferred.query.trim() {
+                *hits = deferred.hits;
+                *total_matched = deferred.total_matched;
+                *index_progress = deferred.index_progress;
+                if *cursor >= hits.len() {
+                    *cursor = 0;
+                }
+                *searching_disk = false;
+                self.dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn installed_runtime_ids(&self) -> impl Iterator<Item = &'static str> + '_ {
         corral_core::control::installed_runtime_ids(&self.installed_runtimes)
     }
@@ -426,6 +548,9 @@ impl AppState {
     }
 
     pub fn rebuild_rows(&mut self, keep_key: Option<&str>) {
+        self.sidebar_rebuild_deferred = false;
+        self.sidebar_deferred_keep_key = None;
+        self.sidebar_deferred_scroll_to_selected = false;
         let suppress_anim = self.suppress_sidebar_animation_next;
         self.suppress_sidebar_animation_next = false;
         let prev_key = keep_key

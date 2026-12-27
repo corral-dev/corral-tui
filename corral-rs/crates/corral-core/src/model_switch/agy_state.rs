@@ -20,7 +20,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
@@ -299,7 +299,50 @@ fn log_mentions_uuid(path: &Path, tail: &str, uuid: &str) -> bool {
     String::from_utf8_lossy(&head).contains(uuid)
 }
 
-fn live_log_selection_in(dir: &Path, id: &str) -> Option<(String, Option<String>)> {
+fn file_mtime_unix_secs(path: &Path) -> Option<f64> {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+}
+
+/// Detaches any pre-respawn canonical `<uuid>.log` before launching a replacement
+/// `agy` process so a dying child `language_server` holding the old fd cannot bump
+/// the new log's mtime with stale pre-switch model lines. Provisional 8-char logs
+/// are left untouched because they carry the ident->UUID mapping.
+pub(super) fn reset_live_log_before_respawn(id: &str) {
+    if !identity::is_uuid_like(id) {
+        return;
+    }
+    if let Some(p) = log_path_in(&logs_dir(), id) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+fn live_log_is_booting_in(dir: &Path, id: &str) -> bool {
+    let Some(p) = log_path_in(dir, id) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&p) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(elapsed) = modified.elapsed() else {
+        return false;
+    };
+    if elapsed.as_secs() > 30 {
+        return false;
+    }
+    read_tail(&p).is_none_or(|tail| parse_log_selection(&tail).is_none())
+}
+
+fn live_log_selection_with_mtime_in(
+    dir: &Path,
+    id: &str,
+) -> Option<(String, Option<String>, Option<f64>)> {
     let mut candidates = Vec::with_capacity(2);
     if let Some(p) = log_path_in(dir, id) {
         candidates.push(p);
@@ -321,8 +364,8 @@ fn live_log_selection_in(dir: &Path, id: &str) -> Option<(String, Option<String>
     });
     for p in &candidates {
         if let Some(tail) = read_tail(p) {
-            if let Some(sel) = parse_log_selection(&tail) {
-                return Some(sel);
+            if let Some((m, e)) = parse_log_selection(&tail) {
+                return Some((m, e, file_mtime_unix_secs(p)));
             }
         }
     }
@@ -350,8 +393,8 @@ fn live_log_selection_in(dir: &Path, id: &str) -> Option<(String, Option<String>
             for (_, p) in recent.into_iter().take(LOG_SCAN_MAX_FILES) {
                 if let Some(tail) = read_tail(&p) {
                     if log_mentions_uuid(&p, &tail, id) {
-                        if let Some(sel) = parse_log_selection(&tail) {
-                            return Some(sel);
+                        if let Some((m, e)) = parse_log_selection(&tail) {
+                            return Some((m, e, file_mtime_unix_secs(&p)));
                         }
                     }
                 }
@@ -359,6 +402,11 @@ fn live_log_selection_in(dir: &Path, id: &str) -> Option<(String, Option<String>
         }
     }
     None
+}
+
+#[cfg(test)]
+fn live_log_selection_in(dir: &Path, id: &str) -> Option<(String, Option<String>)> {
+    live_log_selection_with_mtime_in(dir, id).map(|(m, e, _)| (m, e))
 }
 
 // ---------------------------------------------------------------------------
@@ -503,11 +551,12 @@ fn resolve_conversation_uuid<'a>(id: &'a str, history_path: &'a str) -> Option<&
     None
 }
 
-fn db_selection_in(
+fn db_selection_with_mtime_in(
     agy_home: &Path,
     id: &str,
     history_path: &str,
-) -> Option<(String, Option<String>)> {
+    ignore_wal_mtime: bool,
+) -> Option<(String, Option<String>, Option<f64>)> {
     let uuid = resolve_conversation_uuid(id, history_path)?;
     let db_path = agy_home.join("conversations").join(format!("{uuid}.db"));
     if !db_path.is_file() {
@@ -528,16 +577,39 @@ fn db_selection_in(
         .optional()
         .ok()
         .flatten();
-    blob.as_deref().and_then(parse_executor_metadata_blob)
+    let (m, e) = blob.as_deref().and_then(parse_executor_metadata_blob)?;
+    let mut mtime = file_mtime_unix_secs(&db_path);
+    if !ignore_wal_mtime {
+        let wal_path = agy_home
+            .join("conversations")
+            .join(format!("{uuid}.db-wal"));
+        if fs::metadata(&wal_path).is_ok_and(|meta| meta.len() > 0) {
+            if let Some(wal_mt) = file_mtime_unix_secs(&wal_path) {
+                mtime = Some(mtime.map_or(wal_mt, |db_mt| db_mt.max(wal_mt)));
+            }
+        }
+    }
+    Some((m, e, mtime))
 }
 
-/// Resolves Antigravity's session-scoped model: live CLI log first, then conversation DB.
-pub(super) fn selection(id: &str, history_path: &str) -> Option<(String, Option<String>)> {
-    if let Some(sel) = live_log_selection_in(&logs_dir(), id) {
+/// Resolves Antigravity's session-scoped model with evidence mtime:
+/// live CLI log first, then conversation DB.
+pub(super) fn selection_with_mtime(
+    id: &str,
+    history_path: &str,
+) -> Option<(String, Option<String>, Option<f64>)> {
+    let dir = logs_dir();
+    if let Some(sel) = live_log_selection_with_mtime_in(&dir, id) {
         return Some(sel);
     }
     let agy_home = home_dir().join(".gemini").join("antigravity-cli");
-    db_selection_in(&agy_home, id, history_path)
+    let booting = live_log_is_booting_in(&dir, id);
+    db_selection_with_mtime_in(&agy_home, id, history_path, booting)
+}
+
+#[allow(dead_code)]
+pub(super) fn selection(id: &str, history_path: &str) -> Option<(String, Option<String>)> {
+    selection_with_mtime(id, history_path).map(|(m, e, _)| (m, e))
 }
 
 #[cfg(test)]

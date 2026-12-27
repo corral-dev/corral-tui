@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod context;
 pub mod scheduler;
 pub mod schema;
 pub mod store;
@@ -37,6 +38,7 @@ mod tests {
                     session_mode: None,
                     session_slot: None,
                     reset_session: false,
+                    review_gate: false,
                 },
                 PlanNode {
                     id: "ui".into(),
@@ -55,6 +57,7 @@ mod tests {
                     session_mode: None,
                     session_slot: None,
                     reset_session: false,
+                    review_gate: false,
                 },
                 PlanNode {
                     id: "audit".into(),
@@ -73,6 +76,7 @@ mod tests {
                     session_mode: None,
                     session_slot: None,
                     reset_session: false,
+                    review_gate: false,
                 },
             ],
             edges: vec![
@@ -273,6 +277,7 @@ mod tests {
                     session_mode: None,
                     session_slot: None,
                     reset_session: false,
+                    review_gate: false,
                 },
                 PlanNode {
                     id: "b".into(),
@@ -291,6 +296,7 @@ mod tests {
                     session_mode: None,
                     session_slot: None,
                     reset_session: false,
+                    review_gate: false,
                 },
             ],
             edges: vec![],
@@ -356,6 +362,7 @@ mod tests {
                 session_mode: None,
                 session_slot: None,
                 reset_session: false,
+                review_gate: false,
             }],
             edges: vec![],
         };
@@ -449,6 +456,7 @@ mod tests {
             session_mode: mode,
             session_slot: slot.map(str::to_string),
             reset_session: reset,
+            review_gate: false,
         };
         let g = PlanGraph {
             plan_id: "plan-slot".into(),
@@ -575,6 +583,7 @@ mod tests {
             session_mode: Some(crate::schema::SessionMode::Slot),
             session_slot: Some("shared".into()),
             reset_session: false,
+            review_gate: false,
         };
         let g = PlanGraph {
             plan_id: "plan-serial".into(),
@@ -643,6 +652,7 @@ mod tests {
             session_mode: Some(crate::schema::SessionMode::Fresh),
             session_slot: None,
             reset_session: false,
+            review_gate: false,
         };
         let g = PlanGraph {
             plan_id: "plan-conflict".into(),
@@ -710,6 +720,7 @@ mod tests {
                     session_mode: Some(crate::schema::SessionMode::Slot),
                     session_slot: Some("dev-slot".into()),
                     reset_session: false,
+                    review_gate: false,
                 },
                 PlanNode {
                     id: "review".into(),
@@ -725,6 +736,7 @@ mod tests {
                     session_mode: None,
                     session_slot: None,
                     reset_session: false,
+                    review_gate: false,
                 },
                 PlanNode {
                     id: "ship".into(),
@@ -743,6 +755,7 @@ mod tests {
                     session_mode: None,
                     session_slot: None,
                     reset_session: false,
+                    review_gate: false,
                 },
             ],
             edges: vec![
@@ -837,5 +850,561 @@ mod tests {
         store
             .release_plan_run("plan-demo-1", RunStatus::Completed)
             .unwrap();
+    }
+
+    #[test]
+    fn emits_milestone_events_for_gate_waiting_and_plan_completion() {
+        let root = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let store = PlanStore::open(root.path().to_path_buf()).unwrap();
+        let g = PlanGraph {
+            plan_id: "plan-events-1".into(),
+            title: "Event Emit Test".into(),
+            repo_path: repo.path().to_str().unwrap().into(),
+            initiator_session_ref: Some("antigravity:init-ev".into()),
+            nodes: vec![
+                PlanNode {
+                    id: "build".into(),
+                    title: "Build".into(),
+                    kind: NodeKind::Shell,
+                    role: "builder".into(),
+                    goal: "true".into(),
+                    inputs: vec![],
+                    outputs: vec![],
+                    acceptance: NodeAcceptance {
+                        commands: vec!["true".into()],
+                        case_ids: vec![],
+                    },
+                    skills: vec![],
+                    target: None,
+                    session_mode: None,
+                    session_slot: None,
+                    reset_session: false,
+                    review_gate: false,
+                },
+                PlanNode {
+                    id: "review-gate".into(),
+                    title: "Human Review".into(),
+                    kind: NodeKind::Gate,
+                    role: "reviewer".into(),
+                    goal: "Review build".into(),
+                    inputs: vec![],
+                    outputs: vec![],
+                    acceptance: NodeAcceptance::default(),
+                    skills: vec![],
+                    target: None,
+                    session_mode: None,
+                    session_slot: None,
+                    reset_session: false,
+                    review_gate: false,
+                },
+            ],
+            edges: vec![PlanEdge {
+                from: "build".into(),
+                to: "review-gate".into(),
+                kind: EdgeKind::DependsOn,
+                max_retries: None,
+            }],
+        };
+        store.save_plan(&g, None, None).unwrap();
+
+        let o1 = run_plan_sync(
+            &store,
+            "plan-events-1",
+            &RunOptions {
+                inject_recall_pitfalls: false,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(o1.waiting_gate_nodes, vec!["review-gate".to_string()]);
+        let db_path = root.path().join("state.sqlite3");
+        let events1 = PlanStore::list_recent_events_readonly_from(&db_path, 0.0);
+        assert_eq!(events1.len(), 1);
+        assert_eq!(events1[0].kind, "waiting");
+        assert_eq!(
+            events1[0].initiator_session_ref.as_deref(),
+            Some("antigravity:init-ev")
+        );
+
+        store
+            .approve_gate("plan-events-1", "review-gate", Some("LGTM"))
+            .unwrap();
+        let o2 = run_plan_sync(
+            &store,
+            "plan-events-1",
+            &RunOptions {
+                inject_recall_pitfalls: false,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(o2.status, RunStatus::Completed);
+        let events2 = PlanStore::list_recent_events_readonly_from(&db_path, 0.0);
+        assert_eq!(events2.len(), 2);
+        assert_eq!(events2[1].kind, "completed");
+        assert!(events2[1].body.contains("2/2 nodes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_node_forwards_effort_and_curated_skill_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let skill_dir = repo
+            .path()
+            .join(".agents")
+            .join("skills")
+            .join("audit-demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: audit-demo\ndescription: Verify diffs carefully.\n---\n",
+        )
+        .unwrap();
+
+        let log_path = root.path().join("args.log");
+        let mock_bin = root.path().join("mock-corral.sh");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{log}"
+case "$1:$2" in
+  run:create)
+    echo '{{"ok":true,"data":{{"run":{{"run_id":"run-eff","session_ref":"claude:eff-1"}}}}}}'
+    ;;
+  run:wait)
+    echo '{{"ok":true,"data":{{"run":{{"run_id":"run-eff","session_ref":"claude:eff-1","execution":"completed"}}}}}}'
+    ;;
+  *)
+    echo '{{"ok":true}}'
+    ;;
+esac
+"#,
+            log = log_path.display()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = PlanStore::open(root.path().to_path_buf()).unwrap();
+        let g = PlanGraph {
+            plan_id: "plan-eff".into(),
+            title: "Effort & Skill Test".into(),
+            repo_path: repo.path().to_str().unwrap().into(),
+            initiator_session_ref: None,
+            nodes: vec![PlanNode {
+                id: "n1".into(),
+                title: "Implement".into(),
+                kind: NodeKind::Agent,
+                role: "architect".into(),
+                goal: "Write code".into(),
+                inputs: vec![],
+                outputs: vec![],
+                acceptance: NodeAcceptance::default(),
+                skills: vec!["audit-demo".into()],
+                target: Some(crate::schema::NodeTarget {
+                    runtime: Some("claude".into()),
+                    model: Some("claude-sonnet-4-6".into()),
+                    effort: Some("high".into()),
+                    capability_hint: None,
+                }),
+                session_mode: None,
+                session_slot: None,
+                reset_session: false,
+                review_gate: false,
+            }],
+            edges: vec![],
+        };
+        store.save_plan(&g, None, None).unwrap();
+
+        let out = run_plan_sync(
+            &store,
+            "plan-eff",
+            &RunOptions {
+                corral_bin: Some(mock_bin.to_string_lossy().into_owned()),
+                use_worktree: false,
+                inject_recall_pitfalls: false,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.status, RunStatus::Completed);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            logged.contains("--effort high"),
+            "missing --effort: {logged}"
+        );
+        assert!(
+            logged.contains("Curated Skill Bindings"),
+            "missing curated skill section: {logged}"
+        );
+        assert!(
+            logged.contains("Verify diffs carefully."),
+            "missing parsed skill description: {logged}"
+        );
+    }
+
+    #[test]
+    fn sync_from_main_pulls_sibling_commits_into_reused_slot_worktree() {
+        let repo = tempdir().unwrap();
+        let wts = tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = crate::worktree::git_cmd(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.path().join("README.md"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let wt_a = crate::worktree::create_worktree_for_key(
+            repo.path(),
+            wts.path(),
+            "plan-sync",
+            "slot-a",
+        )
+        .unwrap();
+        let wt_b = crate::worktree::create_worktree_for_key(
+            repo.path(),
+            wts.path(),
+            "plan-sync",
+            "slot-b",
+        )
+        .unwrap();
+
+        std::fs::write(wt_a.worktree_path.join("a.txt"), "from slot a\n").unwrap();
+        std::fs::write(wt_b.worktree_path.join("b.txt"), "from slot b\n").unwrap();
+
+        // Sibling slot B merges into main first.
+        crate::worktree::merge_and_cleanup(&wt_b).unwrap();
+        assert!(repo.path().join("b.txt").is_file());
+        assert!(!wt_a.worktree_path.join("b.txt").is_file());
+
+        // Reused slot A syncs from main and sees both a.txt and b.txt.
+        let outcome = crate::worktree::sync_from_main(&wt_a).unwrap();
+        assert_eq!(outcome, crate::worktree::MergeOutcome::Merged);
+        assert!(wt_a.worktree_path.join("a.txt").is_file());
+        assert!(wt_a.worktree_path.join("b.txt").is_file());
+
+        crate::worktree::merge_and_cleanup(&wt_a).unwrap();
+        assert!(repo.path().join("a.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slot_submit_completes_dry_run_to_if_version_handshake() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let log_path = root.path().join("handshake.log");
+        let mock = root.path().join("mock-corral.sh");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> "{log}"
+if [ "$1" = "run" ] && [ "$2" = "submit" ]; then
+  case "$*" in
+    *--dry-run*)
+      echo '{{"ok":true,"data":{{"dry_run":true,"target":{{"version":"updated:123.456"}}}}}}'
+      exit 0
+      ;;
+    *"--if-version updated:123.456"*)
+      echo '{{"ok":true,"data":{{"run":{{"run_id":"run_h1","session_ref":"ses_abc123","execution":"running"}}}}}}'
+      exit 0
+      ;;
+    *)
+      echo '{{"ok":false,"error":{{"code":"usage_error","message":"missing --if-version"}}}}'
+      exit 2
+      ;;
+  esac
+fi
+if [ "$1" = "run" ] && [ "$2" = "wait" ]; then
+  echo '{{"ok":true,"data":{{"run":{{"run_id":"$3","session_ref":"ses_abc123","execution":"completed"}}}}}}'
+  exit 0
+fi
+echo '{{"ok":true}}'
+"#,
+            log = log_path.display()
+        );
+        std::fs::write(&mock, script).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = PlanStore::open(root.path().to_path_buf()).unwrap();
+        let g = PlanGraph {
+            plan_id: "plan-hs".into(),
+            title: "Handshake".into(),
+            repo_path: repo.path().to_str().unwrap().into(),
+            initiator_session_ref: None,
+            nodes: vec![PlanNode {
+                id: "n2".into(),
+                title: "Reuse".into(),
+                kind: NodeKind::Agent,
+                role: "dev".into(),
+                goal: "continue".into(),
+                inputs: vec![],
+                outputs: vec![],
+                acceptance: NodeAcceptance::default(),
+                skills: vec![],
+                target: None,
+                session_mode: Some(crate::schema::SessionMode::Slot),
+                session_slot: Some("dev-slot".into()),
+                reset_session: false,
+                review_gate: false,
+            }],
+            edges: vec![],
+        };
+        store.save_plan(&g, None, None).unwrap();
+        store
+            .upsert_plan_session(
+                "plan-hs",
+                "dev-slot",
+                crate::store::PlanSessionPatch {
+                    session_ref: Some(Some("ses_abc123")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let out = run_plan_sync(
+            &store,
+            "plan-hs",
+            &RunOptions {
+                corral_bin: Some(mock.to_string_lossy().into_owned()),
+                use_worktree: false,
+                inject_recall_pitfalls: false,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.status, RunStatus::Completed);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            logged.contains("--dry-run"),
+            "expected dry-run probe: {logged}"
+        );
+        assert!(
+            logged.contains("--if-version updated:123.456"),
+            "expected --if-version handshake: {logged}"
+        );
+        assert!(
+            logged.contains("--from-agent none"),
+            "expected --from-agent none: {logged}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_gate_pauses_wakes_orchestrator_and_iterates_in_place_on_same_slot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let log_path = root.path().join("review.log");
+        let counter_path = root.path().join("cnt.txt");
+        let plan_dir = root.path().join("plan-rev");
+        let mock = root.path().join("mock-corral.sh");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> "{log}"
+if [ "$1" = "run" ] && [ "$2" = "create" ]; then
+  c=$(cat "{cnt}" 2>/dev/null || echo 0)
+  c=$((c+1))
+  echo "$c" > "{cnt}"
+  mkdir -p "{pdir}/nodes/arch"
+  printf '# Architecture v%s\n\n| Layer | Choice |\n|---|---|\n| DB | SQLite WAL |\n' "$c" > "{pdir}/nodes/arch/deliverable.md"
+  echo '{{"ok":true,"data":{{"run":{{"run_id":"run_r1","session_ref":"ses_arch1","execution":"running"}}}}}}'
+  exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "submit" ]; then
+  case "$*" in
+    *--dry-run*)
+      echo '{{"ok":true,"data":{{"dry_run":true,"target":{{"version":"updated:1.0"}}}}}}'
+      exit 0
+      ;;
+    *)
+      c=$(cat "{cnt}" 2>/dev/null || echo 0)
+      c=$((c+1))
+      echo "$c" > "{cnt}"
+      mkdir -p "{pdir}/nodes/arch"
+      printf '# Architecture v%s (revised)\n\nSwitched to Postgres partitioning.\n' "$c" > "{pdir}/nodes/arch/deliverable.md"
+      echo '{{"ok":true,"data":{{"run":{{"run_id":"run_r2","session_ref":"ses_arch1","execution":"running"}}}}}}'
+      exit 0
+      ;;
+  esac
+fi
+if [ "$1" = "run" ] && [ "$2" = "wait" ]; then
+  echo '{{"ok":true,"data":{{"run":{{"run_id":"$3","session_ref":"ses_arch1","execution":"completed"}}}}}}'
+  exit 0
+fi
+echo '{{"ok":true}}'
+"#,
+            log = log_path.display(),
+            cnt = counter_path.display(),
+            pdir = plan_dir.display(),
+        );
+        std::fs::write(&mock, script).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = PlanStore::open(root.path().to_path_buf()).unwrap();
+        let slug = PlanStore::project_slug(repo.path().to_str().unwrap());
+        let actual_plan_dir = store.plan_dir(&slug, "plan-rev");
+        // Symlink helper dir so mock writes into actual_plan_dir/nodes/arch
+        std::fs::create_dir_all(&actual_plan_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&actual_plan_dir, &plan_dir).unwrap();
+
+        let g = PlanGraph {
+            plan_id: "plan-rev".into(),
+            title: "Review Gate Test".into(),
+            repo_path: repo.path().to_str().unwrap().into(),
+            initiator_session_ref: Some("antigravity:orch1".into()),
+            nodes: vec![
+                PlanNode {
+                    id: "arch".into(),
+                    title: "System Architecture".into(),
+                    kind: NodeKind::Agent,
+                    role: "architect".into(),
+                    goal: "Design architecture".into(),
+                    inputs: vec![],
+                    outputs: vec![],
+                    acceptance: NodeAcceptance::default(),
+                    skills: vec![],
+                    target: None,
+                    session_mode: Some(crate::schema::SessionMode::Slot),
+                    session_slot: Some("arch-slot".into()),
+                    reset_session: false,
+                    review_gate: true,
+                },
+                PlanNode {
+                    id: "impl".into(),
+                    title: "Implement".into(),
+                    kind: NodeKind::Shell,
+                    role: "dev".into(),
+                    goal: "true".into(),
+                    inputs: vec![],
+                    outputs: vec![],
+                    acceptance: NodeAcceptance {
+                        commands: vec!["true".into()],
+                        case_ids: vec![],
+                    },
+                    skills: vec![],
+                    target: None,
+                    session_mode: None,
+                    session_slot: None,
+                    reset_session: false,
+                    review_gate: false,
+                },
+            ],
+            edges: vec![PlanEdge {
+                from: "arch".into(),
+                to: "impl".into(),
+                kind: EdgeKind::DependsOn,
+                max_retries: None,
+            }],
+        };
+        store.save_plan(&g, None, None).unwrap();
+
+        let opts = RunOptions {
+            corral_bin: Some(mock.to_string_lossy().into_owned()),
+            use_worktree: false,
+            inject_recall_pitfalls: false,
+            ..RunOptions::default()
+        };
+
+        // 1. First run pauses at arch review_gate (`awaiting_review`), wakes orchestrator with deliverable
+        let o1 = run_plan_sync(&store, "plan-rev", &opts).unwrap();
+        assert_eq!(o1.status, RunStatus::Blocked);
+        assert_eq!(o1.waiting_gate_nodes, vec!["arch".to_string()]);
+        let runs1 = store.load_node_runs("plan-rev").unwrap();
+        assert_eq!(runs1["arch"].status, NodeStatus::AwaitingReview);
+        assert_eq!(runs1["impl"].status, NodeStatus::Pending);
+        let snap1 = store.snapshot("plan-rev").unwrap();
+        assert!(snap1.node_artifacts["arch"]
+            .deliverable_md
+            .as_deref()
+            .unwrap()
+            .contains("Architecture v1"));
+        let logged1 = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            logged1.contains("Review Checkpoint") && logged1.contains("Architecture v1"),
+            "expected orchestrator wake-up with deliverable: {logged1}"
+        );
+
+        // 2. Rejecting loops feedback back into `arch` in-place preserving `ses_arch1`
+        let reset = store
+            .reject_gate("plan-rev", "arch", "Switch DB to Postgres partitioning")
+            .unwrap();
+        assert_eq!(reset, vec!["arch".to_string(), "impl".to_string()]);
+        let o2 = run_plan_sync(&store, "plan-rev", &opts).unwrap();
+        assert_eq!(o2.waiting_gate_nodes, vec!["arch".to_string()]);
+        let runs2 = store.load_node_runs("plan-rev").unwrap();
+        assert_eq!(runs2["arch"].session_ref.as_deref(), Some("ses_arch1"));
+        assert_eq!(runs2["arch"].run_id.as_deref(), Some("run_r2"));
+        let logged2 = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            logged2.contains("Switch DB to Postgres partitioning"),
+            "expected review feedback forwarded to arch worker: {logged2}"
+        );
+
+        // 3. Approving unlocks `impl` and completes plan
+        store
+            .approve_gate("plan-rev", "arch", Some("Approved v2"))
+            .unwrap();
+        let o3 = run_plan_sync(&store, "plan-rev", &opts).unwrap();
+        assert_eq!(o3.status, RunStatus::Completed);
+        assert_eq!(o3.passed_nodes.len(), 2);
+    }
+
+    #[test]
+    fn snapshot_inlines_contained_deliverable_images_and_blocks_traversal() {
+        let root = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let store = PlanStore::open(root.path().to_path_buf()).unwrap();
+        let g = sample_graph(repo.path().to_str().unwrap());
+        store.save_plan(&g, None, None).unwrap();
+
+        let slug = PlanStore::project_slug(repo.path().to_str().unwrap());
+        let ndir = store
+            .plan_dir(&slug, "plan-demo-1")
+            .join("nodes")
+            .join("spec");
+        std::fs::create_dir_all(&ndir).unwrap();
+        // Minimal valid 1x1 PNG header bytes
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-body";
+        std::fs::write(ndir.join("shot.png"), png_bytes).unwrap();
+        let secret_png = outside.path().join("secret.png");
+        std::fs::write(&secret_png, png_bytes).unwrap();
+
+        let md = format!(
+            "Summary\n\n![ok](shot.png)\n![blocked]({})\n",
+            secret_png.display()
+        );
+        std::fs::write(ndir.join("deliverable.md"), md).unwrap();
+
+        let snap = store.snapshot("plan-demo-1").unwrap();
+        let rendered = snap.node_artifacts["spec"]
+            .deliverable_md
+            .as_deref()
+            .unwrap();
+        assert!(
+            rendered.contains("![ok](data:image/png;base64,"),
+            "expected contained PNG inlined: {rendered}"
+        );
+        assert!(
+            !rendered.contains("![blocked](data:"),
+            "outside file must never be inlined: {rendered}"
+        );
     }
 }

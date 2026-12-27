@@ -206,6 +206,78 @@ pub fn try_merge_into_main(handle: &WorktreeHandle) -> Result<MergeOutcome> {
     })
 }
 
+/// Syncs the main repository's current `HEAD` into a reused slot worktree so
+/// subsequent nodes on that slot see commits merged from sibling parallel slots.
+pub fn sync_from_main(handle: &WorktreeHandle) -> Result<MergeOutcome> {
+    let _ = commit_worktree_changes(handle)?;
+    let head_out = git_cmd(&handle.repo_path)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .context("failed to resolve main repo HEAD")?;
+    if !head_out.status.success() {
+        bail!(
+            "git rev-parse HEAD failed: {}",
+            String::from_utf8_lossy(&head_out.stderr)
+        );
+    }
+    let main_head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    if main_head.is_empty() {
+        return Ok(MergeOutcome::Merged);
+    }
+    let already_in = git_cmd(&handle.worktree_path)
+        .args(["merge-base", "--is-ancestor", &main_head, "HEAD"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if already_in {
+        return Ok(MergeOutcome::Merged);
+    }
+
+    let merge = git_cmd(&handle.worktree_path)
+        .args([
+            "-c",
+            "user.name=CorralPlanner",
+            "-c",
+            "user.email=planner@local",
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            &main_head,
+        ])
+        .output()
+        .context("failed to sync main HEAD into slot worktree")?;
+    if merge.status.success() {
+        return Ok(MergeOutcome::Merged);
+    }
+
+    let conflict_out = git_cmd(&handle.worktree_path)
+        .args(["diff", "--name-only", "--diff-filter=U"])
+        .output()
+        .ok();
+    let conflicted_files = conflict_out
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&merge.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&merge.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+
+    let _ = git_cmd(&handle.worktree_path)
+        .args(["merge", "--abort"])
+        .output();
+
+    Ok(MergeOutcome::Conflict {
+        conflicted_files,
+        stderr: detail,
+    })
+}
+
 pub fn is_branch_merged(repo_path: &Path, branch: &str) -> bool {
     git_cmd(repo_path)
         .args(["merge-base", "--is-ancestor", branch, "HEAD"])

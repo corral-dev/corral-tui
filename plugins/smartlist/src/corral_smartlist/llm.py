@@ -323,6 +323,11 @@ def _isolated_job_env(cwd: Path) -> dict[str, str]:
 
 def _run_ephemeral_cli(argv: list[str], prompt: str, timeout: int, cwd: Path, env: dict[str, str]) -> str | None:
     with tempfile.TemporaryFile() as output:
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
         try:
             proc = subprocess.Popen(
                 argv,
@@ -333,7 +338,7 @@ def _run_ephemeral_cli(argv: list[str], prompt: str, timeout: int, cwd: Path, en
                 encoding="utf-8",
                 cwd=cwd,
                 env=env,
-                start_new_session=True,
+                **popen_kwargs,
             )
         except OSError:
             return None
@@ -348,8 +353,11 @@ def _run_ephemeral_cli(argv: list[str], prompt: str, timeout: int, cwd: Path, en
             return None
         finally:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                if os.name == "nt":
+                    proc.kill()
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except (OSError, ProcessLookupError):
                 pass
             proc.wait()
 

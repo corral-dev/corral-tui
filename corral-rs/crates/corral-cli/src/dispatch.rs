@@ -334,6 +334,36 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
             );
             handle_cli_result(res, err_json, compact);
         }
+        Commands::Link {
+            session_ref,
+            no_host,
+            view,
+            split,
+            format,
+            json: as_json,
+            compact,
+        } => {
+            let err_json = json_errors(format.as_deref(), as_json, compact);
+            let res =
+                queries::cmd_link(session_ref, no_host, view, split, format, as_json, compact);
+            handle_cli_result(res, err_json, compact);
+        }
+        Commands::Open {
+            target,
+            no_host,
+            view,
+            split,
+            dry_run,
+            format,
+            json: as_json,
+            compact,
+        } => {
+            let err_json = json_errors(format.as_deref(), as_json, compact);
+            let res = queries::cmd_open(
+                target, no_host, view, split, dry_run, format, as_json, compact,
+            );
+            handle_cli_result(res, err_json, compact);
+        }
         Commands::Export(ExportArgs {
             runtime,
             project,
@@ -445,6 +475,7 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
                 runtime,
                 cwd,
                 model,
+                effort,
                 prompt,
                 prompt_file,
                 idempotency_key,
@@ -462,6 +493,7 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
                     runtime,
                     cwd,
                     model,
+                    effort,
                     prompt,
                     prompt_file,
                     idempotency_key,
@@ -736,6 +768,9 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
         Commands::Models { sub } => {
             dispatch_models(sub);
         }
+        Commands::Runtime { sub } => {
+            dispatch_runtime(sub);
+        }
         Commands::Flex { args } => {
             handle_cli_result(runs::cmd_flex(&args), false, false);
         }
@@ -801,13 +836,30 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
                 cwd,
                 json: as_json,
             } => {
-                let Some(argv) = build_create_argv(&runtime, &cwd) else {
-                    bail!("unsupported runtime or invalid cwd: {runtime}");
-                };
+                let planned = corral_core::custom_runtimes::plan_runtime_create(
+                    None,
+                    &runtime,
+                    &cwd,
+                    None,
+                    None,
+                    &[],
+                )?;
                 if as_json {
-                    print_json(&ok_envelope(json!({ "argv": argv }), None), false);
+                    print_json(
+                        &ok_envelope(
+                            json!({
+                                "runtime": planned.base_runtime,
+                                "custom_runtime": planned.custom_runtime,
+                                "model": planned.model,
+                                "effort": planned.effort,
+                                "argv": planned.argv,
+                            }),
+                            None,
+                        ),
+                        false,
+                    );
                 } else {
-                    println!("{}", argv.join(" "));
+                    println!("{}", planned.argv.join(" "));
                 }
             }
             ControlCommands::PlanResume {
@@ -960,6 +1012,161 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
         } => {
             let res = cmd_pair(false, mode, ttl_secs, false, as_json, compact);
             handle_cli_result(res, as_json, compact);
+        }
+        Commands::AcpBroker { action } => {
+            #[cfg(not(unix))]
+            {
+                let _ = action;
+                anyhow::bail!("independent ACP broker is only supported on Unix platforms");
+            }
+            #[cfg(unix)]
+            {
+                match action {
+                    AcpBrokerAction::Serve { socket, no_warm } => {
+                        let sock =
+                            socket.unwrap_or_else(corral_remote::acp_broker::broker_socket_path);
+                        let stop_flag = Arc::new(AtomicBool::new(false));
+                        let stop_for_sig = stop_flag.clone();
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()?;
+                        let sig_handle = std::thread::Builder::new()
+                            .name("corral-acp-broker-sig".to_string())
+                            .spawn(move || {
+                                rt.block_on(async move {
+                                    let mut sigterm = tokio::signal::unix::signal(
+                                        tokio::signal::unix::SignalKind::terminate(),
+                                    )
+                                    .ok();
+                                    tokio::select! {
+                                        _ = tokio::signal::ctrl_c() => {}
+                                        _ = async {
+                                            if let Some(ref mut s) = sigterm {
+                                                s.recv().await;
+                                            } else {
+                                                std::future::pending::<()>().await;
+                                            }
+                                        } => {}
+                                    }
+                                    stop_for_sig.store(true, std::sync::atomic::Ordering::SeqCst);
+                                });
+                            });
+                        let res = corral_remote::acp_broker::run_broker_server(
+                            &sock,
+                            !no_warm,
+                            stop_flag.clone(),
+                        );
+                        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = sig_handle;
+                        if let Err(e) = res {
+                            anyhow::bail!("{e}");
+                        }
+                    }
+                    AcpBrokerAction::Status {
+                        socket,
+                        json: as_json,
+                        compact,
+                    } => {
+                        let sock =
+                            socket.unwrap_or_else(corral_remote::acp_broker::broker_socket_path);
+                        let status = corral_remote::acp_broker::query_broker_status(&sock);
+                        if as_json || compact {
+                            print_json(&ok_envelope(serde_json::to_value(&status)?, None), compact);
+                        } else if status.running {
+                            println!(
+                                "corral acp-broker running (pid={}, version={}, warm={}, active={}, socket={})",
+                                status.broker_pid.unwrap_or(0),
+                                status.version.as_deref().unwrap_or("unknown"),
+                                status.warm_sessions.len(),
+                                status.active_keys.len(),
+                                status.socket_path
+                            );
+                        } else {
+                            println!(
+                                "corral acp-broker not running (socket={})",
+                                status.socket_path
+                            );
+                        }
+                    }
+                    AcpBrokerAction::Ensure {
+                        socket,
+                        json: as_json,
+                        compact,
+                    } => {
+                        let sock =
+                            socket.unwrap_or_else(corral_remote::acp_broker::broker_socket_path);
+                        let exe = std::env::current_exe()
+                            .ok()
+                            .map(|p| remote_cli::stable_corral_exe(&p));
+                        match corral_remote::acp_broker::ensure_broker_running(
+                            &sock,
+                            exe.as_deref(),
+                        ) {
+                            Ok(pid) => {
+                                if as_json || compact {
+                                    print_json(
+                                        &ok_envelope(
+                                            serde_json::json!({
+                                                "running": true,
+                                                "broker_pid": pid,
+                                                "socket_path": sock.display().to_string(),
+                                            }),
+                                            None,
+                                        ),
+                                        compact,
+                                    );
+                                } else {
+                                    println!(
+                                        "corral acp-broker running (pid={pid}, socket={})",
+                                        sock.display()
+                                    );
+                                }
+                            }
+                            Err(e) => anyhow::bail!("{e}"),
+                        }
+                    }
+                    AcpBrokerAction::Stop {
+                        socket,
+                        force,
+                        json: as_json,
+                        compact,
+                    } => {
+                        let sock =
+                            socket.unwrap_or_else(corral_remote::acp_broker::broker_socket_path);
+                        match corral_remote::acp_broker::request_broker_shutdown(&sock, force) {
+                            Ok(()) => {
+                                if as_json || compact {
+                                    print_json(
+                                        &ok_envelope(
+                                            serde_json::json!({
+                                                "stopped": true,
+                                                "socket_path": sock.display().to_string(),
+                                            }),
+                                            None,
+                                        ),
+                                        compact,
+                                    );
+                                } else {
+                                    println!(
+                                        "corral acp-broker stopped (socket={})",
+                                        sock.display()
+                                    );
+                                }
+                            }
+                            Err((msg, active_keys)) => {
+                                if !active_keys.is_empty() {
+                                    eprintln!(
+                                        "error [acp_broker_busy]: {msg} (active: {})",
+                                        active_keys.join(", ")
+                                    );
+                                    std::process::exit(5);
+                                }
+                                anyhow::bail!("{msg}");
+                            }
+                        }
+                    }
+                }
+            }
         }
         Commands::Serve {
             host,
@@ -1195,6 +1402,9 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
                     let host_id_push = push_host_id.clone();
                     let tracker_push = status_tracker.clone();
                     Some(std::thread::spawn(move || {
+                        let planner_started_at = push_now_unix_f64();
+                        let seen_planner_events =
+                            std::sync::Mutex::new(std::collections::HashSet::<i64>::new());
                         let _ = run_loop_with_artifacts_hook(&DaemonConfig::default(), sf, move |artifacts| {
                             let snap = &artifacts.snapshot;
                             if artifacts.stats.snapshot_written
@@ -1342,6 +1552,111 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
                                     &ev.kind, summary,
                                 );
                             }
+
+                            let planner_since = planner_started_at
+                                .max(now - corral_core::notifications::NEW_SESSION_FRESHNESS_SECS);
+                            let planner_events =
+                                corral_planner::store::PlanStore::default_recent_events_readonly(
+                                    planner_since,
+                                );
+                            for pev in planner_events {
+                                let is_new = {
+                                    let mut seen = seen_planner_events
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    seen.insert(pev.id)
+                                };
+                                if !is_new {
+                                    continue;
+                                }
+                                let key = pev
+                                    .initiator_session_ref
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| format!("planner:{}", pev.plan_id));
+                                let runtime = key
+                                    .split_once(':')
+                                    .map(|(rt, _)| rt.to_string())
+                                    .filter(|rt| !rt.is_empty())
+                                    .unwrap_or_else(|| "planner".to_string());
+                                let local_ev = corral_core::notifications::LocalNotificationEvent {
+                                    key: key.clone(),
+                                    title: pev.title.clone(),
+                                    runtime: runtime.clone(),
+                                    cwd: String::new(),
+                                    body: pev.body.clone(),
+                                    kind: pev.kind.clone(),
+                                    completion_id: pev.dedupe_key.clone(),
+                                    ts: pev.created_at,
+                                };
+                                let _ = pe.emit_planner_event(
+                                    &local_ev,
+                                    &devices,
+                                    now,
+                                    |dev, pt| {
+                                        corral_remote::http_push::seal_for_paired_device(
+                                            &id_key,
+                                            &dev.public_key,
+                                            pt,
+                                        )
+                                        .inspect_err(|e| {
+                                            tracker_push.record_push_seal_error(
+                                                dev.device_key(),
+                                                &e.to_string(),
+                                            );
+                                        })
+                                    },
+                                    |frame| {
+                                        corral_remote::http_push::dispatch_push_payload(
+                                            &frame.gateway_url,
+                                            &frame.grant,
+                                            &frame.token,
+                                            &frame.env,
+                                            &frame.payload,
+                                            &frame.id,
+                                            &host_id_push,
+                                            relay_ws_active,
+                                            &http_tx_push,
+                                            &tx_push,
+                                            || Ok(serde_json::to_vec(&frame)?),
+                                        )
+                                    },
+                                );
+                                // Anchor Mac desktop notification on the real initiating session
+                                // when present so sidebar fields stay authentic and tap opens it.
+                                let matched_sess = pev.initiator_session_ref.as_deref().and_then(|pref| {
+                                    snap.sessions.values().flatten().find(|s| {
+                                        let skey = s.key();
+                                        skey == pref
+                                            || corral_core::corral_id::equivalent_session_refs(
+                                                &skey, pref,
+                                            )
+                                    })
+                                });
+                                if let Some(sess) = matched_sess {
+                                    let mut summary =
+                                        corral_remote::rpc::session_list::build_session_summary_payload_with(
+                                            sess,
+                                            &artifacts.active_runs,
+                                            &artifacts.attention_map,
+                                            now,
+                                        );
+                                    if let Some(obj) = summary.as_object_mut() {
+                                        obj.insert(
+                                            "last_agent".into(),
+                                            serde_json::json!(format!("{} — {}", pev.title, pev.body)),
+                                        );
+                                        obj.insert(
+                                            "completion_id".into(),
+                                            serde_json::json!(pev.dedupe_key),
+                                        );
+                                        obj.insert("mtime".into(), serde_json::json!(pev.created_at));
+                                    }
+                                    corral_remote::push::broadcast_global_sessions_notification(
+                                        &pev.kind, summary,
+                                    );
+                                }
+                            }
                         });
                     }))
                 } else {
@@ -1389,6 +1704,13 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
                     }
                 });
 
+                #[cfg(unix)]
+                {
+                    let broker_exe = std::env::current_exe()
+                        .ok()
+                        .map(|p| remote_cli::stable_corral_exe(&p));
+                    corral_remote::acp_chat::configure_global_acp_broker_mode(broker_exe);
+                }
                 corral_remote::live_stream::start_global_live_stream_service();
                 let allowed_device_keys = paired_device_public_keys(&state);
                 let host_mldsa65_seed = match corral_remote::config::load_or_create_mldsa65_seed_in(&dir) {
@@ -1764,7 +2086,27 @@ pub(crate) fn dispatch_command(command: Commands) -> Result<()> {
             let Some(cmd) = args.first() else {
                 return launch_tui(&[]);
             };
-            if let Some((_name, entry)) = resolve_command_plugin(cmd) {
+            if let Ok(Some(custom_rt)) =
+                corral_core::custom_runtimes::find_custom_runtime(None, cmd)
+            {
+                let rest = args[1..].to_vec();
+                let raw_args = raw_direct_launch_args_from_env(&[cmd.as_str()], rest);
+                match dispatch_direct_launch_with_prepare(
+                    &custom_rt.id,
+                    &raw_args,
+                    Some(corral_tmux::prepare_keepalive_server),
+                ) {
+                    Ok(code) => {
+                        if code != 0 {
+                            std::process::exit(code);
+                        }
+                    }
+                    Err(e) => {
+                        let json_out = raw_args.iter().any(|a| a == "--json" || a == "--compact");
+                        handle_cli_result(Err(CliError::usage(e.to_string())), json_out, false);
+                    }
+                }
+            } else if let Some((_name, entry)) = resolve_command_plugin(cmd) {
                 let code = dispatch_plugin_cli(&entry, &args)?;
                 if code != 0 {
                     std::process::exit(code);
@@ -1902,9 +2244,13 @@ fn dispatch_models(sub: ModelsCommands) {
                 runtime,
                 model,
                 effort,
+                model_family: None,
                 cost_tier,
                 speed_tier,
                 enabled: !disabled,
+                scores: std::collections::BTreeMap::new(),
+                domain_scores: std::collections::BTreeMap::new(),
+                escalate_to: None,
                 strengths,
                 avoid_for,
                 preconditions,
@@ -1975,6 +2321,349 @@ fn dispatch_models(sub: ModelsCommands) {
                         target.effort.as_deref().unwrap_or("<default>"),
                         target.reason
                     );
+                }
+            }
+            Err(e) => handle_cli_result(
+                Err(CliError::usage(e.to_string())),
+                as_json || compact,
+                compact,
+            ),
+        },
+    }
+}
+
+fn save_custom_runtime_cmd(
+    item: corral_core::custom_runtimes::CustomRuntime,
+    allow_overwrite: bool,
+    dry_run: bool,
+    as_json: bool,
+    compact: bool,
+) {
+    use corral_core::custom_runtimes::{
+        upsert_custom_runtime, validate_custom_runtime, CustomRuntimeConflictError,
+    };
+    if dry_run {
+        match validate_custom_runtime(&item, true) {
+            Ok(norm) => {
+                let preview = corral_core::control::build_create_argv(&norm.base_runtime, ".").map(
+                    |base_argv| {
+                        let flags = if norm.base_runtime == "opencode" {
+                            vec!["--model".to_string(), norm.model.clone()]
+                        } else {
+                            corral_core::model_switch::build_resume_extra_argv(
+                                &norm.base_runtime,
+                                Some(&norm.model),
+                                norm.effort.as_deref(),
+                            )
+                        };
+                        let mut argv = corral_core::model_switch::apply_switch_argv_to_plan(
+                            &norm.base_runtime,
+                            base_argv,
+                            &flags,
+                        );
+                        argv.extend(norm.extra_args.iter().cloned());
+                        argv
+                    },
+                );
+                if as_json || compact {
+                    print_json(
+                        &ok_envelope(
+                            json!({
+                                "dry_run": true,
+                                "custom_runtime": norm,
+                                "argv": preview,
+                            }),
+                            None,
+                        ),
+                        compact,
+                    );
+                } else {
+                    println!(
+                        "[dry-run] {} -> {} (model={})",
+                        norm.id, norm.base_runtime, norm.model
+                    );
+                }
+            }
+            Err(e) => handle_cli_result(
+                Err(CliError::usage(e.to_string())),
+                as_json || compact,
+                compact,
+            ),
+        }
+        return;
+    }
+    match upsert_custom_runtime(None, item, allow_overwrite) {
+        Ok(saved) => {
+            if as_json || compact {
+                print_json(
+                    &ok_envelope(json!({ "custom_runtime": saved }), None),
+                    compact,
+                );
+            } else {
+                println!(
+                    "Saved custom runtime '{}' -> {} (model={})",
+                    saved.id, saved.base_runtime, saved.model
+                );
+            }
+        }
+        Err(e) => {
+            let err = if e.downcast_ref::<CustomRuntimeConflictError>().is_some() {
+                CliError::conflict("custom_runtime_exists", e.to_string())
+                    .with_hint("Pass --force or use `corral runtime set`.")
+            } else {
+                CliError::usage(e.to_string())
+            };
+            handle_cli_result(Err(err), as_json || compact, compact);
+        }
+    }
+}
+
+fn dispatch_runtime(sub: RuntimeCommands) {
+    use corral_core::custom_runtimes::{
+        find_custom_runtime, load_effective_custom_runtimes, plan_runtime_create,
+        remove_custom_runtime, CustomRuntime,
+    };
+
+    match sub {
+        RuntimeCommands::List {
+            all,
+            format,
+            json: as_json,
+            compact,
+        } => {
+            let err_json = crate::envelope::json_errors(format.as_deref(), as_json, compact);
+            let fmt = match crate::envelope::resolve_format(
+                format.as_deref(),
+                as_json,
+                compact,
+                &["tsv", "text"],
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    handle_cli_result(Err(e), err_json, compact);
+                    return;
+                }
+            };
+            let customs = match load_effective_custom_runtimes(None, None, all) {
+                Ok(list) => list,
+                Err(e) => {
+                    handle_cli_result(
+                        Err(CliError::usage(format!(
+                            "failed to load custom runtimes: {e}"
+                        ))),
+                        fmt.is_json(),
+                        compact,
+                    );
+                    return;
+                }
+            };
+            let builtins = if all {
+                corral_core::control::list_runtime_descriptors()
+            } else {
+                Vec::new()
+            };
+            if fmt.is_json() {
+                let payload = if all {
+                    json!({ "custom_runtimes": customs, "builtin_runtimes": builtins })
+                } else {
+                    json!({ "custom_runtimes": customs })
+                };
+                print_json(&ok_envelope(payload, None), compact);
+            } else if fmt == crate::envelope::OutFmt::Tsv {
+                for entry in &customs {
+                    let rt = &entry.runtime;
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        crate::envelope::tsv_cell(&rt.id),
+                        crate::envelope::tsv_cell(&rt.base_runtime),
+                        crate::envelope::tsv_cell(&rt.model),
+                        crate::envelope::tsv_cell(rt.effort.as_deref().unwrap_or("")),
+                        if entry.available && rt.enabled {
+                            "ready"
+                        } else if !rt.enabled {
+                            "disabled"
+                        } else {
+                            "missing"
+                        }
+                    );
+                }
+            } else if customs.is_empty() && builtins.is_empty() {
+                println!(
+                    "No custom runtimes configured. Add one with: corral runtime add <id> --base <runtime> --model <model>"
+                );
+            } else {
+                for entry in &customs {
+                    let rt = &entry.runtime;
+                    let status = if !rt.enabled {
+                        "disabled"
+                    } else if !entry.available {
+                        "missing"
+                    } else {
+                        "ready"
+                    };
+                    let effort = rt
+                        .effort
+                        .as_deref()
+                        .map(|e| format!(" effort={e}"))
+                        .unwrap_or_default();
+                    let label = rt
+                        .name
+                        .as_deref()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default();
+                    println!(
+                        "{}{label}  base={} model={}{effort} status={status}",
+                        rt.id, rt.base_runtime, rt.model
+                    );
+                    if !rt.extra_args.is_empty() {
+                        println!("  extra_args: {}", rt.extra_args.join(" "));
+                    }
+                }
+                if all && !builtins.is_empty() {
+                    println!("Built-in active runtimes:");
+                    for b in &builtins {
+                        println!(
+                            "  {:<12} {}  status={}",
+                            b.id,
+                            b.name,
+                            if b.available { "ready" } else { "missing" }
+                        );
+                    }
+                }
+            }
+        }
+        RuntimeCommands::Add {
+            id,
+            base,
+            model,
+            name,
+            effort,
+            args,
+            disabled,
+            force,
+            dry_run,
+            json: as_json,
+            compact,
+            extra_args,
+        } => {
+            let mut merged_args = args;
+            merged_args.extend(extra_args);
+            let item = CustomRuntime {
+                id,
+                name,
+                base_runtime: base,
+                model,
+                effort,
+                extra_args: merged_args,
+                enabled: !disabled,
+            };
+            save_custom_runtime_cmd(item, force, dry_run, as_json, compact);
+        }
+        RuntimeCommands::Set {
+            id,
+            base,
+            model,
+            name,
+            effort,
+            args,
+            disabled,
+            dry_run,
+            json: as_json,
+            compact,
+            extra_args,
+        } => {
+            let mut merged_args = args;
+            merged_args.extend(extra_args);
+            let item = CustomRuntime {
+                id,
+                name,
+                base_runtime: base,
+                model,
+                effort,
+                extra_args: merged_args,
+                enabled: !disabled,
+            };
+            save_custom_runtime_cmd(item, true, dry_run, as_json, compact);
+        }
+        RuntimeCommands::Show {
+            id,
+            cwd,
+            json: as_json,
+            compact,
+        } => match find_custom_runtime(None, &id) {
+            Ok(Some(rt)) => {
+                let cwd_abs = {
+                    let p = PathBuf::from(&cwd);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        std::env::current_dir()
+                            .unwrap_or_else(|_| PathBuf::from("."))
+                            .join(p)
+                    }
+                };
+                let preview = if rt.enabled {
+                    plan_runtime_create(None, &rt.id, &cwd_abs.to_string_lossy(), None, None, &[])
+                        .ok()
+                        .map(|p| p.argv)
+                } else {
+                    None
+                };
+                if as_json || compact {
+                    print_json(
+                        &ok_envelope(json!({ "custom_runtime": rt, "argv": preview }), None),
+                        compact,
+                    );
+                } else {
+                    println!(
+                        "{} ({})  base={} model={}",
+                        rt.id,
+                        rt.display_name(),
+                        rt.base_runtime,
+                        rt.model
+                    );
+                    if let Some(ref e) = rt.effort {
+                        println!("  effort    : {e}");
+                    }
+                    if !rt.extra_args.is_empty() {
+                        println!("  extra_args: {}", rt.extra_args.join(" "));
+                    }
+                    println!("  enabled   : {}", rt.enabled);
+                    if let Some(argv) = preview {
+                        println!("  argv      : {}", argv.join(" "));
+                    }
+                }
+            }
+            Ok(None) => handle_cli_result(
+                Err(
+                    CliError::not_found(format!("custom runtime '{id}' not found")).with_hint(
+                        "Run `corral runtime list` to inspect configured custom runtimes.",
+                    ),
+                ),
+                as_json || compact,
+                compact,
+            ),
+            Err(e) => handle_cli_result(
+                Err(CliError::usage(e.to_string())),
+                as_json || compact,
+                compact,
+            ),
+        },
+        RuntimeCommands::Remove {
+            id,
+            json: as_json,
+            compact,
+        } => match remove_custom_runtime(None, &id) {
+            Ok(removed) => {
+                if as_json || compact {
+                    print_json(
+                        &ok_envelope(json!({ "id": id, "removed": removed }), None),
+                        compact,
+                    );
+                } else if removed {
+                    println!("Removed custom runtime '{id}'");
+                } else {
+                    println!("No custom runtime named '{id}'");
                 }
             }
             Err(e) => handle_cli_result(

@@ -473,15 +473,19 @@ pub fn expanded_turns_signature(set: &HashSet<usize>) -> u64 {
 
 /// Locally staged user bubble awaiting persistence in SeshKit history.
 ///
-/// Anchored to the persisted user/message counts observed at send time (mirroring
-/// Apple's `localAfterSeq`), so out-of-order reloads never strand a duplicate bubble
-/// while identical consecutive prompts remain distinct turns.
+/// Stored per canonical `session_key` on `AppState` (surviving pane switches,
+/// sidebar re-clicks, and split-group transitions) and anchored to send-time
+/// persisted counts + active turn metadata so mid-turn steering messages stay
+/// pinned at the bottom until consumed while idle sends still stay ahead of
+/// early new-turn assistant replies.
 #[derive(Clone, Debug)]
 pub struct OptimisticChatMessage {
     pub id: u64,
     pub message: ConversationMessage,
     pub after_user_count: usize,
     pub after_msg_count: usize,
+    pub anchor_turn_id: Option<usize>,
+    pub sent_while_working: bool,
     pub baseline_known: bool,
 }
 
@@ -498,7 +502,17 @@ pub fn optimistic_msgs_signature(opts: &[OptimisticChatMessage]) -> u64 {
     };
     for opt in opts {
         mix(&mut h, &opt.id.to_le_bytes());
+        mix(&mut h, &opt.after_user_count.to_le_bytes());
         mix(&mut h, &opt.after_msg_count.to_le_bytes());
+        mix(&mut h, &opt.anchor_turn_id.unwrap_or(0).to_le_bytes());
+        mix(
+            &mut h,
+            &[
+                u8::from(opt.anchor_turn_id.is_some()),
+                u8::from(opt.sent_while_working),
+                u8::from(opt.baseline_known),
+            ],
+        );
         mix(&mut h, opt.message.text.as_bytes());
         mix(&mut h, &[0xff]);
     }
@@ -606,7 +620,6 @@ pub struct OpenPane {
     pub chat_selected_turn_fold: Option<usize>,
     pub chat_cache_image_gen: u64,
     pub chat_sending: bool,
-    pub chat_optimistic_msgs: Vec<OptimisticChatMessage>,
     pub chat_streaming_text: String,
     pub chat_stream_anchor_prompt: Option<String>,
     pub chat_stream_base_assistant_count: usize,
@@ -649,12 +662,22 @@ pub struct OpenPane {
     pub restarting: bool,
 }
 
-impl OpenPane {
+impl AppState {
+    pub fn optimistic_msgs_for(&self, key: &str) -> &[OptimisticChatMessage] {
+        self.chat_optimistic_msgs
+            .get(key)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn push_optimistic_message(
         &mut self,
+        key: &str,
         mut message: ConversationMessage,
         after_user_count: usize,
         after_msg_count: usize,
+        anchor_turn_id: Option<usize>,
+        sent_while_working: bool,
         baseline_known: bool,
     ) -> u64 {
         let normalized = corral_core::chat_projection::normalize_chat_line_endings(&message.text);
@@ -662,18 +685,27 @@ impl OpenPane {
             message.text = clean;
         }
         let id = next_optimistic_msg_id();
-        self.chat_optimistic_msgs.push(OptimisticChatMessage {
-            id,
-            message,
-            after_user_count,
-            after_msg_count,
-            baseline_known,
-        });
+        self.chat_optimistic_msgs
+            .entry(key.to_string())
+            .or_default()
+            .push(OptimisticChatMessage {
+                id,
+                message,
+                after_user_count,
+                after_msg_count,
+                anchor_turn_id,
+                sent_while_working,
+                baseline_known,
+            });
         id
     }
 
-    pub fn reconcile_optimistic_messages(&mut self, messages: &[ConversationMessage]) {
-        if self.chat_optimistic_msgs.is_empty() {
+    pub fn reconcile_optimistic_messages(&mut self, key: &str, messages: &[ConversationMessage]) {
+        let Some(opts) = self.chat_optimistic_msgs.get_mut(key) else {
+            return;
+        };
+        if opts.is_empty() {
+            self.chat_optimistic_msgs.remove(key);
             return;
         }
         let persisted_users: Vec<&str> = messages
@@ -682,16 +714,16 @@ impl OpenPane {
             .map(|m| m.text.as_str())
             .collect();
         let mut claimed = vec![false; persisted_users.len()];
-        let mut keep = Vec::with_capacity(self.chat_optimistic_msgs.len());
+        let mut keep = Vec::with_capacity(opts.len());
 
         // 1. Reconcile baseline-known bubbles strictly after their own send-time watermark.
         let mut anchored_pairs: Vec<(usize, usize, &str)> = Vec::new();
-        for (idx, opt) in self.chat_optimistic_msgs.iter().enumerate() {
+        for (idx, opt) in opts.iter().enumerate() {
             if opt.baseline_known {
                 anchored_pairs.push((idx, opt.after_user_count, opt.message.text.as_str()));
             }
         }
-        let mut consumed = vec![false; self.chat_optimistic_msgs.len()];
+        let mut consumed = vec![false; opts.len()];
         for (opt_idx, after_users, opt_text) in anchored_pairs {
             if let Some((u_idx, _)) =
                 persisted_users
@@ -713,7 +745,8 @@ impl OpenPane {
         // 2. For bubbles sent before the first history snapshot arrived, match only
         //    against the latest unclaimed persisted user turn; otherwise anchor them
         //    to the freshly loaded baseline so future reloads reconcile deterministically.
-        for (idx, mut opt) in self.chat_optimistic_msgs.drain(..).enumerate() {
+        let tail_turn_id = messages.last().and_then(|m| m.turn_id);
+        for (idx, mut opt) in opts.drain(..).enumerate() {
             if consumed[idx] {
                 continue;
             }
@@ -736,11 +769,61 @@ impl OpenPane {
                 }
                 opt.after_user_count = persisted_users.len();
                 opt.after_msg_count = messages.len();
+                opt.anchor_turn_id = tail_turn_id;
                 opt.baseline_known = true;
             }
             keep.push(opt);
         }
-        self.chat_optimistic_msgs = keep;
+        if keep.is_empty() {
+            self.chat_optimistic_msgs.remove(key);
+        } else {
+            *opts = keep;
+        }
+    }
+
+    pub fn remove_failed_optimistic_message(&mut self, key: &str, opt_id: u64, text: &str) {
+        let Some(opts) = self.chat_optimistic_msgs.get_mut(key) else {
+            return;
+        };
+        let pos = if opt_id != 0 {
+            opts.iter().rposition(|m| m.id == opt_id)
+        } else {
+            None
+        }
+        .or_else(|| {
+            opts.iter().rposition(|m| {
+                corral_core::chat_projection::user_echo_matches_persisted(&m.message.text, text)
+            })
+        });
+        if let Some(pos) = pos {
+            opts.remove(pos);
+        }
+        if opts.is_empty() {
+            self.chat_optimistic_msgs.remove(key);
+        }
+    }
+
+    pub fn migrate_session_chat_state(&mut self, old_key: &str, new_key: &str) {
+        if old_key == new_key {
+            return;
+        }
+        if let Some(mut old_opts) = self.chat_optimistic_msgs.remove(old_key) {
+            let entry = self
+                .chat_optimistic_msgs
+                .entry(new_key.to_string())
+                .or_default();
+            old_opts.append(entry);
+            *entry = old_opts;
+        }
+        if let Some(old_draft) = self.chat_drafts.remove(old_key) {
+            let new_has_content = self
+                .chat_drafts
+                .get(new_key)
+                .is_some_and(|d| !d.text.trim().is_empty() || !d.images.is_empty());
+            if !new_has_content {
+                self.chat_drafts.insert(new_key.to_string(), old_draft);
+            }
+        }
     }
 }
 
@@ -1024,12 +1107,19 @@ pub struct HitRegions {
     pub ns_qs_rects: Vec<(Rect, usize)>,
     pub ns_proj_rects: Vec<(Rect, usize)>,
     pub ns_rt_rects: Vec<(Rect, usize)>,
+    pub ns_rt_edit_rects: Vec<(Rect, usize)>,
     pub ns_open_folder_rect: Rect,
+    pub ns_add_runtime_rect: Rect,
+    pub ns_cr_back_rect: Rect,
+    pub ns_cr_base_rects: Vec<(Rect, usize)>,
+    pub ns_cr_save_rect: Rect,
+    pub ns_cr_delete_rects: Vec<Rect>,
     pub ns_dir_tree_rects: Vec<(Rect, usize)>,
     pub update_toast_rect: Rect,
     pub update_toast_close_rect: Rect,
     pub notification_toast_rects: Vec<(Rect, u64)>,
     pub notification_toast_close_rects: Vec<(Rect, u64)>,
+    pub update_panel_rect: Rect,
     pub update_panel_primary_rect: Rect,
     pub update_panel_secondary_rect: Rect,
     pub footer_item_rects: Vec<(Rect, FooterAction)>,
@@ -1042,6 +1132,13 @@ pub struct HitRegions {
     pub coco_composer_cursor: Option<(u16, u16)>,
 }
 
+pub(crate) struct DeferredSearchResults {
+    pub query: String,
+    pub hits: Vec<SearchHit>,
+    pub total_matched: usize,
+    pub index_progress: Option<(usize, usize)>,
+}
+
 pub struct AppState {
     pub data: WorkspaceData,
     pub palette: Palette,
@@ -1050,6 +1147,12 @@ pub struct AppState {
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
     pub hovering_resizer: bool,
+    pub hovering_sidebar: bool,
+    pub sidebar_rebuild_deferred: bool,
+    pub(crate) sidebar_deferred_keep_key: Option<String>,
+    pub(crate) sidebar_deferred_scroll_to_selected: bool,
+    pub hovering_search_results: bool,
+    pub(crate) deferred_search_results: Option<DeferredSearchResults>,
     pub hovering_chat_scrollbar: Option<usize>,
     pub hovered_cell: Option<(u16, u16)>,
     pub dragging_resizer: bool,
@@ -1131,6 +1234,7 @@ pub struct AppState {
     pub auto_collapse_completed_turns: bool,
     pub session_view_modes: HashMap<String, PaneViewMode>,
     pub chat_drafts: HashMap<String, ChatDraft>,
+    pub chat_optimistic_msgs: HashMap<String, Vec<OptimisticChatMessage>>,
     pub chat_fast_poll_until: Option<std::time::Instant>,
     pub session_models: HashMap<String, crate::app::chat_features::SessionModelInfo>,
     pub pending_session_models: HashSet<String>,
@@ -1231,6 +1335,12 @@ impl AppState {
             sidebar_visible,
             sidebar_width,
             hovering_resizer: false,
+            hovering_sidebar: false,
+            sidebar_rebuild_deferred: false,
+            sidebar_deferred_keep_key: None,
+            sidebar_deferred_scroll_to_selected: false,
+            hovering_search_results: false,
+            deferred_search_results: None,
             hovering_chat_scrollbar: None,
             hovered_cell: None,
             dragging_resizer: false,
@@ -1292,6 +1402,7 @@ impl AppState {
             auto_collapse_completed_turns,
             session_view_modes: HashMap::new(),
             chat_drafts: HashMap::new(),
+            chat_optimistic_msgs: HashMap::new(),
             chat_fast_poll_until: None,
             session_models: HashMap::new(),
             pending_session_models: HashSet::new(),
@@ -1372,11 +1483,16 @@ impl AppState {
     }
 
     pub fn push_modal(&mut self, modal: Modal) {
+        self.set_hovering_sidebar(false);
+        self.hovering_search_results = false;
+        self.deferred_search_results = None;
         self.modals.push(modal);
         self.dirty = true;
     }
 
     pub fn pop_modal(&mut self) {
+        self.hovering_search_results = false;
+        self.deferred_search_results = None;
         self.modals.pop();
         self.dirty = true;
     }
@@ -1697,11 +1813,17 @@ impl AppState {
                 self.hovering_chat_scrollbar = None;
                 self.dragging_chat_scrollbar = None;
                 self.hovered_cell = None;
+                self.set_hovering_sidebar(false);
+                self.set_hovering_search_results(false);
                 // Defer tmux resize + capture until 90ms debounce completes in main loop
                 self.dirty = true;
             }
             Action::FocusChanged(focused) => {
                 self.window_focused = focused;
+                if !focused {
+                    self.set_hovering_sidebar(false);
+                    self.set_hovering_search_results(false);
+                }
                 if focused && !self.is_demo {
                     self.invalidate_pane_sizes();
                     self.dirty = true;
@@ -1737,11 +1859,12 @@ impl AppState {
                     let last_is_asst = messages
                         .last()
                         .is_some_and(|m| m.role != "user" && !m.text.trim().is_empty());
+                    self.reconcile_optimistic_messages(&key, &messages);
+                    let has_unconfirmed_opt = !self.optimistic_msgs_for(&key).is_empty();
                     let mut turn_reconciled = false;
                     for p in &mut self.panes {
                         if p.session_key == key {
-                            p.reconcile_optimistic_messages(&messages);
-                            let text_matched = p.chat_optimistic_msgs.is_empty()
+                            let text_matched = !has_unconfirmed_opt
                                 && !p.chat_streaming_text.is_empty()
                                 && last_asst.is_some_and(|la| {
                                     crate::app::chat_stream::is_already_persisted(
@@ -1757,7 +1880,26 @@ impl AppState {
                                 || p.chat_stream_anchor_prompt.is_some()
                                 || p.chat_working_status.is_some()
                                 || p.chat_sending;
-                            if (has_active_stream_state && (count_advanced || text_matched))
+                            if has_unconfirmed_opt {
+                                // A queued steering message is still waiting to land in persisted
+                                // history. Clear any already-persisted streaming draft from the
+                                // finishing turn, but keep Working state & polling alive until the
+                                // queued message is actually consumed.
+                                if !p.chat_streaming_text.is_empty()
+                                    && (newly_persisted_reply
+                                        || last_asst.is_some_and(|la| {
+                                            crate::app::chat_stream::is_already_persisted(
+                                                &p.chat_streaming_text,
+                                                la,
+                                            )
+                                        }))
+                                {
+                                    p.chat_streaming_text.clear();
+                                }
+                                if asst_count > p.chat_stream_base_assistant_count {
+                                    p.chat_stream_base_assistant_count = asst_count;
+                                }
+                            } else if (has_active_stream_state && (count_advanced || text_matched))
                                 || newly_persisted_reply
                             {
                                 p.chat_streaming_text.clear();
@@ -2223,14 +2365,20 @@ impl AppState {
                 }
                 let migrated_any = !migrated_keys.is_empty();
                 for (old_k, new_k) in migrated_keys {
+                    self.migrate_session_chat_state(&old_k, &new_k);
                     self.migrate_stable_order_key(&old_k, &new_k);
+                    self.migrate_frozen_row_key(&old_k, &new_k);
                     self.notifications.migrate_key(&old_k, &new_k);
                     if keep.as_deref() == Some(old_k.as_str()) {
                         keep = Some(new_k.clone());
                     }
                     if self.recent_created_keys.remove(&old_k) {
                         self.recent_created_keys.insert(new_k.clone());
-                        self.scroll_to_selected = true;
+                        if self.should_freeze_sidebar() {
+                            self.sidebar_deferred_scroll_to_selected = true;
+                        } else {
+                            self.scroll_to_selected = true;
+                        }
                     }
                     if let Some(ref mut snap) = self.smart_snapshot {
                         corral_core::smartlist::migrate_snapshot_key(snap, &old_k, &new_k);
@@ -2272,6 +2420,10 @@ impl AppState {
                 let mut need_freshness_check = false;
                 let mut prompt_reload_sessions = Vec::new();
                 for pane in &mut self.panes {
+                    let has_opt = self
+                        .chat_optimistic_msgs
+                        .get(&pane.session_key)
+                        .is_some_and(|v| !v.is_empty());
                     let s_opt = self.data.sessions.get(&pane.session_key);
                     let still_hosted = pane.tmux_name.is_some()
                         && s_opt.is_some_and(|s| s.live && s.hosted_tmux_name.is_some());
@@ -2280,7 +2432,7 @@ impl AppState {
                         pane.chat_streaming_text.clear();
                         pane.chat_stream_anchor_prompt = None;
                         pane.chat_working_status = None;
-                        if !pane.chat_optimistic_msgs.is_empty() {
+                        if has_opt {
                             need_freshness_check = true;
                         }
                     } else if prev_working_keys.contains(&pane.session_key)
@@ -2290,7 +2442,7 @@ impl AppState {
                         pane.chat_working_status = None;
                         if !pane.chat_streaming_text.is_empty()
                             || pane.chat_stream_anchor_prompt.is_some()
-                            || !pane.chat_optimistic_msgs.is_empty()
+                            || has_opt
                         {
                             need_freshness_check = true;
                         }
@@ -2312,7 +2464,7 @@ impl AppState {
                 }
                 self.sync_stable_session_order();
                 self.refresh_cached_projects();
-                self.rebuild_rows(keep.as_deref());
+                self.rebuild_rows_background(keep.as_deref(), false);
                 if !self.is_demo
                     && !self.startup_layout_restored
                     && !self.direct_launch_pending
@@ -2334,7 +2486,7 @@ impl AppState {
                 self.data.pinned_sessions = updated.pinned_sessions;
                 self.data.groups = updated.groups;
                 self.data.layout_revision = updated.layout_revision;
-                self.rebuild_rows(keep.as_deref());
+                self.rebuild_rows_background(keep.as_deref(), false);
                 self.dirty = true;
             }
             Action::HostedCreated {
@@ -2559,13 +2711,14 @@ impl AppState {
                             *prog_slot = index_progress;
                             *searching_disk = false;
                         } else {
+                            let had_existing_hits = !slot.is_empty();
                             let mut merged: HashMap<String, SearchHit> = HashMap::new();
-                            for existing in slot.drain(..) {
+                            for existing in slot.iter() {
                                 if (valid_keys.contains_key(&existing.key)
                                     || self.extra_search_sessions.contains_key(&existing.key))
                                     && !tombstones.contains(&existing.key)
                                 {
-                                    merged.insert(existing.key.clone(), existing);
+                                    merged.insert(existing.key.clone(), existing.clone());
                                 }
                             }
                             for disk_hit in hits {
@@ -2603,13 +2756,24 @@ impl AppState {
                                 )
                             });
                             let total = total_matched.max(out.len());
-                            *slot = out;
-                            *tm_slot = total;
-                            *prog_slot = index_progress;
-                            if *cursor >= slot.len() {
-                                *cursor = 0;
+                            if self.hovering_search_results && had_existing_hits {
+                                self.deferred_search_results = Some(DeferredSearchResults {
+                                    query: query.clone(),
+                                    hits: out,
+                                    total_matched: total,
+                                    index_progress,
+                                });
+                                *searching_disk = false;
+                            } else {
+                                self.deferred_search_results = None;
+                                *slot = out;
+                                *tm_slot = total;
+                                *prog_slot = index_progress;
+                                if *cursor >= slot.len() {
+                                    *cursor = 0;
+                                }
+                                *searching_disk = false;
                             }
-                            *searching_disk = false;
                         }
                     }
                 }
@@ -2663,11 +2827,11 @@ impl AppState {
                             self.smart_loading = false;
                             self.smart_refreshing = false;
                             effects.push(Effect::DeactivateSmartList);
-                            self.rebuild_rows_without_animation(None);
+                            self.rebuild_rows_background(None, true);
                         } else if self.smart_enabled {
                             self.smart_loading = self.smart_snapshot.is_none();
                             effects.push(Effect::ActivateSmartList);
-                            self.rebuild_rows_without_animation(None);
+                            self.rebuild_rows_background(None, true);
                         }
                     }
                     let next_quotas = rows.iter().any(|r| {
@@ -2727,7 +2891,7 @@ impl AppState {
                     if !coco_enabled && self.coco.active {
                         self.close_coco_surface();
                     }
-                    self.rebuild_rows(None);
+                    self.rebuild_rows_background(None, false);
                 }
                 let prev_seq = self.coco.summary.latest_seq;
                 let was_working = self.coco.summary.working;
@@ -2869,18 +3033,18 @@ impl AppState {
                         });
                     }
                     if let Some(pk) = keep_promoted.as_deref() {
-                        self.scroll_to_selected = true;
+                        if self.should_freeze_sidebar() {
+                            self.sidebar_deferred_scroll_to_selected = true;
+                        } else {
+                            self.scroll_to_selected = true;
+                        }
                         if let Some(snap) = self.smart_snapshot.as_ref() {
                             if let Some(section_id) = snap.section_id_for_key(pk) {
                                 self.smart_section_collapsed.insert(section_id, false);
                             }
                         }
                     }
-                    if was_none {
-                        self.rebuild_rows_without_animation(keep_promoted.as_deref());
-                    } else {
-                        self.rebuild_rows(keep_promoted.as_deref());
-                    }
+                    self.rebuild_rows_background(keep_promoted.as_deref(), was_none);
                 }
                 self.dirty = true;
             }
@@ -2901,7 +3065,7 @@ impl AppState {
                     self.smart_loading = self.smart_snapshot.is_none();
                     effects.push(Effect::ActivateSmartList);
                 }
-                self.rebuild_rows_without_animation(None);
+                self.rebuild_rows_background(None, true);
                 self.dirty = true;
             }
             Action::UpgradePhase { job, phase } => self.update_phase(&job, phase),
@@ -2961,6 +3125,13 @@ impl AppState {
                 if self.notifications.advance(now) {
                     changed = true;
                 }
+                if let Some(Modal::NewSession(ns)) = self.modals.last_mut() {
+                    if let Some(ref mut form) = ns.custom_runtime_form {
+                        if form.poll_catalog_if_empty() {
+                            changed = true;
+                        }
+                    }
+                }
                 if !self.is_demo
                     && self
                         .notifications
@@ -2996,12 +3167,15 @@ impl AppState {
                 tmux_name,
                 text: _,
             } => {
+                let has_tmux = !tmux_name.is_empty();
                 let mut newly_hosted = false;
                 if let Some(s) = self.data.sessions.get_mut(&key) {
-                    if s.hosted_tmux_name.as_deref() != Some(tmux_name.as_str()) {
-                        newly_hosted = true;
+                    if has_tmux {
+                        if s.hosted_tmux_name.as_deref() != Some(tmux_name.as_str()) {
+                            newly_hosted = true;
+                        }
+                        s.hosted_tmux_name = Some(tmux_name.clone());
                     }
-                    s.hosted_tmux_name = Some(tmux_name.clone());
                     s.live = true;
                     s.mtime = now_epoch();
                     if !self.is_demo {
@@ -3011,15 +3185,17 @@ impl AppState {
                 }
                 for p in &mut self.panes {
                     if p.session_key == key {
-                        if newly_hosted || p.tmux_name.as_deref() != Some(tmux_name.as_str()) {
-                            p.synced_size = None;
+                        if has_tmux {
+                            if newly_hosted || p.tmux_name.as_deref() != Some(tmux_name.as_str()) {
+                                p.synced_size = None;
+                            }
+                            p.tmux_name = Some(tmux_name.clone());
                         }
-                        p.tmux_name = Some(tmux_name.clone());
                         p.chat_sending = false;
                         p.detail_stick_bottom = true;
                     }
                 }
-                if newly_hosted {
+                if newly_hosted && has_tmux {
                     effects.push(Effect::InjectAllPaneThemes {
                         is_dark: self.palette.is_dark,
                         tmux_names: vec![tmux_name],
@@ -3036,28 +3212,13 @@ impl AppState {
                 text,
                 error,
             } => {
+                self.remove_failed_optimistic_message(&key, opt_id, &text);
                 for p in &mut self.panes {
                     if p.session_key == key {
                         p.chat_sending = false;
                         p.chat_streaming_text.clear();
                         p.chat_stream_anchor_prompt = None;
                         p.chat_working_status = None;
-                        let pos = if opt_id != 0 {
-                            p.chat_optimistic_msgs.iter().rposition(|m| m.id == opt_id)
-                        } else {
-                            None
-                        }
-                        .or_else(|| {
-                            p.chat_optimistic_msgs.iter().rposition(|m| {
-                                corral_core::chat_projection::user_echo_matches_persisted(
-                                    &m.message.text,
-                                    &text,
-                                )
-                            })
-                        });
-                        if let Some(pos) = pos {
-                            p.chat_optimistic_msgs.remove(pos);
-                        }
                     }
                 }
                 let draft = self.chat_drafts.entry(key).or_default();
@@ -3171,6 +3332,15 @@ impl AppState {
                 if let Some(err) = error {
                     if let Some(info) = self.session_models.get_mut(&key) {
                         info.switching = false;
+                        // Roll back optimistic selection when the worker resolved
+                        // authoritative post-failure state.
+                        if model.is_some() || effort.is_some() || catalog.is_some() {
+                            info.model = model;
+                            info.effort = effort;
+                            if catalog.is_some() {
+                                info.catalog = catalog;
+                            }
+                        }
                     }
                     self.status_toast = Some(format!("Model switch failed: {err}"));
                 } else {
@@ -3180,9 +3350,6 @@ impl AppState {
                         catalog,
                         switching: false,
                     };
-                    if let Some(lbl) = info.format_badge(false) {
-                        self.status_toast = Some(format!("Model: {lbl}"));
-                    }
                     self.session_models.insert(key.clone(), info);
                     for p in &mut self.panes {
                         if p.session_key == key {
@@ -3198,13 +3365,43 @@ impl AppState {
                 query,
                 items,
             } => {
-                if let Some(comp) = self.composer_completion.as_mut() {
-                    if comp.session_key == key && comp.kind == kind && comp.query == query {
-                        comp.items = items;
-                        if comp.cursor >= comp.items.len() {
-                            comp.cursor = 0;
+                let comp_meta = self.composer_completion.as_ref().and_then(|comp| {
+                    (comp.session_key == key && comp.kind == kind && comp.query == query)
+                        .then_some((comp.token_start, comp.token_end))
+                });
+                if let Some((token_start, token_end)) = comp_meta {
+                    let merged = if kind == crate::app::chat_features::CompletionKind::Skill {
+                        let is_standalone = self.chat_drafts.get(&key).is_some_and(|d| {
+                            panes::is_standalone_slash_token(
+                                &d.text,
+                                !d.images.is_empty(),
+                                token_start,
+                                token_end,
+                            )
+                        });
+                        let allow_model_picker = is_standalone
+                            && self.lookup_session(&key).is_some_and(|s| {
+                                self.runtime_supports_model_picker(&key, &s.runtime)
+                            });
+                        let builtins = crate::app::chat_features::builtin_slash_command_items(
+                            &query,
+                            self.lang,
+                            allow_model_picker,
+                        );
+                        crate::app::chat_features::merge_builtin_slash_completions(
+                            &query, builtins, items,
+                        )
+                    } else {
+                        items
+                    };
+                    if let Some(comp) = self.composer_completion.as_mut() {
+                        if comp.session_key == key && comp.kind == kind && comp.query == query {
+                            comp.items = merged;
+                            if comp.cursor >= comp.items.len() {
+                                comp.cursor = 0;
+                            }
+                            self.dirty = true;
                         }
-                        self.dirty = true;
                     }
                 }
             }
@@ -3511,5 +3708,410 @@ mod tests {
         app.update(Action::WorkspaceReloaded(reload2));
         assert_eq!(app.panes[0].tmux_name.as_deref(), Some("corral-pi-pane2"));
         assert!(!app.is_pane_external_readonly(0));
+    }
+
+    #[test]
+    fn sidebar_hover_freezes_background_rebuilds_until_exit_or_explicit_action() {
+        let (ws, convs, ansi) = crate::infra::data::build_demo_workspace();
+        let mut installed = HashMap::new();
+        installed.insert("claude".to_string(), true);
+        let mut app = AppState::new(
+            ws,
+            Palette::dark(),
+            convs,
+            Some(ansi),
+            1.0,
+            installed,
+            true,
+            true,
+        );
+        app.smart_enabled = false;
+        app.quick_filter = QuickFilterMode::Off;
+        app.runtime_filters.clear();
+        app.project_filters.clear();
+        app.filter_query.clear();
+        app.data.groups.clear();
+        app.data.pinned_sessions.clear();
+        app.data.sessions.clear();
+        app.data.order.clear();
+        let make_item = |key: &str, title: &str, mtime: f64| crate::infra::data::SessionItem {
+            key: key.into(),
+            runtime: "claude".into(),
+            id: key.into(),
+            path: format!("/tmp/{key}.jsonl"),
+            project_label: "proj".into(),
+            cwd: "/tmp/proj".into(),
+            title: title.into(),
+            mtime,
+            live: true,
+            hosted_tmux_name: None,
+            loop_count: None,
+            first_user_msg: String::new(),
+            last_user_msg: String::new(),
+            last_agent_msg: String::new(),
+            status_tag: String::new(),
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
+            dot: AttentionDot::None,
+            needs_attention: false,
+            delegated_run: None,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        app.data.sessions.insert(
+            "claude:a".into(),
+            make_item("claude:a", "Alpha", now - 60.0),
+        );
+        app.data.sessions.insert(
+            "claude:b".into(),
+            make_item("claude:b", "Beta", now - 120.0),
+        );
+        app.data.order = vec!["claude:a".into(), "claude:b".into()];
+        app.hits.sidebar_rect = ratatui::layout::Rect::new(0, 0, 32, 30);
+        app.rebuild_rows(None);
+
+        let initial_keys: Vec<String> = app
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                SidebarRow::SessionCard { session_key, .. } => Some(session_key.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(initial_keys, vec!["claude:a", "claude:b"]);
+
+        // Move pointer into sidebar -> activates hover freeze
+        app.set_hovering_sidebar(true);
+        assert!(app.hovering_sidebar);
+
+        // Background reload pins claude:b (which would move it to top) and updates claude:a title
+        let mut reloaded = app.data.clone();
+        if let Some(s) = reloaded.sessions.get_mut("claude:a") {
+            s.title = "Updated Title In Place".into();
+        }
+        reloaded.pinned_sessions.insert("claude:b".into(), 1.0);
+
+        app.update(Action::WorkspaceReloaded(reloaded));
+
+        // Structure stays frozen while pointer hovers, while in-place metadata updates live
+        assert!(app.sidebar_rebuild_deferred);
+        let frozen_keys: Vec<String> = app
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                SidebarRow::SessionCard { session_key, .. } => Some(session_key.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frozen_keys, vec!["claude:a", "claude:b"]);
+        assert_eq!(
+            app.lookup_session("claude:a").map(|s| s.title.as_str()),
+            Some("Updated Title In Place")
+        );
+
+        // Pointer exits sidebar -> deferred structural mutations flush immediately
+        let flushed = app.set_hovering_sidebar(false);
+        assert!(flushed);
+        assert!(!app.sidebar_rebuild_deferred);
+        let flushed_keys: Vec<String> = app
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                SidebarRow::SessionCard { session_key, .. } => Some(session_key.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flushed_keys, vec!["claude:b", "claude:a"]);
+    }
+
+    #[test]
+    fn sidebar_hover_freeze_handles_alias_migration_scroll_and_focus_flush() {
+        let (ws, convs, ansi) = crate::infra::data::build_demo_workspace();
+        let mut installed = HashMap::new();
+        installed.insert("claude".to_string(), true);
+        let mut app = AppState::new(
+            ws,
+            Palette::dark(),
+            convs,
+            Some(ansi),
+            1.0,
+            installed,
+            true,
+            true,
+        );
+        app.smart_enabled = false;
+        app.quick_filter = QuickFilterMode::Off;
+        app.runtime_filters.clear();
+        app.project_filters.clear();
+        app.filter_query.clear();
+        app.data.groups.clear();
+        app.data.pinned_sessions.clear();
+        app.data.sessions.clear();
+        app.data.order.clear();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let make_item = |key: &str, title: &str, mtime: f64, tmux: Option<&str>| SessionItem {
+            key: key.to_string(),
+            runtime: "claude".into(),
+            id: key.to_string(),
+            path: "/tmp/p.jsonl".into(),
+            project_label: "p".into(),
+            cwd: "/tmp/p".into(),
+            title: title.into(),
+            mtime,
+            live: tmux.is_some(),
+            hosted_tmux_name: tmux.map(str::to_string),
+            loop_count: None,
+            first_user_msg: String::new(),
+            last_user_msg: String::new(),
+            last_agent_msg: String::new(),
+            status_tag: String::new(),
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
+            dot: AttentionDot::None,
+            needs_attention: false,
+            delegated_run: None,
+        };
+        app.data.sessions.insert(
+            "claude:pending-1".into(),
+            make_item("claude:pending-1", "Starting", now - 5.0, Some("corral_p1")),
+        );
+        app.data.sessions.insert(
+            "claude:b".into(),
+            make_item("claude:b", "Beta", now - 60.0, None),
+        );
+        app.data.order = vec!["claude:pending-1".into(), "claude:b".into()];
+        app.hits.sidebar_rect = ratatui::layout::Rect::new(0, 0, 32, 30);
+        app.hits.list_rect = ratatui::layout::Rect::new(0, 5, 32, 25);
+        app.rebuild_rows(None);
+        app.open_single_pane("claude:pending-1", false);
+        app.panes[0].tmux_name = Some("corral_p1".into());
+
+        // Moving mouse over top sidebar header (y=2, outside list_rect) must NOT freeze
+        let mut effects = Vec::new();
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 10,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut effects,
+        );
+        assert!(!app.hovering_sidebar);
+
+        // Moving mouse into list_rect (y=10) activates hover freeze
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 10,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut effects,
+        );
+        assert!(app.hovering_sidebar);
+
+        // Provisional -> canonical key migration while hovered updates frozen row in place
+        let mut reloaded = app.data.clone();
+        reloaded.sessions.remove("claude:pending-1");
+        reloaded.sessions.insert(
+            "claude:real-1".into(),
+            make_item(
+                "claude:real-1",
+                "Canonical Ready",
+                now - 2.0,
+                Some("corral_p1"),
+            ),
+        );
+        reloaded.pinned_sessions.insert("claude:b".into(), 1.0);
+        reloaded.order = vec!["claude:real-1".into(), "claude:b".into()];
+        app.recent_created_keys.insert("claude:pending-1".into());
+        app.scroll_to_selected = false;
+
+        app.update(Action::WorkspaceReloaded(reloaded));
+        assert!(app.sidebar_rebuild_deferred);
+        assert!(
+            !app.scroll_to_selected,
+            "must not jump scroll while pointer hovers over list"
+        );
+        assert!(app.sidebar_deferred_scroll_to_selected);
+        let frozen_keys: Vec<String> = app
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                SidebarRow::SessionCard { session_key, .. } => Some(session_key.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frozen_keys, vec!["claude:real-1", "claude:b"]);
+        assert_eq!(
+            app.lookup_session("claude:real-1")
+                .map(|s| s.title.as_str()),
+            Some("Canonical Ready")
+        );
+
+        // Focus loss flushes deferred rebuild and deferred scroll cleanly
+        app.update(Action::FocusChanged(false));
+        assert!(!app.hovering_sidebar);
+        assert!(!app.sidebar_rebuild_deferred);
+        assert!(app.scroll_to_selected);
+        let flushed_keys: Vec<String> = app
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                SidebarRow::SessionCard { session_key, .. } => Some(session_key.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flushed_keys, vec!["claude:b", "claude:real-1"]);
+    }
+
+    #[test]
+    fn search_modal_hover_freezes_disk_resort_until_pointer_exits() {
+        let (ws, convs, ansi) = crate::infra::data::build_demo_workspace();
+        let mut installed = HashMap::new();
+        installed.insert("claude".to_string(), true);
+        let mut app = AppState::new(
+            ws,
+            Palette::dark(),
+            convs,
+            Some(ansi),
+            1.0,
+            installed,
+            true,
+            true,
+        );
+        app.data.sessions.clear();
+        app.data.order.clear();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let make_item = |key: &str, title: &str| SessionItem {
+            key: key.to_string(),
+            runtime: "claude".into(),
+            id: key.to_string(),
+            path: "/tmp/p.jsonl".into(),
+            project_label: "p".into(),
+            cwd: "/tmp/p".into(),
+            title: title.into(),
+            mtime: now,
+            live: false,
+            hosted_tmux_name: None,
+            loop_count: None,
+            first_user_msg: String::new(),
+            last_user_msg: String::new(),
+            last_agent_msg: String::new(),
+            status_tag: String::new(),
+            completion_id: String::new(),
+            terminal_error_retryable: None,
+            event_time: None,
+            question_token: None,
+            dot: AttentionDot::None,
+            needs_attention: false,
+            delegated_run: None,
+        };
+        app.data
+            .sessions
+            .insert("claude:a".into(), make_item("claude:a", "Alpha"));
+        app.data
+            .sessions
+            .insert("claude:b".into(), make_item("claude:b", "Beta"));
+        app.data.order = vec!["claude:a".into(), "claude:b".into()];
+        app.push_modal(Modal::Search {
+            query: "foo".into(),
+            hits: vec![
+                SearchHit {
+                    key: "claude:a".into(),
+                    score: 10,
+                    title_indices: vec![],
+                    snippet: "a".into(),
+                    lines: vec![],
+                    total_hits: 1,
+                },
+                SearchHit {
+                    key: "claude:b".into(),
+                    score: 5,
+                    title_indices: vec![],
+                    snippet: "b".into(),
+                    lines: vec![],
+                    total_hits: 1,
+                },
+            ],
+            cursor: 0,
+            searching_disk: true,
+            total_matched: 2,
+            index_progress: None,
+        });
+        app.hits.modal_item_rects = vec![(ratatui::layout::Rect::new(5, 5, 40, 2), 0)];
+
+        // Hover over search result list
+        let mut effects = Vec::new();
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut effects,
+        );
+        assert!(app.hovering_search_results);
+
+        // Disk results arrive ranking claude:b above claude:a -> deferred while hovering
+        app.update(Action::FulltextResults {
+            query: "foo".into(),
+            hits: vec![SearchHit {
+                key: "claude:b".into(),
+                score: 99,
+                title_indices: vec![],
+                snippet: "strong match".into(),
+                lines: vec![],
+                total_hits: 3,
+            }],
+            extra_sessions: vec![],
+            total_matched: 2,
+            index_progress: None,
+            append: false,
+        });
+        assert!(app.deferred_search_results.is_some());
+        if let Some(Modal::Search { hits, .. }) = app.modals.last() {
+            assert_eq!(
+                hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+                vec!["claude:a", "claude:b"]
+            );
+        } else {
+            panic!("expected search modal");
+        }
+
+        // Pointer exits search result items -> deferred re-sort flushes immediately
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut effects,
+        );
+        assert!(!app.hovering_search_results);
+        assert!(app.deferred_search_results.is_none());
+        if let Some(Modal::Search { hits, .. }) = app.modals.last() {
+            assert_eq!(
+                hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+                vec!["claude:b", "claude:a"]
+            );
+        } else {
+            panic!("expected search modal");
+        }
     }
 }

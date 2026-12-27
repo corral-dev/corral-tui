@@ -1,13 +1,26 @@
 //! Claude Code reports the actual selection via session-scoped lifecycle hooks.
 use crate::{identity, paths::cache_dir};
 use serde_json::{json, Value};
-use std::{fs, io::Read, path::PathBuf};
+use std::{fs, io::Read, path::PathBuf, time::UNIX_EPOCH};
 
 fn path(id: &str) -> Option<PathBuf> {
     if !(identity::is_uuid_like(id) || id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
         return None;
     }
     Some(cache_dir().join("claude-models").join(format!("{id}.json")))
+}
+
+/// Removes stale cached hook files before/after a CLI respawn so a dead process's
+/// pre-switch hook file never overrides a fresh model switch.
+pub(super) fn clear_cached_selection(id: &str) {
+    if let Some(p) = path(id) {
+        let _ = fs::remove_file(p);
+    }
+    if identity::is_uuid_like(id) && id.len() >= 8 {
+        if let Some(short) = path(&id[..8]) {
+            let _ = fs::remove_file(short);
+        }
+    }
 }
 
 pub(crate) fn bind(mut argv: Vec<String>, ident: &str) -> Vec<String> {
@@ -77,12 +90,17 @@ pub fn receive(ident: &str, id: &str) {
     }
 }
 
-pub(super) fn selection(id: &str) -> Option<(String, Option<String>)> {
+pub(super) fn selection_with_mtime(id: &str) -> Option<(String, Option<String>, Option<f64>)> {
     let p = path(id)?;
     let meta = fs::metadata(&p).ok()?;
-    if meta.len() > 2048 || meta.modified().ok()?.elapsed().ok()?.as_secs() > 86400 {
+    let modified = meta.modified().ok()?;
+    if meta.len() > 2048 || modified.elapsed().ok()?.as_secs() > 86400 {
         return None;
     }
+    let mtime = modified
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs_f64());
     let v: Value = serde_json::from_slice(&fs::read(p).ok()?).ok()?;
     if v["session"] != id && v["instance"] != id {
         return None;
@@ -94,5 +112,11 @@ pub(super) fn selection(id: &str) -> Option<(String, Option<String>)> {
     Some((
         super::validate_switch_value(v["model"].as_str(), "model").ok()??,
         effort,
+        mtime,
     ))
+}
+
+#[allow(dead_code)]
+pub(super) fn selection(id: &str) -> Option<(String, Option<String>)> {
+    selection_with_mtime(id).map(|(m, e, _)| (m, e))
 }

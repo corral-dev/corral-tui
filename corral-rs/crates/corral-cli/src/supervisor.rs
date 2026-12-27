@@ -17,7 +17,10 @@ use corral_core::identity::hosted_identity_bindings;
 use corral_core::paths::{
     control_root, home_dir, pane_lock_path, sidebar_snapshot_path, socket_for_session_name,
 };
-use corral_core::scanner::{find_hosted_pane_via_claims_or_snapshot, list_hosted_tmux_sessions};
+use corral_core::scanner::{
+    find_hosted_pane_via_claims_or_snapshot, find_hosted_pane_via_owner_lock,
+    list_hosted_tmux_sessions,
+};
 use corral_core::snapshot::SidebarSnapshot;
 use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
@@ -206,6 +209,7 @@ pub fn spawn_supervisor(root: &Path, run_id: &str) -> bool {
 fn find_existing_hosted_pane(
     runtime: &str,
     session_id: &str,
+    history_path: &str,
     session_ref: &str,
     ctrl: &LocalController,
 ) -> Option<String> {
@@ -233,14 +237,14 @@ fn find_existing_hosted_pane(
                 cached_snap.as_ref(),
             )
         })
+        .or_else(|| find_hosted_pane_via_owner_lock(&hosted, runtime, history_path))
 }
 
 fn is_run_acp_eligible(runtime: &str) -> bool {
-    if let Ok(raw) = std::env::var("CORRAL_RUN_ACP") {
-        let lower = raw.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "0" | "false" | "off" | "no") {
-            return false;
-        }
+    let raw = std::env::var("CORRAL_RUN_ACP").unwrap_or_default();
+    let lower = raw.trim().to_ascii_lowercase();
+    if !matches!(lower.as_str(), "1" | "true" | "on" | "yes" | "all") {
+        return false;
     }
     seshctl_core::acp_runtime_spec(runtime).is_some_and(|s| s.enabled && s.supports_silent_resume)
         && seshctl_core::acp_runtime_available(runtime)
@@ -402,8 +406,20 @@ fn find_or_host_pane(
     session_ref: &str,
     ctrl: &LocalController,
 ) -> Result<String, String> {
-    if let Some(pane) = find_existing_hosted_pane(runtime, session_id, session_ref, ctrl) {
+    if let Some(pane) =
+        find_existing_hosted_pane(runtime, session_id, history_path, session_ref, ctrl)
+    {
         return Ok(pane);
+    }
+
+    if runtime == "pi" {
+        if let Some(owner) = corral_core::identity::read_live_pi_owner_lock(history_path, None) {
+            let pid = owner.pid.unwrap_or(0);
+            let sock = owner.tmux_socket.as_deref().unwrap_or("external terminal");
+            return Err(format!(
+                "Pi session is already open in another window (owner PID {pid}, socket: {sock}); refusing to spawn a duplicate window."
+            ));
+        }
     }
 
     let mut argv = prepare_resume_argv(runtime, session_id, history_path, cwd)
@@ -418,7 +434,9 @@ fn find_or_host_pane(
         session_id.chars().take(8).collect::<String>()
     );
     let backend = bound_asc_backend(&pane_probe);
-    let ident = backend.new_ident();
+    // Align ident length to the 8-char suffix used by `seshctl-core`'s tmux session name
+    // (`seshctl-corral-<rt>-<id8>`) so Pi/Codex claim files resolve 1-to-1 on the fast path.
+    let ident: String = backend.new_ident().chars().take(8).collect();
     let (bound_argv, env_pairs) = hosted_identity_bindings(runtime, &argv, cwd, &ident);
     let env_map: std::collections::BTreeMap<String, String> = env_pairs
         .into_iter()
@@ -688,6 +706,18 @@ fn supervise_run(
         .split_once(':')
         .map(|(_, id)| id.to_string())
         .unwrap_or_default();
+    if native_id.is_empty() && session_ref.starts_with("ses_") {
+        if let Ok(row) = ctrl.sessions().get(&session_ref) {
+            if let Some(nid) = row.native_id {
+                native_id = nid;
+            }
+            if history_path.is_empty() {
+                if let Some(hp) = row.history_path {
+                    history_path = hp;
+                }
+            }
+        }
+    }
 
     // Fast path: if this run is queued for an unhosted session whose runtime
     // supports silent ACP resume (e.g. Antigravity, OpenCode, or installed
@@ -697,7 +727,8 @@ fn supervise_run(
         && !native_id.is_empty()
         && !session_ref.starts_with("ses_")
         && is_run_acp_eligible(&runtime)
-        && find_existing_hosted_pane(&runtime, &native_id, &session_ref, ctrl).is_none()
+        && find_existing_hosted_pane(&runtime, &native_id, &history_path, &session_ref, ctrl)
+            .is_none()
     {
         let prompt_text = spec
             .get("prompt")
@@ -875,7 +906,8 @@ fn supervise_run(
                 let correlated = observer.correlate_observation(&obs, run_id, baseline);
                 let mut changes = observation_changes(&correlated, false);
                 let matched_initial = correlated
-                    .get("matched_message_ids")
+                    .get("messages")
+                    .or_else(|| correlated.get("matched_message_ids"))
                     .and_then(Value::as_array)
                     .map(|arr| arr.iter().any(|m| m.as_str() == Some("initial")))
                     .unwrap_or(false);

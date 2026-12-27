@@ -221,7 +221,7 @@ pub(crate) async fn run_event_loop(
     }
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
-    tokio::spawn(async move {
+    let ev_task = tokio::spawn(async move {
         let mut stream = EventStream::new();
         while let Some(Ok(ev)) = stream.next().await {
             if ev_tx.send(ev).is_err() {
@@ -1048,6 +1048,7 @@ pub(crate) async fn run_event_loop(
                         || app.panes.iter().any(|p| {
                             p.is_chat_view()
                                 && (p.chat_sending
+                                    || !app.optimistic_msgs_for(&p.session_key).is_empty()
                                     || !p.chat_streaming_text.is_empty()
                                     || p.chat_stream_anchor_prompt.is_some()
                                     || p.chat_working_status.is_some()
@@ -1112,6 +1113,83 @@ pub(crate) async fn run_event_loop(
                     }
                 }
                 if !app.is_demo && !app.read_only {
+                    if corral_core::model_switch::has_any_pending_switches() {
+                        struct IdleSwitchCandidate {
+                            key: String,
+                            runtime: String,
+                            id: String,
+                            path: String,
+                            cwd: String,
+                            tmux_name: String,
+                            width: u16,
+                            height: u16,
+                        }
+                        let idle_candidates: Vec<IdleSwitchCandidate> = app
+                            .data
+                            .sessions
+                            .values()
+                            .filter_map(|s| {
+                                if s.dot == data::AttentionDot::Working {
+                                    return None;
+                                }
+                                let tname = s.hosted_tmux_name.as_ref()?;
+                                if tname == "__demo_live__" {
+                                    return None;
+                                }
+                                corral_core::model_switch::find_pending_switch_id(
+                                    &s.runtime,
+                                    &s.id,
+                                    Some(tname),
+                                )?;
+                                let (width, height) = app
+                                    .panes
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, p)| p.session_key == s.key)
+                                    .and_then(|(i, _)| app.hits.pane_rects.get(i))
+                                    .filter(|r| r.width >= 40 && r.height >= 12)
+                                    .map(|r| (r.width, r.height))
+                                    .unwrap_or((120, 36));
+                                Some(IdleSwitchCandidate {
+                                    key: s.key.clone(),
+                                    runtime: s.runtime.clone(),
+                                    id: s.id.clone(),
+                                    path: s.path.clone(),
+                                    cwd: s.cwd.clone(),
+                                    tmux_name: tname.clone(),
+                                    width,
+                                    height,
+                                })
+                            })
+                            .collect();
+                        if !idle_candidates.is_empty() {
+                            let tx_flush = action_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                for c in idle_candidates {
+                                    if let Some((m, e, cat)) =
+                                        tmux::flush_pending_model_switch_for_session(
+                                            &c.runtime,
+                                            &c.id,
+                                            &c.path,
+                                            &c.cwd,
+                                            &c.tmux_name,
+                                            false,
+                                            c.width,
+                                            c.height,
+                                        )
+                                    {
+                                        let _ = tx_flush.send(Action::SessionModelLoaded {
+                                            started: Instant::now(),
+                                            key: c.key,
+                                            model: m,
+                                            effort: e,
+                                            catalog: Some(cat),
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    }
                     let claims: Vec<(String, u16, u16)> = app
                         .panes
                         .iter()
@@ -1157,6 +1235,7 @@ pub(crate) async fn run_event_loop(
         }
     }
 
+    ev_task.abort();
     ptr_tracker.reset();
     Ok(())
 }

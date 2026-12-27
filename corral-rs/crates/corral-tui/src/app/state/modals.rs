@@ -303,10 +303,36 @@ impl AppState {
         }
     }
 
+    pub fn launch_runtime_choices(&self) -> Vec<crate::app::modal::LaunchRuntimeChoice> {
+        let mut choices: Vec<_> = self
+            .installed_runtime_ids()
+            .map(crate::app::modal::LaunchRuntimeChoice::builtin)
+            .collect();
+        if let Ok(customs) = corral_core::custom_runtimes::load_effective_custom_runtimes(
+            None,
+            Some(&self.installed_runtimes),
+            false,
+        ) {
+            for entry in customs {
+                let rt = entry.runtime;
+                choices.push(crate::app::modal::LaunchRuntimeChoice {
+                    label: rt.display_name(),
+                    id: rt.id,
+                    base_runtime: rt.base_runtime,
+                    model: Some(rt.model),
+                    effort: rt.effort,
+                    is_custom: true,
+                });
+            }
+        }
+        choices
+    }
+
     pub fn open_new_session_modal(&mut self) {
-        let runtimes: Vec<_> = self.installed_runtime_ids().collect();
+        corral_core::model_switch::warm_model_catalogs();
+        let runtimes = self.launch_runtime_choices();
         let quick_starts = load_recent_combos(&self.data.sessions, &self.data.order, |rt| {
-            runtimes.contains(&rt)
+            runtimes.iter().any(|c| c.id == rt)
         });
         let projects = self.all_project_pairs();
         let preferred_cwd = self
@@ -327,6 +353,7 @@ impl AppState {
             custom_dir_input: String::new(),
             custom_dir_error: None,
             dir_tree: None,
+            custom_runtime_form: None,
             error_msg: None,
         };
         if let Some(pref) = preferred_cwd {
@@ -336,6 +363,69 @@ impl AppState {
             }
         }
         self.push_modal(Modal::NewSession(Box::new(ns)));
+    }
+
+    pub(in crate::app::state) fn open_custom_runtime_edit_in_ns(
+        &self,
+        ns: &mut NewSessionModalState,
+        rt_idx: usize,
+    ) {
+        let Some(rt) = ns.runtimes.get(rt_idx) else {
+            return;
+        };
+        if !rt.is_custom {
+            return;
+        }
+        let existing = corral_core::custom_runtimes::find_custom_runtime(None, &rt.id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| corral_core::custom_runtimes::CustomRuntime {
+                id: rt.id.clone(),
+                name: (rt.label != rt.id).then(|| rt.label.clone()),
+                base_runtime: rt.base_runtime.clone(),
+                model: rt.model.clone().unwrap_or_default(),
+                effort: rt.effort.clone(),
+                extra_args: Vec::new(),
+                enabled: true,
+            });
+        let bases: Vec<&'static str> = self.installed_runtime_ids().collect();
+        if bases.is_empty() {
+            return;
+        }
+        let existing_ids: Vec<String> = ns
+            .runtimes
+            .iter()
+            .filter(|r| r.is_custom)
+            .map(|r| r.id.clone())
+            .collect();
+        ns.runtime_cursor = rt_idx;
+        ns.column = 1;
+        ns.custom_runtime_form = Some(crate::app::modal::CustomRuntimeFormState::new_edit(
+            bases,
+            &existing,
+            existing_ids,
+        ));
+        ns.error_msg = None;
+    }
+
+    pub(in crate::app::state) fn delete_custom_runtime_in_ns(
+        &self,
+        ns: &mut NewSessionModalState,
+        id: &str,
+    ) {
+        if let Err(err) = corral_core::custom_runtimes::remove_custom_runtime(None, id) {
+            if let Some(form) = ns.custom_runtime_form.as_mut() {
+                form.error = Some(err.to_string());
+            } else {
+                ns.error_msg = Some(err.to_string());
+            }
+            return;
+        }
+        let choices = self.launch_runtime_choices();
+        ns.runtime_cursor = ns.runtime_cursor.min(choices.len().saturating_sub(1));
+        ns.runtimes = choices;
+        ns.custom_runtime_form = None;
+        ns.error_msg = None;
     }
 
     pub fn filtered_project_picker_items(&self, query: &str) -> Vec<(String, String)> {
@@ -360,13 +450,24 @@ impl AppState {
         self.installed_runtime_ids().collect()
     }
 
-    pub fn new_pane_menu_items(&self) -> Vec<(&'static str, &'static str)> {
-        std::iter::once(("shell", self.lang.terminal_label()))
-            .chain(
-                self.installed_runtime_ids()
-                    .map(|rt| (rt, crate::core::theme::runtime_display_name(rt))),
-            )
-            .collect()
+    pub fn new_pane_menu_items(&self) -> Vec<(String, String, String)> {
+        std::iter::once((
+            "shell".to_string(),
+            "shell".to_string(),
+            self.lang.terminal_label().to_string(),
+        ))
+        .chain(self.launch_runtime_choices().into_iter().map(|c| {
+            let lbl = if c.is_custom {
+                match c.detail_suffix() {
+                    Some(suf) => format!("{} ({suf})", c.label),
+                    None => c.label,
+                }
+            } else {
+                c.label
+            };
+            (c.id, c.base_runtime, lbl)
+        }))
+        .collect()
     }
 
     pub fn current_or_fallback_cwd(&self) -> Option<String> {
@@ -401,6 +502,8 @@ impl AppState {
         let restart_avail = s.hosted_tmux_name.is_some() && !is_shell;
         let corral_id = derive_corral_id(&s.runtime, &s.id);
         let corral_id_avail = !corral_id.is_empty();
+        let session_link = corral_core::deep_link::session_link(&s.runtime, &s.id);
+        let session_link_avail = !session_link.is_empty();
 
         let open_pane = self.panes.iter().find(|p| p.session_key == key);
         let cur_mode = open_pane
@@ -438,6 +541,17 @@ impl AppState {
                 corral_id,
                 available: corral_id_avail,
                 unavailable_text: if corral_id_avail {
+                    None
+                } else if is_shell {
+                    Some("terminal pane".to_string())
+                } else {
+                    Some("unavailable".to_string())
+                },
+            },
+            ActionChoice::CopySessionLink {
+                link: session_link,
+                available: session_link_avail,
+                unavailable_text: if session_link_avail {
                     None
                 } else if is_shell {
                     Some("terminal pane".to_string())
@@ -889,9 +1003,21 @@ impl AppState {
                 .find(|p| p.session_key == session_key)
                 .and_then(|p| p.tmux_name.clone())
                 .or_else(|| session.hosted_tmux_name.clone());
-            if let Some(info) = self.session_models.get_mut(&session_key) {
-                info.switching = true;
+            // Optimistic offline-first display: immediately show the chosen
+            // model/effort on frame 0 while the switch runs asynchronously.
+            let info = self.session_models.entry(session_key).or_default();
+            if let Some(ref m) = model_id {
+                if info.model.as_deref() != Some(m.as_str()) {
+                    info.model = Some(m.clone());
+                    if effort.is_none() {
+                        info.effort = None;
+                    }
+                }
             }
+            if let Some(ref e) = effort {
+                info.effort = Some(e.clone());
+            }
+            info.switching = true;
             let (width, height) = self.default_pane_size();
             effects.push(Effect::SwitchSessionModel {
                 session,

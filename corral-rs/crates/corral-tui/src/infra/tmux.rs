@@ -1021,13 +1021,97 @@ pub fn host_new_session(
     width: u16,
     height: u16,
 ) -> Option<(String, String)> {
-    let argv = build_create_argv(runtime, cwd)?;
+    host_new_session_with_base(runtime, cwd, width, height).map(|(k, t, _)| (k, t))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TuiNewSessionPlan {
+    pub base_runtime: String,
+    pub argv: Vec<String>,
+    pub launched_model: Option<String>,
+    pub launched_effort: Option<String>,
+}
+
+/// Plans argv for a new interactive TUI session. Custom runtime presets keep
+/// their configured model/effort; plain built-in runtimes fall back to Corral's
+/// remembered per-runtime default (`model-runtime-defaults.json`), matching
+/// `corral-remote`'s `session.new` while leaving CLI direct launch untouched.
+pub(crate) fn plan_tui_new_session_from(
+    custom_cfg: Option<&Path>,
+    defaults_path: Option<&Path>,
+    runtime: &str,
+    cwd: &str,
+) -> Option<TuiNewSessionPlan> {
+    let planned = corral_core::custom_runtimes::plan_runtime_create(
+        custom_cfg,
+        runtime,
+        cwd,
+        None,
+        None,
+        &[],
+    )
+    .ok()?;
+    let mut argv = planned.argv;
+    let mut launched_model = planned.model;
+    let mut launched_effort = planned.effort;
+    if planned.custom_runtime.is_none() && launched_model.is_none() && launched_effort.is_none() {
+        let (extra, saved_m, saved_e) = match defaults_path {
+            Some(path) => corral_core::model_switch::resolve_remembered_launch_flags_from(
+                path,
+                &planned.base_runtime,
+            ),
+            None => {
+                corral_core::model_switch::resolve_remembered_launch_flags(&planned.base_runtime)
+            }
+        };
+        if !extra.is_empty() {
+            argv = corral_core::model_switch::apply_switch_argv_to_plan(
+                &planned.base_runtime,
+                argv,
+                &extra,
+            );
+            launched_model = saved_m;
+            launched_effort = saved_e;
+        }
+    }
+    Some(TuiNewSessionPlan {
+        base_runtime: planned.base_runtime,
+        argv,
+        launched_model,
+        launched_effort,
+    })
+}
+
+pub fn host_new_session_with_base(
+    runtime: &str,
+    cwd: &str,
+    width: u16,
+    height: u16,
+) -> Option<(String, String, String)> {
+    if runtime == "shell" {
+        let argv = build_create_argv(runtime, cwd)?;
+        let ident = gen_short_ident();
+        let (key, tmux_name) = spawn_tmux_argv(runtime, &ident, cwd, width, height, &argv)?;
+        return Some((key, tmux_name, "shell".to_string()));
+    }
+    let plan = plan_tui_new_session_from(None, None, runtime, cwd)?;
     let ident = gen_short_ident();
-    spawn_tmux_argv(runtime, &ident, cwd, width, height, &argv)
+    let (key, tmux_name) =
+        spawn_tmux_argv(&plan.base_runtime, &ident, cwd, width, height, &plan.argv)?;
+    if plan.launched_model.is_some() || plan.launched_effort.is_some() {
+        corral_core::model_switch::record_switch_override(
+            &plan.base_runtime,
+            &ident,
+            plan.launched_model.as_deref(),
+            plan.launched_effort.as_deref(),
+        );
+    }
+    Some((key, tmux_name, plan.base_runtime))
 }
 
 /// Resumes an existing historical session inside a Corral-hosted tmux session using
 /// each runtime's native resume flag + Corral's default auto-approve arguments.
+/// Carries forward any pending switch or switch override fresher than the transcript.
 pub fn host_resume_session(
     runtime: &str,
     session_id: &str,
@@ -1038,7 +1122,12 @@ pub fn host_resume_session(
 ) -> Option<(String, String)> {
     seshctl_core::history::verify_resume_source(runtime, Some(session_id), Some(session_path), cwd)
         .ok()?;
-    let argv = build_resume_argv(runtime, session_id, session_path, cwd)?;
+    let mut argv = build_resume_argv(runtime, session_id, session_path, cwd)?;
+    let (extra, sw_model, sw_effort, from_pending) =
+        corral_core::model_switch::resolve_resume_switch_flags(runtime, session_id, session_path);
+    if !extra.is_empty() {
+        argv = corral_core::model_switch::apply_switch_argv_to_plan(runtime, argv, &extra);
+    }
     let short_ident: String = session_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -1050,6 +1139,15 @@ pub fn host_resume_session(
         short_ident
     };
     let (_, tmux_name) = spawn_tmux_argv(runtime, &ident, cwd, width, height, &argv)?;
+    if from_pending {
+        corral_core::model_switch::clear_pending_switch(runtime, session_id);
+        corral_core::model_switch::record_switch_override(
+            runtime,
+            session_id,
+            sw_model.as_deref(),
+            sw_effort.as_deref(),
+        );
+    }
     Some((format!("{runtime}:{session_id}"), tmux_name))
 }
 
@@ -1154,6 +1252,34 @@ pub fn kill_session(tmux_name: &str) {
     let _ = corral_core::scanner::kill_tmux_session_and_reap(&socket, tmux_name);
 }
 
+/// Non-blocking variant of [`kill_session`] for interactive model-switch
+/// respawns: immediately kills the tmux pane and reaps stubborn descendants
+/// asynchronously on a background thread.
+pub fn kill_session_fast(tmux_name: &str) {
+    close_channel(tmux_name);
+    let socket = corral_tmux::tmux_socket_name();
+    let _ = corral_core::scanner::kill_tmux_session_and_reap_fast(&socket, tmux_name);
+}
+
+/// Kills a hosted tmux session quickly and waits briefly until `has-session`
+/// reports it gone so an immediate respawn never collides on the same name.
+pub fn kill_session_fast_and_wait(tmux_name: &str, max_wait: Duration) {
+    kill_session_fast(tmux_name);
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        let alive = tmux_cmd()
+            .args(["has-session", "-t", tmux_name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Kills a hosted tmux session and waits until `has-session` reports it gone
 /// (preventing restart races against the dying tmux pane).
 pub fn kill_session_and_wait(tmux_name: &str, max_wait: Duration) {
@@ -1212,7 +1338,7 @@ pub fn restart_hosted_session_with_extra_argv(
             .ok_or_else(|| format!("unable to build create command for {runtime}"))?
     };
     let argv = corral_core::model_switch::apply_switch_argv_to_plan(runtime, base_argv, extra_argv);
-    kill_session_and_wait(pane_name, Duration::from_millis(1500));
+    kill_session_fast_and_wait(pane_name, Duration::from_millis(800));
 
     let ident = resolve_restart_ident(pane_name, session_id);
     let socket = corral_tmux::tmux_socket_name();
@@ -1367,6 +1493,133 @@ pub fn send_chat_message_to_pane(
     .map_err(|e| e.message)
 }
 
+fn per_pane_switch_lock(pane_name: &str) -> std::sync::Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(pane_name.to_string())
+        .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Serializes model switches and outgoing chat sends on the same canonical
+/// session key so pressing Enter mid-switch transparently waits for the respawn
+/// to finish before delivering the prompt to the newly chosen model.
+pub fn per_session_switch_lock(session_key: &str) -> std::sync::Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+    }
+    guard
+        .entry(session_key.to_string())
+        .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Waits briefly for a freshly spawned or restarted tmux pane to render visible
+/// output before injecting a chat message.
+pub fn wait_for_pane_visible(tmux_name: &str, height: u16, max_wait: Duration) {
+    let deadline = Instant::now() + max_wait;
+    let min_settle = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        if Instant::now() >= min_settle {
+            if let Some((cap, _)) = capture_pane(tmux_name, 0, height) {
+                if cap.lines().any(|l| !l.trim().is_empty()) {
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+}
+
+/// Converges a deferred model/effort switch for a hosted session once it is no
+/// longer `working`. Safe to invoke from both periodic idle ticks and
+/// just-in-time before sending a chat message (serialized per tmux pane).
+#[allow(clippy::too_many_arguments)]
+pub fn flush_pending_model_switch_for_session(
+    runtime: &str,
+    session_id: &str,
+    session_path: &str,
+    cwd: &str,
+    pane_name: &str,
+    is_working: bool,
+    width: u16,
+    height: u16,
+) -> Option<(Option<String>, Option<String>, serde_json::Value)> {
+    if is_working || pane_name.trim().is_empty() || pane_name == "__demo_live__" {
+        return None;
+    }
+    if !corral_core::model_switch::has_any_pending_switches() {
+        return None;
+    }
+    corral_core::model_switch::find_pending_switch_id(runtime, session_id, Some(pane_name))?;
+    let pane_lock = per_pane_switch_lock(pane_name);
+    let _guard = pane_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (matched_id, pending_model, pending_effort) =
+        corral_core::model_switch::find_pending_switch_id(runtime, session_id, Some(pane_name))?;
+    let sw_sess = corral_core::model_switch::SwitchSession {
+        key: format!("{runtime}:{session_id}"),
+        runtime: runtime.to_string(),
+        id: session_id.to_string(),
+        path: session_path.to_string(),
+        pane: Some(pane_name.to_string()),
+        attention: "idle".to_string(),
+    };
+    let effective_cwd = if cwd.trim().is_empty() { "." } else { cwd };
+    let restart_fn = |extra_argv: &[String]| -> Result<(), String> {
+        restart_hosted_session_with_extra_argv(
+            &sw_sess.runtime,
+            &sw_sess.id,
+            &sw_sess.path,
+            effective_cwd,
+            pane_name,
+            width,
+            height,
+            extra_argv,
+        )
+    };
+    match corral_core::model_switch::set_session_model(
+        &sw_sess,
+        pending_model.as_deref(),
+        pending_effort.as_deref(),
+        &restart_fn,
+    ) {
+        Ok(res) => {
+            if matched_id != session_id {
+                corral_core::model_switch::clear_pending_switch(runtime, &matched_id);
+            }
+            let (cur_m, cur_e, cat) = corral_core::model_switch::resolve_session_model_state(
+                runtime,
+                session_id,
+                session_path,
+                false,
+            );
+            let final_m = res
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(String::from)
+                .or(cur_m)
+                .or(pending_model);
+            let final_e = res
+                .get("reasoning_level")
+                .and_then(serde_json::Value::as_str)
+                .map(String::from)
+                .or(cur_e)
+                .or(pending_effort);
+            Some((final_m, final_e, cat))
+        }
+        Err(("usage_error" | "not_found", _)) => {
+            corral_core::model_switch::clear_pending_switch(runtime, &matched_id);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// Resumes an ended session into a hosted tmux pane, waits briefly for its TUI
 /// prompt to settle, and delivers the chat message.
 #[allow(clippy::too_many_arguments)]
@@ -1381,19 +1634,7 @@ pub fn resume_and_send_chat_message(
 ) -> Result<(String, String), String> {
     let (key, tmux_name) = host_resume_session(runtime, session_id, path, cwd, width, height)
         .ok_or_else(|| format!("Failed to resume {runtime}"))?;
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let min_settle = Instant::now() + Duration::from_millis(600);
-    while Instant::now() < deadline {
-        if Instant::now() >= min_settle {
-            if let Some((cap, _)) = capture_pane(&tmux_name, 0, height) {
-                let has_visible = cap.lines().any(|l| !l.trim().is_empty());
-                if has_visible {
-                    break;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(120));
-    }
+    wait_for_pane_visible(&tmux_name, height, Duration::from_secs(6));
     send_chat_message_to_pane(&tmux_name, runtime, session_id, text, None)?;
     Ok((key, tmux_name))
 }
@@ -2000,5 +2241,154 @@ finally:
             resolve_restart_ident("custom-pane", "fallback-id"),
             "fallback-id"
         );
+    }
+
+    #[test]
+    fn plan_tui_new_session_applies_remembered_default_for_builtin_runtimes() {
+        let dir = std::env::temp_dir().join(format!(
+            "corral-tui-plan-default-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let custom_cfg = dir.join("custom-runtimes.json");
+        let defaults = dir.join("model-runtime-defaults.json");
+        std::fs::write(&custom_cfg, "{\"version\": 1, \"runtimes\": []}").unwrap();
+        corral_core::model_switch::record_runtime_default_to(
+            &defaults,
+            "antigravity",
+            Some("gemini-4-neon"),
+            Some("high"),
+        );
+        corral_core::model_switch::record_runtime_default_to(
+            &defaults,
+            "claude",
+            Some("claude-sonnet-5-5"),
+            Some("high"),
+        );
+        corral_core::model_switch::record_runtime_default_to(
+            &defaults,
+            "codex",
+            Some("gpt-6.2-sol"),
+            Some("xhigh"),
+        );
+        corral_core::model_switch::record_runtime_default_to(
+            &defaults,
+            "pi",
+            Some("openai/gpt-5"),
+            Some("max"),
+        );
+        corral_core::model_switch::record_runtime_default_to(
+            &defaults,
+            "cursor",
+            Some("claude-4-sonnet"),
+            None,
+        );
+        corral_core::model_switch::record_runtime_default_to(
+            &defaults,
+            "opencode",
+            Some("any-model"),
+            None,
+        );
+
+        let agy = plan_tui_new_session_from(Some(&custom_cfg), Some(&defaults), "antigravity", ".")
+            .expect("antigravity plan");
+        assert_eq!(agy.base_runtime, "antigravity");
+        assert!(
+            agy.argv.iter().any(|a| a == "--model"),
+            "argv={:?}",
+            agy.argv
+        );
+        assert_eq!(agy.launched_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(agy.launched_effort.as_deref(), Some("high"));
+
+        let claude = plan_tui_new_session_from(Some(&custom_cfg), Some(&defaults), "claude", ".")
+            .expect("claude plan");
+        assert!(claude
+            .argv
+            .windows(2)
+            .any(|w| w == ["--model", "claude-sonnet-5-5"]));
+        assert!(claude.argv.windows(2).any(|w| w == ["--effort", "high"]));
+        assert_eq!(claude.launched_model.as_deref(), Some("claude-sonnet-5-5"));
+
+        let codex = plan_tui_new_session_from(Some(&custom_cfg), Some(&defaults), "codex", ".")
+            .expect("codex plan");
+        assert!(codex.argv.windows(2).any(|w| w == ["-m", "gpt-6.2-sol"]));
+        assert!(codex
+            .argv
+            .windows(2)
+            .any(|w| w == ["-c", "model_reasoning_effort=\"xhigh\""]));
+
+        let pi = plan_tui_new_session_from(Some(&custom_cfg), Some(&defaults), "pi", ".")
+            .expect("pi plan");
+        assert!(pi.argv.windows(2).any(|w| w == ["--model", "openai/gpt-5"]));
+        assert!(pi.argv.windows(2).any(|w| w == ["--thinking", "max"]));
+
+        let cursor = plan_tui_new_session_from(Some(&custom_cfg), Some(&defaults), "cursor", ".")
+            .expect("cursor plan");
+        assert!(cursor
+            .argv
+            .windows(2)
+            .any(|w| w == ["--model", "claude-4-sonnet"]));
+
+        let oc = plan_tui_new_session_from(Some(&custom_cfg), Some(&defaults), "opencode", ".")
+            .expect("opencode plan");
+        assert_eq!(oc.launched_model, None);
+        assert_eq!(oc.launched_effort, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_tui_new_session_custom_runtime_preset_overrides_remembered_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "corral-tui-plan-custom-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let custom_cfg = dir.join("custom-runtimes.json");
+        let defaults = dir.join("model-runtime-defaults.json");
+        std::fs::write(
+            &custom_cfg,
+            r#"{
+                "version": 1,
+                "runtimes": [
+                    {
+                        "id": "claude-opus",
+                        "label": "Claude Opus",
+                        "base_runtime": "claude",
+                        "model": "claude-opus-4-6",
+                        "effort": "low"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        corral_core::model_switch::record_runtime_default_to(
+            &defaults,
+            "claude",
+            Some("claude-sonnet-5-5"),
+            Some("high"),
+        );
+
+        let plan =
+            plan_tui_new_session_from(Some(&custom_cfg), Some(&defaults), "claude-opus", ".")
+                .expect("custom plan");
+        assert_eq!(plan.base_runtime, "claude");
+        assert!(plan
+            .argv
+            .windows(2)
+            .any(|w| w == ["--model", "claude-opus-4-6"]));
+        assert!(plan.argv.windows(2).any(|w| w == ["--effort", "low"]));
+        assert!(!plan.argv.iter().any(|a| a == "claude-sonnet-5-5"));
+        assert_eq!(plan.launched_model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(plan.launched_effort.as_deref(), Some("low"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -224,6 +224,9 @@ fn cursor_clone_session_dir_duplicates_and_updates_meta() {
 
 #[test]
 fn coco_main_interrupt_and_mark_read_and_messages_work() {
+    let _lock = crate::rpc::coco_timeline::COCO_ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var_os("CORRAL_COCO_ENABLED");
     struct RestoreEnv(Option<std::ffi::OsString>);
     impl Drop for RestoreEnv {
@@ -427,4 +430,91 @@ fn wait_for_resumed_pane_ready_waits_for_startup_and_fails_on_early_exit() {
     let _ = std::process::Command::new(tmux_bin())
         .args(["-L", &socket, "kill-server"])
         .status();
+}
+
+#[test]
+fn pane_input_busy_guard_protects_in_flight_and_post_submit_grace() {
+    let pane_submitted = format!("corral-test-busy-submit-{}", std::process::id());
+    let pane_failed = format!("corral-test-busy-fail-{}", std::process::id());
+
+    assert!(!is_pane_input_busy(&pane_submitted));
+    assert!(!is_pane_input_busy(&pane_failed));
+
+    {
+        let mut g = begin_pane_input_busy(&pane_submitted);
+        assert!(is_pane_input_busy(&pane_submitted));
+        g.mark_submitted();
+    }
+    // After successful submission, the post-submit grace window keeps the pane busy
+    // so background idle model-switch flushes cannot kill it before attention catches up.
+    assert!(is_pane_input_busy(&pane_submitted));
+
+    {
+        let _g = begin_pane_input_busy(&pane_failed);
+        assert!(is_pane_input_busy(&pane_failed));
+    }
+    // Failed / unsubmitted delivery drops the busy mark immediately.
+    assert!(!is_pane_input_busy(&pane_failed));
+}
+
+#[test]
+fn tmux_input_formats_staged_acp_attachments_without_duplication() {
+    use crate::acp_chat::StagedAttachment;
+    let attachments = vec![
+        StagedAttachment {
+            path: "/tmp/shot.png".into(),
+            is_image: true,
+            staged_at: std::time::Instant::now(),
+        },
+        StagedAttachment {
+            path: "/tmp/notes.txt".into(),
+            is_image: false,
+            staged_at: std::time::Instant::now(),
+        },
+    ];
+    assert_eq!(
+        format_tmux_input_with_attachments("check these", &attachments).as_deref(),
+        Some("/tmp/shot.png /tmp/notes.txt check these")
+    );
+    assert_eq!(
+        format_tmux_input_with_attachments("", &attachments).as_deref(),
+        Some("/tmp/shot.png /tmp/notes.txt ")
+    );
+    assert_eq!(format_tmux_input_with_attachments("plain", &[]), None);
+}
+
+#[test]
+fn staged_acp_attachments_survive_handover_and_are_consumed_once_on_tmux_path() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = format!("antigravity:handover-{nanos}");
+    let image = format!("/tmp/corral-shot-{nanos}.png");
+    let file = format!("/tmp/corral-notes-{nanos}.txt");
+    let mgr = crate::acp_chat::global_acp_chat_manager();
+    mgr.stage_attachment(&key, image.clone(), true);
+    mgr.stage_attachment(&key, file.clone(), false);
+
+    // A session becomes/exists hosted between upload and text (session.resume,
+    // terminal.attach, or the input.text handover itself must not discard uploads).
+    let meta = mgr
+        .release_if_idle_for_terminal_with_meta(&key)
+        .expect("idle ACP handover");
+    assert!(meta.is_none());
+    let _ = mgr.release_for_handover(&key);
+
+    // input.text takes the staged batch exactly once before tmux fallback.
+    let batch = mgr.take_staged_attachments(&key);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].path, image);
+    assert_eq!(batch[1].path, file);
+    let delivered = format_tmux_input_with_attachments("look here", &batch).unwrap();
+    assert_eq!(delivered, format!("{image} {file} look here"));
+    assert_eq!(delivered.matches(&image).count(), 1);
+    assert_eq!(delivered.matches(&file).count(), 1);
+    assert!(
+        mgr.take_staged_attachments(&key).is_empty(),
+        "consumed attachments must not roll into a later prompt"
+    );
 }

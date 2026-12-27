@@ -168,6 +168,97 @@ pub(crate) fn is_pane_initial_prompt_busy(pane: &str) -> bool {
     }
 }
 
+/// Grace window after `deliver_chat_text` succeeds so background model-switch
+/// flushes cannot race ahead of `session-attention.sqlite3` / scanner updates
+/// and kill a hosted pane right as the agent starts a new turn.
+const INPUT_SUBMIT_BUSY_GRACE: Duration = Duration::from_secs(12);
+
+fn in_flight_input_panes() -> &'static Mutex<HashMap<String, usize>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn recent_input_submit_panes() -> &'static Mutex<HashMap<String, Instant>> {
+    static RECENT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    RECENT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// RAII guard marking a hosted tmux pane busy while `input.text` (`submit: true`)
+/// is actively delivering a prompt, extending into a short post-submit grace
+/// window once delivery succeeds so concurrent `session.setModel` or background
+/// `flush_all_idle_pending_model_switches` never kills an active turn.
+pub(crate) struct PaneInputBusyGuard {
+    pane: String,
+    submitted: bool,
+}
+
+impl PaneInputBusyGuard {
+    pub(crate) fn mark_submitted(&mut self) {
+        self.submitted = true;
+    }
+}
+
+impl Drop for PaneInputBusyGuard {
+    fn drop(&mut self) {
+        if self.submitted {
+            let mut recent = recent_input_submit_panes()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            recent.retain(|_, ts| now.duration_since(*ts) < INPUT_SUBMIT_BUSY_GRACE);
+            recent.insert(self.pane.clone(), now);
+        }
+        let mut guard = in_flight_input_panes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.pane) {
+            if *count <= 1 {
+                guard.remove(&self.pane);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+pub(crate) fn begin_pane_input_busy(pane: &str) -> PaneInputBusyGuard {
+    let mut guard = in_flight_input_panes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard.entry(pane.to_string()).or_insert(0) += 1;
+    PaneInputBusyGuard {
+        pane: pane.to_string(),
+        submitted: false,
+    }
+}
+
+pub(crate) fn is_pane_input_busy(pane: &str) -> bool {
+    if is_pane_initial_prompt_busy(pane) {
+        return true;
+    }
+    if in_flight_input_panes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(pane)
+        .copied()
+        .unwrap_or(0)
+        > 0
+    {
+        return true;
+    }
+    let mut recent = recent_input_submit_panes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match recent.get(pane).copied() {
+        Some(ts) if ts.elapsed() < INPUT_SUBMIT_BUSY_GRACE => true,
+        Some(_) => {
+            recent.remove(pane);
+            false
+        }
+        None => false,
+    }
+}
+
 pub(super) fn spawn_hosted_tmux(
     runtime: &str,
     ident: &str,
@@ -239,7 +330,17 @@ pub(super) fn spawn_hosted_tmux_inner(
         ensure_manual_window_size(&socket);
     }
     if let Some(report) = theme {
-        crate::terminal::send_theme_to_pane(&tmux_name, report);
+        if wait_for_startup {
+            crate::terminal::send_theme_to_pane(&tmux_name, report);
+        } else {
+            let pane_for_theme = tmux_name.clone();
+            let report_owned = report.to_vec();
+            let _ = std::thread::Builder::new()
+                .name("corral-theme".to_string())
+                .spawn(move || {
+                    crate::terminal::send_theme_to_pane(&pane_for_theme, &report_owned);
+                });
+        }
     }
     if wait_for_startup {
         let _ = corral_tmux::tmux_cmd_for_socket(&socket)
@@ -415,17 +516,108 @@ pub(super) fn ensure_hosted_pane_for_input(
         .as_ref()
         .map(|r| r.path.clone())
         .unwrap_or_default();
-    let argv = corral_core::control::prepare_resume_argv(runtime, sid, &path, &cwd)
+    let mut argv = corral_core::control::prepare_resume_argv(runtime, sid, &path, &cwd)
         .map_err(|error| ("unavailable", error.message))?;
-    let ident: String = sid
+    let (sw_extra, sw_model, sw_effort, from_pending) =
+        crate::model_switch::resolve_resume_switch_flags(runtime, sid, &path);
+    if !sw_extra.is_empty() {
+        argv = crate::model_switch::apply_switch_argv_to_plan(runtime, argv, &sw_extra);
+    }
+    let ident = disambiguated_tmux_ident(runtime, sid);
+    let tmux_name =
+        spawn_hosted_tmux(runtime, &ident, &cwd, &argv, theme).map_err(|m| ("unavailable", m))?;
+    if from_pending {
+        crate::model_switch::clear_pending_switch(runtime, sid);
+        crate::model_switch::record_switch_override(
+            runtime,
+            sid,
+            sw_model.as_deref(),
+            sw_effort.as_deref(),
+        );
+    }
+    notify_hosted_sessions_mutated(ctx);
+    Ok((tmux_name, true))
+}
+
+/// Computes a tmux session ident from `sid` that avoids 8-char timestamp-prefix
+/// collisions across OpenCode (`ses_<ts>...`) and Codex (UUIDv7 `<ts>-...`) panes.
+pub(crate) fn disambiguated_tmux_ident(runtime: &str, sid: &str) -> String {
+    let base_ident: String = sid
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .take(8)
         .collect();
-    let tmux_name =
-        spawn_hosted_tmux(runtime, &ident, &cwd, &argv, theme).map_err(|m| ("unavailable", m))?;
+    let candidate = format!("corral-{runtime}-{base_ident}");
+    let hosted_now = crate::rpc::cached_hosted_tmux_sessions(true);
+    if !hosted_now.iter().any(|h| h.tmux_name == candidate) {
+        return base_ident;
+    }
+    let extended: String = sid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(20)
+        .collect();
+    if extended != base_ident
+        && !hosted_now
+            .iter()
+            .any(|h| h.tmux_name == format!("corral-{runtime}-{extended}"))
+    {
+        return extended;
+    }
+    let tail: String = sid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .rev()
+        .take(6)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("{base_ident}{tail}")
+}
+
+/// Hands a 0-turn empty ACP session (no native transcript on disk yet) over to
+/// a fresh hosted tmux pane whose ident matches `meta.native_id` so subsequent
+/// `terminal.*` and `session.*` RPCs resolve the pane via `find_hosted_pane_for_key`,
+/// while carrying any model/effort selected before Terminal switch.
+pub(crate) fn spawn_tmux_for_empty_acp_handover(
+    meta: &crate::acp_chat::AcpWarmSessionMeta,
+    ctx: Option<&RpcContext>,
+    theme: Option<&[u8]>,
+) -> Result<String, String> {
+    let abs_cwd = Path::new(&meta.cwd)
+        .is_absolute()
+        .then_some(meta.cwd.as_str());
+    let mut argv = seshctl_core::runtime::build_create_plan(
+        &meta.runtime,
+        abs_cwd,
+        &seshctl_core::runtime::CreatePlanOptions {
+            auto_approve: true,
+            ..Default::default()
+        },
+    )
+    .ok()
+    .map(|p| p.argv)
+    .or_else(|| corral_core::control::build_create_argv(&meta.runtime, &meta.cwd))
+    .ok_or_else(|| format!("unsupported or unavailable runtime: {}", meta.runtime))?;
+    let (sw_extra, sw_model, sw_effort, from_pending) =
+        crate::model_switch::resolve_resume_switch_flags(&meta.runtime, &meta.native_id, "");
+    if !sw_extra.is_empty() {
+        argv = crate::model_switch::apply_switch_argv_to_plan(&meta.runtime, argv, &sw_extra);
+    }
+    let ident = disambiguated_tmux_ident(&meta.runtime, &meta.native_id);
+    let tmux_name = spawn_hosted_tmux(&meta.runtime, &ident, &meta.cwd, &argv, theme)?;
+    if from_pending {
+        crate::model_switch::clear_pending_switch(&meta.runtime, &meta.native_id);
+        crate::model_switch::record_switch_override(
+            &meta.runtime,
+            &meta.native_id,
+            sw_model.as_deref(),
+            sw_effort.as_deref(),
+        );
+    }
     notify_hosted_sessions_mutated(ctx);
-    Ok((tmux_name, true))
+    Ok(tmux_name)
 }
 
 pub(crate) fn auto_resume_hosted_session(
@@ -568,85 +760,120 @@ pub(crate) fn assert_cwd_allowed(
     ))
 }
 
-pub(super) fn spawn_session_with_options(
+pub(crate) fn spawn_session_with_options(
     runtime: &str,
     cwd: &str,
     model: Option<&str>,
+    effort: Option<&str>,
+    extra_args: &[String],
     initial_prompt: Option<&str>,
     theme: Option<&[u8]>,
 ) -> Result<Value, (&'static str, String)> {
-    if !is_active_runtime(runtime) {
-        return Err((
-            "usage_error",
-            format!("unsupported or dormant runtime: {runtime}"),
-        ));
-    }
+    let resolved = corral_core::custom_runtimes::resolve_runtime_target(None, runtime)
+        .map_err(|e| ("usage_error", e.to_string()))?;
+    let base_runtime = resolved.base_runtime.as_str();
+    let custom_runtime_id = resolved.custom.as_ref().map(|c| c.id.clone());
+
+    let caller_model = model.map(str::trim).filter(|s| !s.is_empty());
+    let caller_effort = effort.map(str::trim).filter(|s| !s.is_empty());
+    let custom_model = resolved.custom.as_ref().map(|c| c.model.as_str());
+    let custom_effort = resolved.custom.as_ref().and_then(|c| c.effort.as_deref());
+    let eff_model = caller_model.or(custom_model);
+    let eff_effort = caller_effort.or(custom_effort);
+
     let abs_cwd = Path::new(cwd).is_absolute().then_some(cwd);
     let has_initial_prompt = initial_prompt.map(str::trim).is_some_and(|s| !s.is_empty());
-    let extra_args = if has_initial_prompt {
-        seshctl_core::runtime::owned_terminal_args(runtime)
+    let mut combined_extra = if has_initial_prompt {
+        seshctl_core::runtime::owned_terminal_args(base_runtime)
     } else {
         Vec::new()
     };
+    if let Some(ref custom) = resolved.custom {
+        for arg in &custom.extra_args {
+            if !combined_extra.contains(arg) {
+                combined_extra.push(arg.clone());
+            }
+        }
+    }
+    for arg in extra_args {
+        if !combined_extra.contains(arg) {
+            combined_extra.push(arg.clone());
+        }
+    }
+
     let mut argv = seshctl_core::runtime::build_create_plan(
-        runtime,
+        base_runtime,
         abs_cwd,
         &seshctl_core::runtime::CreatePlanOptions {
-            model,
+            model: None,
             auto_approve: true,
-            extra_args: &extra_args,
+            extra_args: &combined_extra,
             ..Default::default()
         },
     )
     .ok()
     .map(|p| p.argv)
-    .or_else(|| corral_core::control::build_create_argv(runtime, cwd))
+    .or_else(|| corral_core::control::build_create_argv(base_runtime, cwd))
     .ok_or_else(|| {
         (
             "usage_error",
-            format!("unsupported or unavailable runtime: {runtime}"),
+            format!("unsupported or unavailable runtime: {base_runtime}"),
         )
     })?;
 
-    // If no explicit model was requested on `session.new`, apply the user's
-    // remembered Corral default model & effort for this runtime so the launched
-    // agent matches what the client shows on frame 0.
-    if model.is_none() {
-        let (saved_m, saved_e) = crate::model_switch::load_runtime_default(runtime);
-        if saved_m.is_some() || saved_e.is_some() {
-            let extra = crate::model_switch::build_resume_extra_argv(
-                runtime,
-                saved_m.as_deref(),
-                saved_e.as_deref(),
-            );
-            argv = crate::model_switch::apply_switch_argv_to_plan(runtime, argv, &extra);
+    // Apply model and effort together so runtimes with joint variant slugs
+    // (e.g. antigravity) resolve the exact target variant; fall back to saved
+    // runtime defaults only when neither was supplied by caller or preset.
+    let mut launched_model = eff_model.map(str::to_string);
+    let mut launched_effort = eff_effort.map(str::to_string);
+    if eff_model.is_some() || eff_effort.is_some() {
+        let model_flags = if base_runtime == "opencode" {
+            eff_model
+                .map(|m| vec!["--model".to_string(), m.to_string()])
+                .unwrap_or_default()
+        } else {
+            crate::model_switch::build_resume_extra_argv(base_runtime, eff_model, eff_effort)
+        };
+        argv = crate::model_switch::apply_switch_argv_to_plan(base_runtime, argv, &model_flags);
+    } else {
+        let (extra, saved_m, saved_e) =
+            crate::model_switch::resolve_remembered_launch_flags(base_runtime);
+        if !extra.is_empty() {
+            argv = crate::model_switch::apply_switch_argv_to_plan(base_runtime, argv, &extra);
+            launched_model = saved_m;
+            launched_effort = saved_e;
         }
     }
 
     let mut rand_bytes = [0u8; 4];
     let _ = getrandom::getrandom(&mut rand_bytes);
     let ident = format!("{:08x}", u32::from_be_bytes(rand_bytes));
-    let tmux_name = spawn_hosted_tmux_fast(runtime, &ident, cwd, &argv, theme)
+    let tmux_name = spawn_hosted_tmux_fast(base_runtime, &ident, cwd, &argv, theme)
         .map_err(|msg| ("unavailable", msg))?;
 
     if let Some(prompt_text) = initial_prompt.map(str::trim).filter(|s| !s.is_empty()) {
         mark_pane_initial_prompt_busy(&tmux_name);
         let pane_clone = tmux_name.clone();
         let text_clone = prompt_text.to_string();
-        let runtime_clone = runtime.to_string();
+        let runtime_clone = base_runtime.to_string();
         std::thread::spawn(move || {
             let backend = corral_core::control::bound_asc_backend(&pane_clone);
             let _ = backend.submit_text_verified(&pane_clone, &text_clone, &runtime_clone, true);
         });
     }
 
-    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
-        crate::model_switch::record_switch_override(runtime, &ident, Some(m), None);
+    if launched_model.is_some() || launched_effort.is_some() {
+        crate::model_switch::record_switch_override(
+            base_runtime,
+            &ident,
+            launched_model.as_deref(),
+            launched_effort.as_deref(),
+        );
     }
-    let (cur_model, cur_effort) = crate::model_switch::resolve_session_model(runtime, &ident, "");
+    let (cur_model, cur_effort) =
+        crate::model_switch::resolve_session_model(base_runtime, &ident, "");
 
-    let has_initial_prompt = initial_prompt.map(str::trim).is_some_and(|s| !s.is_empty());
-    let key = format!("{runtime}:{ident}");
+    let key = format!("{base_runtime}:{ident}");
     crate::message_cache::global_message_cache().mark_fresh_placeholder(&key);
     let now = now_unix_f64();
     let initial_attention = if has_initial_prompt {
@@ -655,35 +882,40 @@ pub(super) fn spawn_session_with_options(
         "none"
     };
     let initial_marker = if has_initial_prompt { "working" } else { "" };
-    Ok(json!({
-        "session": {
-            "key": key,
-            "runtime": runtime,
-            "id": ident,
-            "short_id": ident,
-            "corral_id": "",
-            "title": format!("{} · 新会话", runtime_display_name(runtime)),
-            "cwd": cwd,
-            "cwd_display": cwd_display_for(cwd),
-            "mtime": now,
-            "time": "just now",
-            "size_kb": 0.0,
-            "status": "",
-            "live": true,
-            "hosted": true,
-            "keepalive_name": tmux_name,
-            "attention": initial_attention,
-            "marker": initial_marker,
-            "needs_attention": true,
-            "last_user": initial_prompt.unwrap_or(""),
-            "last_agent": "",
-            "completion_id": "",
-            "model": cur_model,
-            "reasoning_level": cur_effort,
-            "rich": true,
-            "pinned": false,
-        }
-    }))
+    let mut session = json!({
+        "key": key,
+        "runtime": base_runtime,
+        "id": ident,
+        "short_id": ident,
+        "corral_id": "",
+        "title": format!("{} · 新会话", runtime_display_name(base_runtime)),
+        "cwd": cwd,
+        "cwd_display": cwd_display_for(cwd),
+        "mtime": now,
+        "time": "just now",
+        "size_kb": 0.0,
+        "status": "",
+        "live": true,
+        "hosted": true,
+        "keepalive_name": tmux_name,
+        "attention": initial_attention,
+        "marker": initial_marker,
+        "needs_attention": true,
+        "last_user": initial_prompt.unwrap_or(""),
+        "last_agent": "",
+        "completion_id": "",
+        "model": cur_model,
+        "reasoning_level": cur_effort,
+        "rich": true,
+        "pinned": false,
+    });
+    if let Some(ref cr) = custom_runtime_id {
+        session
+            .as_object_mut()
+            .unwrap()
+            .insert("custom_runtime".into(), Value::String(cr.clone()));
+    }
+    Ok(json!({ "session": session }))
 }
 
 pub(crate) use corral_core::control::steering::{choose_input_submit_key, input_submit_key};

@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 use corral_core::a2a::{read_a2a_pause_state, write_a2a_pause_state};
 use corral_core::attention::load_attention_map;
 use corral_core::corral_id::{derive_corral_id, equivalent_session_refs, normalize_corral_id};
+use corral_core::deep_link::{session_link, session_link_from_ref};
 use corral_core::paths::{
     attention_db_path, control_root, corral_env, home_dir, sidebar_snapshot_path,
 };
 use corral_core::scanner::{
-    find_hosted_pane_via_claims_or_snapshot, list_hosted_tmux_sessions, ACTIVE_RUNTIMES,
+    find_hosted_pane_via_claims_or_snapshot, find_hosted_pane_via_owner_lock,
+    list_hosted_tmux_sessions, ACTIVE_RUNTIMES,
 };
 use corral_core::snapshot::SidebarSnapshot;
 use rusqlite::{params, Connection, OpenFlags};
@@ -225,10 +227,16 @@ fn run_summary_obj(run: &Value) -> Value {
     };
     let actor = run.get("actor").and_then(|v| v.as_str()).unwrap_or("");
     let from_agent = run.get("from_agent").and_then(|v| v.as_str());
+    let session_ref = run
+        .get("session_ref")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let link = session_link_from_ref(session_ref);
     let mut obj = json!({
         "run_id": run_id,
         "mode": run.get("mode"),
-        "session_ref": run.get("session_ref").and_then(|v| v.as_str()).unwrap_or(""),
+        "session_ref": session_ref,
+        "link": link,
         "execution": exec,
         "delivery": run.get("delivery").and_then(|v| v.as_str()).unwrap_or("accepted"),
         "settled": settled,
@@ -317,16 +325,17 @@ pub fn cmd_run_list(
             );
         }
         OutFmt::Tsv => {
-            println!("run_id\tsession_ref\tdelivery\texecution\tactor\tversion");
+            println!("run_id\tsession_ref\tdelivery\texecution\tactor\tversion\tlink");
             for r in &items {
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     tsv_cell(r["run_id"].as_str().unwrap_or("")),
                     tsv_cell(r["session_ref"].as_str().unwrap_or("")),
                     tsv_cell(r["delivery"].as_str().unwrap_or("")),
                     tsv_cell(r["execution"].as_str().unwrap_or("")),
                     tsv_cell(r["actor"].as_str().unwrap_or("")),
                     tsv_cell(r["version"].as_str().unwrap_or("")),
+                    tsv_cell(r["link"].as_str().unwrap_or("")),
                 );
             }
             println!("# returned={} potentially_limited=false", items.len());
@@ -798,21 +807,122 @@ fn submit_internal(
         (false, t) => t.or(Some(3600)),
     };
 
-    let opts = ScanOptions {
-        limit: 500,
-        include_missing_cwd: true,
-        home: home_dir(),
-    };
-    let raw_session = crate::queries::resolve_session_ref(&target_ref, &opts)?;
-    let mut live_infos = vec![raw_session];
-    seshkit_core::liveness::apply(&mut live_infos, &home_dir());
-    let session = live_infos.into_iter().next().unwrap();
-    if session.source == "kimi" {
-        return Err(CliError::usage("runtime 'kimi' is dormant"));
-    }
+    let (
+        key_str,
+        cid,
+        session_source,
+        session_id,
+        session_cwd,
+        session_path,
+        control_mode,
+        keepalive,
+        target_version,
+    ) = if target_ref.starts_with("ses_") {
+        let ctrl = make_keepalive_controller();
+        let row = ctrl.sessions().get(&target_ref).map_err(|_| {
+            CliError::not_found(format!("no managed session matches: {target_ref}"))
+                .with_hint("Run `corral runs` or `corral list` to inspect active sessions.")
+        })?;
+        if row.runtime == "kimi" {
+            return Err(CliError::usage("runtime 'kimi' is dormant"));
+        }
+        let native_id = row.native_id.clone().unwrap_or_default();
+        let pane_live = row.pane.as_deref().and_then(|p| {
+            let backend = corral_core::control::bound_asc_backend(p);
+            backend.live_owned(p).then(|| p.to_string())
+        });
+        let mode = if pane_live.is_some() {
+            "hosted"
+        } else if !native_id.is_empty() {
+            "resume"
+        } else {
+            return Err(CliError::conflict(
+                "session_not_hosted",
+                format!(
+                    "managed session {} is no longer live and has no bound native_id to resume",
+                    row.id
+                ),
+            ));
+        };
+        let cid = if native_id.is_empty() {
+            String::new()
+        } else {
+            derive_corral_id(&row.runtime, &native_id)
+        };
+        let ver = format!("updated:{:.3}", row.updated_at);
+        (
+            row.id.clone(),
+            cid,
+            row.runtime,
+            native_id,
+            row.cwd,
+            row.history_path.unwrap_or_default(),
+            mode,
+            pane_live,
+            ver,
+        )
+    } else {
+        let opts = ScanOptions {
+            limit: 500,
+            include_missing_cwd: true,
+            home: home_dir(),
+        };
+        let raw_session = crate::queries::resolve_session_ref(&target_ref, &opts)?;
+        let mut live_infos = vec![raw_session];
+        seshkit_core::liveness::apply(&mut live_infos, &home_dir());
+        let session = live_infos.into_iter().next().unwrap();
+        if session.source == "kimi" {
+            return Err(CliError::usage("runtime 'kimi' is dormant"));
+        }
 
-    let key_str = session.key();
-    let cid = derive_corral_id(&session.source, &session.id);
+        let key_str = session.key();
+        let cid = derive_corral_id(&session.source, &session.id);
+        let hosted = list_hosted_tmux_sessions();
+        let cached_snap = SidebarSnapshot::read_from(&sidebar_snapshot_path()).ok();
+        let keepalive = hosted
+            .iter()
+            .find(|h| {
+                h.runtime == session.source
+                    && (h.ident == session.id
+                        || h.ident == session.short_id
+                        || session.id.starts_with(&h.ident))
+            })
+            .map(|h| h.tmux_name.clone())
+            .or_else(|| {
+                find_hosted_pane_via_claims_or_snapshot(
+                    &hosted,
+                    &session.source,
+                    &session.id,
+                    cached_snap.as_ref(),
+                )
+            })
+            .or_else(|| find_hosted_pane_via_owner_lock(&hosted, &session.source, &session.path));
+        let external_pi_owner = if keepalive.is_none() && session.source == "pi" {
+            corral_core::identity::read_live_pi_owner_lock(&session.path, None)
+        } else {
+            None
+        };
+        let control_mode = if keepalive.is_some() {
+            "hosted"
+        } else if session.live || external_pi_owner.is_some() {
+            "external"
+        } else {
+            "resume"
+        };
+        let target_version = format!("mtime:{:.3}", session.mtime);
+        (
+            key_str,
+            cid,
+            session.source,
+            session.id,
+            session.cwd,
+            session.path,
+            control_mode,
+            keepalive,
+            target_version,
+        )
+    };
+
     if caller
         .detected_sender
         .as_deref()
@@ -827,42 +937,16 @@ fn submit_internal(
         ));
     }
 
-    let hosted = list_hosted_tmux_sessions();
-    let cached_snap = SidebarSnapshot::read_from(&sidebar_snapshot_path()).ok();
-    let keepalive = hosted
-        .iter()
-        .find(|h| {
-            h.runtime == session.source
-                && (h.ident == session.id
-                    || h.ident == session.short_id
-                    || session.id.starts_with(&h.ident))
-        })
-        .map(|h| h.tmux_name.clone())
-        .or_else(|| {
-            find_hosted_pane_via_claims_or_snapshot(
-                &hosted,
-                &session.source,
-                &session.id,
-                cached_snap.as_ref(),
-            )
-        });
-    let control_mode = if keepalive.is_some() {
-        "hosted"
-    } else if session.live {
-        "external"
-    } else {
-        "resume"
-    };
-
-    let target_version = format!("mtime:{:.3}", session.mtime);
     let key = idempotency_key.unwrap_or_else(|| generate_key("run"));
+    let target_link = session_link(&session_source, &session_id);
     let target_info = json!({
         "ref": if cid.is_empty() { key_str.clone() } else { cid.clone() },
         "session_ref": key_str,
         "corral_id": cid,
-        "runtime": session.source,
-        "id": session.id,
-        "cwd": session.cwd,
+        "link": target_link,
+        "runtime": session_source,
+        "id": session_id,
+        "cwd": session_cwd,
         "control": control_mode,
         "keepalive_name": keepalive,
         "version": target_version,
@@ -979,9 +1063,9 @@ fn submit_internal(
     let mut spec = json!({
         "mode": "submit",
         "session_ref": key_str,
-        "runtime": session.source,
-        "cwd": session.cwd,
-        "history_path": session.path,
+        "runtime": session_source,
+        "cwd": session_cwd,
+        "history_path": session_path,
         "prompt": prompt_text,
         "on_busy": on_busy,
         "queue_timeout": effective_timeout,
@@ -1006,9 +1090,9 @@ fn submit_internal(
     init.insert("mode".into(), Value::String("submit".into()));
     init.insert("prompt_digest".into(), Value::String(prompt_digest));
     init.insert("session_ref".into(), Value::String(key_str.clone()));
-    init.insert("runtime".into(), Value::String(session.source.clone()));
-    init.insert("cwd".into(), Value::String(session.cwd.clone()));
-    init.insert("history_path".into(), Value::String(session.path.clone()));
+    init.insert("runtime".into(), Value::String(session_source.clone()));
+    init.insert("cwd".into(), Value::String(session_cwd.clone()));
+    init.insert("history_path".into(), Value::String(session_path.clone()));
     init.insert("delivery".into(), Value::String("accepted".into()));
     init.insert("execution".into(), Value::String("queued".into()));
     init.insert("on_busy".into(), Value::String(on_busy.clone()));
@@ -1039,14 +1123,63 @@ fn submit_internal(
         .unwrap_or("")
         .to_string();
     if !run_id.is_empty() && !is_settled(rec.get("execution").and_then(Value::as_str)) {
-        let _ = spawn_supervisor(&root, &run_id);
+        let spawned = spawn_supervisor(&root, &run_id);
+        if spawned {
+            // Wait briefly for fast delivery or immediate rejection (e.g. pane crash /
+            // duplicate lock) so `corral run submit` does not falsely report success
+            // when the supervisor rejects the run seconds after launch.
+            let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < settle_deadline {
+                if let Ok(cur) = store.get(&run_id, false) {
+                    let deliv = cur
+                        .get("delivery")
+                        .and_then(Value::as_str)
+                        .unwrap_or("accepted");
+                    let exec = cur.get("execution").and_then(Value::as_str);
+                    if deliv != "accepted" || is_settled(exec) {
+                        break;
+                    }
+                }
+                if !supervisor_is_alive(&root, &run_id) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
     }
     let fresh_rec = store.get(&run_id, false).unwrap_or(rec);
+    let fresh_delivery = fresh_rec
+        .get("delivery")
+        .and_then(Value::as_str)
+        .unwrap_or("accepted");
+    let fresh_execution = fresh_rec
+        .get("execution")
+        .and_then(Value::as_str)
+        .unwrap_or("queued");
+    if fresh_delivery == "rejected" || fresh_execution == "failed" {
+        let err_code = fresh_rec
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("delivery_failed");
+        let err_msg = fresh_rec
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("run failed during delivery");
+        return Err(CliError::conflict(
+            err_code,
+            format!("run {run_id} failed to deliver to {key_str}: {err_msg}"),
+        )
+        .with_hint(format!("Inspect with `corral run status {run_id}`.")));
+    }
 
+    let run_obj = run_summary_obj(&fresh_rec);
     let data = json!({
         "status": if created { "created" } else { "existing" },
+        "link": target_link,
         "target": target_info,
-        "run": run_summary_obj(&fresh_rec),
+        "run": run_obj,
         "next_commands": [
             format!("corral run wait {run_id} --until delivered --timeout 125"),
             format!("corral run status {run_id} --compact"),
@@ -1062,6 +1195,9 @@ fn submit_internal(
             key_str,
             fresh_rec["delivery"].as_str().unwrap_or("accepted"),
         );
+        if !target_link.is_empty() {
+            println!("link: {target_link}");
+        }
     }
     Ok(())
 }
@@ -1126,6 +1262,7 @@ pub fn cmd_run_create(
     runtime: String,
     cwd: String,
     model: Option<String>,
+    effort: Option<String>,
     prompt: Option<String>,
     prompt_file: Option<PathBuf>,
     idempotency_key: Option<String>,
@@ -1142,41 +1279,60 @@ pub fn cmd_run_create(
     if !Path::new(&cwd).is_absolute() {
         return Err(CliError::usage("--cwd must be an absolute path"));
     }
-    if runtime == "opencode" && model.is_some() {
-        return Err(CliError::usage("opencode does not support --model"));
-    }
+    let resolved = corral_core::custom_runtimes::resolve_runtime_target(None, &runtime)
+        .map_err(|e| CliError::usage(e.to_string()))?;
+    let base_runtime = resolved.base_runtime.clone();
+    let custom_runtime = resolved.custom.as_ref().map(|c| c.id.clone());
     let prompt_text = read_prompt(prompt, prompt_file)?;
-    let plan = build_create_plan(
+    let mut combined_extra = seshctl_core::runtime::owned_terminal_args(&base_runtime);
+    if let Some(ref c) = resolved.custom {
+        combined_extra.extend(c.extra_args.iter().cloned());
+    }
+    combined_extra.extend(runtime_args.iter().cloned());
+    let plan = corral_core::custom_runtimes::plan_runtime_create(
+        None,
         &runtime,
-        Some(&cwd),
-        &CreatePlanOptions {
-            model: model.as_deref(),
-            auto_approve: true,
-            extra_args: &runtime_args,
-            ..Default::default()
-        },
-    )?;
+        &cwd,
+        model.as_deref(),
+        effort.as_deref(),
+        &runtime_args,
+    )
+    .map_err(|e| CliError::usage(e.to_string()))?;
+    // Ensure owned_terminal_args are included for automated session creation.
+    let owned_flags = seshctl_core::runtime::owned_terminal_args(&base_runtime);
+    let mut launch_argv = plan.argv.clone();
+    for flag in &owned_flags {
+        if !launch_argv.iter().any(|a| a == flag) {
+            launch_argv.push(flag.clone());
+        }
+    }
     let key = idempotency_key.unwrap_or_else(|| generate_key("create"));
     let caller = detect_caller_identity();
     let effective_from = parse_from_agent(from_agent.as_deref())?;
 
     if dry_run {
-        let data = json!({
+        let mut data = json!({
             "dry_run": true,
-            "runtime": runtime,
+            "runtime": base_runtime,
             "cwd": cwd,
-            "model": model,
+            "model": plan.model,
+            "effort": plan.effort,
             "runtime_args": runtime_args,
-            "argv": plan.argv,
+            "argv": launch_argv,
             "idempotency_key": key,
             "task_ref": task_ref,
             "from_agent": effective_from,
             "prompt_chars": prompt_text.chars().count(),
         });
+        if let Some(ref cr) = custom_runtime {
+            data.as_object_mut()
+                .unwrap()
+                .insert("custom_runtime".into(), Value::String(cr.clone()));
+        }
         if fmt.is_json() {
             print_json(&ok_envelope(data, None), compact);
         } else {
-            println!("[dry-run] create {runtime} in {cwd}");
+            println!("[dry-run] create {runtime} ({base_runtime}) in {cwd}");
         }
         return Ok(());
     }
@@ -1185,26 +1341,30 @@ pub fn cmd_run_create(
     let actor = effective_from
         .clone()
         .unwrap_or_else(|| caller.actor.clone());
-    let handle = if runtime_args.is_empty() {
-        ctrl.create(&runtime, &cwd, model.as_deref(), &[], &actor)?
+    let has_custom_or_extra =
+        resolved.custom.is_some() || plan.effort.is_some() || !runtime_args.is_empty();
+    let handle = if !has_custom_or_extra {
+        ctrl.create(&base_runtime, &cwd, plan.model.as_deref(), &[], &actor)?
     } else {
         let backend = ctrl.backend();
         let ident = backend.new_ident();
+        let abs_cwd = Some(cwd.as_str());
+        let empty_env = BTreeMap::new();
         let (pane, instance_id) = backend.host(
-            &runtime,
-            &plan.argv,
-            plan.cwd.as_deref(),
-            &plan.env,
+            &base_runtime,
+            &launch_argv,
+            abs_cwd,
+            &empty_env,
             Some(&ident),
         )?;
         let now = now_unix();
         let session_id = format!(
             "ses_{}",
-            &digest(&json!([&runtime, &cwd, &ident, now]))[..12]
+            &digest(&json!([&base_runtime, &cwd, &ident, now]))[..12]
         );
         let row = seshctl_core::controller::SessionRow {
             id: session_id,
-            runtime: runtime.clone(),
+            runtime: base_runtime.clone(),
             cwd: cwd.clone(),
             native_id: None,
             instance_id,
@@ -1241,10 +1401,17 @@ pub fn cmd_run_create(
     let _ = store.update(&run_id, &patch, None, None, false, None);
     let _ = spawn_supervisor(&control_root(), &run_id);
     let rec = store.get(&run_id, false)?;
+    let run_obj = run_summary_obj(&rec);
+    let created_link = run_obj["link"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| session_link(&base_runtime, &handle.id));
     let data = json!({
         "status": "created",
         "session_id": handle.id,
-        "run": run_summary_obj(&rec),
+        "link": created_link,
+        "run": run_obj,
         "next_commands": [
             format!("corral run wait {run_id} --timeout 60"),
             format!("corral run status {run_id}"),
@@ -1254,6 +1421,9 @@ pub fn cmd_run_create(
         print_json(&ok_envelope(data, None), compact);
     } else {
         println!("Created session {} and run {}", handle.id, run_id);
+        if !created_link.is_empty() {
+            println!("link: {created_link}");
+        }
     }
     Ok(())
 }
@@ -1811,15 +1981,16 @@ pub fn cmd_a2a_ledger(
             compact,
         ),
         OutFmt::Tsv => {
-            println!("run_id\tsession_ref\tdelivery\texecution\tactor");
+            println!("run_id\tsession_ref\tdelivery\texecution\tactor\tlink");
             for e in &entries {
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     tsv_cell(e["run_id"].as_str().unwrap_or("")),
                     tsv_cell(e["session_ref"].as_str().unwrap_or("")),
                     tsv_cell(e["delivery"].as_str().unwrap_or("")),
                     tsv_cell(e["execution"].as_str().unwrap_or("")),
                     tsv_cell(e["actor"].as_str().unwrap_or("")),
+                    tsv_cell(e["link"].as_str().unwrap_or("")),
                 );
             }
             println!("# returned={} potentially_limited=false", entries.len());

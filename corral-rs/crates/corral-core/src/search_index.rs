@@ -1823,7 +1823,17 @@ impl SearchService {
             return None;
         }
         let snap = self.snapshot();
-        snap.catalog.iter().find(|s| s.key() == key).cloned()
+        if let Some(exact) = snap.catalog.iter().find(|s| s.key() == key) {
+            return Some(exact.clone());
+        }
+        if crate::corral_id::looks_like_corral_id(key) {
+            return snap
+                .catalog
+                .iter()
+                .find(|s| crate::corral_id::matches_corral_id(&s.source, &s.id, key))
+                .cloned();
+        }
+        None
     }
 
     /// Looks up a single non-provisional session by canonical key from the in-memory complete

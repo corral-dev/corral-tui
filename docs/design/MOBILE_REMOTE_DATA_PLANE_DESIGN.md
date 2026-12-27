@@ -17,6 +17,7 @@
 - [10. Creation and first-input reliability (2026-10-09)](#10-creation-and-first-input-reliability-2026-10-09)
 - [11. Sending into a stopped conversation (owner correction, 2026-10-15)](#11-sending-into-a-stopped-conversation-owner-correction-2026-10-15)
 - [12. Chat Streaming (Option A, Progressive Hybrid, 2026-11-25)](#12-chat-streaming-option-a-progressive-hybrid-2026-11-25)
+- [13. Durable Watch Subscription Contract (2026-12-27)](#13-durable-watch-subscription-contract-2026-12-27)
 
 ## 1. 适用范围
 
@@ -658,5 +659,22 @@ Owner decision (2026-11-25): adopt Option A — true token/chunk streaming in ch
   - **SeshKit (`1635ce3`)** + **SeshCtl (`09bab30`)** + **`corral-rs`**: enabled `"protocol": "acp"` live-stream normalization for all 6 active runtimes, persistent warm `AcpChatManager` fast path for unhosted chat sessions (Antigravity `agy acp` and OpenCode `opencode acp` out of the box; Codex/Claude automatically when adapters are installed), seamless `terminal.attach` handover to tmux, deterministic `session/cancel` on `session.interrupt`, auto-discovered ACP defaults + `SESHCTL_LIVE_STREAM_SOCKET` in `corral workflow` and `corral run` supervisor.
 - **Historical Python baseline (2026-11-25)**: CLI `a3b63e5` / `7b5beaf9` and Apple `5b3ab87`.
 - **Remaining limits**: `swift test` in `apple/` was not re-run because a sibling agent is concurrently editing `apple/` chat rendering; physical iPhone live-turn streaming visual capture remains unverified in this turn (iPhone offline).
+
+## 13. Durable Watch Subscription Contract (2026-12-27)
+
+Incident root cause (2026-12-27): when a cached session (`visibleMessages` non-empty) sent `session.watch` while the host's history concurrency pool was saturated (`rate_limited`), `ConversationStore.pullSnapshot` gated retry scheduling on `visibleMessages.isEmpty || closedStreamEpoch`, silently swallowing the error and leaving the pane permanently unsubscribed while local optimistic sends and provisional `Working...` continued to render. A cross-client audit revealed 6 of 7 Apple `*.watch` consumers (`session.watch`, `sessions.watch`, `layout.watch`, `screen.watch`, `quotas.watch`, `plugin.watch`) shared the same class of defect (bare `try?`, cache-gated retry skipping, or missing reconnect re-watch).
+
+### 13.1 Invariants
+
+1. **Decouple UI error suppression from subscription self-healing (mandatory):** Retaining cached content on screen when a transient `*.watch` failure occurs MUST ONLY suppress loading spinners and error banners—it MUST NEVER skip background retry. Every retryable `*.watch` error (`RemoteRecoveryPolicy.classify(error) == .retryable`: `rate_limited`, timeout, disconnect, transient transport error) retries silently with bounded backoff until the subscription is established, superseded by a newer revision, explicitly stopped, or rejected permanently (`unauthorized`, `usage_error`, or terminal `not_found`).
+2. **One shared watch driver (`DurableWatchDriver`):** Every Apple client `*.watch` consumer routes subscription establishment and retry through `Shared/Core/Network/DurableWatchDriver.swift` (owning revision/superseding cancellation, bounded backoff via `RemoteRecoveryPolicy`, and clean `stop()` teardown). Bare `try? await client.call(...Watch)` and bespoke cache-gated `catch` loops are prohibited.
+3. **Reconnect re-watch parity:** Every long-lived watch consumer registers a client ready handler (`addReadyHandler`) bound to its captured client instance and removes it on teardown/rebind so reconnects always re-establish server-side subscriptions.
+4. **Host exemption for all `*.watch` / `*.unwatch` RPCs:** On `corral-remote` (`corral-rs/crates/corral-remote/src/rpc/mod.rs`), every `*.watch` and `*.unwatch` method is permanently exempt from background concurrency rate-limit pools (`HISTORY_RPC_SLOTS`, `MEDIA_RPC_SLOTS`).
+
+### 13.2 Automated Gates
+
+- **Static architecture gate:** `apple/scripts/check_durable_watch_contract.py` (enforced in `apple/.githooks/pre-push`) verifies zero bare `try?` `*.watch` calls, every production `*.watch` consumer routes through `DurableWatchDriver`, and no store gates watch retry behind empty-cache predicates.
+- **Portable runtime regressions:** `apple/Tests/DurableWatchContractTests.swift` (run in `swift test`) verifies `DurableWatchDriver` lifecycle/superseding/backoff semantics plus real-socket cached-session `session.watch` (`rate_limited` → automatic retry → missing intermediate assistant reply recovered) and `screen.watch` recovery.
+- **Host RPC contract test:** `corral-remote/src/rpc/mod.rs` unit test verifies every `*.watch` / `*.unwatch` method returns `None` from `rpc_concurrency_pool`.
 
 <!-- 该文档整理/压缩于 2026-12-05 -->

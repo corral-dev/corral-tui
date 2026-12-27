@@ -176,6 +176,7 @@ mod suite_05;
 mod suite_06;
 mod suite_07;
 mod suite_08;
+mod suite_09;
 
 #[allow(unused_imports)]
 use suite_06::*;

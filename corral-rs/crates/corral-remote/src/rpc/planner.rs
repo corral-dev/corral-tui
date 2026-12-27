@@ -4,9 +4,12 @@
 
 use corral_core::corral_id::equivalent_session_refs;
 use corral_core::model_profiles::load_effective_profiles;
-use corral_planner::store::{PlanStore, RunStatus};
+use corral_planner::store::{PlanSnapshot, PlanStore, RunStatus};
+use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use crate::protocol::{err_response, ok_response};
 use crate::worker::RpcContext;
@@ -128,10 +131,13 @@ pub fn handle_planner_rpc(
                 return err_response(req_id, "usage_error", "missing required param: plan_id");
             };
             match store.snapshot(plan_id) {
-                Ok(snapshot) => ok_response(
-                    req_id,
-                    serde_json::to_value(snapshot).unwrap_or(Value::Null),
-                ),
+                Ok(mut snapshot) => {
+                    resolve_managed_session_refs(&mut snapshot);
+                    ok_response(
+                        req_id,
+                        serde_json::to_value(snapshot).unwrap_or(Value::Null),
+                    )
+                }
                 Err(err) => err_response(req_id, "not_found", &err.to_string()),
             }
         }
@@ -349,5 +355,164 @@ pub fn handle_planner_rpc(
             )
         }
         _ => err_response(req_id, "not_found", &format!("unknown method: {method}")),
+    }
+}
+
+/// Resolves `ses_*` SeshCtl session IDs inside a `PlanSnapshot` into `<runtime>:<native_id>`
+/// strictly read-only so Apple clients' `Open session` (`session.get`) opens the real history.
+fn resolve_managed_session_refs(snapshot: &mut PlanSnapshot) {
+    let db_path = corral_core::paths::control_root().join("sessions.sqlite3");
+    resolve_managed_session_refs_from(&db_path, snapshot);
+}
+
+fn resolve_managed_session_refs_from(db_path: &Path, snapshot: &mut PlanSnapshot) {
+    let needs_lookup = snapshot.node_runs.values().any(|r| {
+        r.session_ref
+            .as_deref()
+            .is_some_and(|s| s.starts_with("ses_"))
+    }) || snapshot.plan_sessions.values().any(|r| {
+        r.session_ref
+            .as_deref()
+            .is_some_and(|s| s.starts_with("ses_"))
+    });
+    if !needs_lookup || !db_path.is_file() {
+        return;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    let lookup = |ses_id: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT runtime, native_id FROM sessions WHERE id = ?1",
+            params![ses_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .ok()
+        .and_then(|(rt, nid)| {
+            let nid = nid?;
+            let rt = rt.trim();
+            let nid = nid.trim();
+            if rt.is_empty() || nid.is_empty() {
+                None
+            } else {
+                Some(format!("{rt}:{nid}"))
+            }
+        })
+    };
+    for rec in snapshot.node_runs.values_mut() {
+        if let Some(ref sref) = rec.session_ref {
+            if sref.starts_with("ses_") {
+                if let Some(native) = lookup(sref) {
+                    rec.session_ref = Some(native);
+                }
+            }
+        }
+    }
+    for rec in snapshot.plan_sessions.values_mut() {
+        if let Some(ref sref) = rec.session_ref {
+            if sref.starts_with("ses_") {
+                if let Some(native) = lookup(sref) {
+                    rec.session_ref = Some(native);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corral_planner::schema::PlanGraph;
+    use corral_planner::store::{NodeRunRecord, NodeStatus, PlanSessionRecord, PlanSummary};
+    use std::collections::HashMap;
+
+    #[test]
+    fn resolves_ses_ids_to_native_runtime_keys_readonly() {
+        let dir =
+            std::env::temp_dir().join(format!("corral-planner-rpc-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("sessions.sqlite3");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, runtime TEXT NOT NULL, native_id TEXT);
+             INSERT OR REPLACE INTO sessions (id, runtime, native_id) VALUES ('ses_demo1', 'pi', '01a2ac3f-5404');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut node_runs = HashMap::new();
+        node_runs.insert(
+            "n1".to_string(),
+            NodeRunRecord {
+                node_id: "n1".into(),
+                status: NodeStatus::Passed,
+                retry_count: 0,
+                session_ref: Some("ses_demo1".into()),
+                run_id: None,
+                worktree_path: None,
+                last_error: None,
+                gate_note: None,
+                updated_at: String::new(),
+            },
+        );
+        let mut plan_sessions = HashMap::new();
+        plan_sessions.insert(
+            "slot1".to_string(),
+            PlanSessionRecord {
+                plan_id: "p1".into(),
+                slot_id: "slot1".into(),
+                session_ref: Some("ses_demo1".into()),
+                runtime: Some("pi".into()),
+                model: None,
+                worktree_path: None,
+                worktree_branch: None,
+                busy_node_id: None,
+                updated_at: String::new(),
+            },
+        );
+        let mut snap = PlanSnapshot {
+            summary: PlanSummary {
+                plan_id: "p1".into(),
+                project_slug: "demo".into(),
+                title: "Demo".into(),
+                repo_path: "/tmp".into(),
+                initiator_session_ref: None,
+                status: RunStatus::Completed,
+                plan_dir: "/tmp".into(),
+                updated_at: String::new(),
+                node_count: 1,
+                passed_nodes: 1,
+                e2e_total: 0,
+                e2e_passed: 0,
+            },
+            graph: PlanGraph {
+                plan_id: "p1".into(),
+                title: "Demo".into(),
+                repo_path: "/tmp".into(),
+                initiator_session_ref: None,
+                nodes: vec![],
+                edges: vec![],
+            },
+            spec_md: String::new(),
+            e2e_cases: vec![],
+            node_runs,
+            node_artifacts: HashMap::new(),
+            plan_sessions,
+        };
+
+        resolve_managed_session_refs_from(&db_path, &mut snap);
+        assert_eq!(
+            snap.node_runs["n1"].session_ref.as_deref(),
+            Some("pi:01a2ac3f-5404")
+        );
+        assert_eq!(
+            snap.plan_sessions["slot1"].session_ref.as_deref(),
+            Some("pi:01a2ac3f-5404")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
